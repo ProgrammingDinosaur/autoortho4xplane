@@ -255,7 +255,10 @@ def diagnose(CFG, mount_timeout=60.0, retry_interval=0.25):
             mount_failed = True
 
     log.info(f"Checking maptypes:")
-    import getortho
+    try:
+        from autoortho import getortho
+    except ImportError:
+        import getortho
     for maptype in MAPTYPES:
         if maptype in ("Use tile default", "Custom Map"):
             continue
@@ -1438,6 +1441,30 @@ class AOMount:
             for handle in self.mount_workers
         )
 
+    def _log_dead_startup_workers(self):
+        """Log exit codes and recent output for workers that died during startup."""
+        for handle in list(self.mount_workers):
+            ret = handle.process.poll()
+            if ret is None:
+                continue
+            read_tail = getattr(handle, "read_log_tail", None)
+            tail = read_tail() if callable(read_tail) else ""
+            if tail:
+                log.error(
+                    "Mount worker pid %s for %s exited during startup (code %s); worker output:\n%s",
+                    handle.pid,
+                    handle.mountpoint,
+                    ret,
+                    tail,
+                )
+            else:
+                log.error(
+                    "Mount worker pid %s for %s exited during startup (code %s)",
+                    handle.pid,
+                    handle.mountpoint,
+                    ret,
+                )
+
     def mount_single(self, root, mountpoint, threading_enabled=True, blocking=True):
         if self.mount_workers or self._active_mountpoints:
             raise MountError("Previous mount workers have not stopped")
@@ -1518,7 +1545,10 @@ class AOMount:
         if not blocking:
             log.info("Running mounts in non-blocking mode.")
             time.sleep(1)
-            healthy = self.mount_workers_alive() and diagnose(self.cfg)
+            workers_alive = self.mount_workers_alive()
+            if not workers_alive:
+                self._log_dead_startup_workers()
+            healthy = workers_alive and diagnose(self.cfg)
             if not healthy:
                 log.error("Mount startup diagnostics failed")
                 self.unmount_sceneries(force=True)
@@ -1804,7 +1834,10 @@ def main():
         run_headless = True
 
 
-    import flighttrack
+    try:
+        from autoortho import flighttrack
+    except ImportError:
+        import flighttrack
     ftrack = threading.Thread(
         target=flighttrack.run,
         daemon=True
@@ -1813,7 +1846,10 @@ def main():
     # Start helper threads
     ftrack.start()
 
-    from datareftrack import dt
+    try:
+        from autoortho.datareftrack import dt
+    except ImportError:
+        from datareftrack import dt
     dt.start()
     
     # Run things
@@ -1876,4 +1912,20 @@ def main():
 
 
 if __name__ == '__main__':
+    try:
+        from autoortho.worker_modes import is_mount_worker_mode
+    except ImportError:
+        from worker_modes import is_mount_worker_mode
+
+    if is_mount_worker_mode():
+        log.warning(
+            "autoortho.py was invoked directly in mount_worker mode; "
+            "delegating to mount_worker.main()"
+        )
+        try:
+            from autoortho.mount_worker import main as _ao_worker_main
+        except ImportError:
+            from mount_worker import main as _ao_worker_main
+        _ao_worker_main()
+        os._exit(0)
     main()
