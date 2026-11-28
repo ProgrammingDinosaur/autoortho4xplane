@@ -5,7 +5,9 @@ Related: [hybrid-read-path-plan.md](hybrid-read-path-plan.md) (how cheap a ready
 texture is to serve), [governor-behind-detection-plan.md](governor-behind-detection-plan.md)
 (the miss causes the governor reads today), [performance-gap-plan.md](performance-gap-plan.md),
 [ready-share-plan.md](ready-share-plan.md) (2026-11-25: the cache could not hold a route and most
-opens read nothing; do its K1 before P0, and F11 and F12 below are its K4 and K3).
+opens read nothing; do its K1 before P0, and F11 and F12 below are its K4 and K3),
+[in-place-texture-plan.md](in-place-texture-plan.md) (2026-11-26: how a texture is stored;
+see "With the in-place texture plan" below).
 
 The hybrid read-path plan makes a ready texture cost almost nothing to serve.
 This plan decides how many textures are ready. If prediction is wrong, the fast
@@ -43,6 +45,23 @@ The plan replaces that with one planner:
 A texture the plan misses is still built on demand at full quality, as today.
 The pull path stays as the safety net. That is the advantage over OrthoStudio,
 which shows a neutral colour when its prediction is late.
+
+### With the in-place texture plan (added 2026-11-26)
+
+[in-place-texture-plan.md](in-place-texture-plan.md) proposes one file per
+texture, built in place, with one writer (its stages T0 to T7). It changes how
+a level is stored, not what this plan builds or when. Four places meet:
+
+| Here | There | What follows |
+|---|---|---|
+| P0 (trace, simulator, scorecard) | T0 (memory, writes and live reads by kind) | One replay harness and one scorecard; run together. |
+| The texture table (design part 1, P2) | The texture table (its part 8, T5) | One structure. `ready_level` is read from the file's state block. Whichever stage comes first builds it for both. |
+| The level builder (design part 5, P3) | The writer and the cache on it (T1, T2) | P3 calls the cache's public methods (`store_incremental` today), which T2 keeps, so P3 works on either storage. It is cheaper on T2: the planner multiplies level writes, and today each one rewrites and syncs a JSON sidecar. |
+| Eviction that knows the plan (design part 9) | `drop` (its part 7) | Level 0 of a far texture is given back to the disk while its coarse levels stay. |
+
+P4 and its stage T4 change the same parts of `getortho.py` and are never done
+at the same time. The order of all stages of the three plans is the table
+"Order across the three plans" at the end of that file.
 
 ---
 
@@ -601,7 +620,9 @@ Each stage ships alone. Sizes: S under 200 lines, M under 600, L more.
 Order: P0 and P1 first. P2 and P3 can run side by side. P4 needs both. P5 to
 P8 in any order after P4. The hybrid plan's step N3 (the in-memory index for a
 cheap `open`) and P2's texture table are the same structure: whoever builds
-one should build it for both.
+one should build it for both. The in-place texture plan's table (T5) is that
+structure too, and its stages are placed among these in "Order across the
+three plans" of [in-place-texture-plan.md](in-place-texture-plan.md).
 
 ---
 
@@ -612,7 +633,7 @@ one should build it for both.
 | The ring rule is wrong for some screen, setting or X-Plane version | The model is fitted per user and saved; `ring` misses raise the margin; a miss is still built on demand. |
 | More background work costs frames | Planned work has a share, not the whole machine; yielding on scenery load and slow frames; the frame-time state already cuts builders. Gate B checks CPU. |
 | Waste: levels built and never read | Jobs start only within the lead; waste is measured and pushes the levers down; target under 25 %. |
-| A level file written while X-Plane holds it open | A finer level is written into its own range of the sparse file and the metadata is switched atomically, as `store_incremental` does now. Covered by a byte-identity test in P3. |
+| A level file written while X-Plane holds it open | A finer level is written into its own range of the sparse file and the metadata is switched atomically, as `store_incremental` does now. Covered by a byte-identity test in P3. With the in-place texture plan, its "write, then mark" rule (design part 2) covers it. |
 | Two planners during the transition | One setting chooses; the old producers are off when the plan is on. |
 | Imagery servers see more requests | Total chunks drop (less far-ahead level-0 work thrown away, F5). Pre-flight preparation has its own rate cap. |
 | The start position is guessed wrong | The guess must be confirmed by the first `.ter` opens before anything sharp is built. |

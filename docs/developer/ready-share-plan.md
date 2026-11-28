@@ -15,7 +15,11 @@ closed: a texture that is ready is now served at close to the speed of a
 plain file. Comes before the building stages of
 [prediction-plan.md](prediction-plan.md): that plan decides what to build
 ahead; this one makes sure what was already built is still there the next
-time, and that asking for it is cheap.
+time, and that asking for it is cheap. Added 2026-11-26:
+[in-place-texture-plan.md](in-place-texture-plan.md) proposes how a texture
+is stored (one file, built in place). It changes nothing here: none of it
+lands before the flights below, and it keeps K1's count and K3's and K4's
+behaviour. Its table "Order across the three plans" places every stage.
 
 ## The idea in short
 
@@ -433,6 +437,11 @@ that is S5, and this stage only records it. The two conditions above then
 judge what is left: whether the first read's call into Python is still a
 large part of a ready texture's time.
 
+*Added 2026-11-26:* if a flight reopens this stage or K2's native answer,
+the table of ready textures it needs is the texture table of the in-place
+texture plan (its T5) and of the prediction plan (P2): one structure, not
+a third.
+
 ## Found on the way, outside this plan
 
 Small, separate fixes; none blocks a stage above.
@@ -464,6 +473,9 @@ Small, separate fixes; none blocks a stage above.
 - The comparison flights against OrthoStudio XP (S4 of the hybrid plan):
   deferred, worth doing after K1 to K3, when a second flight is served
   from the cache.
+- How a texture is stored (the sidecar, the row records, the several
+  functions that write an entry):
+  [in-place-texture-plan.md](in-place-texture-plan.md).
 
 ## Risks across the plan
 
@@ -772,5 +784,6 @@ Also from a flight, not blocking: what the opens that read nothing are
 `Shared stats` warnings in the log, of which there should be none.
 
 After that, outside this plan: P0 of the prediction plan again, on a
-cache that now holds a route, and the comparison flights against
+cache that now holds a route, together with T0 of the in-place texture
+plan (same replay, same scorecard), and the comparison flights against
 OrthoStudio XP.
