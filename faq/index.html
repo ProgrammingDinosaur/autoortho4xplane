@@ -2629,8 +2629,9 @@ make aopipeline
 ulimit -n 524288
 cd your_autoortho4xplane_directory
 source .venv/bin/activate
-PYTHONPATH=/your_autoortho4xplane_directory/autoortho python -m autoortho &amp;
+python -m autoortho &amp;
 </code></pre>
+<p><em>(Do not set <code>PYTHONPATH=.../autoortho</code>: putting the inner <code>autoortho/</code> folder on <code>PYTHONPATH</code> shadows the <code>autoortho</code> package with <code>autoortho/autoortho.py</code> and prevents mount workers from starting.)</em></p>
 <p>Thanks to "clumsynick" for this fix!</p>
 <h3 id="the-program-crashed-and-now-i-get-an-error-when-autoortho-attempts-to-mount">The program crashed and now I get an error when AutoOrtho attempts to mount</h3>
 <p>You can clear mounts manually with the command <code>sudo umount -f AutoOrtho</code>.
