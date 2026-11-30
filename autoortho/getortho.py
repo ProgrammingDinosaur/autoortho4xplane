@@ -10522,6 +10522,7 @@ class ChunkGrid:
         self.tile_id = tile_id
         self.logical_length = self.width * self.height
         self._slots = {}
+        self._closed = False
         self._lock = threading.Lock()
         self._condition = threading.Condition()
 
@@ -10574,24 +10575,37 @@ class ChunkGrid:
                 _chunk_cache_index.mark_missing(chunk.cache_path)
                 chunk.get_cache()
 
+    @property
+    def closed(self):
+        return self._closed
+
     def ensure_range(self, start, end):
         start = max(0, int(start))
         end = min(self.logical_length, max(start, int(end)))
         created = []
+        chunks = []
+        # Collect the result while holding the lock: close() can empty
+        # _slots while _probe_chunks reads the disk cache below.
         with self._lock:
+            closed = self._closed
             for index in range(start, end):
-                if index not in self._slots:
+                chunk = None if closed else self._slots.get(index)
+                if chunk is None:
                     chunk = self._new_chunk(index)
-                    self._slots[index] = chunk
+                    if not closed:
+                        self._slots[index] = chunk
                     created.append(chunk)
-            # Read back under the same lock: a close() (the tile closed
-            # while prefetch admitted it) clears the slots, and a read
-            # after the lock raised KeyError.
-            chunks = [self._slots[index] for index in range(start, end)]
-        if created:
+                chunks.append(chunk)
+            materialized = len(self._slots)
+        if closed:
+            # The tile already dropped this grid (mipmap built). Callers that
+            # still hold it get working chunks the grid does not keep, so a
+            # closed grid never fills up again. Prefetch checks ``closed``.
+            bump("chunk_grid_closed_requests")
+        elif created:
             bump("logical_chunks_materialized", len(created))
-            profile_gauge("chunk_grid.materialized", len(self._slots))
-            self._probe_chunks(created)
+            profile_gauge("chunk_grid.materialized", materialized)
+        self._probe_chunks(created)
         return chunks
 
     def ensure_rows(self, start_row, end_row):
@@ -10647,10 +10661,14 @@ class ChunkGrid:
                 self._condition.wait(timeout=remaining)
 
     def close(self):
-        for chunk in self.materialized():
-            chunk.close()
+        # Mark closed and take the slots in one step so a concurrent
+        # ensure_range cannot add chunks that are dropped without close().
         with self._lock:
+            self._closed = True
+            chunks = list(self._slots.values())
             self._slots.clear()
+        for chunk in chunks:
+            chunk.close()
 
     def __len__(self):
         return self.logical_length

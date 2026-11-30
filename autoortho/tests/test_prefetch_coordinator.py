@@ -1052,3 +1052,101 @@ def test_row_stuck_in_flight_loses_the_lease_at_the_deadline(monkeypatch):
     coordinator._defer_candidate(candidate, result.reason)
     assert candidate.lease is None
     assert cacher.closes == 1
+
+
+def _mark_built(tile, *, healing=False):
+    from types import SimpleNamespace
+
+    tile.dds = SimpleNamespace(mipmap_list=[SimpleNamespace(retrieved=True)])
+    tile._dds_needs_healing = healing
+    tile._dds_missing_indices = [3] if healing else []
+    tile._dds_fallback_indices = []
+
+
+class ClosingGrid(FakeGrid):
+    """Grid the tile closes while admission is materializing it."""
+
+    def __init__(self, count, on_close):
+        super().__init__(count)
+        self.closed = False
+        self.on_close = on_close
+
+    def ensure_range(self, start, end):
+        chunks = super().ensure_range(start, end)
+        self.closed = True
+        self.on_close()
+        return chunks
+
+
+def test_grid_closed_by_finished_build_completes_without_submitting():
+    coordinator, cacher, getter = make_coordinator(count=8, burst=4)
+    key = publish(coordinator)
+    candidate = coordinator._candidates[key]
+    tile = cacher._open_tile(1, 2, "BI", 17)
+    tile.chunks[17] = ClosingGrid(8, on_close=lambda: _mark_built(tile))
+    metrics = {}
+    coordinator._metric_cb = lambda name, value: metrics.__setitem__(
+        name, metrics.get(name, 0) + value
+    )
+
+    result = coordinator._admit(candidate)
+
+    assert result.reason == PrefetchBatchReason.TARGET_COMPLETE
+    assert candidate.state == CandidateState.COMPLETE
+    assert getter.submitted == []
+    assert metrics["prefetch_grid_closed_during_admission"] == 1
+    assert metrics["prefetch_candidates_already_built"] == 1
+    assert coordinator.is_known(key)
+
+
+def test_grid_closed_without_finished_build_requeues_candidate():
+    coordinator, cacher, getter = make_coordinator(count=8, burst=4)
+    key = publish(coordinator)
+    candidate = coordinator._candidates[key]
+    tile = cacher._open_tile(1, 2, "BI", 17)
+    fresh = FakeGrid(8)
+
+    def replace_grid():
+        tile.chunks[17] = fresh
+
+    tile.chunks[17] = ClosingGrid(8, on_close=replace_grid)
+
+    result = coordinator._admit(candidate)
+
+    assert result.reason == PrefetchBatchReason.STALE
+    assert not candidate.terminal
+    assert getter.submitted == []
+    assert coordinator._next_ready_candidate() is candidate
+
+    result = coordinator._admit(candidate)
+
+    assert result.submitted == 4
+    assert fresh.ranges == [(0, 4)]
+
+
+def test_already_built_tile_is_completed_without_materializing():
+    coordinator, cacher, getter = make_coordinator(count=8, burst=4)
+    key = publish(coordinator)
+    candidate = coordinator._candidates[key]
+    tile = cacher._open_tile(1, 2, "BI", 17)
+    _mark_built(tile)
+
+    result = coordinator._admit(candidate)
+
+    assert result.reason == PrefetchBatchReason.TARGET_COMPLETE
+    assert candidate.state == CandidateState.COMPLETE
+    assert tile.chunks[17].ranges == []
+    assert getter.submitted == []
+
+
+def test_built_tile_that_needs_healing_is_still_prefetched():
+    coordinator, cacher, getter = make_coordinator(count=8, burst=4)
+    key = publish(coordinator)
+    candidate = coordinator._candidates[key]
+    tile = cacher._open_tile(1, 2, "BI", 17)
+    _mark_built(tile, healing=True)
+
+    result = coordinator._admit(candidate)
+
+    assert result.submitted == 4
+    assert not candidate.terminal

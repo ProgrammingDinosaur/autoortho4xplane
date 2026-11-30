@@ -1843,6 +1843,57 @@ class PrefetchCoordinator:
         return order
 
     @staticmethod
+    def _tile_target_built(tile: Any) -> bool:
+        """True once mipmap 0 is built and has no holes left to heal.
+
+        The tile then closes its max-zoom chunk grid, so prefetching it again
+        only re-reads cached chunks for a texture that is already done.
+        """
+        dds = getattr(tile, "dds", None)
+        mipmaps = getattr(dds, "mipmap_list", None) if dds is not None else None
+        if not isinstance(mipmaps, (list, tuple)) or not mipmaps:
+            return False
+        if getattr(mipmaps[0], "retrieved", False) is not True:
+            return False
+        return not (
+            getattr(tile, "_dds_needs_healing", False)
+            or getattr(tile, "_dds_missing_indices", None)
+            or getattr(tile, "_dds_fallback_indices", None)
+        )
+
+    def _finish_already_built(
+        self,
+        candidate: PrefetchCandidate,
+        cursor: PrefetchCursor,
+    ) -> PrefetchBatchResult:
+        self._metric("prefetch_candidates_already_built")
+        self._finish_candidate(candidate, CandidateState.COMPLETE)
+        return PrefetchBatchResult(
+            0, 0, 0, True, cursor, PrefetchBatchReason.TARGET_COMPLETE
+        )
+
+    def _grid_closed_during_admission(
+        self,
+        candidate: PrefetchCandidate,
+        tile: Any,
+        cursor: PrefetchCursor,
+    ) -> PrefetchBatchResult:
+        """The tile dropped its grid while this batch was materializing it.
+
+        That happens when mipmap 0 finishes building on another thread. The
+        chunks just returned belong to no grid, so submit none of them.
+        """
+        self._metric("prefetch_grid_closed_during_admission")
+        if self._tile_target_built(tile):
+            return self._finish_already_built(candidate, cursor)
+        # The grid went away for another reason: try again on the tile's
+        # current grid instead of retiring the candidate.
+        self._requeue(candidate)
+        return PrefetchBatchResult(
+            0, 0, 0, False, cursor, PrefetchBatchReason.STALE
+        )
+
+    @staticmethod
     def _materialize_indices(grid: Any, indices: list[int]) -> dict[int, Any]:
         if not indices:
             return {}
@@ -1943,6 +1994,9 @@ class PrefetchCoordinator:
                 0, 0, 0, False, cursor, PrefetchBatchReason.FAILED
             )
 
+        if self._tile_target_built(tile):
+            return self._finish_already_built(candidate, cursor)
+
         with self._lock:
             if not self._candidate_is_current(candidate):
                 return PrefetchBatchResult(
@@ -2011,6 +2065,8 @@ class PrefetchCoordinator:
             return PrefetchBatchResult(
                 0, 0, 0, False, cursor, PrefetchBatchReason.STALE
             )
+        if getattr(grid, "closed", False):
+            return self._grid_closed_during_admission(candidate, tile, cursor)
         submitted = 0
         cache_hits = 0
         scanned = 0
