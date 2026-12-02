@@ -8,8 +8,8 @@ ready texture is read in C at close to the speed of a plain file),
 two flights), [prediction-plan.md](prediction-plan.md) (decides what is
 built ahead; not started). The three plans answer three questions: what to
 build (prediction), whether it is still there next time (ready share), and
-how a texture is stored and served (this one). "Order across the three
-plans" at the end puts their stages in one sequence.
+how a texture is stored and served (this one). [roadmap.md](roadmap.md)
+puts their stages in one sequence and holds their state.
 
 ## The idea in short
 
@@ -373,14 +373,11 @@ Today's order is: sync the data, then publish it in a synced sidecar. Per
 
 ### 8. The texture table
 
-In memory, one row per texture file: key, finest valid level, complete or
-not, bytes on disk, pins, last use. The writer keeps it current. It is
-the same structure as the prediction plan's texture table (its
-`ready_level` column) and as the cheap-open index of the hybrid plan
-(N3). It is built once, for all three uses, in whichever plan reaches it
-first. Whether it is also saved to disk is decided by the start-scan time
-at 50,000 entries (0.9 s for 20,000 today, from the directory listing
-alone).
+Specified once, in the prediction plan (its design part 1, "The texture
+table"), which lists every use and column. This plan adds no table of its
+own. What it brings to that one: `ready_level` and `complete` are read
+from the state block, the writer reports every change, and `drop` lets
+eviction give back level 0 while a row stays.
 
 ### 9. Old caches
 
@@ -415,7 +412,7 @@ Sizes as in the prediction plan (S under 200 lines, M under 600, L more).
 
 | # | Stage | What it buys | Size | Risk | Depends on |
 |---|---|---|---|---|---|
-| T0 | Measure memory, writes and live reads by kind | the gates below | S | low | the ready-share flights flown |
+| T0 | Measure memory, writes and live reads by kind (done as part of P0 of the prediction plan) | the gates below | S | low | the ready-share flights flown |
 | T1 | The state block and the writer, not wired in | the format, tested alone | M | low | T0 |
 | T2 | The cache stores through the writer | one writer, one file, level 0 written once, rows servable | L | medium | T1 |
 | T3 | `aofast` reads the live state | valid bytes in C during a build; an open has one way | M | medium | T2, native reads on by default (K5) |
@@ -426,21 +423,15 @@ Sizes as in the prediction plan (S under 200 lines, M under 600, L more).
 
 ### T0. Measure
 
-No behaviour changes. Counters and gauges only, read on the flight-3
-replay (cold and "warm 1": the passes that build) and on one flight.
+Since 2026-11-29 this is not a stage of its own. Its measurements (bytes
+written by kind, texture bytes in tile buffers, live reads split by
+whether their bytes were already built, the store paths timed, the time
+from "row built" to "servable") are listed and done in the prediction
+plan, under "P0 in detail": the same replay and the same scorecard, one
+"done when". No behaviour changes; counters and gauges only. Counting
+writes where each is decided follows OrthoStudio's `writes.py`.
 
-- **Writes by kind**, counted where each write is decided, as
-  OrthoStudio's `writes.py` does: complete stores, row records, single
-  levels, sidecars, chunk store, logs.
-- **Texture bytes in memory**: the sum of `allocated_bytes()` over every
-  tile's levels, as a gauge beside `process.memory_bytes`, split into
-  tiles X-Plane has open and tiles it does not.
-- **Live reads split in two**: the bytes were already in the tile's
-  buffers when the read arrived, or the read waited for a build. Count
-  and time of each.
-- **The store paths timed**: `store_incremental` (move the misplaced
-  stage), the row-record worker, `store_from_file`.
-- **Time from "row built" to "servable from the file"** per texture.
+What stays here is what those numbers decide.
 
 **Gates**, in absolute terms (the hybrid plan's lesson: a share of a
 small number opens nothing useful):
@@ -454,8 +445,8 @@ small number opens nothing useful):
 - **M (build T4):** texture bytes in tile buffers are above 500 MB in
   steady flight, or above a quarter of the worker's memory.
 
-**Done when** the numbers are in this file with each gate marked open or
-closed.
+**Done when** P0 is done and each gate is marked open or closed here,
+with its numbers.
 
 ### T1. The state block and the writer
 
@@ -528,9 +519,10 @@ tiles, CPU and read times are no worse, and byte equality holds.
 
 ### T5. The texture table
 
-Part 8. If the prediction plan's P2 is built first, T5 is making that
-table the cache's own index and adding `drop` to eviction (level 0 of far
-textures first). If T5 is first, P2 starts from it.
+The table of the prediction plan's design part 1. If P2 is built first,
+T5 is making that table the cache's own index and adding `drop` to
+eviction (level 0 of far textures first). If T5 is first, it builds the
+table as specified there and P2 starts from it.
 
 ### T6. Wait or open in C (gated)
 
@@ -554,34 +546,20 @@ The JSON writer, row records, staging paths, zstd storage and
 | K2, K6 (empty opens, native open) | Decided by the flights, not here. If either is built, it is built on T5's table. |
 | K5 (native reads on by default) | Must be closed before T3. |
 | The two pending flights | Flown on today's checkout. Nothing of this plan lands before them. |
-| Prediction P0 (trace, simulator, scorecard) | T0 uses the same replay and adds its counters to the same scorecard. |
-| P2 (texture table) | The same table as T5. `ready_level` comes from the state block. |
+| Prediction P0 (trace, simulator, scorecard) | T0 is part of it: one stage, listed under "P0 in detail" there. The gates stay here. |
+| P2 (texture table) | The same table as T5, specified once in the prediction plan's design part 1. `ready_level` comes from the state block. |
 | P3 (level builder) | Writes through the cache's public methods, so it works on either storage. Cheaper on T2. |
 | P4 (planner on) | Changes the same parts of `getortho.py` as T4: one after the other, never together. |
 | Design part 9 (eviction that knows the plan) | `drop` is how level 0 is evicted while coarse levels stay. |
 | Risk "a level file written while X-Plane holds it open" | Covered by part 2's rules. |
 
-## Order across the three plans
+## Order across the plans
 
-| Step | What | Plan | Size | Why here |
-|---|---|---|---|---|
-| 1 | Two flights, then K1 to K6 closed | ready share | flights | Everything after is measured on a cache that holds a route. Nothing lands before. |
-| 2 | P0 and T0 together | prediction, this | M + S | One replay harness, one scorecard. Gate 0 and gates W, R, M decide what follows. |
-| 3 | P1 (true track, vertical speed, saved ring model) | prediction | S | Small, independent, and P2 needs it. |
-| 4 | T1, beside P2 in shadow | this, prediction | M, L | No shared files: a C library, and pure-Python planner modules. |
-| 5 | T2 | this | L | The storage before the stage that multiplies writes. |
-| 6 | P3 (level builder) | prediction | M | Builds coarse levels as files, through T2. |
-| 7 | T3 | this | M | Valid bytes in C during builds, before the planner raises their number. |
-| 8 | P4 (planner on), then P5 with T5 | prediction, this | L, S + M | Gate B of the prediction plan. The table and level-0 eviction with the floor. |
-| 9 | T4 | this | L | After P4: the planner changes how much is built through tiles, so gate M is read again first. |
-| 10 | P6, P7, P8 | prediction | M, M, S | Governor, start and route, yielding. |
-| 11 | T7, T6 if its gate opened, P9, and the comparison flights against OrthoStudio XP | all | S | Cleanup, platforms, proof. |
-
-Steps 2 and 3 can overlap. In step 4 the two run side by side. From step 5
-on, one branch at a time touches the cache and `getortho.py`'s tile.
-
-If gate W closes and P3 is not built, steps 4 to 7 fall away on this
-plan's side and the order is the prediction plan's own.
+Moved on 2026-11-29 to [roadmap.md](roadmap.md), the one place that holds
+the order and the state of every open plan's stages. In short, for this
+plan: T0 is measured with the prediction plan's P0; T1 runs beside P2; T2
+comes before the level builder (P3); T3 before the planner is switched on
+(P4); T5 with P5; T4 after P4, never together with it; T7 and T6 last.
 
 ## Risks
 

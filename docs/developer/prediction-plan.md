@@ -54,14 +54,14 @@ a level is stored, not what this plan builds or when. Four places meet:
 
 | Here | There | What follows |
 |---|---|---|
-| P0 (trace, simulator, scorecard) | T0 (memory, writes and live reads by kind) | One replay harness and one scorecard; run together. |
-| The texture table (design part 1, P2) | The texture table (its part 8, T5) | One structure. `ready_level` is read from the file's state block. Whichever stage comes first builds it for both. |
+| P0 (trace, simulator, scorecard) | T0 (memory, writes and live reads by kind) | One stage since 2026-11-29: "P0 in detail" below holds both lists and the one "done when". |
+| The texture table (design part 1, P2) | The texture table (its part 8, T5) | One structure, specified in design part 1 here. `ready_level` is read from the file's state block. Whichever stage comes first builds it for both. |
 | The level builder (design part 5, P3) | The writer and the cache on it (T1, T2) | P3 calls the cache's public methods (`store_incremental` today), which T2 keeps, so P3 works on either storage. It is cheaper on T2: the planner multiplies level writes, and today each one rewrites and syncs a JSON sidecar. |
 | Eviction that knows the plan (design part 9) | `drop` (its part 7) | Level 0 of a far texture is given back to the disk while its coarse levels stay. |
 
 P4 and its stage T4 change the same parts of `getortho.py` and are never done
-at the same time. The order of all stages of the three plans is the table
-"Order across the three plans" at the end of that file.
+at the same time. The order of all stages of the open plans, and their state,
+is in [roadmap.md](roadmap.md).
 
 ---
 
@@ -361,6 +361,23 @@ One row per texture X-Plane may read.
 `ready_level` in memory is also what the hybrid plan needs for a cheap `open`
 (its step N3) and later for a native `open`. Build it once and use it for both.
 
+**This part is the one specification of the table** (2026-11-29, see
+[roadmap.md](roadmap.md)). The other plans point here and add no table of
+their own. What their uses add to a row:
+
+| Column | For | Kept current by |
+|---|---|---|
+| `complete` (every level valid at the target zoom) | the cheap open; a native open if a flight reopens it (ready-share K2, K6) | the cache, at store and evict |
+| bytes on disk, last use, pins | the cache's count and eviction, level 0 of far textures first (design part 9; in-place plan T5) | the cache |
+
+A row exists for every texture X-Plane may read (the planner's need) and for
+every texture file in the cache (the cache's need); most rows are both. With
+the in-place texture plan, `ready_level` and `complete` are read from the
+texture file's state block. Whether the table is also saved to disk is decided
+by the start scan's time at 50,000 entries (0.9 s for 20,000 today, from the
+directory listing alone). Whichever stage is built first, P2 or T5, builds the
+table for every use listed here.
+
 ### 2. The ring model
 
 - Start from one rule: the ring of level n is twice the ring of level n-1, and
@@ -621,8 +638,47 @@ Order: P0 and P1 first. P2 and P3 can run side by side. P4 needs both. P5 to
 P8 in any order after P4. The hybrid plan's step N3 (the in-memory index for a
 cheap `open`) and P2's texture table are the same structure: whoever builds
 one should build it for both. The in-place texture plan's table (T5) is that
-structure too, and its stages are placed among these in "Order across the
-three plans" of [in-place-texture-plan.md](in-place-texture-plan.md).
+structure too (design part 1 specifies it for all). The stages of every open
+plan are placed in one sequence in [roadmap.md](roadmap.md).
+
+### P0 in detail (one measurement stage for two plans)
+
+Since 2026-11-29 P0 also carries the measurements the in-place texture plan
+asked for as its T0: the two were the same replay and the same scorecard. One
+stage, one "done when".
+
+**For this plan** (as in the table above):
+
+- The trace fields, the simulator, the scorecard, three reference traces.
+- The current branch re-baselined on a cache that holds a route.
+- F7 settled from the trace.
+- The simulator run on the two candidates (Gate 0).
+
+**For the in-place texture plan** (counters and gauges only, no behaviour
+changes; read on the flight-3 replay's cold and "warm 1" passes, the ones that
+build, and on one flight):
+
+- Bytes written by kind, counted where each write is decided: complete
+  stores, row records, single levels, sidecars, chunk store, logs.
+- Texture bytes held in tile buffers (the sum of `allocated_bytes()` over
+  every tile's levels), beside `process.memory_bytes`, split into tiles
+  X-Plane has open and tiles it does not.
+- Live reads split in two: the bytes were already built when the read
+  arrived, or the read waited for a build. Count and time of each.
+- The store paths timed: `store_incremental` (its profile stage
+  `cache.dds_store_incremental` is attached to `_store_coarser_levels` and
+  never fires; move it), the row-record worker, `store_from_file`.
+- The time from "row built" to "servable from the file", per texture.
+
+These go on the same scorecard as the ready share, so one replay answers both
+plans.
+
+**Done when** the trace fields, simulator and scorecard exist, the reference
+traces are recorded, the baseline is in this file (ready share by level and
+phase, ring fit, and memory, writes and live reads by kind), and every gate
+that reads it is marked open or closed with its numbers: Gate 0 here, and
+gates W, R and M in [in-place-texture-plan.md](in-place-texture-plan.md),
+which keeps their thresholds.
 
 ---
 

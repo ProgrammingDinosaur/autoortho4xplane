@@ -19,7 +19,8 @@ time, and that asking for it is cheap. Added 2026-11-26:
 [in-place-texture-plan.md](in-place-texture-plan.md) proposes how a texture
 is stored (one file, built in place). It changes nothing here: none of it
 lands before the flights below, and it keeps K1's count and K3's and K4's
-behaviour. Its table "Order across the three plans" places every stage.
+behaviour. [roadmap.md](roadmap.md) places every stage of the open plans
+in one sequence and holds their state.
 
 ## The idea in short
 
@@ -784,6 +785,6 @@ Also from a flight, not blocking: what the opens that read nothing are
 `Shared stats` warnings in the log, of which there should be none.
 
 After that, outside this plan: P0 of the prediction plan again, on a
-cache that now holds a route, together with T0 of the in-place texture
-plan (same replay, same scorecard), and the comparison flights against
-OrthoStudio XP.
+cache that now holds a route (it now carries the in-place texture
+plan's measurements too: one stage), and the comparison flights against
+OrthoStudio XP. The whole sequence is in [roadmap.md](roadmap.md).
