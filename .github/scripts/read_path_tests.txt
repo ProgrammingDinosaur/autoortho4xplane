@@ -10,23 +10,35 @@
 # test_dsf_prefetch_scheduler, test_streaming_builder, test_streaming_integration).
 
 # Reads: serving textures, waiting, fallbacks
+autoortho/tests/test_native_reads.py
+autoortho/tests/test_direct_open_cost.py
+autoortho/tests/test_partial_direct_reads.py
 autoortho/tests/test_disk_texture_open.py
 autoortho/tests/test_read_classifier.py
+autoortho/tests/test_read_wait_settled.py
+autoortho/tests/test_wait_policy.py
+autoortho/tests/test_wait_bands.py
+autoortho/tests/test_late_arrivals.py
 autoortho/tests/test_real_from_index.py
+autoortho/tests/test_fallback_imagery.py
 autoortho/tests/test_fallback_resolver.py
 autoortho/tests/test_dds_fallback.py
 autoortho/tests/test_green_tile_regressions.py
 autoortho/tests/test_dxt_upscale.py
 autoortho/tests/test_zl17_partial_loading.py
-autoortho/tests/test_wait_bands.py
-autoortho/tests/test_late_arrivals.py
 autoortho/tests/test_colour_table.py
 autoortho/tests/test_dds_size_estimation.py
-autoortho/tests/test_chunk_grid_close_race.py
 autoortho/tests/test_tile_memory_lifecycle.py
+autoortho/tests/test_chunk_grid_close_race.py
+autoortho/tests/test_eviction_guard.py
+autoortho/tests/test_stats_server_thread.py
 
 # Caches
 autoortho/tests/test_dynamic_dds_cache.py
+autoortho/tests/test_disk_budget_scan.py
+autoortho/tests/test_chunk_store.py
+autoortho/tests/test_chunk_store_getortho.py
+autoortho/tests/test_chunk_store_integration.py
 autoortho/tests/test_dds_manifest.py
 autoortho/tests/test_cache_cleanup.py
 autoortho/tests/test_cache_inventory.py
@@ -34,6 +46,8 @@ autoortho/tests/test_low_zoom_base.py
 
 # Prefetch
 autoortho/tests/test_prefetch_coordinator.py
+autoortho/tests/test_prefetch_cached_target.py
+autoortho/tests/test_exact_rows_in_flight.py
 autoortho/tests/test_prefetch_ledger.py
 autoortho/tests/test_prefetch_ledger_hooks.py
 autoortho/tests/test_prefetch_queue.py
@@ -45,6 +59,7 @@ autoortho/tests/test_load_ahead.py
 autoortho/tests/test_download_stage.py
 autoortho/tests/test_download_stage_integration.py
 autoortho/tests/test_http2_broker.py
+autoortho/tests/test_broker_autoscale.py
 
 # Builds and the native library
 autoortho/tests/test_decode_pool_limit.py
