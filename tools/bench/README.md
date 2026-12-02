@@ -11,6 +11,8 @@ judges its items by. Every figure there should come from these, run on an idle P
 | `fake_xplane.py` | Answers AutoOrtho's dataref (RREF) subscriptions with the trace's positions |
 | `sampler.py` | Per-process CPU seconds (user, kernel), working set, private bytes, threads, read and write bytes |
 | `chunk_store_gate.py` | Step 3's decision gate: chunk writes and texture reads, one file per chunk against the packed store |
+| `scorecard.py` | The prediction plan's scorecard from a recorded trace: ready share by level and phase, the rings, F7, miss causes; with `--log`, the in-place plan's gates W, R and M |
+| `predict_sim.py` | The prediction plan's simulator: a trace's demand replayed through the current and the patched prefetcher and a capacity model (Gate 0), and the line, core and zoom matrix |
 
 ## 1. Record a trace
 
@@ -77,7 +79,35 @@ The first file is the baseline. The output includes:
 Counters come from the `STATS:` lines of the AutoOrtho log (`--log`, the
 default log of the current user).
 
-## 4. Against OrthoStudio XP Live
+## 4. Score a flight, and replay its demand
+
+The prediction plan's P0 reads a recorded flight in two ways, in seconds,
+without a mount (docs/developer/prediction-plan.md, "P0 in detail"):
+
+```powershell
+python tools/bench/scorecard.py D:\ao-traces\mx-a.trace --report <session report.json> --log <autoortho.log>
+python tools/bench/predict_sim.py D:\ao-traces\mx-a.trace --line 36 --cores 8
+python tools/bench/predict_sim.py D:\ao-traces\mx-a.trace --matrix
+```
+
+`scorecard.py` prints the ready share by level for loading and flight, the
+rings where X-Plane first asked for each level (over the ground and in
+3-D), the ring constant under both F7 rules and the verdict, and the miss
+causes from the report. `--log` adds gates W, R and M from the STATS
+counters of the log's last session; `--json` writes it all.
+
+`predict_sim.py` replays what X-Plane asked for (each texture's levels and
+when) through a model of the current prefetcher and of the patched one
+(F1, F2, F4, F8), with the rings the trace measured, and prints the ready
+share, miss causes, waits, leads and waste of each. `--matrix` runs 5, 20
+and 100 Mbit/s against 4, 8 and 16 cores and zoom shifts -1, 0 and +1.
+
+Both need traces recorded since 2026-12-02 for a full answer: older ones
+have no level for opens that native reads served (the release's
+`levels`), no file sizes on open and no `.ter` opens. The simulator's
+other limits are in its docstring.
+
+## 5. Against OrthoStudio XP Live
 
 A replay cannot compare the two (OrthoStudio has no virtual disk to replay
 reads against). Use OrthoStudio's own flight tooling, which flies X-Plane along

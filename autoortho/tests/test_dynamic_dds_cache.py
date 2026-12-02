@@ -3220,3 +3220,52 @@ def test_start_scan_keeps_a_texture_a_store_is_still_writing(cache_dir, monkeypa
         assert os.path.exists(in_progress)
     finally:
         fresh.close()
+
+
+# ---------------------------------------------------------------------------
+# Prediction plan, P0 (the in-place texture plan's gate W): writes by kind
+# ---------------------------------------------------------------------------
+
+def _counting(monkeypatch):
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    counted = {}
+
+    def bump(name, n=1):
+        counted[name] = counted.get(name, 0) + n
+
+    monkeypatch.setattr(ddc, "bump_stat", bump)
+    return counted
+
+
+def test_stores_count_their_writes_by_kind(cache_dir, monkeypatch, sample_dds_bytes):
+    counted = _counting(monkeypatch)
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    try:
+        partial = _tile_at(cache_dir, 0)
+        written = _store_coarse_levels(cache, partial)
+        # The levels, and the new file's header.
+        assert counted["cache_write_bytes_level"] == written + 128
+        assert counted["cache_write_bytes_sidecar"] > 0
+        assert counted["cache_writes_sidecar"] >= 1
+
+        whole = _tile_at(cache_dir, 1)
+        assert cache.store(whole.id, whole.max_zoom, sample_dds_bytes, whole)
+        assert counted["cache_write_bytes_complete"] == len(sample_dds_bytes)
+        assert counted["cache_writes_complete"] == 1
+        assert "cache_write_bytes_staging" not in counted
+        # The texture and its metadata each reach the disk with an fsync.
+        assert counted["cache_fsyncs"] >= 2
+    finally:
+        cache.close()
+
+
+def test_rows_are_timed_from_built_to_servable(dds_cache, mock_tile, monkeypatch):
+    counted = _counting(monkeypatch)
+    assert dds_cache.enqueue_partial_row(
+        mock_tile.id, mock_tile.max_zoom, mock_tile, 0, b"row", 2,
+        provenance=bytes([1, 1]),
+    )
+    assert dds_cache.flush_partial_rows(timeout=2)
+    assert counted["row_servable_count"] == 1
+    assert counted["row_servable_ms_total"] >= 0
+    assert counted["cache_write_bytes_rows"] > 0

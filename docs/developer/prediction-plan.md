@@ -1,6 +1,8 @@
 # Prediction plan: every texture ready before X-Plane asks
 
-Status: proposal (2026-11-24). Nothing here is implemented.
+Status: proposal (2026-11-24). P0's tools exist since 2026-12-02 (trace
+fields, scorecard, simulator, the in-place plan's counters); its reference
+traces and baseline do not yet. See "P0 status" under "P0 in detail".
 Related: [hybrid-read-path-plan.md](hybrid-read-path-plan.md) (how cheap a ready
 texture is to serve), [governor-behind-detection-plan.md](governor-behind-detection-plan.md)
 (the miss causes the governor reads today), [performance-gap-plan.md](performance-gap-plan.md),
@@ -302,6 +304,11 @@ This is the rule the plan rests on. It comes from OrthoStudio's probe flights
   the same rule four times closer.
 - Distance is from the aircraft, in three dimensions. Camera views do not
   matter. At cruise a texture straight below is already 10 to 12 km away.
+  *2026-12-02:* the flights of 2026-12-01 say otherwise. At cruise the rings
+  double from level to level when measured over the ground to the texture's
+  near edge (ratios 1.96 to 1.99), and not in three dimensions to its centre
+  (1.54 to 1.93). The scorecard picks whichever distance doubles best, and
+  the simulator uses it (P0 status below).
 - The rings scale with the screen: a wider image or a narrower field of view
   moves every ring out.
 
@@ -695,6 +702,84 @@ gates W, R and M in [in-place-texture-plan.md](in-place-texture-plan.md),
 which keeps their thresholds, and B0 with its gates in
 [performance-gap-plan.md](performance-gap-plan.md).
 
+### P0 status (2026-12-02)
+
+**Built** (roadmap step 2's code; how to run the tools is in
+[tools/bench/README.md](../../tools/bench/README.md)):
+
+- Trace fields. Every open carries the file's size. A release of a natively
+  served open carries the levels X-Plane read through `aofast` (`levels`;
+  until now those opens had no level in the trace). Positions carry the
+  window width and field of view (`w`, `fov`). `.ter` and `.dsf` opens are
+  traced (step 1b).
+- `tools/bench/scorecard.py`: ready share by level and phase, X-Plane's
+  wait by level, the rings, which distance X-Plane measures, the ring
+  constant, F7, miss causes from the session report, and with `--log` the
+  in-place plan's gates W, R and M from the STATS counters.
+- `tools/bench/predict_sim.py`: Gate 0's two candidates over a trace's
+  demand, with a capacity model and the matrix (5, 20 and 100 Mbit/s; 4, 8
+  and 16 cores; zoom shifts -1, 0 and +1).
+- The in-place plan's counters (T0), listed there.
+
+**Read from the flights of 2026-12-01** (flight A cold, flight B warm,
+`D:\ao-traces\mx-a.trace` and `mx-b.trace`; recorded before the new fields):
+
+- X-Plane measures over the ground. The 8192 px zoom-16 textures (9 km
+  wide) were first asked for levels 0 to 3 at 8.4, 16.5, 32.6 to 32.8 and
+  64.6 to 65.2 km from their near edge (medians, both flights): each ring
+  twice the last (1.96 to 1.99). In 3-D to the centre the ratios are 1.54
+  to 1.93.
+- F7 holds. Counted from the top of the file, the ring constant is 3,696
+  for 8192 px files and 3,786 for the 4096 px zoom-18 ones; counted in each
+  file's own pixels, 7,393 against 3,786. Only 19 to 20 zoom-18 asks back
+  it (no airport approach), so the reference flights should end with one.
+- `paging_model.fit` lands √2 high on these samples (5,360 against 3,696).
+  It treats a sample as anywhere inside its level's band and takes the
+  band's geometric middle, but a first ask sits on the ring itself, the
+  band's lower end. The fit P1 saves should read first asks as boundaries.
+- Level 4 is the load level: read when an area loads, 197 to 306 km away,
+  at no ring. The fits leave it out.
+- The measured ready share by level is 0 at every level on both traces,
+  which says nothing: those traces have a level only for opens served
+  through Python, the misses. The baseline needs traces with `levels`.
+
+**Gate 0, provisional, on flight A only.** The simulator at this PC's line
+(36 Mbit/s) and 8 cores, zoom as flown, cold:
+
+| | Current prefetcher | Patched (F1, F2, F4, F8) |
+|---|---|---|
+| Ready in flight | 68.9 % | 99.97 % |
+| Misses | 949 never planned by the prefetcher, 65 planned too coarse, 1 late | 1 never planned |
+| X-Plane's waits | 2,485 s | 1 s |
+| Waste | 23 % | 16 % |
+| Lead at level 0 (10th percentile) | 56 s | 112 s (4.7 s needed) |
+
+- The patched prefetcher holds 99.97 % down to 9 Mbit/s and collapses below
+  8 (10 % at 7 Mbit/s); the current one falls gradually (42 % at 9 Mbit/s).
+  One zoom level finer (zoom 18 for these textures), the patched one needs
+  more than 20 Mbit/s; one coarser, 5 Mbit/s is enough. Cores never limit.
+- Below capacity both collapse because prefetch stops while X-Plane's reads
+  are built (F6, kept in both candidates as the stage defines them): the
+  live builds never catch up and nothing is prefetched again. So F6 belongs
+  on the patch list, or the governor must shed detail before the line runs
+  out.
+- Flight B's demand is not usable: with only the misses carrying a level,
+  its asks are a biased half of the flight.
+- Limits (in the simulator's docstring): the textures are those X-Plane
+  opened, so waste is a lower bound; area loads are taken 30 s before a
+  texture's first ask (no `.ter` opens in these traces); asks keep their
+  recorded times, where X-Plane would wait and ask later, which overstates
+  how deep the collapse goes, not that it happens; the prefetch
+  coordinator is not modelled.
+
+Gate 0 is decided on the reference traces. On flight A the patched
+prefetcher reaches the cold definition of done at this PC's capacity.
+
+**Still to do for P0:** the three reference traces, cold and warm, with the
+new fields; the baseline on a cache that holds a route; gates W, R and M
+read with `scorecard.py --log` from a replay or flight with the new
+counters; B0 and its gates.
+
 ---
 
 ## Risks
@@ -739,7 +824,9 @@ gate this list):
 ## Open questions
 
 1. Does X-Plane count levels from the top of an 8192 px file here, as
-   OrthoStudio found on a Mac (F7)? P0 answers it.
+   OrthoStudio found on a Mac (F7)? P0 answers it. *2026-12-02: yes on the
+   flights of 2026-12-01, on few zoom-18 samples (P0 status); a reference
+   flight ending with an airport approach confirms it.*
 2. Does X-Plane send position datarefs while the loading screen is up? If so
    the start needs no guess.
 3. How many degree squares does X-Plane load ahead with your scenery-distance

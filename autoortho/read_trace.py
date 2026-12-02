@@ -29,7 +29,12 @@ release: it pairs them when one texture is open several times at once (none
 for a live open, whose handle is 0, nor in traces before 2026-12-02).
 ``native_reads`` on a release is how many reads native code answered for
 that open, which have no events of their own (ready share plan, R15; absent
-with a library before aofast 1.2.0). ``.ter`` and ``.dsf`` opens and
+with a library before aofast 1.2.0), and ``levels`` the levels those reads
+wanted, as native code classified them (may miss reads drained in the last
+second before the release). ``size`` on a texture open is the file's size,
+from which a read's offset gives its level (``tools/bench/scorecard.py``;
+both from 2026-12-02). A position may carry X-Plane's window width ``w``
+and field of view ``fov``, which scale the rings. ``.ter`` and ``.dsf`` opens and
 releases are recorded with tier ``ter`` or ``dsf``: when X-Plane loads an
 area, against the position (prediction plan, P0).
 An open's ``tier`` is what will answer it (``direct``, ``partial``, ``live``;

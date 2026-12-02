@@ -431,6 +431,19 @@ plan, under "P0 in detail": the same replay and the same scorecard, one
 "done when". No behaviour changes; counters and gauges only. Counting
 writes where each is decided follows OrthoStudio's `writes.py`.
 
+*2026-12-02:* the counters exist (STATS lines, per worker):
+`cache_write_bytes_<kind>` and `cache_writes_<kind>` for `complete`,
+`staging`, `level`, `rows`, `sidecar`, `promote`, `recompress` and `heal`,
+plus `cache_write_bytes_chunks` and `cache_fsyncs`;
+`tile_buffer_bytes_open` and `tile_buffer_bytes_closed` (also profile
+gauges); `live_reads_header`, `live_reads_built` and `live_reads_waited`,
+each with `live_read_us_<kind>_total`; the profile stages
+`cache.dds_store_incremental` (moved to `store_incremental`),
+`cache.dds_store_coarser`, `cache.dds_store_from_file` and
+`cache.dds_store_row`; and `row_servable_ms_total`, `row_servable_count`
+and `row_servable_over_1s`. `tools/bench/scorecard.py --log` reads the
+gates below from them. They are still to be read on a replay or flight.
+
 What stays here is what those numbers decide.
 
 **Gates**, in absolute terms (the hybrid plan's lesson: a share of a

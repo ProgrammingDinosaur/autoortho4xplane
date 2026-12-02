@@ -6115,6 +6115,40 @@ def _publish_graphics_memory():
         log.debug(f"Home gauges failed: {exc}")
 
 
+def tile_buffer_bytes(tiles):
+    """(open, closed): texture bytes held in the buffers of these tiles'
+    levels (``allocated_bytes``), split by whether X-Plane has the tile open
+    (in-place texture plan, gate M)."""
+    held = [0, 0]
+    for tile in tiles:
+        dds = getattr(tile, "dds", None)
+        levels = getattr(dds, "mipmap_list", None) if dds is not None else None
+        if not levels:
+            continue
+        total = 0
+        for level in levels:
+            try:
+                total += int(level.allocated_bytes())
+            except Exception:
+                pass
+        held[0 if getattr(tile, "refs", 0) > 0 else 1] += total
+    return held[0], held[1]
+
+
+def _publish_tile_buffers(tiles):
+    """Gauges and STATS of the texture bytes in tile buffers, beside
+    ``process.memory_bytes`` (prediction plan, "P0 in detail")."""
+    try:
+        open_bytes, closed_bytes = tile_buffer_bytes(tiles)
+        profile_gauge("tile_buffers.open_bytes", open_bytes)
+        profile_gauge("tile_buffers.closed_bytes", closed_bytes)
+        pid = os.getpid()
+        set_stat(f"tile_buffer_bytes_open:{pid}", open_bytes)
+        set_stat(f"tile_buffer_bytes_closed:{pid}", closed_bytes)
+    except Exception as exc:
+        log.debug(f"Tile buffer gauge failed: {exc}")
+
+
 def _publish_dds_cache():
     """This worker's count of the DDS cache, for the flight logs.
 
@@ -10978,6 +11012,10 @@ class Chunk(object):
 
             if disk_budget_manager is not None and not self._is_base_chunk():
                 disk_budget_manager.account_jpeg(len(data))
+        # Bytes written by kind, beside the DDS cache's (in-place texture
+        # plan, gate W): the imagery chunks.
+        bump("cache_write_bytes_chunks", len(data))
+        bump("cache_writes_chunks")
         if self.lt_cache_dir:
             if not _submit_bounded_cache_write(
                 _lt_cache_write_executor,
@@ -14931,6 +14969,10 @@ class Tile(object):
                 self._ensure_base_mipmap()
             elif first_needed > 0 and first_needed < len(self.dds.mipmap_list):
                 bump("read_incidental_tails")
+        # Whether this read's bytes were all built when it arrived: such a
+        # read could have been answered from a file (in-place texture plan,
+        # gate R). Counted with its time at the end.
+        built_at_arrival = self._needed_range_built(offset, request_end, first_needed)
         if streaming_options.flag("wait_bands") and not header_chunk:
             # The finest level this read builds (the loop below builds every
             # level from here on that the read overlaps).
@@ -15041,7 +15083,34 @@ class Tile(object):
                 f"wait_policy_{policy}_read_ms_total",
                 int((time.monotonic() - read_started) * 1000),
             )
+        # Live reads by whether their bytes were already built, count and
+        # time in microseconds (prediction plan, "P0 in detail"). Header
+        # chunks apart: they need no level's bytes, only the base level.
+        if header_chunk:
+            kind = "header"
+        else:
+            kind = "built" if built_at_arrival else "waited"
+        bump(f"live_reads_{kind}")
+        bump(f"live_read_us_{kind}_total", int((time.monotonic() - read_started) * 1e6))
         return self._recolour(data, offset)
+
+    def _needed_range_built(self, offset, end, first_needed):
+        """Whether every byte a read needs (from level ``first_needed`` on)
+        is already in the tile's buffers. Bytes built as a stand-in count:
+        they are what the read gets."""
+        for mipmap in self.dds.mipmap_list:
+            if mipmap.idx < first_needed:
+                continue
+            start = max(offset, mipmap.startpos)
+            stop = min(end, mipmap.endpos)
+            if start >= stop:
+                continue
+            try:
+                if mipmap.gaps(start - mipmap.startpos, stop - mipmap.startpos):
+                    return False
+            except Exception:
+                return False
+        return True
 
     def _recolour(self, data, offset):
         """The season's colours applied to served bytes (see colour_table.py)."""
@@ -19363,6 +19432,7 @@ class TileCacher(object):
             "tile_cache.open_references",
             sum(max(0, getattr(tile, "refs", 0)) for tile in profiled_tiles),
         )
+        _publish_tile_buffers(profiled_tiles)
         if chunk_getter is not None:
             if chunk_getter.initialized:
                 depths = chunk_getter.queue_depths()
