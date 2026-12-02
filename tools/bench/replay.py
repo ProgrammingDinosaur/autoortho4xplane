@@ -154,21 +154,52 @@ def config_log_level(home: str | None = None) -> str:
     return "DEBUG (default)"
 
 
-def last_stats(log_path: str | None) -> dict:
-    """The last ``STATS: {...}`` line of an AutoOrtho log, as a dict."""
+# The parent writes this line at every start: it divides the log, which
+# outlives restarts, into app sessions.
+SESSION_MARK = "AutoOrtho version: "
+
+
+def session_stats(log_path: str | None) -> tuple:
+    """``(stats, session)``: the last ``STATS: {...}`` line of the latest app
+    session in an AutoOrtho log, as a dict ({} when that session wrote none
+    yet), and that session's start line (None when the log does not show
+    it). STATS counters run from the app's start, so a difference is only
+    meaningful within one session: the last line before a restart, less
+    the first after it, gave negative counts (ready share plan, R15)."""
     if not log_path or not os.path.exists(log_path):
-        return {}
+        return {}, None
     last = None
+    session = None
     with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
             if "STATS: {" in line:
                 last = line
+            elif SESSION_MARK in line:
+                session = line.strip()
+                last = None
     if last is None:
-        return {}
+        return {}, session
     try:
-        return ast.literal_eval(last.split("STATS: ", 1)[1].strip())
+        return ast.literal_eval(last.split("STATS: ", 1)[1].strip()), session
     except (ValueError, SyntaxError):
-        return {}
+        return {}, session
+
+
+def last_stats(log_path: str | None) -> dict:
+    """The last ``STATS: {...}`` line of the log's latest app session."""
+    return session_stats(log_path)[0]
+
+
+def counter_deltas(before: dict, after: dict) -> dict:
+    return {
+        name: (after.get(name, 0) or 0) - (before.get(name, 0) or 0)
+        for name in COUNTERS
+        if isinstance(after.get(name, 0), (int, float))
+    }
+
+
+def is_texture(path: str) -> bool:
+    return str(path).lower().endswith(".dds")
 
 
 # ------------------------------------------------------------------ replay
@@ -182,7 +213,8 @@ class Replayer:
         self.started = None
         self.latencies = []
         self.slowest = []
-        self.errors = 0
+        self.errors = 0  # texture opens and reads that failed: the run fails
+        self.scenery_errors = 0  # .ter and .dsf opens the root may not have
         self.bytes_read = 0
         self._lanes = defaultdict(queue.Queue)
         self._handles = {}
@@ -205,14 +237,20 @@ class Replayer:
     def _run_event(self, event: dict) -> None:
         path = self._path(event["path"])
         op = event["op"]
+        # The recorded handle pairs an open with its reads and release when
+        # the trace has one (2026-12-02 on); otherwise the path does.
+        key = event.get("fh") or event["path"]
         if op == "open":
             try:
                 fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-                self._handles.setdefault(event["path"], []).append(fd)
+                self._handles.setdefault(key, []).append(fd)
             except OSError:
-                self.errors += 1
+                if is_texture(event["path"]):
+                    self.errors += 1
+                else:
+                    self.scenery_errors += 1
         elif op == "read":
-            fds = self._handles.get(event["path"])
+            fds = self._handles.get(key)
             fd = fds[-1] if fds else None
             opened_here = False
             if fd is None:
@@ -240,7 +278,7 @@ class Replayer:
             if opened_here:
                 os.close(fd)
         elif op == "release":
-            fds = self._handles.get(event["path"])
+            fds = self._handles.get(key)
             if fds:
                 try:
                     os.close(fds.pop())
@@ -305,9 +343,13 @@ class Replayer:
 
         self.slowest.sort(reverse=True)
         return {
-            "opens": sum(1 for e in self.events if e["op"] == "open"),
+            "opens": sum(1 for e in self.events if e["op"] == "open" and is_texture(e["path"])),
+            "scenery_opens": sum(
+                1 for e in self.events if e["op"] == "open" and not is_texture(e["path"])
+            ),
             "reads": len(self.latencies),
             "errors": self.errors,
+            "scenery_errors": self.scenery_errors,
             "bytes_read": self.bytes_read,
             "read_ms_p50": pct(0.50),
             "read_ms_p95": pct(0.95),
@@ -411,20 +453,28 @@ def main(argv=None) -> int:
         print("Warning: AutoOrtho did not subscribe to the fake X-Plane feed;"
               " reads run in loading-screen mode", file=sys.stderr)
 
-    stats_before = last_stats(args.log)
+    stats_before, session_before = session_stats(args.log)
     sampler = ProcessTreeSampler(root_pid).start()
     wall = replayer.run()
     time.sleep(2.0)  # let in-flight background work show up in the samples
     sampler.stop()
     if fake is not None:
         fake.stop()
-    stats_after = last_stats(args.log)
+    stats_after, session_after = session_stats(args.log)
 
-    counters = {
-        name: (stats_after.get(name, 0) or 0) - (stats_before.get(name, 0) or 0)
-        for name in COUNTERS
-        if isinstance(stats_after.get(name, 0), (int, float))
-    }
+    failures = []
+    if session_after != session_before:
+        # The counters of two app sessions cannot be subtracted.
+        counters = None
+        failures.append("AutoOrtho restarted during the run: no counters")
+    else:
+        counters = counter_deltas(stats_before, stats_after)
+        negative = sorted(name for name, value in counters.items() if value < 0)
+        if negative:
+            failures.append(f"counters went down: {', '.join(negative)}")
+    reads = replayer.summary()
+    if reads["errors"]:
+        failures.append(f"{reads['errors']} texture opens or reads failed")
     result = {
         "label": args.label,
         "scenario": args.scenario or os.path.splitext(os.path.basename(args.trace))[0],
@@ -436,9 +486,11 @@ def main(argv=None) -> int:
         "other_cores": round(others, 2),
         "log_level": config_log_level(args.home),
         "feed_packets": fake.packets_sent if fake is not None else 0,
-        "reads": replayer.summary(),
+        "reads": reads,
         "resources": sampler.summary(),
         "counters": counters,
+        # Not evidence when set: compare.py refuses such runs.
+        "failed": "; ".join(failures) or None,
     }
     os.makedirs(args.out, exist_ok=True)
     out = os.path.join(
@@ -452,8 +504,13 @@ def main(argv=None) -> int:
         f"p95 {result['reads']['read_ms_p95']} ms  max {result['reads']['read_ms_max']} ms  "
         f"CPU {result['resources']['total_cpu_s']} s"
     )
+    if reads["scenery_errors"]:
+        print(f"{reads['scenery_errors']} .ter or .dsf opens failed (not counted against the run)")
     if worker is not None:
         worker.terminate()
+    if failures:
+        print("RUN FAILED: " + "; ".join(failures), file=sys.stderr)
+        return 5
     return 0
 
 

@@ -13,15 +13,25 @@ feeds back through a fake X-Plane.
      "tier": "direct", "tid": 1234, "got": 65536}
     {"t": 13.000, "op": "pos", "lat": 62.06, "lon": -7.27, "agl_m": 950, "hdg": 88, "gs": 120}
 
-    {"t": 12.400, "op": "release", "path": "...", "ms": 0.2, "tid": 1234}
-    {"t": 12.344, "op": "getattr", "path": "...", "ms": 0.1, "tid": 1234, "pid": 4321}
+    {"t": 12.400, "op": "release", "path": "...", "ms": 0.2, "tid": 1234, "fh": 77,
+     "native_reads": 12}
+    {"t": 12.344, "op": "getattr", "path": "...", "ms": 0.1, "tid": 1234}
+    {"t": 11.002, "op": "open", "path": "/terrain/+21-099_x.ter", "ms": 0.3, "tier": "ter"}
 
 An open's or a read's ``t`` is when it ended (it started ``ms`` earlier);
 the same for a release and for a ``getattr`` of a texture, which the file
 system asks for every open (traces before 2026-11-26 have neither timing).
 ``pid`` is the process that asked, where the file system tells: X-Plane's
-opens apart from an antivirus's or the indexer's. An open also carries the
-``flags`` the file system passed.
+opens apart from an antivirus's or the indexer's (on opens; ``getattr``
+carried it too before 2026-12-02). An open also carries the ``flags`` the
+file system passed. ``fh`` is the open's handle, on its open, reads and
+release: it pairs them when one texture is open several times at once (none
+for a live open, whose handle is 0, nor in traces before 2026-12-02).
+``native_reads`` on a release is how many reads native code answered for
+that open, which have no events of their own (ready share plan, R15; absent
+with a library before aofast 1.2.0). ``.ter`` and ``.dsf`` opens and
+releases are recorded with tier ``ter`` or ``dsf``: when X-Plane loads an
+area, against the position (prediction plan, P0).
 An open's ``tier`` is what will answer it (``direct``, ``partial``, ``live``;
 ``native`` when native reads do). A read's ``tier`` is the
 path that answered it: ``direct`` or ``partial`` (the cache file),
@@ -30,16 +40,19 @@ the file could not answer and the open switched. ``tid`` is the file system's
 thread; reads in flight on different threads at once show how many X-Plane
 overlaps. ``got`` is the bytes returned.
 
-Lines are written by a background thread: the FUSE threads only queue them.
-No Qt and no getortho import here.
+Lines are written by a background thread ten times a second: the FUSE
+threads only append to a deque. A queue woke that thread for every event, and
+in a burst of opens its wake-ups and small writes took a third of the
+callbacks' throughput (ready share plan, R16). No Qt and no getortho import
+here.
 """
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import os
-import queue
 import threading
 import time
 from typing import Callable, Optional
@@ -51,9 +64,13 @@ _SEPARATORS = (",", ":")
 
 
 class ReadTrace:
+    FLUSH_SECONDS = 0.1
+
     def __init__(self, path: str, position: Optional[Callable[[], Optional[dict]]] = None):
         self.path = path
-        self._queue: "queue.Queue[Optional[dict]]" = queue.Queue()
+        # (t, op, path or None, fields): appended by any thread, written in
+        # batches by the writer. deque.append needs no lock.
+        self._pending: "collections.deque" = collections.deque()
         self._t0: Optional[float] = None
         self._position = position
         self._stop = threading.Event()
@@ -75,9 +92,7 @@ class ReadTrace:
         return round(now - self._t0, 4)
 
     def event(self, op: str, path: str, **fields) -> None:
-        record = {"t": self._now(), "op": op, "path": path}
-        record.update({k: v for k, v in fields.items() if v is not None})
-        self._queue.put(record)
+        self._pending.append((self._now(), op, path, fields))
 
     def _position_loop(self) -> None:
         while not self._stop.wait(1.0):
@@ -88,40 +103,45 @@ class ReadTrace:
             except Exception:
                 position = None
             if position:
-                record = {"t": self._now(), "op": "pos"}
-                record.update(position)
-                self._queue.put(record)
+                self._pending.append((self._now(), "pos", None, position))
 
     def _write_loop(self) -> None:
+        encode = json.JSONEncoder(separators=_SEPARATORS).encode
         while True:
-            record = self._queue.get()
-            if record is None:
+            stopping = self._stop.wait(self.FLUSH_SECONDS)
+            self._write_pending(encode)
+            if stopping:
                 break
-            lines = [record]
-            try:
-                while len(lines) < 512:
-                    item = self._queue.get_nowait()
-                    if item is None:
-                        self._queue.put(None)
-                        break
-                    lines.append(item)
-            except queue.Empty:
-                pass
-            try:
-                self._handle.write(
-                    "".join(json.dumps(r, separators=_SEPARATORS) + "\n" for r in lines)
-                )
-                self._handle.flush()
-            except OSError as exc:
-                log.warning("Read trace write failed: %s", exc)
         try:
             self._handle.close()
         except OSError:
             pass
 
+    def _write_pending(self, encode) -> None:
+        pending = self._pending
+        lines = []
+        while True:
+            try:
+                t, op, path, fields = pending.popleft()
+            except IndexError:
+                break
+            record = {"t": t, "op": op}
+            if path is not None:
+                record["path"] = path
+            for key, value in fields.items():
+                if value is not None:
+                    record[key] = value
+            lines.append(encode(record))
+        if not lines:
+            return
+        try:
+            self._handle.write("\n".join(lines) + "\n")
+            self._handle.flush()
+        except OSError as exc:
+            log.warning("Read trace write failed: %s", exc)
+
     def close(self) -> None:
         self._stop.set()
-        self._queue.put(None)
         self._writer.join(timeout=5.0)
 
 
@@ -183,7 +203,12 @@ def summarize(events: list, fast_ms: float = 2.0) -> dict:
       open is ready by its own tier, counts in ``ready_open_ms``, and is
       left out of ``ready_open_time_share``, which is then the share over
       textures read in Python (reads slower than native ones, so a lower
-      bound of the share with native reads).
+      bound of the share with native reads). When its release carries
+      ``native_reads`` (traces from 2026-12-02 on), an open native code
+      answered no read for is an open that read nothing, as it is.
+      ``native_reads`` sums those counts (None when the trace has none).
+    * ``scenery_opens``: ``.ter`` and ``.dsf`` opens, by kind; they are not
+      texture opens and count nowhere else.
     * ``opens_with_reads``, ``opens_without_reads``: X-Plane (or Windows for
       it) opens a texture about eight times and reads through one of them.
       ``ready_share_of_reading`` is the ready share over the opens that
@@ -194,12 +219,14 @@ def summarize(events: list, fast_ms: float = 2.0) -> dict:
       positions. ``empty_open_ms``, ``getattr_ms`` and ``release_ms``:
       count, total seconds and median of the opens that read nothing and of
       the two calls around every open (ready share plan, R2, R5 and R8).
-      Reads are paired with opens by path, so with several opens of one
-      texture at once these counts are close, not exact.
+      Reads and releases are paired with opens by ``fh`` where the trace has
+      it; otherwise (live opens, older traces) by path, so with several
+      opens of one texture at once those counts are close, not exact.
     * ``textures_read``, ``ready_textures``, ``ready_texture_share``: the
       same question per texture, which is the number to judge a flight by:
       the textures that were read (or opened natively), and those served
-      from the cache file alone. With native reads on, an open answered
+      from the cache file alone. With native reads on and no
+      ``native_reads`` on the releases (older traces), an open answered
       natively counts as one that read, since its reads are not in the
       trace: X-Plane's probes of a ready texture are then counted among
       ``opens_with_reads`` and lift ``ready_share_of_reading``; a texture
@@ -209,9 +236,14 @@ def summarize(events: list, fast_ms: float = 2.0) -> dict:
     native_opens = 0
     open_tiers = []  # per open: set of tiers its reads used
     open_native = []  # per open: answered by native reads
+    open_native_tier = []  # per open: its tier when native code answers it
+    open_native_reads = []  # per open: reads native code answered, None: unknown
+    open_path = []  # per open: the texture
     open_ms = []  # per open: its time, or None
     read_ms = []  # per open: the time of its reads
-    current = {}  # path -> index into open_tiers
+    current = {}  # fh, or path for an open without one -> index into open_tiers
+    current_by_path = {}  # path -> its latest open (reads without fh)
+    scenery_opens = {}  # "ter" / "dsf" -> opens
     by_tier = {}
     intervals = []
     fast = []
@@ -231,16 +263,28 @@ def summarize(events: list, fast_ms: float = 2.0) -> dict:
     for event in events:
         op = event.get("op")
         path = event.get("path")
+        if op in ("open", "read", "release") and path and not str(path).lower().endswith(".dds"):
+            # .ter and .dsf: when X-Plane loads an area, not texture reads.
+            if op == "open":
+                kind = str(path)[-3:].lower()
+                scenery_opens[kind] = scenery_opens.get(kind, 0) + 1
+            continue
+        fh = event.get("fh")
         if op == "open":
             opens += 1
-            current[path] = len(open_tiers)
+            index = len(open_tiers)
+            current[fh if fh else path] = index
+            current_by_path[path] = index
+            open_path.append(path)
             open_end.append(float(event.get("t", 0.0)))
             native = bool(event.get("native")) and event.get("tier") in ("direct", "partial")
             native_opens += native
             open_native.append(native)
-            if native:
-                texture_tiers.setdefault(path, set()).add(event["tier"])
-            open_tiers.append({event["tier"]} if native else set())
+            # Whether it read is known at its release (native_reads), or
+            # assumed when the trace does not say.
+            open_native_tier.append(event["tier"] if native else None)
+            open_native_reads.append(None)
+            open_tiers.append(set())
             try:
                 open_ms.append(float(event["ms"]) if "ms" in event else None)
             except (TypeError, ValueError):
@@ -251,7 +295,7 @@ def summarize(events: list, fast_ms: float = 2.0) -> dict:
             tier = event.get("tier", "unknown")
             by_tier[tier] = by_tier.get(tier, 0) + 1
             texture_tiers.setdefault(path, set()).add(tier)
-            index = current.get(path)
+            index = current.get(fh) if fh else current_by_path.get(path)
             if index is not None:
                 open_tiers[index].add(tier)
             try:
@@ -266,12 +310,31 @@ def summarize(events: list, fast_ms: float = 2.0) -> dict:
             if ms <= fast_ms:
                 fast.append(interval)
         elif op == "release":
-            current.pop(path, None)
+            index = current.pop(fh if fh else path, None)
+            if index is not None:
+                if current_by_path.get(path) == index:
+                    current_by_path.pop(path, None)
+                counted = event.get("native_reads")
+                if counted is not None:
+                    open_native_reads[index] = int(counted)
             release_ms.append(_ms(event))
         elif op == "getattr":
             getattr_ms.append(_ms(event))
         elif op == "pos" and first_pos is None:
             first_pos = float(event.get("t", 0.0))
+    # A native open read something unless its release says it read nothing.
+    native_counted = native_read_total = native_empty = 0
+    for index, tier in enumerate(open_native_tier):
+        if tier is None:
+            continue
+        counted = open_native_reads[index]
+        if counted is None or counted > 0:
+            open_tiers[index].add(tier)
+            texture_tiers.setdefault(open_path[index], set()).add(tier)
+        if counted is not None:
+            native_counted += 1
+            native_read_total += counted
+            native_empty += counted == 0
     ready_indices = [
         i for i, tiers in enumerate(open_tiers)
         if tiers and tiers <= {"direct", "partial"}
@@ -371,6 +434,12 @@ def summarize(events: list, fast_ms: float = 2.0) -> dict:
         "ready_open_ms": ready_open_ms,
         "ready_open_time_share": ready_open_share,
         "native_opens": native_opens,
+        "native_reads": (
+            {"opens_counted": native_counted, "reads": native_read_total,
+             "opens_without_reads": native_empty}
+            if native_counted else None
+        ),
+        "scenery_opens": scenery_opens,
     }
 
 

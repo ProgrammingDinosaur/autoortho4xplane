@@ -207,6 +207,30 @@ def test_a_file_truncated_under_the_slot_goes_to_python(native, mount, tmp_path)
         native.unregister(handle)
 
 
+def test_unregister_counts_the_reads_answered_natively(native, mount, tmp_path):
+    """Ready share plan, R15: the read trace learns at release how many reads
+    native code answered for the open. Reads handed to Python are not
+    counted (they have trace events of their own); past-end reads are."""
+    path, data, levels, rows, row_bytes = _texture_file(tmp_path, 1024)
+    if native._unregister_counted is None:
+        pytest.skip("library before aofast 1.2.0")
+    handle = _register(native, path, data, levels, rows, row_bytes, verified=[0])
+    row2 = levels[0].startpos + 2 * row_bytes
+    tail = levels[1].startpos
+    assert mount.read(handle, tail, 4096) == data[tail:tail + 4096]
+    assert mount.read(handle, 0, 128) == data[:128]
+    assert mount.read(handle, row2, 4096) == bytes([Mount.PY_BYTE]) * 4096  # Python
+    assert mount.read(handle, len(data), 4096) == b""  # past the end
+    samples, reads = native.unregister_counted(handle)
+    assert reads == 3
+    assert isinstance(samples, list)
+    # A handle no longer registered says so.
+    assert native.unregister_counted(handle) == ([], None)
+    # A new open of the slot starts from zero.
+    handle = _register(native, path, data, levels, rows, row_bytes)
+    assert native.unregister_counted(handle)[1] == 0
+
+
 def test_wanted_levels_are_drained_once(native, mount, tmp_path):
     path, data, levels, rows, row_bytes = _texture_file(tmp_path, 1024)
     handle = _register(native, path, data, levels, rows, row_bytes)

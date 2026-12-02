@@ -37,7 +37,7 @@ def role_total(run, role, key):
 def metrics(run):
     res = run["resources"]
     reads = run["reads"]
-    counters = run.get("counters", {})
+    counters = run.get("counters") or {}
     opens = counters.get("dds_direct_opens", 0)
     helpers = sum(
         p["working_set_median"] for p in res["processes"]
@@ -60,6 +60,7 @@ def metrics(run):
         "worker read MB": round(role_total(run, "mount-worker", "read_bytes") / 1e6, 1),
         "worker write MB": round(role_total(run, "mount-worker", "write_bytes") / 1e6, 1),
         "reads": reads["reads"],
+        "read errors": reads.get("errors", 0),
         "read p50 ms": reads["read_ms_p50"],
         "read p95 ms": reads["read_ms_p95"],
         "read max ms": reads["read_ms_max"],
@@ -115,7 +116,7 @@ def gates(runs):
         print(f"  DoD 5: total CPU down {cpu * 100:.1f} % (>= 30)  {verdict(cpu >= 0.30)}")
         print(f"  DoD 5: worker kernel down {kernel * 100:.1f} % (>= 50)  {verdict(kernel >= 0.50)}")
     if scenario.startswith("cruise-cached"):
-        opens = cand.get("counters", {}).get("dds_direct_opens", 0)
+        opens = (cand.get("counters") or {}).get("dds_direct_opens", 0)
         total_opens = cand["reads"].get("opens") or 0
         share = opens / total_opens if total_opens else 0.0
         ws = (mb["worker WS median MB"] - mc["worker WS median MB"]) / max(1e-9, mb["worker WS median MB"])
@@ -130,11 +131,30 @@ def gates(runs):
           f"helpers {mc['helpers WS MB']} MB (< 400) {verdict(mc['helpers WS MB'] < 400)}")
 
 
+def failure(run):
+    """Why a run is not evidence, or None. Runs recorded before replay.py
+    said so are judged by their read errors."""
+    if run.get("failed"):
+        return run["failed"]
+    errors = run.get("reads", {}).get("errors", 0)
+    if errors:
+        return f"{errors} texture opens or reads failed"
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("runs", nargs="+")
+    parser.add_argument("--allow-failed", action="store_true",
+                        help="show runs that failed (read errors, a restart) anyway")
     args = parser.parse_args(argv)
     runs = [load(path) for path in args.runs]
+    failed = [(run["_path"], failure(run)) for run in runs if failure(run)]
+    for path, why in failed:
+        print(f"FAILED RUN {path}: {why}", file=sys.stderr)
+    if failed and not args.allow_failed:
+        print("Not comparing failed runs (--allow-failed shows them)", file=sys.stderr)
+        return 2
     table(runs)
     gates(runs)
     return 0

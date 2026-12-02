@@ -1,10 +1,11 @@
 # Ready share plan: keep what was flown, and make an open cost nothing
 
 Date: 2026-11-25. **Status (2026-12-02): the two flights are flown
-(roadmap step 1) and R14 is found. K1, K3 and K5 pass and the budget
-holds; K4 is just over its target. K6 is decided: build the native open
-(S5) as K2's native answer (roadmap step 1c). K2 stays open until it
-flies.** On the second flight 85 % of the textures came from the cache
+(roadmap step 1), R14 is found, and step 1b is done: native reads are on
+by default on Windows, and the trace and the replay tools are fixed
+before P0. K1, K3 and K5 pass and the budget holds; K4 is just over its
+target. K6 is decided: build the native open (S5) as K2's native answer
+(roadmap step 1c). K2 stays open until it flies.** On the second flight 85 % of the textures came from the cache
 file (0.6 % in flight 3 of 2026-11-25) and nothing was evicted. What
 still costs is the open and release of a ready texture: 4 ms and 2 ms at
 the median. That is not a fixed wait but a queue for the interpreter
@@ -292,7 +293,10 @@ encodes each event as JSON under the interpreter lock, in the same queue
 as the callbacks. Traced flights overstate open and release times in
 bursts by about that much: flight B's 4.0 ms median would be nearer
 3 ms untraced. The trace gets cheaper before P0, or each traced run
-records what the trace cost.
+records what the trace cost. *Done 2026-12-02:* the callbacks append to a
+deque and the writer wakes ten times a second; `getattr` no longer asks
+for the caller's pid (a foreign call). The same run: 3,184 cycles a
+second against 3,575 untraced, 11 % (was 32 %).
 
 **R15. Found by an outside review of 2026-12-01, checked against the
 code.**
@@ -302,7 +306,11 @@ code.**
   as reading whatever it did. `empty_open_ms` then holds only the opens
   answered in Python, and K2 would look met when it is not. K2 is judged
   below on all open and release time. The trace needs a count of the
-  native reads per handle, written at release.
+  native reads per handle, written at release. *Done 2026-12-02:* each
+  native slot counts its reads (aofast 1.2.0, `aofast_unregister_counted`),
+  the release carries `native_reads`, and open, read and release carry
+  the handle, so `summarize` pairs them exactly and counts an open native
+  code answered nothing for as one that read nothing.
 - **Two cache stores could leave metadata that lies.** `store` and
   `store_incremental` replaced the `.dds` file outside the texture's
   lock; only the `.ddm` write was locked, and `store_incremental` did not
@@ -324,7 +332,13 @@ code.**
   read errors, which nothing reported. Their medians in the K2 table below
   are not evidence, and "CPU pressure is not it" is withdrawn. To fix
   before P0 (roadmap step 2), with the sampler's baseline when attached
-  and the trace's missing `.ter` and `.dsf` opens.
+  and the trace's missing `.ter` and `.dsf` opens. *Done 2026-12-02:*
+  `replay.py` reads the counters of the latest app session only, records
+  no counters and fails the run when the app restarted or a counter went
+  down, and fails on any texture open or read error (scenery errors are
+  counted apart); `compare.py` refuses failed runs. The sampler counts a
+  process that was running when it attached from its first sample. The
+  trace records `.ter` and `.dsf` opens and releases.
 
 ## The plan
 
@@ -516,7 +530,8 @@ config template, with the setting kept as the way to turn it off.
 **Done when** a flight with a ready share above 50 % ends with
 `dds_native_reads` far above `dds_native_deferred`, no error, on CI's
 library. (The Linux and macOS runs were dropped on 2026-11-26: those
-platforms are beta, see "Decisions".)
+platforms are beta, see "Decisions".) *Done 2026-12-02:* flight B of
+2026-12-01 passed it; on by default on Windows, off on Linux and macOS.
 
 ### K6. Decide the native open (S5 of the hybrid plan)
 
@@ -734,7 +749,7 @@ late as NTFS does; the re-measure covers that case too.
   reads now counts as one that read.)
 - `AO_SWITCH_INTERVAL_MS` in the mount worker's environment sets the
   interpreter's switch interval, for the experiment of R7. Off unless
-  set.
+  set. (Removed 2026-12-02: R14 showed it changes nothing.)
 
 K0 still open: the switch-interval runs, a trace with the new timings
 (any flight or replay from now on has them), the id per open.
@@ -965,23 +980,52 @@ about 0.1 ms per open and release, so no Python open reaches 0.5 ms in a
 burst. Numbers under R14; the trace's own cost under R16. Decision under
 K6: build the native open.
 
+**2026-12-02: step 1b.** No flight.
+
+- **Native reads on by default on Windows (K5).** `native_direct_reads`
+  defaults to `True` on Windows and `False` on Linux and macOS, in
+  `streaming_options.DEFAULTS`, the config template and
+  `docs/config.md`. The config file writes defaults as comments, so a
+  Windows user who never set it gets native reads; one who wrote `False`
+  keeps them off.
+- **The trace (R15, R16).** Each native slot counts the reads it
+  answers, and `aofast_unregister_counted` (aofast 1.2.0) returns the
+  count when the handle is released; the trace's `release` carries it as
+  `native_reads`. Open, read and release carry the handle (`fh`), so
+  `summarize` pairs them by handle, not by path, and reports
+  `native_reads` (opens counted, reads, opens without reads). `.ter` and
+  `.dsf` opens and releases are recorded (`scenery_opens`). The writer
+  batches: callbacks append to a deque and the writer wakes every 0.1 s;
+  `getattr` no longer records the caller's pid. Cost on the 16-thread
+  stress run: 11 % of callback throughput (was 32 %). With a library
+  older than 1.2.0 Python unregisters as before, the release has no
+  count, and `summarize` counts the open as native, as before.
+- **Replay, compare and sampler (R15).** As under R15. Also: the
+  sampler's `process_count_peak` is the most processes alive at once (it
+  was every process seen, so a restarted broker counted twice), and
+  `processes_seen` is the old count.
+- **`AO_SWITCH_INTERVAL_MS` removed** from the mount worker.
+- **Checked.** 47 test files around the change, one process each,
+  against a worktree of `02df03e0`: the same failures on both, by name
+  (`test_dsf_prefetch_scheduler` 6, `test_macos_shutdown` 1,
+  `test_mount_worker_supervisor` 4, `test_streaming_builder` 20,
+  `test_update_ui` 2, `test_windows_crash_integration` 5); the new tests
+  pass. The new native test passes on a local 1.2.0 build and skips on
+  the committed 1.1.0 library. A stress trace over the hard-linked cache
+  copy: releases carry `fh` and `native_reads`, `.ter` opens are there.
+- **Not done here:** the committed native libraries are 1.1.0. CI
+  rebuilds them on the next push; until then traces have no native read
+  counts.
+
 ## What is left
 
-In the order of [roadmap.md](roadmap.md). Step 1b:
-
-1. **`native_direct_reads = True` by default on Windows** (K5).
-2. **Before P0:** the trace counts native reads per handle at release
-   (R15), records `.ter` and `.dsf` opens, and costs less or records its
-   own cost (R16); `replay.py` reads counters per run and fails on read
-   errors; the sampler's baseline when attached. `AO_SWITCH_INTERVAL_MS`
-   goes: it changed nothing (R14).
-
+In the order of [roadmap.md](roadmap.md). Step 1b is done (2026-12-02).
 Step 1c:
 
-3. **The native open** (S5 as K2's native answer, decided under K6): the
+1. **The native open** (S5 as K2's native answer, decided under K6): the
    design first (what C answers, the table it reads, how Python keeps it
    right, the size `getattr` must match), then the code, then one flight.
-   K2 closes on that flight.
+   K2 closes on that flight. Needs CI's 1.2.0 libraries for its traces.
 
 Not blocking: a second route flown twice at max zoom 16, for the rule
 that numbers come from two routes; K4's last percent with P3.

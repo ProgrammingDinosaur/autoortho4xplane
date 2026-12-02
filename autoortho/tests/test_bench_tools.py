@@ -171,6 +171,79 @@ def test_trace_summary_gives_the_ready_share_over_opens_that_read():
     assert summary["getattr_ms"] is None and summary["release_ms"] is None
 
 
+def test_trace_summary_pairs_by_handle_and_counts_native_reads():
+    """Ready share plan, R15: X-Plane opens one texture several times at
+    once, and native reads have no events. The handle pairs each open with
+    its release, whose native_reads says whether it read anything."""
+    a = "/textures/1_2_BI16.dds"
+    events = [
+        {"t": 0.001, "op": "open", "path": a, "ms": 4.0, "tier": "partial",
+         "native": True, "fh": 11},
+        {"t": 0.002, "op": "open", "path": a, "ms": 5.0, "tier": "partial",
+         "native": True, "fh": 12},
+        {"t": 0.003, "op": "open", "path": a, "ms": 6.0, "tier": "partial",
+         "native": True, "fh": 13},
+        # The second open read natively; the other two read nothing.
+        {"t": 0.010, "op": "release", "path": a, "ms": 1.0, "fh": 12, "native_reads": 9},
+        {"t": 0.011, "op": "release", "path": a, "ms": 1.0, "fh": 11, "native_reads": 0},
+        {"t": 0.012, "op": "release", "path": a, "ms": 1.0, "fh": 13, "native_reads": 0},
+    ]
+    summary = read_trace.summarize(events)
+    assert summary["native_opens"] == 3
+    assert summary["opens_with_reads"] == 1 and summary["opens_without_reads"] == 2
+    assert summary["empty_open_ms"] == {"n": 2, "total_s": 0.0, "p50": 6.0}
+    assert summary["ready_open_ms"]["n"] == 1 and summary["ready_open_ms"]["p50"] == 5.0
+    assert summary["native_reads"] == {
+        "opens_counted": 3, "reads": 9, "opens_without_reads": 2,
+    }
+    assert summary["ready_textures"] == 1
+
+
+def test_trace_summary_pairs_python_reads_by_handle():
+    """With two opens of one texture at once, a read belongs to the open
+    whose handle it carries, not to the latest open of the path."""
+    a = "/textures/1_2_BI16.dds"
+    events = [
+        {"t": 0.001, "op": "open", "path": a, "ms": 1.0, "tier": "direct", "fh": 21},
+        {"t": 0.002, "op": "open", "path": a, "ms": 2.0, "tier": "direct", "fh": 22},
+        {"t": 0.005, "op": "read", "path": a, "ms": 3.0, "tier": "direct", "fh": 21},
+        {"t": 0.006, "op": "release", "path": a, "fh": 22},
+        {"t": 0.007, "op": "release", "path": a, "fh": 21},
+    ]
+    summary = read_trace.summarize(events)
+    assert summary["opens_with_reads"] == 1
+    assert summary["empty_open_ms"] == {"n": 1, "total_s": 0.0, "p50": 2.0}
+
+
+def test_trace_summary_counts_terrain_and_dsf_opens_apart():
+    events = [
+        {"t": 0.001, "op": "open", "path": "/terrain/+21-099_1.ter", "ms": 0.2, "tier": "ter"},
+        {"t": 0.002, "op": "release", "path": "/terrain/+21-099_1.ter"},
+        {"t": 0.003, "op": "open", "path": "/Earth nav data/+20-100/+21-099.dsf",
+         "ms": 0.5, "tier": "dsf"},
+        {"t": 0.004, "op": "open", "path": "/textures/1_2_BI16.dds", "ms": 1.0, "tier": "live"},
+    ]
+    summary = read_trace.summarize(events)
+    assert summary["opens"] == 1
+    assert summary["scenery_opens"] == {"ter": 1, "dsf": 1}
+
+
+def test_read_trace_writes_positions_and_leaves_out_empty_fields(tmp_path):
+    path = str(tmp_path / "t.trace")
+    trace = read_trace.ReadTrace(path, position=lambda: {"lat": 19.4, "lon": -99.1})
+    trace.event("open", "/textures/1_2_BI16.dds", ms=1.0, native=None, fh=None, flags=0)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        time.sleep(0.2)
+        if any(e["op"] == "pos" for e in read_trace.load(path)):
+            break
+    trace.close()
+    events = read_trace.load(path)
+    assert events[0] == {"t": 0.0, "op": "open", "path": "/textures/1_2_BI16.dds",
+                         "ms": 1.0, "flags": 0}
+    assert any(e["op"] == "pos" and e["lat"] == 19.4 and "path" not in e for e in events)
+
+
 def test_trace_from_environment_is_off_by_default(monkeypatch):
     monkeypatch.delenv(read_trace.ENV, raising=False)
     assert read_trace.from_environment() is None
@@ -252,3 +325,87 @@ def test_compare_runs_with_gates(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "close the item" in out  # 100 x 0.65 ms of 80 s
     assert "total CPU down 40.0 %" in out
+
+
+def _stats_line(stamp, **counters):
+    return f"{stamp} - autoortho - INFO - STATS: {counters!r}\n"
+
+
+def test_replay_reads_counters_from_the_latest_app_session(tmp_path):
+    """Ready share plan, R15: STATS counters run from the app's start, so the
+    last line before a restart less the first after it went negative."""
+    log = tmp_path / "autoortho.log"
+    log.write_text(
+        "2026-12-01 10:00:00,000 - autoortho - INFO - AutoOrtho version: 1.10\n"
+        + _stats_line("2026-12-01 10:05:00,000", dds_direct_opens=900)
+        + "2026-12-01 11:00:00,000 - autoortho - INFO - AutoOrtho version: 1.10\n",
+        encoding="utf-8",
+    )
+    before, session = replay.session_stats(str(log))
+    assert before == {}  # the new session has written no STATS yet
+    assert session.endswith("AutoOrtho version: 1.10") and "11:00:00" in session
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(_stats_line("2026-12-01 11:01:00,000", dds_direct_opens=40))
+    after, same = replay.session_stats(str(log))
+    assert same == session
+    assert replay.counter_deltas(before, after)["dds_direct_opens"] == 40
+    assert replay.session_stats(str(tmp_path / "missing.log")) == ({}, None)
+
+
+def test_replay_counts_scenery_open_errors_apart(tmp_path):
+    (tmp_path / "textures").mkdir()
+    (tmp_path / "textures" / "1_2_BI16.dds").write_bytes(b"x" * 1000)
+    events = [
+        {"t": 0.0, "op": "open", "path": "/terrain/missing.ter", "fh": 3},
+        {"t": 0.0, "op": "open", "path": "/textures/1_2_BI16.dds", "fh": 7},
+        {"t": 0.0, "op": "open", "path": "/textures/9_9_BI16.dds", "fh": 8},
+        {"t": 0.01, "op": "release", "path": "/textures/1_2_BI16.dds", "fh": 7},
+        {"t": 0.01, "op": "release", "path": "/terrain/missing.ter", "fh": 3},
+    ]
+    replayer = replay.Replayer(str(tmp_path), events, threads=2)
+    replayer.run()
+    summary = replayer.summary()
+    assert summary["errors"] == 1 and summary["scenery_errors"] == 1
+    assert summary["opens"] == 2 and summary["scenery_opens"] == 1
+
+
+def test_sampler_counts_an_attached_process_from_its_first_sample():
+    """Attached to a running app, what it did before the run is not the
+    run's (ready share plan, R15); a process that starts later counts from
+    zero. The peak is of processes alive at once."""
+    sampler = ProcessTreeSampler(os.getpid(), interval=1.0)
+
+    def sample(t, user, ws=100):
+        return {"t": t, "user_s": user, "kernel_s": 0.0, "working_set": ws, "private": ws,
+                "threads": 4, "read_bytes": 0, "write_bytes": 0}
+
+    sampler._preexisting = {1}
+    sampler._roles = {1: "parent", 2: "broker", 3: "broker"}
+    sampler.samples = {
+        1: [sample(0.0, 500.0), sample(1.0, 501.0), sample(2.0, 503.0)],
+        2: [sample(1.0, 0.5)],  # started and ended during the run
+        3: [sample(2.0, 0.25)],  # its replacement
+    }
+    summary = sampler.summary()
+    cpu = {p["pid"]: p["cpu_s"] for p in summary["processes"]}
+    assert cpu == {1: 3.0, 2: 0.5, 3: 0.25}
+    assert summary["process_count_peak"] == 2 and summary["processes_seen"] == 3
+    alive = {p["pid"]: p["alive_at_end"] for p in summary["processes"]}
+    assert alive == {1: True, 2: False, 3: True}
+
+
+def test_compare_refuses_failed_runs(tmp_path, capsys):
+    run = {
+        "label": "x", "scenario": "cruise-cold", "wall_s": 1.0, "failed": None,
+        "reads": {"opens": 1, "reads": 1, "errors": 3, "read_ms_p50": 1,
+                  "read_ms_p95": 1, "read_ms_max": 1},
+        "resources": {"total_cpu_s": 1, "total_kernel_s": 0, "total_working_set_median": 1,
+                      "total_working_set_peak": 1, "process_count_peak": 1,
+                      "threads_total_median": 1, "processes": []},
+        "counters": None,
+    }
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps(run), encoding="utf-8")
+    assert compare.main([str(path)]) == 2
+    assert "3 texture opens or reads failed" in capsys.readouterr().err
+    assert compare.main([str(path), "--allow-failed"]) == 0

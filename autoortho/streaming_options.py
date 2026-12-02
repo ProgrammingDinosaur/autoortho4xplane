@@ -7,8 +7,10 @@ packaged default.
 
 try:
     from autoortho.aoconfig import CFG
+    from autoortho.utils.constants import system_type
 except ImportError:  # direct execution / PyInstaller layout
     from aoconfig import CFG
+    from utils.constants import system_type
 
 _TRUE = ("true", "1", "yes", "on")
 
@@ -30,7 +32,9 @@ DEFAULTS = {
     "real_from_index": True,
     "partial_direct_reads": True,
     "texture_wait_policy": "balanced",
-    "native_direct_reads": False,
+    # Ready share plan, K5: on where it was flown (Windows); Linux and macOS
+    # are beta for it.
+    "native_direct_reads": system_type == "windows",
 }
 
 

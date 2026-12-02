@@ -116,7 +116,9 @@ def _aofast():
 
 
 def _native_reads_setting():
-    value = getattr(getattr(CFG, "streaming", None), "native_direct_reads", False)
+    value = getattr(
+        getattr(CFG, "streaming", None), "native_direct_reads", system_type == "windows"
+    )
     if isinstance(value, str):
         return value.strip().lower() in ("true", "1", "yes", "on")
     return bool(value)
@@ -841,7 +843,10 @@ class _DirectHandle:
     served by a live tile (holding a tile reference until release).
     """
 
-    __slots__ = ("texture", "live", "lock", "native", "native_reads", "native_table")
+    __slots__ = (
+        "texture", "live", "lock", "native", "native_reads", "native_table",
+        "native_served",
+    )
 
     def __init__(self, texture, native=0, native_reads=None, native_table=-1):
         self.texture = texture
@@ -852,6 +857,9 @@ class _DirectHandle:
         self.native = native
         self.native_reads = native_reads
         self.native_table = native_table
+        # Reads native code answered for this open, known at release (None:
+        # not native, or a library that does not count them).
+        self.native_served = None
 
 
 class _KeyLocks:
@@ -1325,11 +1333,13 @@ class AutoOrtho(Operations):
                 return self._getattr_dds(path, m, now)
             # Timed like an open: the file system asks this for every open,
             # and it waits for its turn the same way (ready share plan, R8).
+            # No pid: its lookup is a foreign call, and the open after it
+            # carries the pid already (R16).
             started = time.monotonic()
             attrs = self._getattr_dds(path, m, now)
             trace.event(
                 "getattr", path, ms=round((time.monotonic() - started) * 1000.0, 3),
-                tid=threading.get_ident(), pid=_get_fuse_pid_for_log(),
+                tid=threading.get_ident(),
             )
             return attrs
         elif path.endswith(".poison"):
@@ -1830,7 +1840,7 @@ class AutoOrtho(Operations):
     # ============
 
     #@locked
-    def open(self, path, flags):
+    def _open_path(self, path, flags):
 
         full_path = self._full_path(path)
         if TRACE_READS:
@@ -1912,7 +1922,7 @@ class AutoOrtho(Operations):
                     self._trace_open(
                         path, trace_started,
                         "partial" if getattr(direct, "finest_level", 0) else "direct",
-                        native=bool(native), flags=flags,
+                        native=bool(native), flags=flags, fh=fh,
                     )
                 return fh
             with profile_span(
@@ -1972,19 +1982,39 @@ class AutoOrtho(Operations):
             return os.open(full_path, flags | os.O_BINARY)
         return os.open(full_path, flags)
 
-    def _trace_open(self, path, started, tier, native=False, flags=None):
+    def _trace_open(self, path, started, tier, native=False, flags=None, fh=None):
         """A texture open in the read trace, timed like a read: ``t`` is when
         it ended, ``ms`` how long it took, ``tier`` what will answer it,
         ``flags`` the open flags the file system passed and ``pid`` the
-        process that asked (what the opens that read nothing are, and whose)."""
+        process that asked (what the opens that read nothing are, and whose).
+        ``fh`` pairs the open with its reads and release (none for a live
+        open, whose handle is 0)."""
         trace = self._read_trace
         if trace is None:
             return
         trace.event(
             "open", path, ms=round((time.monotonic() - started) * 1000.0, 3),
             tier=tier, native=True if native else None, tid=threading.get_ident(),
-            pid=_get_fuse_pid_for_log(), flags=flags,
+            pid=_get_fuse_pid_for_log(), flags=flags, fh=fh or None,
         )
+
+    _SCENERY_TRACED = (".ter", ".dsf")
+
+    def open(self, path, flags):
+        """:meth:`_open_path`; with a read trace, ``.ter`` and ``.dsf`` opens
+        are recorded too (tier ``ter`` or ``dsf``): when X-Plane loads an
+        area, against the aircraft's position (prediction plan, P0)."""
+        trace = self._read_trace
+        if trace is None or path[-4:].lower() not in self._SCENERY_TRACED:
+            return self._open_path(path, flags)
+        started = time.monotonic()
+        fh = self._open_path(path, flags)
+        trace.event(
+            "open", path, ms=round((time.monotonic() - started) * 1000.0, 3),
+            tier=path[-3:].lower(), tid=threading.get_ident(),
+            pid=_get_fuse_pid_for_log(), flags=flags, fh=fh or None,
+        )
+        return fh
 
     def _switch_direct_to_live(self, direct, row, col, maptype, zoom):
         """Serve the rest of a direct open from a live tile.
@@ -2054,7 +2084,7 @@ class AutoOrtho(Operations):
         if not direct.native or native is None:
             return
         try:
-            samples = native.unregister(direct.native)
+            samples, direct.native_served = native.unregister_counted(direct.native)
             native.release_table(direct.native_table)
         except Exception as exc:
             log.error(f"Native read slot release failed: {exc}")
@@ -2089,7 +2119,7 @@ class AutoOrtho(Operations):
         trace.event(
             "read", path, offset=int(offset), length=int(length),
             ms=round((time.monotonic() - started) * 1000.0, 2),
-            tier=tier, tid=threading.get_ident(), got=len(data),
+            tier=tier, tid=threading.get_ident(), got=len(data), fh=fh or None,
         )
         return data
 
@@ -2354,12 +2384,14 @@ class AutoOrtho(Operations):
                 del self._redirected_dsf_fhs[fh]
         
         dds_match = self.dds_re.match(path)
+        trace = self._read_trace
         if dds_match:
-            trace = self._read_trace
             if trace is None:
                 return self._release_dds(dds_match, fh)
             # ``t`` is when the release ended and ``ms`` how long it took,
-            # as for an open.
+            # as for an open. ``native_reads``: the reads native code
+            # answered for this open, which the trace has no events for.
+            direct = self._direct.get(fh) if fh else None
             started = time.monotonic()
             try:
                 return self._release_dds(dds_match, fh)
@@ -2367,8 +2399,11 @@ class AutoOrtho(Operations):
                 trace.event(
                     "release", path,
                     ms=round((time.monotonic() - started) * 1000.0, 3),
-                    tid=threading.get_ident(),
+                    tid=threading.get_ident(), fh=fh or None,
+                    native_reads=direct.native_served if direct is not None else None,
                 )
+        if trace is not None and path[-4:].lower() in self._SCENERY_TRACED:
+            trace.event("release", path, tid=threading.get_ident(), fh=fh or None)
         if fh in self._virtual_files:
             with self._virtual_lock:
                 self._virtual_files.pop(fh, None)

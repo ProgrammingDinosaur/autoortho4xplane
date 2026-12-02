@@ -64,6 +64,7 @@ typedef struct {
     int64_t last_end;     /* the read cursor (read_pattern.ReadCursor) */
     int64_t header_chunk_end;
     int32_t wanted[AOFAST_MAX_LEVELS];  /* atomic: samples not yet drained */
+    int32_t reads;        /* atomic: reads answered here for this open */
 } slot_t;
 
 static slot_t g_slots[AOFAST_SLOTS];
@@ -358,6 +359,7 @@ static uint64_t publish(int32_t idx, int64_t size, const int64_t *starts, int32_
     s->header_chunk_end = -1;
     STORE(&s->cursor_lock, 0);
     for (int32_t i = 0; i < AOFAST_MAX_LEVELS; i++) STORE(&s->wanted[i], 0);
+    STORE(&s->reads, 0);
     uint32_t gen = LOAD(&s->generation);
     ADD(&g_active, 1);
     STORE(&s->state, SLOT_ACTIVE);
@@ -486,6 +488,11 @@ static int32_t drain_slot(slot_t *s, int32_t idx, uint32_t gen, aofast_sample *o
 }
 
 AOFAST_API int32_t aofast_unregister(uint64_t handle, aofast_sample *out, int32_t cap) {
+    return aofast_unregister_counted(handle, out, cap, NULL);
+}
+
+AOFAST_API int32_t aofast_unregister_counted(uint64_t handle, aofast_sample *out, int32_t cap,
+                                             int32_t *reads_out) {
     uint32_t gen;
     slot_t *s = slot_of(handle, &gen);
     if (s == NULL || LOAD(&s->generation) != gen) return -1;
@@ -495,6 +502,7 @@ AOFAST_API int32_t aofast_unregister(uint64_t handle, aofast_sample *out, int32_
     }
     /* Reads that took a reference before CLOSING finish with the file. */
     while (LOAD(&s->refs) != 0) yield_cpu();
+    if (reads_out != NULL) *reads_out = LOAD(&s->reads);
     int32_t count = 0;
     if (out != NULL && cap > 0) {
         count = drain_slot(s, (int32_t)(handle & 0xffff), gen, out, cap, 0);
@@ -648,6 +656,7 @@ AOFAST_API int aofast_read_mount(int32_t mount, const char *path, char *buf, siz
         return to_python(python_read, path, buf, size, offset, fi, &g_deferred_closed);
     }
     if (offset >= s->size || size == 0) {
+        ADD(&s->reads, 1);
         SUB(&s->refs, 1);
         ADD(&g_past_end, 1);
         return 0;
@@ -715,6 +724,7 @@ AOFAST_API int aofast_read_mount(int32_t mount, const char *path, char *buf, siz
     if (ok && s->table >= 0) {
         recolour(g_tables[s->table], (unsigned char *)buf, offset, length, s->block_size);
     }
+    if (ok) ADD(&s->reads, 1);
     SUB(&s->refs, 1);
     if (!ok) return to_python(python_read, path, buf, size, offset, fi, &g_deferred_io);
     ADD(&g_reads, 1);

@@ -4,6 +4,12 @@ Samples a process and every descendant once a second: CPU seconds (user and
 kernel), working set, private bytes, threads, and bytes read and written.
 Processes that exit keep their last sample, so short-lived brokers count.
 The roles are guessed from command lines: parent, mount worker, broker.
+
+CPU and I/O count from the first sample of a process that was already
+running when sampling started (attached to a running AutoOrtho), and from
+zero for one that started later. Before 2026-12-02 they counted from each
+process's start, so an attached run included everything the app had done
+before it (ready share plan, R15).
 """
 
 from __future__ import annotations
@@ -45,6 +51,8 @@ class ProcessTreeSampler:
         self._roles: Dict[int, str] = {}
         self.samples: Dict[int, List[dict]] = {}
         self.started = time.monotonic()
+        # Processes running at the first sample: counted from that sample.
+        self._preexisting: Optional[set] = None
 
     def _tree(self) -> List[psutil.Process]:
         try:
@@ -60,7 +68,10 @@ class ProcessTreeSampler:
 
     def sample_once(self) -> None:
         now = round(time.monotonic() - self.started, 3)
-        for proc in self._tree():
+        tree = self._tree()
+        if self._preexisting is None:
+            self._preexisting = {proc.pid for proc in tree}
+        for proc in tree:
             pid = proc.pid
             if pid not in self._procs:
                 self._procs[pid] = proc
@@ -109,12 +120,17 @@ class ProcessTreeSampler:
     def summary(self, since: float = 0.0) -> dict:
         """Totals per process and for the tree, counting from ``since`` seconds."""
         processes = []
+        end_t = max((s[-1]["t"] for s in self.samples.values() if s), default=0.0)
+        preexisting = self._preexisting or set()
         for pid, samples in self.samples.items():
             window = [s for s in samples if s["t"] >= since] or samples[-1:]
-            first = next((s for s in samples if s["t"] >= since), samples[0])
             if since and samples[0]["t"] < since:
                 # CPU and I/O counted from the window start.
                 base = max((s for s in samples if s["t"] < since), key=lambda s: s["t"])
+            elif pid in preexisting:
+                # Running before sampling started: what it did before is not
+                # this run's.
+                base = samples[0]
             else:
                 base = {"user_s": 0.0, "kernel_s": 0.0, "read_bytes": 0, "write_bytes": 0}
             last = samples[-1]
@@ -134,15 +150,17 @@ class ProcessTreeSampler:
                 "threads_peak": int(max(s["threads"] for s in window)),
                 "read_bytes": int(last["read_bytes"] - base["read_bytes"]),
                 "write_bytes": int(last["write_bytes"] - base["write_bytes"]),
-                "alive_at_end": last is samples[-1] and first is not None,
+                "alive_at_end": last["t"] >= end_t - self.interval / 2,
             })
-        # The tree's memory over time: sum the processes alive at each second.
+        # The tree over time: memory and processes alive at each second.
         timeline: Dict[float, int] = {}
-        for samples in self.samples.values():
+        alive: Dict[float, set] = {}
+        for pid, samples in self.samples.items():
             for s in samples:
                 if s["t"] >= since:
                     key = round(s["t"])
                     timeline[key] = timeline.get(key, 0) + s["working_set"]
+                    alive.setdefault(key, set()).add(pid)
         totals = list(timeline.values()) or [0]
         return {
             "processes": sorted(processes, key=lambda p: -p["cpu_s"]),
@@ -150,6 +168,9 @@ class ProcessTreeSampler:
             "total_kernel_s": round(sum(p["kernel_s"] for p in processes), 3),
             "total_working_set_median": int(statistics.median(totals)),
             "total_working_set_peak": int(max(totals)),
-            "process_count_peak": len(processes),
+            # Most processes alive at once (was every process ever seen, so a
+            # broker that restarted counted twice), and every one seen.
+            "process_count_peak": max((len(p) for p in alive.values()), default=0),
+            "processes_seen": len(processes),
             "threads_total_median": sum(p["threads_median"] for p in processes),
         }

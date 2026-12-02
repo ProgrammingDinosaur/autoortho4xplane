@@ -728,8 +728,8 @@ ten switches, AutoOrtho asks partial files for one level finer.
 
 ### Native direct reads (`native_direct_reads`)
 - **Type:** Boolean
-- **Default:** False
-- **Config file:** `[streaming]` `native_direct_reads = False`
+- **Default:** True on Windows; False on Linux and macOS
+- **Config file:** `[streaming]` `native_direct_reads = True`
 
 With this on, reads of a texture served from its cache file are answered by
 native code in the mount (part of the aopipeline library) instead of Python:
@@ -740,8 +740,11 @@ once or AutoOrtho is busy building others. Native code answers only what
 Python declared when the texture was opened; a read of a level a partial file
 lacks, a row not yet checked, and any read it has a doubt about go through
 Python as before. Off, or with a library built before this feature, the mount reads
-through Python only. Takes effect at the next start; off while
-`AO_READ_TRACE` records a trace.
+through Python only. Takes effect at the next start.
+
+It is on by default on Windows, where it has been flown. On Linux and macOS it
+stays off by default: it works there, but it has not been measured. Set it to
+False to turn it off; set it to True to try it on Linux or macOS.
 
 ### Apple Maps Caveat
 
