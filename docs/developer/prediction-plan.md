@@ -626,13 +626,13 @@ Each stage ships alone. Sizes: S under 200 lines, M under 600, L more.
 | P0 Measure | Trace fields, simulator, scorecard, three reference traces. Re-baseline the current branch. Settle F7 from the trace. Run the simulator on two candidates: the current prefetcher, and the current prefetcher with F1, F2, F4 and F8 patched. Both are scored with predicted levels counted as finished files, because the level builder (P3, which fixes F3) is needed whichever candidate wins. | `read_pattern.py`, `diagnostics.py`, new `tools/bench/predict_sim.py` | M | The baseline ready share and ring fit are recorded. **Gate 0:** if the patched prefetcher reaches the definition of done on the traces, ship the patches and P3, and skip P2 and P4. Otherwise its score is the bar the planner must beat at Gate A. |
 | P1 Inputs | True track, vertical speed, turn rate, scenery-loading flag. Save the ring model per screen. Waste accounting in the ledger. | `datareftrack.py`, `paging_model.py`, `prefetch_ledger.py`, `governor.py` (profiles) | S | Path error on the traces under 5 degrees. |
 | P2 Planner in shadow | Texture table and a pure planner module (no `getortho` import, injected clock, like `prefetch_ledger`). It acts on nothing; it logs what it would have had ready. | new `texture_table.py`, new `level_plan.py`, hooks in `getortho.py` | L | **Gate A:** on the reference traces the shadow plan names at least 95 % of X-Plane's opens (texture and level) a full lead ahead, with waste under 30 %. If not, fix the model before going on. |
-| P3 Level builder | Background jobs that write levels 1 and coarser into cache files. Keep the levels live row builds complete (F11). | `getortho.py` (`BackgroundDDSBuilder`), `dynamic_dds_cache.py` | M | A level built in the background is served directly and returns the same bytes as a live build. |
+| P3 Level builder | Background jobs that write levels 1 and coarser into cache files. (F11, keeping the levels live row builds complete, was built as K4 of the ready share plan.) | `getortho.py` (`BackgroundDDSBuilder`), `dynamic_dds_cache.py` | M | A level built in the background is served directly and returns the same bytes as a live build. |
 | P4 Planner on | Setting `[streaming] planner = off / shadow / on`. The plan feeds the level builder and the level-0 coordinator. The old producers stop when it is on. | `getortho.py`, `prefetch.py`, `aoconfig.py`, `settings_registry.py` | L | **Gate B:** ready share at least 80 % on a cold reference flight, CPU not above the baseline. The old path stays the default until this passes. |
 | P5 Floor | Load level at `.ter` open and for the next squares; base levels evicted last. | `load_ahead.py`, `disk_budget_manager.py` | S | Load-level reads ready: at least 95 %. |
 | P6 Governor | Signals, miss causes, levers, rules, start values, texts for Home and Tuning, retired settings. | `governor.py`, `tuning_plan.py`, `settings_registry.py`, `home_snapshot.py` | M | Simulator matrix: the levers settle within range in every cell, and no cell ends with a lever at its limit while waste is above 25 %. |
-| P7 Start and route | Start position, airport block, pre-flight preparation, arrival. A partial-entry level on the loading screen (F12). | `getortho.py`, `flighttrack.py`, UI | M | A start at a known airport waits for no near read after the loading screen. |
+| P7 Start and route | Start position, airport block, pre-flight preparation, arrival. (F12, a partial-entry level on the loading screen, was built as K3 of the ready share plan; P7 only picks the level from the distance to the start.) | `getortho.py`, `flighttrack.py`, UI | M | A start at a known airport waits for no near read after the loading screen. |
 | P8 Yield and caps | Yield rules; the height-aware detail cap as a governed option. | `level_plan.py`, `governor.py` | S | No frame-time regression on the reference flights. |
-| P9 Platforms | Reference flights on Linux and macOS. | none | S | The definition of done on all three. |
+| P9 Platforms | Reference flights on Linux and macOS. | none | S | Linux and macOS are beta for these plans (decision of 2026-11-26): the flights are recorded and their numbers published, and Windows decides the definition of done. |
 
 Order: P0 and P1 first. P2 and P3 can run side by side. P4 needs both. P5 to
 P8 in any order after P4. The hybrid plan's step N3 (the in-memory index for a
@@ -670,15 +670,30 @@ build, and on one flight):
   never fires; move it), the row-record worker, `store_from_file`.
 - The time from "row built" to "servable from the file", per texture.
 
-These go on the same scorecard as the ready share, so one replay answers both
-plans.
+**For the performance plan** ([performance-gap-plan.md](performance-gap-plan.md),
+added 2026-12-01; the roadmap counts its baseline in this stage, and until then
+no list here named it):
+
+- Its baseline B0 as that plan defines it ("A benchmark in the repo, and a
+  fresh baseline"): the three scenarios three times each, one real flight,
+  and the `py-spy record --gil` flame graphs of the worker, one broker and
+  the parent.
+- The gates that read B0, each marked open or closed with its numbers:
+  item 5's (brokers on demand against four, on the `load` replay), item 6's
+  (`native_teams_released`), and the cost of diagnostics.
+
+These go on the same scorecard as the ready share, so one replay answers all
+three plans. The replay harness is fixed first (ready share plan, R15): a pass
+with read errors fails, and counters are read per run, not as differences of
+log lines across restarts.
 
 **Done when** the trace fields, simulator and scorecard exist, the reference
 traces are recorded, the baseline is in this file (ready share by level and
 phase, ring fit, and memory, writes and live reads by kind), and every gate
 that reads it is marked open or closed with its numbers: Gate 0 here, and
 gates W, R and M in [in-place-texture-plan.md](in-place-texture-plan.md),
-which keeps their thresholds.
+which keeps their thresholds, and B0 with its gates in
+[performance-gap-plan.md](performance-gap-plan.md).
 
 ---
 
@@ -699,7 +714,9 @@ which keeps their thresholds.
 
 ## Definition of done
 
-On the reference flights, on Windows, Linux and macOS:
+On the reference flights on Windows (Linux and macOS are beta for these plans,
+decision of 2026-11-26: their reference flights are recorded under P9 and do not
+gate this list):
 
 - At least 95 % of X-Plane's opens in flight find the wanted level ready, cold
   cache. At least 99 % warm.
@@ -709,7 +726,9 @@ On the reference flights, on Windows, Linux and macOS:
 - Waste under 25 % of the bytes the plan built.
 - Planner CPU under 1 % of a core. AutoOrtho's total CPU and download volume
   not above the P0 baseline.
-- On a 10 Mbit/s line with four cores: under `smooth`, no read waits and at
+- On a 10 Mbit/s line with four cores (a test setup still to build: a
+  bandwidth limit and a CPU affinity mask on this PC, part of P0's
+  simulator matrix): under `smooth`, no read waits and at
   least 90 % of opens are ready; under `quality`, only level 0 and 1 reads
   wait, and the governor names the limit.
 - In the simulator matrix the governor settles every plan lever inside its

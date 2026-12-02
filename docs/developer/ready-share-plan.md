@@ -1,14 +1,16 @@
 # Ready share plan: keep what was flown, and make an open cost nothing
 
-Date: 2026-11-25. **Status (2026-11-26): everything that can be built
-and measured without X-Plane is built, replayed and committed. What is
-left waits for flights; the list is "What waits for flights" at the
-end.** K1, K3, K4, the no-flight parts of K0 and the side fixes are in;
-on a replay of flight 3 a second pass serves 96 % of the textures from
-the cache file (0.6 % in the flight). K2 has its likely fix in (R13)
-and needs a flight to confirm it; K5 and K6 are decided on a flight.
-Findings R7 to R13 and "Implementation status" at the end record what
-changed from the plan as first written.
+Date: 2026-11-25. **Status (2026-12-01): the two flights are flown
+(roadmap step 1). K1, K3 and K5 pass and the budget holds; K4 is just
+over its target; K2 and K6 are open.** On the second flight 85 % of the
+textures came from the cache file (0.6 % in flight 3 of 2026-11-25) and
+nothing was evicted. What still costs is the open and release of a ready
+texture answered by native reads: 4 ms and 2 ms at the median, a fixed
+wait while X-Plane loads a batch of scenery (R14). That wait decides K2
+and K6 and is the next thing to find. The flights are recorded under
+"Implementation status", 2026-12-01; what is left is "What is left" at
+the end. Findings R7 to R15 record what changed from the plan as first
+written.
 
 Follows [hybrid-read-path-plan.md](hybrid-read-path-plan.md), which is
 closed: a texture that is ready is now served at close to the speed of a
@@ -227,6 +229,67 @@ statistics store, and with it the aircraft position, in every flight
 (`fff86acd`); the 45 complete entries now in the cache are whole.
 Entries stored short before that fix are refused until evicted; no repair
 is planned.
+
+### Added by the flights of 2026-12-01
+
+**R14. With native reads on, the open and release of a ready texture
+wait about one switch interval.** Flight B (numbers in "Implementation
+status", 2026-12-01): 32,836 native opens at 4.0 ms median and 7.6 ms
+p95, and their releases at 2.1 ms median, 73 s of release alone. Opens
+answered in Python with no entry cost 0.4 ms. The native opens are cheap
+most of the time (0.4 to 0.6 ms in most two-minute windows) and slow in
+the windows when X-Plane loads a batch of scenery (4 to 6 ms), which is
+when most opens happen. Their time does not grow with the number of opens
+in flight: 2.0 ms with up to three, 4.5 ms with four to seven and the
+same 4.5 ms with twelve to fifteen. A cost that stops at about 4.5 ms
+looks like one wait of a fixed length, not a queue.
+
+The likely cause, not proven: the native open and release each make
+ctypes calls (`AoFast.register`, `unregister`, `release_table`), and
+ctypes releases the interpreter lock around every foreign call. On return
+the thread must take the lock back; when another thread is busy in Python
+(a live build, a decode, the drain thread), that takes up to one switch
+interval, 5 ms. An open answered in Python with no entry makes no such
+call, which fits its 0.4 ms. The flight-3 replay could not show it: its
+warm pass had almost nothing building. To check, in order: a replay with
+a building load beside the warm pass; `py-spy --idle --threads` on the
+worker during a burst; one short flight with `AO_SWITCH_INTERVAL_MS=1`.
+If confirmed, the fixes are cheap ones first: keep the lock across the
+short calls (`ctypes.PyDLL`) except `unregister`, which spins until its
+slot's reads end and must not hold the lock; then K2's native answer if
+that is not enough.
+
+**R15. Found by an outside review of 2026-12-01, checked against the
+code.**
+
+- **The trace counts every native open as one that read.** Native reads
+  write no `read` events, so `summarize` counts an open answered natively
+  as reading whatever it did. `empty_open_ms` then holds only the opens
+  answered in Python, and K2 would look met when it is not. K2 is judged
+  below on all open and release time. The trace needs a count of the
+  native reads per handle, written at release.
+- **Two cache stores could leave metadata that lies.** `store` and
+  `store_incremental` replaced the `.dds` file outside the texture's
+  lock; only the `.ddm` write was locked, and `store_incremental` did not
+  merge the latest `populated_mipmaps` under it. A whole-texture store and
+  a level store of one texture at the same time could leave a `.ddm` that
+  names levels the file does not hold, served as zeros. Fixed 2026-12-01
+  (see "Implementation status").
+- **The level store of K4 ran on the read thread.** With zstd on it
+  decompresses and compresses the whole texture. The flights show no tail
+  from it (live reads over flight A's ground: p99 89 ms, max 277 ms), but
+  it is the read X-Plane waits for. Moved to a background thread
+  2026-12-01.
+- **The start scan deleted files a store had just written.** It removes a
+  `.dds` with no `.ddm` beside it, and a store writes the `.dds` first.
+  Now it leaves files younger than a minute.
+- **The replay's counters and errors.** `replay.py` subtracts `STATS`
+  lines read from the log across restarts, so the recorded passes show
+  negative counts; the two "every CPU busy" passes had 1,605 and 5,116
+  read errors, which nothing reported. Their medians in the K2 table below
+  are not evidence, and "CPU pressure is not it" is withdrawn. To fix
+  before P0 (roadmap step 2), with the sampler's baseline when attached
+  and the trace's missing `.ter` and `.dsf` opens.
 
 ## The plan
 
@@ -507,13 +570,14 @@ Small, separate fixes; none blocks a stage above.
 ## Open questions
 
 - What makes the opens that read nothing, and do Linux and macOS have
-  them (K0)?
+  them (K0)? *Windows answered 2026-12-01: X-Plane, every one, flags 0.*
 - Does anything rely on a live tile existing between `open` and the first
   read (the tile radar on Home, the held-textures count the governor
   reads as graphics memory)?
 - Should the budget's default grow now that it will be real? 24 GB holds
   about 550 complete zoom-17 textures. *Decided, see below.*
 - Is the wait in R7 the interpreter lock (K0's switch-interval runs)?
+  *Reopened 2026-12-01 as R14, for the native open and release.*
 
 ## Decisions (2026-11-26)
 
@@ -537,7 +601,8 @@ Small, separate fixes; none blocks a stage above.
 
 ## Implementation status
 
-Updated as stages land. Nothing below is committed yet.
+Updated as stages land. Everything below is committed on
+`fix/prefetch-loop-and-dds-staging`.
 
 **2026-11-26: K1 built, not yet flown or replayed.**
 
@@ -757,34 +822,102 @@ runs for pull requests to `develop` that touch the C sources). Its commit
 `ad397b51` is merged here and the local Windows build discarded; the
 native-read tests pass on CI's `aopipeline.dll`.
 
-## What waits for flights
+**2026-12-01: the two flights (roadmap step 1).** Built from this branch
+with `develop` merged (`272db7b4`: the prefetch admission fix of PR #528).
+Querétaro (MMQT) northbound, climbing to 36,000 ft, max zoom 17,
+WinFsp, `native_direct_reads = True`, `texture_wait_policy = smooth`, the
+cache as it was (not cleared before flight A). Traces
+`D:\ao-traces\mx-a.trace` and `mx-b.trace`; logs and session reports
+copied to `D:\ao-traces\20261201\`. The traces of 2026-11-25 are gone;
+these two are the reference traces now. Flight A ended at 23.22 N after
+31.6 minutes; flight B flew 6 minutes past that, over ground nothing had
+built, so B is read up to t = 1,707 s, where it passed A's end. The
+ready share and the live reads are over A's ground; the counters and the
+open and release totals are B's whole flight (the six extra minutes add
+under 1 % of its opens).
 
-Everything below needs X-Plane. Nothing else is open.
+| | Flight A | Flight B (over A's ground) | Target |
+|---|---|---|---|
+| Textures opened | 4,137 | 4,116 | |
+| Served from the cache file alone | 84 (2 %) | **3,517 (85 %)** | 60 % (definition of done 1) |
+| Opens that read and found no entry (`dds_direct_skip_no_entry`) | | 586, 1.7 % | under 10 % (K1) |
+| Evicted; cache on disk | | 0; 11.7 of 24 GB | evict only at the budget (K1) |
+| Loading-screen opens of partial entries; fallbacks to a live tile | | 16,104; 0 (`skip_partial_no_level` 504) | under a tenth (K3) |
+| Refused as too coarse (`dds_direct_skip_partial_coarse`) | | 2,033, 6.0 % of the opens that read | under 5 % (K4) |
+| Native reads; deferred to Python; errors | | 21,510; 1,554; none | far apart, none (K5) |
+| Opens answered in Python with no read: median, total | 0.58 ms, 45.7 s | 0.43 ms, 2.4 s | 0.5 ms, 15 s per 25 min (K2) |
+| Native opens: median, p95, total | 4.5 ms, 8.6 ms, 27 s | **4.0 ms, 7.6 ms, 137 s** | |
+| Releases after a native open: median, total | 1.6 ms, 11 s | **2.1 ms, 73 s** | |
+| Live reads: p99, max | 103 ms, 0.9 s | 89 ms, 0.28 s | |
 
-**The flights.** The central Mexico route of 2026-11-25 twice in a row
-(about 25 minutes each), AutoOrtho started from this checkout with
-`AO_READ_TRACE` set to a new file for each flight. Then, for the rule
-that numbers come from two routes, a second route twice at max zoom 16.
-The first pair is enough to close or reopen every stage; the second
-pair makes the result general.
+What they say, stage by stage:
 
-**What is read from them, and what follows.**
+- **K1 closed.** Entries stay and are counted by the space they use.
+- **K2 not closed.** The opens answered in Python meet the target, but
+  with native reads on most opens are native, and those wait (R14). All
+  open and release time in flight B is 213 s in 35 minutes, against 254 s
+  in 25 minutes for the opens that read nothing alone in flight 2 of
+  2026-11-25: better, not under 15 s. R13 was real but is not the whole
+  answer. `AO_SWITCH_INTERVAL_MS` stays until R14 is settled.
+- **K3 closed.**
+- **K4 just over:** 6.0 % against 5 %. The levels reads complete are kept
+  (`partial_levels_kept` 1,045 in flight B); what is refused is coarser
+  than the level a read asked for. Building coarse levels ahead (P3 of
+  the prediction plan) is the stage that answers the rest; not reopened
+  here.
+- **K5 passes.** Native reads become the default on Windows (roadmap
+  step 1b).
+- **K6 by its own rule says build S5** (condition 1: 85 %; condition 2:
+  p95 7.6 ms over 2 ms). Not decided yet: if R14 is the interpreter lock
+  around ctypes calls, a far smaller change removes the wait, and S5 would
+  then be judged on what is left.
+- **Budget: keep `file_cache_size`.** Two flights used 11.7 of 24 GB.
+- **K0's question answered:** every open in flight B came from X-Plane
+  (one process id) with flags 0. No `Shared stats` warnings.
 
-| Stage | Read from the second flight of a pair | Then |
-|---|---|---|
-| K1 | under 10 % of the opens that read find no entry; `dds_cache_evicted` stays 0 until `dds_cache_bytes` reaches the budget | closed, or the count is wrong somewhere a replay did not reach |
-| K2 | opens that read nothing under 0.5 ms at the median and 15 s per 25 minutes; `getattr_ms`, `release_ms`; the `pid` and `flags` of those opens | closed by R13 and `AO_SWITCH_INTERVAL_MS` removed, or the native answer is built |
-| K3 | `dds_direct_skip_partial_no_level` near zero; `dds_direct_loading_fallbacks` under a tenth of `dds_direct_loading_opens` | closed |
-| K4 | under 5 % of the opens that read refused as too coarse | closed |
-| K5 | `ready_texture_share` above 50 %, `dds_native_reads` far above `dds_native_deferred`, no error, on CI's library (already in this checkout) | `native_direct_reads = True` by default on Windows |
-| K6 | `ready_open_ms` | S5 closed (expected) or built |
-| Budget | whether complete textures are evicted within one flight at zoom 17 | keep `file_cache_size`, or raise its default |
+**2026-12-01: what the outside review found (R15), fixed** in
+`337f0b98`.
 
-Also from a flight, not blocking: what the opens that read nothing are
-(K0's question; the trace now names the process and the open flags), and
-`Shared stats` warnings in the log, of which there should be none.
+- **One locked step per store.** `store_incremental` reads the
+  metadata and the file, merges, writes and updates the `.ddm` under the
+  texture's lock; `store` and `store_from_file` put the file in place and
+  write the `.ddm` in one locked step. `store` and `store_incremental`
+  write a temp file per thread (two threads storing one texture wrote the
+  same one). A test pauses a level store inside its merge and starts a
+  whole-texture store: it now waits, and the entry ends complete and
+  byte-equal; on the old code it ran through and the test fails.
+- **A level whose bytes do not fit its place** is no longer named in
+  `populated_mipmaps` (found while fixing the above; the old code skipped
+  its bytes and named it anyway).
+- **The level store leaves the read thread.** `enqueue_incremental` hands
+  it to the cache's maintenance pool with copies of the levels; past
+  256 MB of waiting levels it runs on the caller, so a level is kept and
+  memory stays bounded. Counters: `dds_cache_incremental_queued`,
+  `dds_cache_incremental_inline`.
+- **The start scan** leaves a `.dds` without metadata alone while it is
+  younger than a minute.
+- **Tests.** K4 had a test after all (`test_level_completed_by_row_reads_is_kept`);
+  the review missed it. `test_a_rewritten_file_is_checked_again` forgot
+  every check before its second open and so tested nothing; it now
+  changes the file's time behind the cache's back and expects the rows
+  checked again, and `test_a_store_vouches_for_the_rows_it_wrote` covers
+  the opposite case. Fourteen test files around the cache pass on
+  Windows, one process each.
+- **Not done here:** CI does not run these files (only three legacy files
+  and the UI tests); that is its own change, in a separate session.
 
-After that, outside this plan: P0 of the prediction plan again, on a
-cache that now holds a route (it now carries the in-place texture
-plan's measurements too: one stage), and the comparison flights against
-OrthoStudio XP. The whole sequence is in [roadmap.md](roadmap.md).
+## What is left
+
+In the order of [roadmap.md](roadmap.md), step 1b:
+
+1. **Find the wait in R14** and remove it; K2 and K6 are decided on what
+   it shows. A replay with building beside the warm pass first, then a
+   profile of the worker during a burst, then one short flight with
+   `AO_SWITCH_INTERVAL_MS=1` if still needed.
+2. **`native_direct_reads = True` by default on Windows** (K5).
+3. **Before P0:** the trace counts native reads per handle at release
+   (R15), records `.ter` and `.dsf` opens, and `replay.py` reads counters
+   per run and fails on read errors; the sampler's baseline when attached.
+
+Not blocking: a second route flown twice at max zoom 16, for the rule
+that numbers come from two routes; K4's last percent with P3.

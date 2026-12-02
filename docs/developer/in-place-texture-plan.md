@@ -437,9 +437,15 @@ What stays here is what those numbers decide.
 small number opens nothing useful):
 
 - **W (build T1 and T2):** texture bytes written are more than 1.5 times
-  the texture bytes kept, or more than 2 GB an hour above them. Also
-  open if the prediction plan's level builder is going to be built: it
-  multiplies level writes, and T2 is then its storage.
+  the texture bytes kept, or more than 2 GB an hour above them. *Changed
+  2026-12-01:* it no longer opens just because the prediction plan's
+  level builder (P3) will be built. P3 is built whatever Gate 0 says, so
+  that clause opened W every time and made T0's measurement decide
+  nothing. Instead, if W is closed on today's flights, P3 is built on
+  today's storage with its writes counted (bytes, sidecar rewrites and
+  `fsync`s per level it stores), and W is read again on P3's first
+  flights with the same thresholds. T1 and T2 follow only if it opens
+  then.
 - **R (build T3):** reads of bytes already built cost X-Plane more than
   30 s per 25 minutes of flight through Python.
 - **M (build T4):** texture bytes in tile buffers are above 500 MB in
@@ -460,12 +466,20 @@ write that fails (a full volume, simulated) returns an error and leaves
 the bits unset. A file marked by another boot id with a damaged row:
 `check` clears that row only. Sparse accounting on NTFS, ext4 and APFS.
 Conversion of a version-5 entry, complete and partial. Built with
-AddressSanitizer on Linux.
+AddressSanitizer on Linux, and the readers-against-writer test also with
+ThreadSanitizer: AddressSanitizer finds bad memory, not data races or
+missing ordering, and the generation counter and the row bits are
+exactly that kind of code (added 2026-12-01, from the outside review).
+On Windows: eviction punching a hole (`FSCTL_SET_ZERO_DATA`) in a file
+whose state block a reader has mapped, the reader then gets an error or
+whole old bytes, never a mix (Constraint 2).
 
 **Decides** the end-of-file block against the sidecar.
 
-**Done when** the tests pass on the three systems and a converted copy of
-this PC's cache is byte-equal in every DDS part.
+**Done when** the tests pass on Windows, the same tests run on Linux and
+macOS (beta, decision of 2026-11-26: they run and are reported, and do
+not hold the stage), and a converted copy of this PC's cache is
+byte-equal in every DDS part.
 
 ### T2. The cache stores through the writer
 
@@ -558,8 +572,10 @@ The JSON writer, row records, staging paths, zstd storage and
 Moved on 2026-11-29 to [roadmap.md](roadmap.md), the one place that holds
 the order and the state of every open plan's stages. In short, for this
 plan: T0 is measured with the prediction plan's P0; T1 runs beside P2; T2
-comes before the level builder (P3); T3 before the planner is switched on
-(P4); T5 with P5; T4 after P4, never together with it; T7 and T6 last.
+comes before the level builder (P3) if gate W is open on today's flights,
+otherwise P3 goes first on today's storage and W is read again on it; T3
+before the planner is switched on (P4); T5 (which needs T2) with P5; T4
+after P4, never together with it; T7 and T6 last.
 
 ## Risks
 
