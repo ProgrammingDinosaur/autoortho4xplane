@@ -3021,9 +3021,11 @@ def test_start_scan_removes_what_is_left_over(cache_dir, monkeypatch):
         tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom)
     cache.close()
     folder = os.path.dirname(dds_path)
+    an_hour_ago = time.time() - 3600  # left over from an earlier session
     for name in ("1_2_z17.dds", "3_4_z17.ddm.rows", "5_6_z17.ddm"):
         with open(os.path.join(folder, name), "wb") as f:
             f.write(b"left over")
+        os.utime(os.path.join(folder, name), (an_hour_ago, an_hour_ago))
 
     fresh = DynamicDDSCache(cache_dir=cache_dir, max_size_mb=100, enabled=True)
     try:
@@ -3052,3 +3054,169 @@ def test_cache_counts_go_through_the_batched_counter(cache_dir, monkeypatch):
         assert counted == [("dds_direct_skip_no_entry", 1)]
     finally:
         cache.close()
+
+
+# ---------------------------------------------------------------------------
+# Review of 2026-12-01 (ready share plan, R15)
+# ---------------------------------------------------------------------------
+
+def _pattern_dds(tile, base=0):
+    """A whole texture whose every level holds its own byte."""
+    data = bytearray(tile.dds.total_size)
+    data[:4] = b"DDS "
+    for mm in tile.dds.mipmap_list:
+        data[mm.startpos:mm.endpos] = bytes([(base + mm.idx) & 0xFF]) * mm.length
+    return bytes(data)
+
+
+def _store_levels(cache, tile, levels, fill=0xEE, store=None):
+    store = store or cache.store_incremental
+    data = {i: bytes([fill]) * tile.dds.mipmap_list[i].length for i in levels}
+    offsets = {i: (tile.dds.mipmap_list[i].startpos, tile.dds.mipmap_list[i].length)
+               for i in levels}
+    return store(
+        tile.id, tile.max_zoom, tile.row, tile.col, tile.maptype,
+        tile.tilename_zoom, b"DDS " + b"\x00" * 124, tile.dds.total_size,
+        tile.dds.width, tile.dds.height, tile.dds.mipMapCount, data, offsets,
+    )
+
+
+def _entry(cache, tile):
+    dds_path, ddm_path = cache._paths_for(
+        tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom)
+    with open(ddm_path, "r") as f:
+        meta = json.load(f)
+    with open(dds_path, "rb") as f:
+        raw = f.read()
+    if meta.get("disk_compression") == "zstd":
+        raw = cache._decompress_dds(raw, meta)
+    return meta, raw
+
+
+def test_level_store_and_whole_store_of_one_texture_do_not_mix(dds_cache, cache_dir,
+                                                               monkeypatch):
+    """A level store merges into the texture file it read. Run outside the
+    texture's lock, a whole-texture store landing in between was replaced by
+    the level store's older copy, under metadata naming levels the file no
+    longer held. Under the lock the two run one after the other."""
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    if not ddc._HAS_ZSTD:
+        pytest.skip("zstandard not installed")
+    tile = MockTile(dds_width=1024, dds_height=1024)
+    tile.cache_dir = cache_dir
+    whole = _pattern_dds(tile)
+    levels = range(1, tile.dds.mipMapCount)
+
+    inside, go = threading.Event(), threading.Event()
+    compress = dds_cache._compress_dds
+    level_thread = {}
+
+    def paused_compress(data):
+        if threading.current_thread() is level_thread.get("t"):
+            inside.set()
+            assert go.wait(10)
+        return compress(data)
+
+    monkeypatch.setattr(dds_cache, "_compress_dds", paused_compress)
+    results = {}
+    level_thread["t"] = threading.Thread(
+        target=lambda: results.setdefault("level", _store_levels(dds_cache, tile, levels)))
+    whole_thread = threading.Thread(
+        target=lambda: results.setdefault("whole", dds_cache.store(
+            tile.id, tile.max_zoom, whole, tile)))
+
+    level_thread["t"].start()
+    assert inside.wait(10), "the level store never reached its merge"
+    whole_thread.start()
+    whole_thread.join(1.0)
+    still_waiting = whole_thread.is_alive()
+    go.set()
+    level_thread["t"].join(10)
+    whole_thread.join(10)
+
+    assert still_waiting, "the whole store ran while a level store held the texture"
+    assert results == {"level": True, "whole": True}
+    meta, raw = _entry(dds_cache, tile)
+    assert meta["populated_mipmaps"] == list(range(tile.dds.mipMapCount))
+    assert raw == whole
+
+
+def test_whole_store_then_level_store_keeps_the_whole_texture(dds_cache, cache_dir):
+    tile = MockTile(dds_width=1024, dds_height=1024)
+    tile.cache_dir = cache_dir
+    whole = _pattern_dds(tile)
+    assert dds_cache.store(tile.id, tile.max_zoom, whole, tile)
+
+    assert _store_levels(dds_cache, tile, range(1, tile.dds.mipMapCount))
+
+    meta, raw = _entry(dds_cache, tile)
+    assert meta["populated_mipmaps"] == list(range(tile.dds.mipMapCount))
+    assert raw == whole
+
+
+def test_level_with_wrong_length_is_not_named_populated(dds_cache, mock_tile):
+    """A level whose bytes do not fit its place is skipped; it used to be
+    named populated anyway, so its zeros were served as real."""
+    mm1, mm2 = mock_tile.dds.mipmap_list[1], mock_tile.dds.mipmap_list[2]
+    assert dds_cache.store_incremental(
+        mock_tile.id, mock_tile.max_zoom, mock_tile.row, mock_tile.col,
+        mock_tile.maptype, mock_tile.tilename_zoom, b"DDS " + b"\x00" * 124,
+        mock_tile.dds.total_size, mock_tile.dds.width, mock_tile.dds.height,
+        mock_tile.dds.mipMapCount,
+        {1: b"\x11" * mm1.length, 2: b"\x22" * (mm2.length - 8)},
+        {1: (mm1.startpos, mm1.length), 2: (mm2.startpos, mm2.length)},
+    )
+    meta, raw = _entry(dds_cache, mock_tile)
+    assert 1 in meta["populated_mipmaps"]
+    assert 2 not in meta["populated_mipmaps"]
+    assert raw[mm1.startpos:mm1.endpos] == b"\x11" * mm1.length
+
+
+def test_level_store_on_the_pool_lands_by_close(dds_cache, mock_tile):
+    """The level store leaves the read that completed the level; closing the
+    cache waits for it."""
+    levels = range(3, mock_tile.dds.mipMapCount)
+    assert _store_levels(dds_cache, mock_tile, levels, store=dds_cache.enqueue_incremental)
+    dds_cache.close()
+
+    meta, raw = _entry(dds_cache, mock_tile)
+    assert set(levels) <= set(meta["populated_mipmaps"])
+    mm = mock_tile.dds.mipmap_list[3]
+    assert raw[mm.startpos:mm.endpos] == b"\xEE" * mm.length
+    assert dds_cache._incremental_pending_bytes == 0
+
+
+def test_level_store_runs_here_past_the_pending_limit(dds_cache, mock_tile, monkeypatch):
+    """With too many level bytes already waiting, the store runs on the
+    caller's thread: the level is kept, and memory stays bounded."""
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    monkeypatch.setattr(ddc, "INCREMENTAL_PENDING_LIMIT", 0)
+    levels = range(3, mock_tile.dds.mipMapCount)
+
+    assert _store_levels(dds_cache, mock_tile, levels, store=dds_cache.enqueue_incremental)
+
+    meta, _raw = _entry(dds_cache, mock_tile)  # already there, no close needed
+    assert set(levels) <= set(meta["populated_mipmaps"])
+
+
+def test_start_scan_keeps_a_texture_a_store_is_still_writing(cache_dir, monkeypatch):
+    """A store writes the texture, then its metadata. The scan runs while
+    stores already do, so a texture without metadata that is a few seconds
+    old is left for its store to finish."""
+    from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    tile = _mexico_tile(cache_dir, 0)
+    _store_coarse_levels(cache, tile)
+    dds_path, _ddm_path = cache._paths_for(
+        tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom)
+    cache.close()
+    in_progress = os.path.join(os.path.dirname(dds_path), "1_2_z17.dds")
+    with open(in_progress, "wb") as f:
+        f.write(b"being stored")
+
+    fresh = DynamicDDSCache(cache_dir=cache_dir, max_size_mb=100, enabled=True)
+    try:
+        fresh.scan_existing()
+        assert os.path.exists(in_progress)
+    finally:
+        fresh.close()

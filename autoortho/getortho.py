@@ -17322,7 +17322,11 @@ class Tile(object):
                         mm_data[i] = data
                         mm_offsets[i] = (mm.startpos, mm.length)
             if mm_data:
-                dynamic_dds_cache.store_incremental(
+                # On the cache's maintenance pool: the store reads, merges
+                # and compresses the whole texture file, and this often runs
+                # on the read that completed the level (ready share plan,
+                # R15). The level bytes above are copies.
+                dynamic_dds_cache.enqueue_incremental(
                     self.id, self.max_zoom,
                     self.row, self.col, self.maptype,
                     self.tilename_zoom,

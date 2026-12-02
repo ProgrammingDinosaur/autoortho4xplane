@@ -699,6 +699,8 @@ class _RecordingCache:
     def store_incremental(self, *args):
         self.incremental.append(args)
 
+    enqueue_incremental = store_incremental
+
 
 def test_green_lower_mipmap_blocks_complete_dds_persistence(
     tmp_path, monkeypatch

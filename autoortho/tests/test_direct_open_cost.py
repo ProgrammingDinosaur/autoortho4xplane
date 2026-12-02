@@ -131,6 +131,31 @@ def test_rows_are_checked_once_per_file(cache):
 
 
 def test_a_rewritten_file_is_checked_again(cache):
+    """A file that changed behind the cache's back (another writer, a copy
+    from a backup) is checked again, though its rows were checked before.
+    Until 2026-12-01 this test forgot every check before the second open, so
+    it passed whether or not a change was noticed."""
+    dds = _dds_bytes()
+    cache.store(TILE_ID, ZOOM, dds, _tile(), mm0_manifest=_manifests(dds))
+    disk_texture.forget_verified()  # as in a later session
+    texture = _open()
+    _read_level0(texture)
+    texture.close()
+    assert cache.counts["dds_direct_rows_checked"] == ROWS
+
+    dds_path = cache._paths_for(ROW, COL, "BI", ZOOM, ZOOM)[0]
+    st = os.stat(dds_path)
+    os.utime(dds_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+    texture = _open()
+    assert _read_level0(texture) == dds
+    texture.close()
+    assert cache.counts["dds_direct_rows_checked"] == 2 * ROWS
+
+
+def test_a_store_vouches_for_the_rows_it_wrote(cache):
+    """A store checks the bytes against their row manifests before it writes
+    them, so the file it leaves is not checked again at its first read, even
+    when it replaces one whose rows were checked."""
     dds = _dds_bytes()
     cache.store(TILE_ID, ZOOM, dds, _tile(), mm0_manifest=_manifests(dds))
     disk_texture.forget_verified()  # as in a later session
@@ -140,11 +165,10 @@ def test_a_rewritten_file_is_checked_again(cache):
     time.sleep(0.02)
     other = _dds_bytes(seed=3)
     cache.store(TILE_ID, ZOOM, other, _tile(), mm0_manifest=_manifests(other))
-    disk_texture.forget_verified()  # as in a later session
     texture = _open()
     assert _read_level0(texture) == other
     texture.close()
-    assert cache.counts["dds_direct_rows_checked"] == 2 * ROWS
+    assert cache.counts["dds_direct_rows_checked"] == ROWS
 
 
 def test_a_failed_check_is_not_remembered_as_good(cache):
