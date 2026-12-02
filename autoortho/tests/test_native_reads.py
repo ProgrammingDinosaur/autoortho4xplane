@@ -2,7 +2,9 @@
 
 Needs the aofast code in the aopipeline library. A library built before it
 (or a machine without one) skips these tests; set AO_TEST_AOFAST_LIB to a
-build of ``aopipeline/aofast.c`` to run them against it.
+build of ``aopipeline/aofast.c`` to run them against it. With
+AO_REQUIRE_NATIVE=1 (set in CI, where the repository ships the library) a
+library that will not load fails the tests instead of skipping them.
 """
 import ctypes
 import os
@@ -20,7 +22,10 @@ def _native():
     path = os.environ.get(AoFast.ENV_LIB) or None
     native = AoFast.load(path) if path else AoFast.load()
     if native is None:
-        pytest.skip("aopipeline library without native reads (aofast)")
+        reason = "aopipeline library without native reads (aofast)"
+        if os.environ.get("AO_REQUIRE_NATIVE") == "1":
+            pytest.fail(f"{reason}, and AO_REQUIRE_NATIVE=1 requires them", pytrace=False)
+        pytest.skip(reason)
     return native
 
 
