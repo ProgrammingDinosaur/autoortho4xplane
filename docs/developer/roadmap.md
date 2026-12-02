@@ -3,6 +3,8 @@
 Date: 2026-11-29. Updated 2026-12-01: step 1 flown, step 1b added, and
 the cross-plan points an outside review found (gate W, T5's need of T2,
 P0 carrying the performance plan's baseline, Linux and macOS as beta).
+Updated 2026-12-02: R14 found (a queue for the interpreter lock), K6
+decided, step 1c added for the native open.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -15,7 +17,7 @@ changes state, change it here and in its plan's status line.
 | [resource-usage-plan.md](resource-usage-plan.md) | Where RAM and CPU go by design | implemented |
 | [performance-gap-plan.md](performance-gap-plan.md) | The gap to OrthoStudio XP Live | implemented in code; its baseline and definition of done are not measured (steps 2 and 11 below) |
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
-| [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass, K4 just over; K2 and K6 wait on R14 (step 1b) |
+| [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass, K4 just over; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c), K2 closes on its flight |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal, not started |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started |
 
@@ -26,7 +28,8 @@ Stage letters: K ready share, P prediction, T in-place texture.
 | Step | What | Stages | Size | Decides | Needs | State |
 |---|---|---|---|---|---|---|
 | 1 | Fly the central Mexico route twice with a read trace, read the traces | K1 to K6 | 2 flights | K2 and K6 closed or built; native reads on by default (K5); the cache budget | nothing | **done 2026-12-01**: K1, K3, K5, budget pass; K4 6.0 % (target 5 %); K2, K6 open (R14). The cache store race found by the review fixed |
-| 1b | Find and remove the wait of native opens and releases (R14); native reads on by default on Windows; the trace counts native reads per handle and records `.ter` and `.dsf` opens; the replay fails on read errors and reads counters per run | K2, K5, K6, R15 | S to M | K2 and K6: a small fix, K2's native answer, or S5 | step 1 | not started |
+| 1b | Find the wait of native opens and releases (R14); native reads on by default on Windows; the trace counts native reads per handle, records `.ter` and `.dsf` opens and costs less (R16); the replay fails on read errors and reads counters per run | K5, K6, R15, R16 | S | | step 1 | R14 found 2026-12-02: a queue for the interpreter lock, which no Python change removes; K6 decided. The rest not started |
+| 1c | The native open: `aofast.c` answers a ready texture's `getattr`, `open` and `release`; the first read calls Python once. Design first | K2, S5 of the hybrid plan | M to L | K2 closed on one flight | step 1b; its table of ready textures is the first piece of the texture table; may overlap step 2 | not started |
 | 2 | Measure: trace fields, simulator, scorecard, reference traces; memory, writes and live reads by kind; the performance plan's B0 and its gates | P0 (the in-place plan's T0 and the performance plan's B0 are part of it) | M | Gate 0 (patch the prefetcher or build the planner); gates W, R, M (how much of the in-place plan is built); the performance plan's open gates | step 1b | not started |
 | 3 | True track, vertical speed, turn rate; the ring model saved per screen | P1 | S | path error under 5 degrees | nothing; may overlap step 2 | not started |
 | 4 | The texture file's format and its writer, not wired in; beside it, the planner in shadow with the texture table | T1, P2 | M, L | state block at the end of the file or a sidecar; Gate A | gate W for T1; Gate 0 and step 3 for P2 | not started |
@@ -74,13 +77,11 @@ other plans point to it.
 
 | Piece | Home | Used by |
 |---|---|---|
-| The texture table (one row per texture: what is ready, what X-Plane holds) | prediction plan, design part 1 | P2's planner, the cheap open (hybrid N3), the native open if a flight reopens it (K2, K6), the in-place plan's index and eviction (T5) |
+| The texture table (one row per texture: what is ready, what X-Plane holds) | prediction plan, design part 1 | P2's planner, the cheap open (hybrid N3), the native open (K2, K6; step 1c builds its first piece: ready textures and their size), the in-place plan's index and eviction (T5) |
 | The measurement stage (one replay harness, one scorecard, one "done when") | prediction plan, "P0 in detail" | Gate 0 and Gate A of the prediction plan; gates W, R, M of the in-place plan; the performance plan's baseline B0 and its gates |
 
 ## Next action
 
-Step 1b, first item: find the wait of a native open and release (ready
-share plan, R14). In order: a replay of `D:\ao-traces\mx-b.trace` warm
-with building beside it; `py-spy --idle --threads` on the worker during
-a burst of opens; one short flight with `AO_SWITCH_INTERVAL_MS=1` only if
-those do not settle it. Then the rest of step 1b, then step 2.
+The rest of step 1b: native reads on by default on Windows, then the
+trace and replay fixes (R15, R16). Then step 2, with step 1c's design
+(ready share plan, K6) beside it.

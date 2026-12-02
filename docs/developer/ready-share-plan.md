@@ -1,16 +1,18 @@
 # Ready share plan: keep what was flown, and make an open cost nothing
 
-Date: 2026-11-25. **Status (2026-12-01): the two flights are flown
-(roadmap step 1). K1, K3 and K5 pass and the budget holds; K4 is just
-over its target; K2 and K6 are open.** On the second flight 85 % of the
-textures came from the cache file (0.6 % in flight 3 of 2026-11-25) and
-nothing was evicted. What still costs is the open and release of a ready
-texture answered by native reads: 4 ms and 2 ms at the median, a fixed
-wait while X-Plane loads a batch of scenery (R14). That wait decides K2
-and K6 and is the next thing to find. The flights are recorded under
-"Implementation status", 2026-12-01; what is left is "What is left" at
-the end. Findings R7 to R15 record what changed from the plan as first
-written.
+Date: 2026-11-25. **Status (2026-12-02): the two flights are flown
+(roadmap step 1) and R14 is found. K1, K3 and K5 pass and the budget
+holds; K4 is just over its target. K6 is decided: build the native open
+(S5) as K2's native answer (roadmap step 1c). K2 stays open until it
+flies.** On the second flight 85 % of the textures came from the cache
+file (0.6 % in flight 3 of 2026-11-25) and nothing was evicted. What
+still costs is the open and release of a ready texture: 4 ms and 2 ms at
+the median. That is not a fixed wait but a queue for the interpreter
+lock while X-Plane opens a batch of textures from 16 threads (R14,
+measured 2026-12-02), and no change to the Python open can bring it near
+0.5 ms. The flights are recorded under "Implementation status",
+2026-12-01; what is left is "What is left" at the end. Findings R7 to
+R16 record what changed from the plan as first written.
 
 Follows [hybrid-read-path-plan.md](hybrid-read-path-plan.md), which is
 closed: a texture that is ready is now served at close to the speed of a
@@ -233,31 +235,64 @@ is planned.
 ### Added by the flights of 2026-12-01
 
 **R14. With native reads on, the open and release of a ready texture
-wait about one switch interval.** Flight B (numbers in "Implementation
+queue for the interpreter lock.** Flight B (numbers in "Implementation
 status", 2026-12-01): 32,836 native opens at 4.0 ms median and 7.6 ms
 p95, and their releases at 2.1 ms median, 73 s of release alone. Opens
 answered in Python with no entry cost 0.4 ms. The native opens are cheap
 most of the time (0.4 to 0.6 ms in most two-minute windows) and slow in
 the windows when X-Plane loads a batch of scenery (4 to 6 ms), which is
-when most opens happen. Their time does not grow with the number of opens
-in flight: 2.0 ms with up to three, 4.5 ms with four to seven and the
-same 4.5 ms with twelve to fifteen. A cost that stops at about 4.5 ms
-looks like one wait of a fixed length, not a queue.
+when most opens happen.
 
-The likely cause, not proven: the native open and release each make
-ctypes calls (`AoFast.register`, `unregister`, `release_table`), and
-ctypes releases the interpreter lock around every foreign call. On return
-the thread must take the lock back; when another thread is busy in Python
-(a live build, a decode, the drain thread), that takes up to one switch
-interval, 5 ms. An open answered in Python with no entry makes no such
-call, which fits its 0.4 ms. The flight-3 replay could not show it: its
-warm pass had almost nothing building. To check, in order: a replay with
-a building load beside the warm pass; `py-spy --idle --threads` on the
-worker during a burst; one short flight with `AO_SWITCH_INTERVAL_MS=1`.
-If confirmed, the fixes are cheap ones first: keep the lock across the
-short calls (`ctypes.PyDLL`) except `unregister`, which spins until its
-slot's reads end and must not hold the lock; then K2's native answer if
-that is not enough.
+*As first read (2026-12-01), wrong:* counted against the opens in flight
+alone, the cost seemed to stop at about 4.5 ms, like one wait of a fixed
+length: the interpreter lock taken back after a ctypes call, up to one
+switch interval (5 ms). The fix proposed then (`ctypes.PyDLL`) would not
+have helped.
+
+*Measured 2026-12-02,* on the flight B trace and on a lone mount worker
+over a copy of the flown cache, with 1 or 16 threads opening and closing
+ready textures as fast as they can (served natively, as in flight;
+tracing off unless said):
+
+- **It is a queue.** Counted against every callback in flight (getattr,
+  open, read, release), a native open alone took 0.44 ms median in flight
+  B; with 2 or 3 others 0.8 ms, 4 to 7 1.5 ms, 8 to 15 2.7 ms, 16 or more
+  4.7 ms. 70 % of the native opens (22,764) had 16 or more callbacks in
+  flight. Releases: 0.07 ms alone, 3.1 ms with 16 or more.
+- **The queue is the interpreter lock.** 16 threads: 4.4 ms per open,
+  3,590 open-release cycles a second, and the worker's user time is one
+  core (0.94): about 0.26 ms of Python per cycle, and 16 waiting threads
+  times that is the 4.4 ms. One thread: 0.52 ms, 1,830 cycles a second.
+- **Not the switch interval.** `AO_SWITCH_INTERVAL_MS=1`: 3,594 cycles a
+  second, 4.40 ms. No change.
+- **Not one lock of ours either.** Stack dumps show most waiting threads
+  at `disk_texture._files_lock`, which `_acquire_file` holds across the
+  file's open and `fstat`. Opening outside the lock: 3,842 cycles a
+  second and 4.1 ms, user time still one core. 7 %; not kept.
+- **Python cannot reach the target.** A plain file passed through the
+  same mount, with no texture work at all, does 8,973 cycles a second and
+  1.7 ms per open with 16 threads, user time again one core: the
+  callback layer alone (mfusepy and its ctypes callbacks) costs about
+  0.1 ms of interpreter time per cycle. An open that did nothing of its
+  own would still take about 1.7 ms in a burst, against K2's 0.5 ms.
+- Where a ready open's time goes with one thread (py-spy): the two
+  `os.stat` calls of `_direct_info` 44 %, the cache file's open 16 %,
+  `NativeReads.register` 12 %, the rest small. The stat and open calls
+  release the interpreter lock: they lengthen an open, they do not make
+  the queue.
+- The trace itself takes a third of the throughput (R16).
+
+So the empty callbacks of a ready texture have to be answered without
+Python: K2's native answer, which is S5 (K6).
+
+**R16. The read trace takes a third of the callback throughput.** The
+same 16-thread run with `AO_READ_TRACE` on: 2,427 cycles a second and
+6.6 ms per open, against 3,586 and 4.4 ms without. Its writer thread
+encodes each event as JSON under the interpreter lock, in the same queue
+as the callbacks. Traced flights overstate open and release times in
+bursts by about that much: flight B's 4.0 ms median would be nearer
+3 ms untraced. The trace gets cheaper before P0, or each traced run
+records what the trace cost.
 
 **R15. Found by an outside review of 2026-12-01, checked against the
 code.**
@@ -505,6 +540,19 @@ large part of a ready texture's time.
 the table of ready textures it needs is the texture table of the in-place
 texture plan (its T5) and of the prediction plan (P2): one structure, not
 a third.
+
+*Decided 2026-12-02: build it,* as K2's native answer (roadmap step 1c).
+Flight B meets condition 1 (85 %) and condition 2 (p95 7.6 ms), and R14
+shows that no change on the Python side can remove the cost: the callback
+layer alone queues for the interpreter lock. `aofast.c` answers
+`getattr`, `open` and `release` of a texture in its table of ready
+textures; the first `read` of an open calls Python once to do today's
+open; a release after no read ends in C. The table is the first piece of
+the texture table (prediction plan, design part 1): ready textures and
+the size `getattr` must report, kept right by Python when an entry is
+stored, healed or evicted, and when the target zoom of a texture changes.
+The design comes first, in this plan. On the flight after it, the two
+conditions above judge what is left: the first read's call into Python.
 
 ## Found on the way, outside this plan
 
@@ -906,18 +954,34 @@ What they say, stage by stage:
 - **Not done here:** CI does not run these files (only three legacy files
   and the UI tests); that is its own change, in a separate session.
 
+**2026-12-02: R14 found, K6 decided.** No flight and no code change. The
+flight B trace, read against every callback in flight, shows a queue,
+not a fixed wait. A lone mount worker over a copy of the flown cache
+(texture files hard-linked, metadata copied, a fixed budget so nothing
+was evicted; removed afterwards, the real cache untouched) gave the rest:
+the interpreter lock is the queue, the switch interval plays no part,
+`_files_lock` adds 7 %, and the callback layer alone holds the lock
+about 0.1 ms per open and release, so no Python open reaches 0.5 ms in a
+burst. Numbers under R14; the trace's own cost under R16. Decision under
+K6: build the native open.
+
 ## What is left
 
-In the order of [roadmap.md](roadmap.md), step 1b:
+In the order of [roadmap.md](roadmap.md). Step 1b:
 
-1. **Find the wait in R14** and remove it; K2 and K6 are decided on what
-   it shows. A replay with building beside the warm pass first, then a
-   profile of the worker during a burst, then one short flight with
-   `AO_SWITCH_INTERVAL_MS=1` if still needed.
-2. **`native_direct_reads = True` by default on Windows** (K5).
-3. **Before P0:** the trace counts native reads per handle at release
-   (R15), records `.ter` and `.dsf` opens, and `replay.py` reads counters
-   per run and fails on read errors; the sampler's baseline when attached.
+1. **`native_direct_reads = True` by default on Windows** (K5).
+2. **Before P0:** the trace counts native reads per handle at release
+   (R15), records `.ter` and `.dsf` opens, and costs less or records its
+   own cost (R16); `replay.py` reads counters per run and fails on read
+   errors; the sampler's baseline when attached. `AO_SWITCH_INTERVAL_MS`
+   goes: it changed nothing (R14).
+
+Step 1c:
+
+3. **The native open** (S5 as K2's native answer, decided under K6): the
+   design first (what C answers, the table it reads, how Python keeps it
+   right, the size `getattr` must match), then the code, then one flight.
+   K2 closes on that flight.
 
 Not blocking: a second route flown twice at max zoom 16, for the rule
 that numbers come from two routes; K4's last percent with P3.
