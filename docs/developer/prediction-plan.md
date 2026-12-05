@@ -1,8 +1,12 @@
 # Prediction plan: every texture ready before X-Plane asks
 
 Status: proposal (2026-11-24). P0's tools exist since 2026-12-02 (trace
-fields, scorecard, simulator, the in-place plan's counters); its reference
-traces and baseline do not yet. See "P0 status" under "P0 in detail".
+fields, scorecard, simulator, the in-place plan's counters). The reference
+flight ref1 was flown on 2026-12-04 and replayed warm three times: ready
+in flight 10 % cold, 100 % warm on the third replay (2026-12-05, after the
+ready share plan's R17 fix). Gate 0 and the cold baseline are not decided
+yet.
+See "P0 status" under "P0 in detail".
 Related: [hybrid-read-path-plan.md](hybrid-read-path-plan.md) (how cheap a ready
 texture is to serve), [governor-behind-detection-plan.md](governor-behind-detection-plan.md)
 (the miss causes the governor reads today), [performance-gap-plan.md](performance-gap-plan.md),
@@ -441,8 +445,9 @@ Prediction must end in a file, not in chunks (F3).
 - **Levels 1 and coarser.** Download the chunks of that level's zoom (64 or
   fewer), encode the level, derive the coarser levels from it by halving when
   they are missing, and write them into the texture's cache file in the format
-  `store_incremental` already writes. `open_direct(min_level=...)` then serves
-  the texture with no build. Partly filled files and their direct reads exist
+  `store_incremental` already writes. The direct open then serves the
+  texture from the levels it holds, with no build (since 2026-12-04 in
+  flight too, ready share plan R17). Partly filled files and their direct reads exist
   since `3d91866d`; what is new is that a background job fills them, not only
   a live read.
 - **Level 0.** The existing full-quality path stays: `PrefetchCoordinator`
@@ -621,6 +626,14 @@ as the off switches.
 - **Reference flights.** Three scripted flights (a jet leg with a turn, a low
   GA circuit, a helicopter hop), flown cold and warm. OrthoStudio's test pilot
   can fly them; its AutoOrtho runner is Mac-only today.
+  *Decided 2026-12-02:* the jet leg and the circuit are one flight: take-off
+  from an airport with zoom-18 textures in an area the cache does not hold,
+  a climb, at least 20 minutes of cruise with a 45 to 90 degree turn, a
+  descent to 450 to 900 m above the ground 40 to 50 km out, 10 to 15 minutes
+  low, a full circuit and a landing at another airport with zoom-18
+  textures. The scorecard and the simulator split it by segment
+  (`scorecard.Segments`). Its warm pass is a replay of its trace against the
+  cache it filled, not a second flight. The helicopter hop comes last.
 
 ---
 
@@ -775,10 +788,65 @@ which keeps their thresholds, and B0 with its gates in
 Gate 0 is decided on the reference traces. On flight A the patched
 prefetcher reaches the cold definition of done at this PC's capacity.
 
-**Still to do for P0:** the three reference traces, cold and warm, with the
-new fields; the baseline on a cache that holds a route; gates W, R and M
-read with `scorecard.py --log` from a replay or flight with the new
-counters; B0 and its gates.
+**Still to do for P0:** see the end of the next section.
+
+### P0 status: the reference flight (2026-12-04)
+
+**The flight.** ref1, cold: 11 minutes on the ground, a 3-minute departure,
+a 9-minute climb, 66 minutes of cruise (691 km at 9.4 km above the ground,
+with a turn), a 7-minute descent, 25 minutes low (145 km at 350 m), a
+landing at an airport with zoom-18 textures. Its warm passes are replays
+of its trace against the cache it filled. Files in `D:\ao-traces\ref1`;
+the run itself is in the ready share plan ("Implementation status",
+2026-12-04).
+
+**Ready share by segment** (opens that read; the definition of done asks
+for 95 % in flight cold and 99 % warm):
+
+| | Cold | Warm 2 | Warm 3 (2026-12-05) |
+|---|---|---|---|
+| Loading screen | 0 % | 99.9 % | 100 % |
+| Ground | 59 % | 86 % | 100 % |
+| Departure | 3 % | 99 % | 100 % |
+| Climb | 0 % | 92 % | 100 % |
+| Cruise | 1 % | 85 % | 100 % |
+| Descent | 38 % | 78 % | 100 % |
+| Low | 47 % | 86 % | 100 % |
+| **In flight** | **10 %** | **85.6 %** | **100 %** (9,319 of 9,319) |
+
+- **The warm misses were not prediction's.** The open refused partial
+  entries that held the level X-Plane read (ready share plan, R17). With
+  the fix the third replay (roadmap step 2a) served every open that read
+  in flight from the cache, at every level, and X-Plane waited 0.4 s on
+  live tiles in all, on the loading screen. **This is the warm baseline:
+  the warm definition of done (99 %) is met on ref1.** What is left for
+  prediction is the cold flight.
+- **The cold flight ran short.** The chunk budget ran out 208,303 times
+  and 16,245 levels were built with missing colour, which are never
+  stored (ready share plan, R18). This is the gap the prefetcher has to
+  close.
+- **The paging model decides less.** Until R17's fix it also decided which
+  partial cache entries an open could serve. Now it decides only what is
+  fetched ahead, so P1's ring model matters for prefetch alone.
+- **The rings again.** The 8192 px textures were first asked for levels 0
+  to 3 at 8.2, 16.2, 32.1 and 63.9 km from their near edge, over the
+  ground; the 4096 px zoom-18 textures of the airport approach at 2.1,
+  4.1, 8.1 and 16.0 km. Level 4 loads 202 to 219 km out (medians).
+- **F7 holds** with 118 zoom-18 asks (19 to 20 on 2026-12-01). From the
+  top of the file the ring constant is 3,687 for 8192 px and 3,748 for
+  4096 px; in each file's own pixels 7,374 against 3,748. The in-flight
+  fit still lands about √2 high (10,567 in own pixels for 8192 px).
+- **The simulator on ref1** (36 Mbit/s, 8 cores, zoom as flown,
+  `sim-36mbit-20kb.json`): in flight the current prefetcher 56 %, the
+  patched one 97.6 %; X-Plane's waits 11,664 s against 333 s; waste 29 %
+  against 14 %. Both count predicted levels as finished files (the level
+  builder, P3), so "current" is not today's system, which measured 10 %.
+  The patched prefetcher clears the cold 95 % on this one run.
+
+**Still to do for P0:** the simulator checked against the measured cold
+flight and run as the matrix on ref1, which decides Gate 0; B0 and its
+gates; the helicopter hop. The warm baseline is the third replay
+(2026-12-05). Gates W, R and M are read on ref1 (the in-place plan, T0).
 
 ---
 
@@ -826,7 +894,8 @@ gate this list):
 1. Does X-Plane count levels from the top of an 8192 px file here, as
    OrthoStudio found on a Mac (F7)? P0 answers it. *2026-12-02: yes on the
    flights of 2026-12-01, on few zoom-18 samples (P0 status); a reference
-   flight ending with an airport approach confirms it.*
+   flight ending with an airport approach confirms it.* *2026-12-04:
+   confirmed on ref1 with 118 zoom-18 asks.*
 2. Does X-Plane send position datarefs while the loading screen is up? If so
    the start needs no guess.
 3. How many degree squares does X-Plane load ahead with your scenery-distance

@@ -1,6 +1,9 @@
 # In-place texture plan: one file per texture, built where it is served
 
 Date: 2026-11-26. **Status: proposal. Nothing here is implemented.**
+Gates W, R and M were read on the reference flight of 2026-12-04 (one
+route, so provisional): W open, R closed, M open, W and M on the cold
+flight only (the third warm replay, 2026-12-05). See T0.
 
 Related: [hybrid-read-path-plan.md](hybrid-read-path-plan.md) (closed: a
 ready texture is read in C at close to the speed of a plain file),
@@ -466,6 +469,26 @@ small number opens nothing useful):
 
 **Done when** P0 is done and each gate is marked open or closed here,
 with its numbers.
+
+*Read 2026-12-04 on ref1* (the prediction plan's reference flight, cold,
+131 minutes, and its two warm replays; `scorecard.py --log`, files in
+`D:\ao-traces\ref1`). One route, so provisional: the rule asks for two.
+
+| | Cold flight | Warm 1 | Warm 2 | Warm 3 | Gate |
+|---|---|---|---|---|---|
+| Texture written; kept | 23.2 GB; 16.7 GB | 3.7 GB; 17.1 GB | 2.1 GB; 17.2 GB | 0.07 GB; 17.2 GB | |
+| Written above kept, per hour | 3.0 GB | none | none | none | **W open** (cold: above 2 GB an hour; 1.39 times what is kept) |
+| Written by kind (cold) | rows 9.3 GB, whole textures 7.6 GB, levels 6.9 GB, sidecars 0.05 GB; 34,248 `fsync`s | | | | |
+| Built reads through Python, per 25 minutes | 12.2 s | 4.3 s | 0.2 s | 0.0 s | **R closed** (30 s) |
+| Tile buffers, median; share of the worker | 3.1 GB; 44 % | 1.2 GB; 46 % | 1.1 GB; 35 % | 0; 0 % | **M open** (500 MB, a quarter) |
+
+Warm 3 is the replay of 2026-12-05, after the ready share plan's R17 fix:
+no texture went to a live tile in flight. The warm passes before it wrote
+3.3 and 2.0 GB of whole textures and held over 1 GB in tile buffers; on
+warm 3 those were 0.04 GB and nothing, so both came from the live tiles
+R17 opened. W and M open on the cold flight only, and both come down to
+what a cold flight builds through tiles. By the roadmap's rule T1 and T2
+come before P3. Nothing in this plan falls away on these numbers.
 
 ### T1. The state block and the writer
 

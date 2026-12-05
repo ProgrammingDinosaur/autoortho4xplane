@@ -5,7 +5,12 @@ Date: 2026-11-25. **Status (2026-12-02): the two flights are flown
 by default on Windows, and the trace and the replay tools are fixed
 before P0. K1, K3 and K5 pass and the budget holds; K4 is just over its
 target. K6 is decided: build the native open (S5) as K2's native answer
-(roadmap step 1c). K2 stays open until it flies.** On the second flight 85 % of the textures came from the cache
+(roadmap step 1c). K2 stays open until it flies.** **2026-12-04: K4
+reopened.** On the warm replays of the reference flight (roadmap step 2)
+the open refused partial entries in flight that held the level X-Plane
+read (R17). Fixed the same day. **2026-12-05: K4 closed** on a third
+warm replay: every open that read in flight came from the cache, and
+none was refused as too coarse. On the second flight 85 % of the textures came from the cache
 file (0.6 % in flight 3 of 2026-11-25) and nothing was evicted. What
 still costs is the open and release of a ready texture: 4 ms and 2 ms at
 the median. That is not a fixed wait but a queue for the interpreter
@@ -340,6 +345,49 @@ code.**
   process that was running when it attached from its first sample. The
   trace records `.ter` and `.dsf` opens and releases.
 
+### Added by the reference flight of 2026-12-04
+
+The prediction plan's reference flight, ref1 (roadmap step 2): flown cold,
+then replayed twice against the cache it filled. Files in
+`D:\ao-traces\ref1`; numbers under "Implementation status", 2026-12-04.
+
+**R17. In flight the open refused partial entries that held the level
+X-Plane read.** In the second warm replay 1,339 of the 9,315 opens that
+read in flight went to a live tile. For 1,292 of them the cache entry had
+not changed since before the replay (1,194 since the cold flight) and
+held exactly the level X-Plane then read. Every live open had a counted
+skip, most of them `dds_direct_skip_partial_coarse` (2,475 in the
+session): the open asked the paging model for the level an entry must
+start at (`_partial_direct_level`), and the model asked for one finer
+than the entry held. The live tile then built the level X-Plane read and
+nothing finer, so the entry never grew: the same 1,271 opens went live in
+both replays. The partial opens that were served fell back to a live
+tile 4 times in 58,522, all on the loading screen. Served from the
+cache, the ready share in flight would have been about 99.5 % instead of
+85.6 %, and K4's count of opens refused as too coarse 14 % (1,339 of the
+9,315 that read) instead of under 5 %. Replaying the model offline at the
+flown positions did not reproduce the finer guesses for any constant from
+4,570 to 10,917 and leads of 0 to 60 s; the constant and lead the worker
+used are not recorded. Flight B of 2026-12-01 (6.0 % refused as too
+coarse) was put down to levels not kept and left to P3; it was not
+checked against what the entries held, and R17 is the likelier cause.
+*Fixed 2026-12-04:* partial entries are served in flight from what they
+hold, as on the loading screen (K3). The margin is gone. *Confirmed
+2026-12-05* on the third warm replay: 9,319 of 9,319 opens that read in
+flight came from the cache, and none fell back to a live tile.
+
+**R18. Levels built with missing colour are never kept.** In the cold
+flight the chunk budget ran out 208,303 times before the chunks came
+(`chunk_budget_exhausted_local_fallback`), and 16,245 coarser levels were
+built with missing colour (`lower_mipmaps_built_with_missing_color`).
+Such levels are rightly never stored (`_try_incremental_dds_store` skips
+them), so the first warm replay built them again from real chunks: it
+downloaded 2.6 GB, against 0.3 GB in the second, which built none. Its
+loading screen waited 142 s on live tiles; the second waited 1 s. The
+first warm pass over a route flown short of bandwidth finishes the cold
+flight's work. Nothing to change here: fetching ahead is the prediction
+plan's.
+
 ## The plan
 
 | # | Stage | What it buys | Size | Risk | Depends on |
@@ -505,6 +553,11 @@ not in this plan.
 flight and fewer than one in ten of those opens falls back to a live
 tile.
 
+*2026-12-04:* the same rule now holds in flight (R17): a partial entry is
+served from what it holds whether or not there is a camera, and
+`_PartialDirectStats` with its margin is gone. The loading screen's opens
+and fallbacks are still counted apart.
+
 ### K4. Keep the levels live reads build (R4)
 
 First confirm the cause on the replay: which levels a cold pass builds by
@@ -516,6 +569,15 @@ manifests.
 **Done when** on a second pass over a route fewer than 5 % of the opens
 that read are refused as "partial entry too coarse" (44 % on the replay,
 4 % in flight 3, where few entries survived to be refused).
+
+*Reopened 2026-12-04:* 14 % in flight on the second warm replay of the
+reference flight, and the levels were kept: the open's check refused
+them (R17). The check is removed; K4 is read again on the third warm
+replay. It owes nothing to P3 any more.
+
+*Closed 2026-12-05:* on the third warm replay no open was refused as too
+coarse (the check is gone) and no partial open fell back in flight, so 0 %
+of the 9,319 opens that read in flight went to a live tile.
 
 ### K5. Native reads on by default
 
@@ -1017,9 +1079,91 @@ K6: build the native open.
   rebuilds them on the next push; until then traces have no native read
   counts.
 
+**2026-12-04: the reference flight and two warm replays (roadmap step 2).**
+ref1: an MD-82 from Querétaro north at FL310, a turn to 300 degrees at
+24.6 N, a descent, a low leg and a landing at Torreón, over ground the
+cache did not hold; 131 minutes traced. Each warm pass is `replay.py`
+replaying ref1's trace against the cache the flight filled, with
+AutoOrtho headless from this checkout on an idle PC. Files in
+`D:\ao-traces\ref1` (`warm`, `warm2`, `runs`).
+
+| | Cold flight | Warm 1 | Warm 2 |
+|---|---|---|---|
+| Ready in flight (opens that read) | 10 % (936 of 9,280) | 84 % | **85.6 %** (7,976 of 9,315) |
+| By level 0, 1, 2, 3, 4 | 29, 19, 14, 9, 8 % | 82, 51, 65, 58, 99 % | 100, 64, 65, 58, 99 % |
+| Ready on the loading screen | 0 % | 21 % | 99.9 % |
+| X-Plane's wait on live tiles: flight, loading screen | 886 s, 677 s | 122 s, 142 s | 73 s, 1 s |
+| Downloaded | 10.1 GB | 2.6 GB | 0.3 GB |
+| Levels built with missing colour | 16,245 | 18 | 0 |
+| Refused: no entry, too coarse, live tile open, no level | 36,063, 6,982, 16,465, 1,259 | 375, 8,394, 7,586, 675 | 0, 2,475, 347, 422 |
+| Partial opens that fell back to a live tile | 8 | 5 | 4 |
+
+- **Warm 1 is corrected.** It replayed only the reads the trace
+  recorded, so 933 opens that native code had answered in the cold flight
+  read nothing and dropped out of its count (the scorecard printed 70 %
+  over loading and flight together); 84 % adds them back as they were
+  served (its 21 % on the loading screen does not). `replay.py` now puts those reads back before it starts, and
+  reads its counters across the rotated logs (warm 1 was failed as "the
+  app restarted" when the log rotated); see `tools/bench/README.md`.
+  Warm 2 is scored as it ran.
+- **Cold to warm 1 is R18**: the levels the cold flight built with
+  missing colour were built again. **What stayed is R17.**
+- **Definition of done 1** holds on warm 2: no open that read lacked an
+  entry, and 85.6 % in flight came from the cache file (60 % asked).
+
+**2026-12-04: K4's check removed (R17).** `getortho.open_disk_texture`
+calls `open_direct(any_level=True)` whenever `[streaming]
+partial_direct_reads` is on, in flight as on the loading screen;
+`_partial_direct_level`, `_PartialDirectStats` and the margin are gone.
+`dds_direct_loading_opens` and `dds_direct_loading_fallbacks` still count
+the opens with no camera; fallbacks in flight are
+`dds_direct_partial_fallbacks` less those. `docs/config.md` says so.
+
+- **Tests** in `test_partial_direct_reads.py`: the replay's case (the
+  entry holds level 3, the model asks for 2: served, and only a read of
+  level 2 falls back); sixty fallbacks, then the next open is still
+  served; the model's level, or none, changes nothing; the setting still
+  turns it off. The cache, mount, native-read and bench test files pass,
+  one process each, with only the known failures
+  (`test_dsf_prefetch_scheduler` 6, `test_mount_worker_supervisor` 4).
+- **The third warm replay** of ref1 started 2026-12-05.
+
+**2026-12-05: the third warm replay, K4 closed (roadmap step 2a).** The
+same replay as warm 2, with R17's fix, on an idle PC; 75,277 reads, no
+errors. Files in `D:\ao-traces\ref1\warm3` and `runs`.
+
+| | Warm 2 | Warm 3 |
+|---|---|---|
+| Ready in flight (opens that read) | 85.6 % (7,976 of 9,315) | **100 %** (9,319 of 9,319) |
+| By level 0, 1, 2, 3, 4 | 100, 64, 65, 58, 99 % | 100 % at every level |
+| Ready on the loading screen | 99.9 % | 100 % (4 opens of unknown level fell back) |
+| X-Plane's wait on live tiles: flight, loading screen | 73 s, 1 s | 0 s, 0.4 s |
+| Downloaded | 0.3 GB | 0.04 GB |
+| Refused: no entry, too coarse, live tile open, no level | 0, 2,475, 347, 422 | 0, none (the check is gone), 0, 31 (none of them read) |
+| Partial opens that fell back: in flight, loading screen | 0, 4 | 0, 4 |
+| Replay reads p50, p95, p99, max | 0.08, 5.9, 18.8, 533 ms | 0.2, 2.4, 6.5, 35 ms |
+| AutoOrtho's CPU; working set median, peak | 436 s; 3.4 GB, 7.0 GB | 312 s; 1.0 GB, 1.5 GB |
+| Texture written; tile buffers, median | 2.1 GB; 1.1 GB | 0.07 GB; 0 |
+
+- **K4 closed**: 0 % of the opens that read in flight were refused or
+  fell back (target under 5 %). The levels the cold flight kept were
+  enough for every level X-Plane read, so the live tiles of warm 2 were
+  all R17's (warm 1 also rebuilt R18's levels).
+- **The live tiles cost more than their waits.** With them gone the
+  working set fell by two thirds, the slowest read from 533 ms to 35 ms,
+  and the 2 GB of whole textures warm 2 wrote went too (the in-place plan,
+  T0).
+- **The median read rose** from 0.08 to 0.2 ms. The likely cause is that
+  reads of a live tile already in memory were faster than reads of the
+  cache file, which now serves every read; not checked.
+- **This replay is step 2's warm baseline.** The prediction plan's warm
+  definition of done (99 % in flight) holds on ref1.
+
 ## What is left
 
-In the order of [roadmap.md](roadmap.md). Step 1b is done (2026-12-02).
+In the order of [roadmap.md](roadmap.md). Step 1b is done (2026-12-02);
+K4 closed 2026-12-05 (step 2a).
+
 Step 1c:
 
 1. **The native open** (S5 as K2's native answer, decided under K6): the
@@ -1028,4 +1172,4 @@ Step 1c:
    K2 closes on that flight. Needs CI's 1.2.0 libraries for its traces.
 
 Not blocking: a second route flown twice at max zoom 16, for the rule
-that numbers come from two routes; K4's last percent with P3.
+that numbers come from two routes.
