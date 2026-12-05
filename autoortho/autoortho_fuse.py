@@ -2195,8 +2195,8 @@ class AutoOrtho(Operations):
                     return direct.texture.read(offset, length)
                 except disk_texture.DiskTextureFailed as exc:
                     if isinstance(exc, disk_texture.DiskTextureLevelMissing):
-                        # A partial entry: X-Plane came closer than the
-                        # paging model expected. Expected, not a fault.
+                        # A partial entry: X-Plane read a finer level than
+                        # it holds. Expected, not a fault.
                         log.debug(f"Direct read of {path} wants a finer level, serving it live: {exc}")
                     elif isinstance(exc, disk_texture.DiskTextureStale):
                         log.debug(f"Cache entry of {path} changed during the open, serving it live: {exc}")

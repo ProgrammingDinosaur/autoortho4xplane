@@ -7778,13 +7778,10 @@ def open_disk_texture(tile_cacher, row, col, map_type, zoom):
                 return None
         max_zoom = tile_cacher._get_target_zoom_level(zoom, row=row, col=col)
         width, height = _tile_dimensions(zoom, max_zoom)
-        wanted = _partial_direct_level(row, col, zoom, max_zoom)
-        any_level = wanted is None and _partial_at_any_level()
         entry = cache.open_direct(
             row, col, maptype, zoom, max_zoom,
             _expected_dds_size(width, height),
-            min_level=wanted,
-            any_level=any_level,
+            any_level=_partial_direct_reads(),
         )
         if entry is None:
             return None
@@ -7792,8 +7789,9 @@ def open_disk_texture(tile_cacher, row, col, map_type, zoom):
             cache.unpin(entry["key"])
             return None
         partial = bool(entry.get("finest_level"))
-        # A partial entry opened without a level to ask for (loading screen).
-        loading = partial and any_level
+        # A partial entry opened on the loading screen (no aircraft position),
+        # counted apart: most textures are read there.
+        loading = partial and current_camera() is None
         no_imagery = bool(entry.get("no_imagery_chunks"))
 
         dxt_format = CFG.pydds.format
@@ -7813,14 +7811,8 @@ def open_disk_texture(tile_cacher, row, col, map_type, zoom):
             note_texture_wanted(tile_id, row, col, zoom, width, mip)
 
         def metric(name, *args, **kwargs):
-            if name == "dds_direct_partial_fallbacks":
-                if loading:
-                    # Not a guess of the paging model: it made none. Counted
-                    # apart and kept out of the margin its guesses are
-                    # judged by.
-                    bump("dds_direct_loading_fallbacks")
-                else:
-                    _partial_direct_stats.note_fallback()
+            if name == "dds_direct_partial_fallbacks" and loading:
+                bump("dds_direct_loading_fallbacks")
             bump(name, *args, **kwargs)
 
         texture = disk_texture.DiskTexture(
@@ -7851,80 +7843,25 @@ def open_disk_texture(tile_cacher, row, col, map_type, zoom):
         bump("dds_direct_partial_opens")
         if loading:
             bump("dds_direct_loading_opens")
-        else:
-            _partial_direct_stats.note_open()
     return texture
 
 
-class _PartialDirectStats:
-    """Partial direct opens against their fallbacks to a live tile.
+def _partial_direct_reads():
+    """Whether a partial entry is served from whatever levels it holds.
 
-    A fallback costs what an open costs without direct reads, so it is never
-    wrong, only wasted. When more than one partial open in ten falls back
-    (the paging model guesses too coarse for this flight), partial entries
-    must hold one level finer than the guess (performance plan, item 4).
+    On the loading screen and in flight alike. A read of a finer level than
+    the entry holds moves that open to a live tile, which then costs what
+    the open would have cost without direct reads (ready share plan, K3).
+
+    In flight the paging model used to name the level an entry must start
+    at, one finer while partial opens fell back often. On the warm replays
+    of the reference flight (2026-12-04) that refused 1,292 of the 1,339
+    opens in flight that went to a live tile, though the entry held the
+    level X-Plane then read; the live tile builds only that level, so the
+    entry never grew finer and the same opens were refused in every pass.
+    Partial opens fell back 4 times in 58,522 (ready share plan, K4).
     """
-
-    WINDOW = 200
-    MIN_SAMPLES = 50
-    WIDEN_ABOVE = 0.10
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self.opens = 0
-        self.fallbacks = 0
-
-    def note_open(self):
-        with self._lock:
-            self.opens += 1
-            if self.opens > self.WINDOW:
-                # Keep the recent behaviour: halve both counts.
-                self.opens //= 2
-                self.fallbacks //= 2
-
-    def note_fallback(self):
-        with self._lock:
-            self.fallbacks += 1
-
-    def margin(self) -> int:
-        with self._lock:
-            if self.opens < self.MIN_SAMPLES:
-                return 0
-            return 1 if self.fallbacks / self.opens > self.WIDEN_ABOVE else 0
-
-
-_partial_direct_stats = _PartialDirectStats()
-
-
-def _partial_direct_level(row, col, zoom, max_zoom):
-    """The coarsest level a partial entry may start at, or None (full only).
-
-    The level the paging model says X-Plane wants of this texture now, one
-    finer while partial opens fall back too often.
-    """
-    if not streaming_options.flag("partial_direct_reads"):
-        return None
-    try:
-        mip = paging_target_mip(row, col, zoom, max_zoom)
-    except Exception:
-        return None
-    if mip is None:
-        return None
-    level = int(mip) - _partial_direct_stats.margin()
-    return level if level >= 1 else None
-
-
-def _partial_at_any_level():
-    """Whether a partial entry may be served from whatever levels it holds.
-
-    With no aircraft position the paging model names no level, and partial
-    entries used to be refused: on the loading screen, where most textures
-    are read (2,142 of the 2,578 opens that read in one flight came before
-    the first position). They are served from their finest stored level
-    instead; a read of a finer one moves that open to a live tile, which
-    costs one extra open (ready share plan, K3).
-    """
-    return bool(streaming_options.flag("partial_direct_reads")) and current_camera() is None
+    return bool(streaming_options.flag("partial_direct_reads"))
 
 
 def _start_terrain_load_ahead():

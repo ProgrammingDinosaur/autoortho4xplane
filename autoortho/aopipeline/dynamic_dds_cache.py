@@ -1688,10 +1688,9 @@ class DynamicDDSCache:
           ``store_incremental`` wrote into the sparse file are enough
           (performance plan, item 4). A read finer than ``finest_level``
           falls back to a live tile.
-        * when ``any_level`` is set and ``min_level`` is None (no aircraft
-          position, so the paging model names no level: X-Plane's loading
-          screen), populated from any level to the last (ready share plan,
-          K3).
+        * when ``any_level`` is set and ``min_level`` is None, populated
+          from any level to the last (ready share plan, K3 and K4): what
+          the mount asks for, on the loading screen and in flight.
 
         A compressed entry that is otherwise servable is rewritten
         uncompressed in the background, so a later open can be direct.
@@ -1726,10 +1725,8 @@ class DynamicDDSCache:
                     return None
                 finest = info.finest_run
                 if min_level is None and any_level:
-                    # No level is known: X-Plane is loading and there is no
-                    # aircraft position yet. Most textures are read then, so
-                    # the entry is served from whatever it holds; a read of
-                    # a finer level moves that open to a live tile.
+                    # Served from whatever the entry holds; a read of a
+                    # finer level moves that open to a live tile.
                     if finest is None:
                         self._bump("dds_direct_skip_partial_coarse")
                         return None
