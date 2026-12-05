@@ -4,7 +4,9 @@ Date: 2026-11-22. Status: implemented in code on 2026-11-22 (items 0 to 5 and 7;
 item 6 waits on its gate). Measured so far: item 3's decision gate and a smoke
 test of a real mount worker. Not measured yet: the baseline B0, the other gates,
 and the definition of done. They need flights and replays on this PC; see
-"Implementation status" at the end.
+"Implementation status" at the end. B0's protocol was decided and set up on
+2026-12-05 (section 0): the code before the plan against this branch, on
+scenarios cut from the reference flight; not run yet.
 
 The goal is for AutoOrtho to use less CPU and RAM than OrthoStudio XP Live on the
 same flight, and to make X-Plane wait less. This plan covers what was left out
@@ -104,6 +106,52 @@ parent during `cruise-cold` and keep the three flame graphs with the baseline.
 
 **Done when** two runs of the same scenario on an idle PC differ by less than 5 %
 in total CPU seconds, and B0 is written down.
+
+**The protocol, decided 2026-12-05.** Items 1 to 5 and 7 were built on
+2026-11-22, before B0 was measured, so B0 is now the code before them, run
+beside this branch. Set up 2026-12-05, not run yet; `tools/bench/b0.py`
+runs it and its docstring holds the details.
+
+- **Two sides.** *B0* is commit `f315eab8` (develop with the two fixes)
+  with `ea45f412` on top, the startup fix that lets `python -m autoortho`
+  start it, and nothing else, from a checkout of its own (local branch
+  `bench/b0-f315eab8`). *B1* is this branch. The difference covers all the
+  work since 2026-11-22, the hybrid read path and the ready share plan
+  included, not each item; the definition of done does not ask per item.
+- **Scenarios cut from ref1**, the prediction plan's reference flight of
+  2026-12-04, with `tools/bench/cut_trace.py`: `load` is its first five
+  minutes (the loading screen and the ground; 16,834 texture opens),
+  `cruise-cold` and `cruise-cached` its busiest 20 minutes of cruise,
+  t 2,687 to 3,887 s at FL310 with the turn (17,852 texture opens). In the
+  flight those windows downloaded 0.5 and 2.6 GB. The cuts are 15 to
+  16 MB each and stay beside the bench, not in the repository.
+- **Order.** Three rounds. Each runs `load` on both sides, `load` on B1
+  with four brokers and no autoscale (item 5's gate), `cruise-cold` on
+  both, `cruise-cold` on B1 with diagnostics off (item 2, definition of
+  done 9), and `cruise-cached` on both, each on the cache its own cold run
+  filled. The side that goes first alternates by round, so the provider's
+  speed over the day falls on both. Then one `cruise-cold` on B1 under
+  `py-spy record --gil` (worker, one broker, parent): its times are not
+  used, its flame graphs are of the code the next steps change.
+- **Isolation.** Every run starts the app afresh with a home of its own: a
+  copy of the user's config with only `cache_dir` and the run's settings
+  changed. Cold runs get an empty cache folder with the terrain index
+  copied in. The user's home and cache are not touched. The app is
+  stopped through `.poison`.
+- **Judged on the medians** of the three runs (`b0.py --report`): definition
+  of done 5, 6 (working set) and 7 against B0; 6 (direct share), 8 and 9 on
+  B1; the gates of items 5 and 6; step 0's repeatability on each side. The
+  first half of 7 (no read waits longer than the slowest download it
+  depended on) is not in a replay's output and stays open.
+- **If B0 cannot run.** A two-minute replay on B0 (`--smoke`) comes first.
+  If it fails, only B1 is measured: 5, 6 (working set) and 7 are marked
+  not measurable against B0, and the plan is judged on the rest and on the
+  comparison with OrthoStudio XP (1 to 4).
+- **Cost.** 25 runs, about 6 to 6½ hours of an idle PC, which can be split
+  into sessions (finished runs are skipped). About 30 GB downloaded from
+  Bing, and up to 80 GB of bench caches on D: until they are deleted.
+- **The real flight** of this section is not repeated on B0: the replays
+  carry the comparison, and ref1 is the flight on B1.
 
 ## 1. Reads stop waiting for chunks that have settled
 
@@ -531,6 +579,14 @@ this plan asks for.
   or made with `make_scenario.py` and labelled synthetic.
 - **Not done: B0.** Three runs of three scenarios and the Vágar flight are
   still to do, on an idle PC.
+- *2026-12-05: B0 set up, not run* (protocol in section 0):
+  `tools/bench/cut_trace.py` (a scenario cut by opens, so every file
+  opened in the window is kept whole and none opened before it is half
+  read) and `tools/bench/b0.py` (the 25 runs in order, resumable, with
+  `--list`, `--smoke`, `--run` and `--report`), tests in
+  `test_bench_b0.py`. B0's checkout is `D:\ao-bench\autoortho-b0` (its
+  imports and native libraries load); the bench folder is
+  `D:\ao-bench\b0` with `b0.json` and the three scenarios cut from ref1.
 
 ### 1. Reads stop waiting for settled chunks
 
@@ -694,7 +750,7 @@ this plan asks for.
 | # | Status |
 |---|---|
 | 1 to 4 (against OrthoStudio) | Not measured: needs flights with its `fly.py` tooling |
-| 5 to 9 (against B0) | Not measured: needs B0 and the replays (`compare.py` checks them) |
+| 5 to 9 (against B0) | Not measured: needs B0 and the replays. Protocol set up 2026-12-05 (section 0); `b0.py --report` checks them on medians |
 | 10 (imagery quality) | Not measured |
 | 11 (tests) | Every test file run on its own; no failure that clean HEAD does not have |
 | 12 (hour-long flights) | Not done |

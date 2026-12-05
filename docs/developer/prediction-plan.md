@@ -913,8 +913,9 @@ Gate 0 is final after the helicopter hop, the last reference trace: it
 flies below 25 m/s, where both candidates stop (F9), so F9 may join the
 patch list.
 
-**Still to do for P0:** B0 and its gates; the helicopter hop, which makes
-Gate 0 final. The warm baseline is the third replay (2026-12-05). Gates W,
+**Still to do for P0:** B0 and its gates (set up 2026-12-05, not run: the
+performance plan, section 0); the helicopter hop, which makes Gate 0
+final. The warm baseline is the third replay (2026-12-05). Gates W,
 R and M are read on ref1 (the in-place plan, T0).
 
 ---

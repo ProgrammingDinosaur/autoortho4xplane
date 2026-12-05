@@ -7,6 +7,8 @@ judges its items by. Every figure there should come from these, run on an idle P
 |---|---|
 | `replay.py` | Replays a trace of X-Plane's texture opens and reads against a mount, feeds positions through a fake X-Plane, samples every AutoOrtho process, writes one JSON per run |
 | `compare.py` | Prints runs side by side and evaluates the plan's gates and definition-of-done checks against the first (baseline) run |
+| `cut_trace.py` | Cuts a recorded flight's trace into a scenario: a window cut by opens, so every file opened in it is kept whole and none opened before it is half read |
+| `b0.py` | The performance plan's baseline B0 and its gates: the old code against this branch, 25 runs in order with a fresh app and home each, resumable; `--list`, `--smoke`, `--run`, `--report` (medians, definition of done 5 to 9, the gates) |
 | `make_scenario.py` | Makes a synthetic trace along a straight route from a mount's texture list, until a recorded one exists |
 | `fake_xplane.py` | Answers AutoOrtho's dataref (RREF) subscriptions with the trace's positions |
 | `sampler.py` | Per-process CPU seconds (user, kernel), working set, private bytes, threads, read and write bytes |
@@ -25,9 +27,23 @@ $env:AO_READ_TRACE = "D:\ao-traces\vagar-east.trace"; python -m autoortho
 ```
 
 Fly the route, then quit. Cut the trace into the plan's three scenarios (the
-first five minutes for `load`, twenty minutes of cruise for the other two) with
-any text tool: one JSON object per line, `t` in seconds. Shift `t` so each
-scenario starts at 0.
+first five minutes for `load`, twenty minutes of cruise for the other two)
+with `cut_trace.py`, which keeps each file opened in the window whole, drops
+the reads of files opened before it, and shifts `t` so the scenario starts at
+0. B0's scenarios (2026-12-05) were cut from the reference flight ref1:
+
+```powershell
+python tools/bench/cut_trace.py D:\ao-traces\ref1.trace --start 0 --minutes 5 --out D:\ao-bench\b0\scenarios\load.trace
+python tools/bench/cut_trace.py D:\ao-traces\ref1.trace --start 2687 --minutes 20 --out D:\ao-bench\b0\scenarios\cruise.trace
+python tools/bench/cut_trace.py D:\ao-traces\ref1.trace --start 0 --minutes 2 --out D:\ao-bench\b0\scenarios\smoke.trace
+```
+
+`b0.py` runs the whole B0 protocol from a bench folder holding `b0.json` (the
+python, config, scenery root, mountpoint and the two checkouts) and those
+scenarios; its docstring has the order and the rules. Start with
+`--smoke` (two minutes on the old code), then `--run`, which can be
+stopped and run again: finished runs are skipped. `--report` prints the
+medians and the plan's checks.
 
 Without a recording, `make_scenario.py` imitates X-Plane's reading pattern
 (read_pattern.py) along a straight route; say so when quoting its results:
