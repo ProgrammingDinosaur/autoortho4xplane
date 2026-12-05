@@ -49,7 +49,8 @@ waits for them.
 **Output** per candidate: ready share by level in flight and while
 loading, miss causes (``never``: the texture was never planned;
 ``coarse``: planned only at a coarser level; ``late``: planned but not
-finished), X-Plane's wait, the lead each ask had (from the first plan of
+finished), X-Plane's wait, all of it also by segment of the flight
+(``scorecard.Segments``: climb, cruise, low level and so on), the lead each ask had (from the first plan of
 its level or a finer one) and would have needed (its level's chunks and
 pixels alone at the given capacity), the waste (planned chunks of levels
 X-Plane did not read afterwards) and the chunks downloaded. ``--matrix``
@@ -129,12 +130,14 @@ class Ask:
     key: str
     level: int
     phase: str
+    segment: str = "cruise"
 
 
 def flight_demand(events: list):
     """(textures, asks, area loads by texture) of a trace."""
     opens = scorecard.texture_opens(events)
     first_pos = next((float(e["t"]) for e in events if e.get("op") == "pos"), None)
+    segments = scorecard.Segments(scorecard.Positions(events))
     textures: Dict[str, Texture] = {}
     asks: List[Ask] = []
     last: Dict[Tuple[str, int], float] = {}
@@ -156,7 +159,7 @@ def flight_demand(events: list):
             continue
         last[(record.key, level)] = record.t
         phase = "flight" if first_pos is not None and record.t > first_pos else "loading"
-        asks.append(Ask(record.t, record.key, level, phase))
+        asks.append(Ask(record.t, record.key, level, phase, segments.at(record.t)))
     loads: Dict[str, float] = {}
     for event in events:
         if event.get("op") != "open":
@@ -319,6 +322,58 @@ class Capacity:
         return self.cores * self.share * self.mpix_per_core_s * 1e6
 
 
+def _cells(results, part):
+    """Ready share, miss causes, waits and leads of ``results``, by
+    ``part`` (``phase`` or ``segment``)."""
+    by_part: Dict[str, dict] = {}
+    for result in results:
+        cell = by_part.setdefault(result[part], {"asks": 0, "ready": 0, "by_level": {},
+                                                 "causes": {}, "wait_s": [], "leads": {}})
+        cell["asks"] += 1
+        cell["ready"] += result["ready"]
+        lead = cell["leads"].setdefault(str(result["level"]),
+                                        {"had": [], "unplanned": 0, "needed": []})
+        lead["needed"].append(result["lead_needed_s"])
+        if result["lead_had_s"] is None:
+            lead["unplanned"] += 1
+        else:
+            lead["had"].append(result["lead_had_s"])
+        level = cell["by_level"].setdefault(str(result["level"]), [0, 0])
+        level[0] += 1
+        level[1] += result["ready"]
+        if not result["ready"]:
+            cell["causes"][result["cause"]] = cell["causes"].get(result["cause"], 0) + 1
+            cell["wait_s"].append(result["wait_s"])
+    out = {}
+    for name, cell in by_part.items():
+        waits = sorted(cell["wait_s"])
+        out[name] = {
+            "asks": cell["asks"],
+            "ready_share": round(cell["ready"] / cell["asks"], 4) if cell["asks"] else None,
+            "ready_by_level": {
+                level: round(ready / asks, 3)
+                for level, (asks, ready) in sorted(cell["by_level"].items())
+            },
+            "miss_causes": cell["causes"],
+            "wait_s_total": round(sum(waits), 1),
+            "wait_s_p50": round(waits[len(waits) // 2], 2) if waits else 0.0,
+            "wait_s_p90": round(waits[int(0.9 * (len(waits) - 1))], 2) if waits else 0.0,
+            # The lead each ask had (from the first plan of its level or a
+            # finer one, load-ahead included) and would have needed (its
+            # level alone at this capacity), by level.
+            "leads": {
+                level: {
+                    "had_s_p10": _quantile(lead["had"], 0.1),
+                    "had_s_p50": _quantile(lead["had"], 0.5),
+                    "not_planned": lead["unplanned"],
+                    "needed_s_p50": _quantile(lead["needed"], 0.5),
+                }
+                for level, lead in sorted(cell["leads"].items())
+            },
+        }
+    return out
+
+
 def _quantile(values, q):
     if not values:
         return None
@@ -405,7 +460,7 @@ class Simulation:
     def _result(self, ask, ready, cause, wait_s):
         had, needed = self._leads(ask)
         self.results.append({"t": ask.t, "level": ask.level, "phase": ask.phase,
-                             "ready": ready, "cause": cause, "wait_s": wait_s,
+                             "segment": ask.segment, "ready": ready, "cause": cause, "wait_s": wait_s,
                              "lead_had_s": had, "lead_needed_s": needed})
 
     def _miss(self, ask):
@@ -525,53 +580,9 @@ class Simulation:
         return self.summary()
 
     def summary(self):
-        by_phase: Dict[str, dict] = {}
-        for result in self.results:
-            phase = by_phase.setdefault(result["phase"], {"asks": 0, "ready": 0, "by_level": {},
-                                                          "causes": {}, "wait_s": [],
-                                                          "leads": {}})
-            phase["asks"] += 1
-            phase["ready"] += result["ready"]
-            lead = phase["leads"].setdefault(str(result["level"]),
-                                             {"had": [], "unplanned": 0, "needed": []})
-            lead["needed"].append(result["lead_needed_s"])
-            if result["lead_had_s"] is None:
-                lead["unplanned"] += 1
-            else:
-                lead["had"].append(result["lead_had_s"])
-            cell = phase["by_level"].setdefault(str(result["level"]), [0, 0])
-            cell[0] += 1
-            cell[1] += result["ready"]
-            if not result["ready"]:
-                phase["causes"][result["cause"]] = phase["causes"].get(result["cause"], 0) + 1
-                phase["wait_s"].append(result["wait_s"])
-        phases = {}
-        for name, phase in by_phase.items():
-            waits = sorted(phase["wait_s"])
-            phases[name] = {
-                "asks": phase["asks"],
-                "ready_share": round(phase["ready"] / phase["asks"], 4) if phase["asks"] else None,
-                "ready_by_level": {
-                    level: round(ready / asks, 3)
-                    for level, (asks, ready) in sorted(phase["by_level"].items())
-                },
-                "miss_causes": phase["causes"],
-                "wait_s_total": round(sum(waits), 1),
-                "wait_s_p50": round(waits[len(waits) // 2], 2) if waits else 0.0,
-                "wait_s_p90": round(waits[int(0.9 * (len(waits) - 1))], 2) if waits else 0.0,
-                # The lead each ask had (from the first plan of its level or
-                # a finer one, load-ahead included) and would have needed
-                # (its level alone at this capacity), by level.
-                "leads": {
-                    level: {
-                        "had_s_p10": _quantile(lead["had"], 0.1),
-                        "had_s_p50": _quantile(lead["had"], 0.5),
-                        "not_planned": lead["unplanned"],
-                        "needed_s_p50": _quantile(lead["needed"], 0.5),
-                    }
-                    for level, lead in sorted(phase["leads"].items())
-                },
-            }
+        phases = _cells(self.results, "phase")
+        segments = _cells(self.results, "segment")
+        segments = {name: segments[name] for name in scorecard.SEGMENT_ORDER if name in segments}
         # Waste: planned chunks of levels X-Plane did not read afterwards.
         asked: Dict[str, List[Tuple[float, int]]] = {}
         for ask in self.asks:
@@ -588,6 +599,7 @@ class Simulation:
                 waste += cost - level_cost(self.textures[key], min(later))[0]
         return {
             "phases": phases,
+            "segments": segments,
             "waste_share": round(waste / planned_chunks, 3) if planned_chunks else 0.0,
             "chunks_downloaded": {k: int(v) for k, v in self.chunks_down.items()},
             "ready_textures_at_end": sum(1 for v in self.ready.values() if v < NOT_READY),
@@ -773,6 +785,14 @@ def render(results, rings, capacity):
                 + (f", {lead['not_planned']}" if lead["not_planned"] else "")
                 for level, lead in cell["leads"].items()
             ))
+    lines.append("")
+    lines.append("By segment: ready share (asks), misses")
+    for result in results:
+        lines.append(f"  {result['candidate']}: " + "; ".join(
+            f"{name} {cell['ready_share']} ({cell['asks']})"
+            + (f" {cell['miss_causes']}" if cell["miss_causes"] else "")
+            for name, cell in result["segments"].items()
+        ))
     lines.append("")
     lines.append(f"Gate 0 (definition of done in flight: {DONE_COLD:.0%} ready cold)")
     for result in results:

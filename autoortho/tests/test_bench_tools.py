@@ -352,6 +352,119 @@ def test_replay_reads_counters_from_the_latest_app_session(tmp_path):
     assert replay.session_stats(str(tmp_path / "missing.log")) == ({}, None)
 
 
+def test_replay_session_survives_log_rotation(tmp_path):
+    """The log rotates at 10 MB: after the first rotation the session's start
+    line is in ``autoortho.log.1``, and reading the current file alone made a
+    two-hour replay look like a restart (ref1's warm replay)."""
+    log = tmp_path / "autoortho.log"
+    start = "2026-12-04 15:41:37,000 - autoortho - INFO - AutoOrtho version: 1.10\n"
+    log.write_text(start + _stats_line("2026-12-04 15:45:00,000", dds_direct_opens=10),
+                   encoding="utf-8")
+    before, session = replay.session_stats(str(log))
+    # Two rotations later: .2 holds the start, .1 the middle, the current file the end.
+    log.rename(tmp_path / "autoortho.log.2")
+    (tmp_path / "autoortho.log.1").write_text(
+        _stats_line("2026-12-04 16:30:00,000", dds_direct_opens=500), encoding="utf-8")
+    log.write_text(_stats_line("2026-12-04 17:46:00,000", dds_direct_opens=900), encoding="utf-8")
+    after, same = replay.session_stats(str(log))
+    assert same == session == start.strip()
+    assert replay.counter_deltas(before, after)["dds_direct_opens"] == 890
+
+
+SIZE_8192_BC1 = 44739384
+SIZE_4096_BC1 = 11184952
+
+
+def _recorded(path, t, reads, size=SIZE_8192_BC1, fh=None, release_t=None):
+    """A live open of ``path`` with these (offset, length) reads, released."""
+    events = [{"t": t, "op": "open", "path": path, "tier": "live", "size": size, "fh": fh}]
+    events += [{"t": t + 0.01 * (i + 1), "op": "read", "path": path, "offset": offset,
+                "length": length, "tier": "live", "fh": fh}
+               for i, (offset, length) in enumerate(reads)]
+    events.append({"t": release_t or t + 1.0, "op": "release", "path": path, "fh": fh})
+    return events
+
+
+def _native(path, t, fh, levels, size=SIZE_8192_BC1):
+    """A native open of ``path`` whose reads have no events, only ``levels``."""
+    return [{"t": t, "op": "open", "path": path, "tier": "partial", "native": True,
+             "size": size, "fh": fh},
+            {"t": t + 0.01, "op": "release", "path": path, "fh": fh,
+             "native_reads": 4, "levels": levels}]
+
+
+def test_replay_puts_back_the_reads_native_code_answered():
+    """ref1's warm replay: reads native code answered in the flight have no
+    events, so the replay never asked for those levels and opens that were
+    ready in the flight read nothing (933 opens out of the scorecard)."""
+    import scorecard
+
+    levels = scorecard.dds_levels(SIZE_8192_BC1)
+    start = levels[2].startpos // 65536 * 65536
+    end = levels[-1].endpos
+    usual = [(0, 65536), (start, 65536), (end - 65536, 65536),
+             (start + 65536, 131072), (start + 196608, end - start - 196608)]
+    other = [(0, 65536), (start, end - start)]
+    events = (
+        _recorded("/textures/1_1_BI16.dds", 1.0, other)  # seen first, but less common
+        + _recorded("/textures/2_2_BI16.dds", 2.0, usual)
+        + _recorded("/textures/3_3_BI16.dds", 3.0, usual)
+        + _native("/textures/4_4_BI16.dds", 5.0, fh=9, levels=[2, 5])
+        + _native("/textures/5_5_BI16.dds", 6.0, fh=10, levels=[3], size=SIZE_4096_BC1)
+        + _native("/textures/6_6_BI16.dds", 7.0, fh=11, levels=[1])
+    )
+    # A native open that fell back: it has a read of its own.
+    events.insert(-1, {"t": 7.005, "op": "read", "path": "/textures/6_6_BI16.dds",
+                       "offset": 0, "length": 65536, "tier": "partial_to_live", "fh": 11})
+
+    out, counts = replay.with_native_reads(events)
+
+    assert counts == {"opens": 2, "reads": len(usual) + len(replay._standin_reads(
+        scorecard.dds_levels(SIZE_4096_BC1), 3)), "from_trace": 1, "standin": 1,
+        "left_as_recorded": 1, "no_size": 0}
+    native_open = next(i for i, e in enumerate(out)
+                       if e["op"] == "open" and e["path"] == "/textures/4_4_BI16.dds")
+    put_back = out[native_open + 1:native_open + 1 + len(usual)]
+    # The trace's most common reading of that level of that size, right after
+    # the open, on its handle, before its release.
+    assert [(e["offset"], e["length"]) for e in put_back] == usual
+    assert all(e["op"] == "read" and e["fh"] == 9 and e["t"] == 5.0 and e["synth"] == "native"
+               for e in put_back)
+    assert out[native_open + 1 + len(usual)]["op"] == "release"
+    assert replay._sharpest_wanted(levels, usual) == 2
+
+    # No recorded reading of level 3 of a 4096 px file: 64 KB stand-ins.
+    small = scorecard.dds_levels(SIZE_4096_BC1)
+    standin = [(e["offset"], e["length"]) for e in out
+               if e.get("synth") and e["path"] == "/textures/5_5_BI16.dds"]
+    assert standin[0] == (0, 65536)
+    assert standin[1][0] == small[3].startpos // 65536 * 65536
+    assert sum(length for _, length in standin[1:]) == small[-1].endpos - standin[1][0]
+    assert replay._sharpest_wanted(small, standin) == 3
+
+    # Left alone: the fallen-back open, and a trace with no native levels.
+    assert not [e for e in out if e.get("synth") and e["path"] == "/textures/6_6_BI16.dds"]
+    plain = _recorded("/textures/2_2_BI16.dds", 2.0, usual)
+    assert replay.with_native_reads(plain) == (plain, {
+        "opens": 0, "reads": 0, "from_trace": 0, "standin": 0,
+        "left_as_recorded": 0, "no_size": 0})
+
+
+def test_replayer_reads_the_put_back_reads_on_the_open_handle(tmp_path):
+    (tmp_path / "textures").mkdir()
+    texture = tmp_path / "textures" / "5_5_BI16.dds"
+    with open(texture, "wb") as handle:
+        handle.truncate(SIZE_4096_BC1)
+    events, counts = replay.with_native_reads(
+        _native("/textures/5_5_BI16.dds", 0.0, fh=10, levels=[3], size=SIZE_4096_BC1))
+    replayer = replay.Replayer(str(tmp_path), events, speed=100.0, threads=2)
+    replayer.run()
+    summary = replayer.summary()
+    assert summary["errors"] == 0
+    assert summary["reads"] == counts["reads"]
+    assert summary["bytes_read"] == sum(e["length"] for e in events if e.get("synth"))
+
+
 def test_replay_counts_scenery_open_errors_apart(tmp_path):
     (tmp_path / "textures").mkdir()
     (tmp_path / "textures" / "1_2_BI16.dds").write_bytes(b"x" * 1000)

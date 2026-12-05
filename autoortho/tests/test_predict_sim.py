@@ -93,6 +93,7 @@ def test_the_patched_prefetcher_has_the_textures_beside_the_line_ready():
     flight_patched = patched["phases"]["flight"]
     flight_current = current["phases"]["flight"]
     assert flight_patched["ready_share"] >= 0.95
+    assert patched["segments"]["cruise"]["ready_share"] == flight_patched["ready_share"]
     assert flight_current["ready_share"] < flight_patched["ready_share"]
     # The current prefetcher plans the textures under a line of points
     # (F1): those beside it are only ever loaded by the load-ahead.
@@ -153,6 +154,8 @@ def test_a_flight_s_demand_is_its_asks_by_level_with_repeats_dropped():
     assert [(a.t, a.level, a.phase) for a in asks] == [
         (50.0, 4, "loading"), (200.0, 2, "flight"), (300.0, 0, "flight"),
     ]
+    # Never above 3,000 m: no cruise, so 1,000 m up is "high".
+    assert [a.segment for a in asks] == ["loading", "high", "high"]
     # No .ter opens in the trace: the area loaded 30 s before the first ask.
     assert loads == {key: 20.0}
     events.insert(0, {"t": 10.0, "op": "open", "path": "/terrain/23008_34000_BI16.ter",

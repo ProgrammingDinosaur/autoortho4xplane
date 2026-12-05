@@ -11,6 +11,10 @@ from a read trace (``AO_READ_TRACE``, autoortho/read_trace.py):
   ``ready`` (from the cache file or native reads alone), ``partly`` (the
   file had an entry but a read fell back to a live tile) or ``built`` (live).
   Phases: ``loading`` before the first aircraft position, ``flight`` after.
+* **By segment.** The same, with the flight's minutes, distance, height
+  and speed, for each part of it (:class:`Segments`: ground, departure,
+  climb, cruise, descent, low, slow), so one reference flight that takes
+  off, cruises, flies low and lands answers for each regime.
 * **The rings.** For each texture and level, the distance from the aircraft
   (3-D, to the texture's centre) when X-Plane first asked for that level in
   flight: median, 90th percentile and largest, by file width.
@@ -281,6 +285,104 @@ class Positions:
         return self.samples[i]
 
 
+GROUND_AGL_M = 20.0       # below this the aircraft is on the ground
+SLOW_GS_MPS = 25.0        # the prefetcher's minimum speed (F9)
+LOW_AGL_M = 900.0         # about 3,000 ft: low level, circuits, approaches
+CRUISE_MIN_AGL_M = 3000.0  # a flight that never gets this high has no cruise
+CRUISE_SHARE = 0.7        # cruise: above this share of the flight's top height
+SEGMENT_ORDER = ("loading", "ground", "departure", "climb", "cruise", "descent", "low",
+                 "high", "slow")
+
+
+class Segments:
+    """Which part of the flight each moment is, from the positions alone.
+
+    One reference flight covers several regimes (prediction plan, "Proving
+    it without flying every time"): take-off, climb, cruise with a turn,
+    descent, a low-level leg and a circuit, landing. Positions carry height
+    above the ground and ground speed, not altitude, so the parts are told
+    apart by height bands and by order:
+
+    * ``loading``: before the first position (the loading screen).
+    * ``ground``: below 20 m (taxi, take-off and landing rolls).
+    * ``slow``: airborne below 25 m/s, the prefetcher's minimum (F9: a
+      helicopter, a hover), and below 3,000 m (higher up it is a glitch
+      while X-Plane repositions the aircraft).
+    * ``cruise``: at or above 70 % of the flight's top height (its 95th
+      percentile), when that top is at least 3,000 m; and anything between
+      the first and the last cruise moment that is not low.
+    * ``climb`` and ``descent``: between low level and cruise, before the
+      first and after the last cruise moment.
+    * ``departure`` and ``low``: below 900 m before the first cruise moment,
+      and after it (the low-level leg, the circuit, the approach).
+      Without a cruise, everything below 900 m is ``low`` and everything
+      above it ``high``.
+    """
+
+    def __init__(self, positions: "Positions"):
+        self.times = positions.times
+        samples = positions.samples
+        airborne = [float(p.get("agl_m") or 0.0) for p in samples
+                    if float(p.get("agl_m") or 0.0) >= GROUND_AGL_M]
+        top = _pct(airborne, 0.95) if airborne else None
+        self.cruise_floor = (CRUISE_SHARE * top
+                             if top is not None and top >= CRUISE_MIN_AGL_M else None)
+        cruise_times = [
+            t for t, p in zip(self.times, samples)
+            if self.cruise_floor is not None
+            and float(p.get("agl_m") or 0.0) >= self.cruise_floor
+        ]
+        first = cruise_times[0] if cruise_times else None
+        last = cruise_times[-1] if cruise_times else None
+        self.names = [self._name(t, p, first, last) for t, p in zip(self.times, samples)]
+        self.speeds = [float(p.get("gs") or 0.0) for p in samples]
+        self.heights = [float(p.get("agl_m") or 0.0) for p in samples]
+
+    def _name(self, t, sample, first, last):
+        agl = float(sample.get("agl_m") or 0.0)
+        if agl < GROUND_AGL_M:
+            return "ground"
+        if float(sample.get("gs") or 0.0) < SLOW_GS_MPS and agl < CRUISE_MIN_AGL_M:
+            return "slow"
+        if first is None:
+            return "low" if agl < LOW_AGL_M else "high"
+        if agl >= self.cruise_floor:
+            return "cruise"
+        if agl < LOW_AGL_M:
+            return "departure" if t < first else "low"
+        if t < first:
+            return "climb"
+        if t > last:
+            return "descent"
+        return "cruise"
+
+    def at(self, t: float) -> str:
+        """The segment of time ``t``: that of the latest position before it."""
+        i = bisect.bisect_right(self.times, t) - 1
+        return "loading" if i < 0 else self.names[i]
+
+    def summary(self) -> Dict[str, dict]:
+        """Per segment: minutes, distance flown, median height and speed."""
+        out: Dict[str, dict] = {}
+        for i, name in enumerate(self.names):
+            dt = self.times[i + 1] - self.times[i] if i + 1 < len(self.times) else 0.0
+            dt = min(dt, POSITION_MAX_AGE_S)  # a pause is not flight time
+            cell = out.setdefault(name, {"s": 0.0, "m": 0.0, "agl": [], "gs": []})
+            cell["s"] += dt
+            cell["m"] += dt * self.speeds[i]
+            cell["agl"].append(self.heights[i])
+            cell["gs"].append(self.speeds[i])
+        return {
+            name: {
+                "minutes": round(cell["s"] / 60.0, 1),
+                "km": round(cell["m"] / 1000.0, 1),
+                "agl_p50_m": round(_pct(cell["agl"], 0.5)),
+                "gs_p50_mps": round(_pct(cell["gs"], 0.5)),
+            }
+            for name, cell in sorted(out.items(), key=lambda kv: SEGMENT_ORDER.index(kv[0]))
+        }
+
+
 def texture_geometry(record: TextureOpen):
     """Centre (lat, lon) and ground width in metres of a texture."""
     lat, lon = paging_model.tile_centre(record.row, record.col, record.zoom)
@@ -446,7 +548,10 @@ def score(events: list, report: Optional[dict] = None) -> dict:
     def phase_of(t):
         return "flight" if first_pos is not None and t > first_pos else "loading"
 
+    segments = Segments(positions)
     by_level: Dict[str, Dict[str, Dict[str, int]]] = {}
+    by_segment: Dict[str, Dict[str, Dict[str, int]]] = {}
+    segment_wait_ms: Dict[str, float] = {}
     unknown_level = 0
     wait_by_level: Dict[str, float] = {}
     for record in opens:
@@ -456,15 +561,39 @@ def score(events: list, report: Optional[dict] = None) -> dict:
         level = record.level
         if level is None:
             unknown_level += 1
-        cell = by_level.setdefault(phase_of(record.t), {}).setdefault(
-            str(level), {"opens": 0, "ready": 0, "partly": 0, "built": 0}
-        )
-        cell["opens"] += 1
-        cell[served] += 1
+        segment = segments.at(record.t)
+        for table, part in ((by_level, phase_of(record.t)), (by_segment, segment)):
+            cell = table.setdefault(part, {}).setdefault(
+                str(level), {"opens": 0, "ready": 0, "partly": 0, "built": 0}
+            )
+            cell["opens"] += 1
+            cell[served] += 1
         wait_by_level[str(level)] = wait_by_level.get(str(level), 0.0) + record.live_ms
-    for phase in by_level.values():
-        for cell in phase.values():
-            cell["ready_share"] = round(cell["ready"] / cell["opens"], 4) if cell["opens"] else None
+        segment_wait_ms[segment] = segment_wait_ms.get(segment, 0.0) + record.live_ms
+    for table in (by_level, by_segment):
+        for part in table.values():
+            for cell in part.values():
+                cell["ready_share"] = (round(cell["ready"] / cell["opens"], 4)
+                                       if cell["opens"] else None)
+    segment_cards = {}
+    flown = segments.summary()
+    for name in SEGMENT_ORDER:
+        levels = by_segment.get(name)
+        if levels is None and name not in flown:
+            continue
+        levels = levels or {}
+        known = {lv: c for lv, c in levels.items() if lv != "None"}
+        opens_known = sum(c["opens"] for c in known.values())
+        segment_cards[name] = {
+            **flown.get(name, {}),
+            "opens": sum(c["opens"] for c in levels.values()),
+            "ready_share_known_levels": (
+                round(sum(c["ready"] for c in known.values()) / opens_known, 4)
+                if opens_known else None
+            ),
+            "ready_by_level": {lv: c["ready_share"] for lv, c in sorted(known.items())},
+            "live_wait_s": round(segment_wait_ms.get(name, 0.0) / 1000.0, 1),
+        }
 
     rings = ring_analysis(ring_samples(opens, positions))
 
@@ -485,6 +614,7 @@ def score(events: list, report: Optional[dict] = None) -> dict:
         "live_wait_s_by_level": {
             level: round(ms / 1000.0, 1) for level, ms in sorted(wait_by_level.items())
         },
+        "segments": segment_cards,
         "rings": rings["rings"],
         "distance": rings["distance"],
         "paging_fits": rings["paging_fits"],
@@ -506,24 +636,34 @@ MB = 1024 ** 2
 
 def stats_series(log_path: str) -> list:
     """``(seconds, stats)`` for every ``STATS: {...}`` line of the latest app
-    session of an AutoOrtho log, seconds from that session's first line."""
+    session of an AutoOrtho log, seconds from that session's first line.
+
+    The log rotates at 10 MB (``autoortho.log.1`` to ``.5``, the highest the
+    oldest), about every 45 minutes in flight: the rotated files beside
+    ``log_path`` are read first, oldest first, so a long flight is whole."""
     import ast
     from datetime import datetime
 
+    rotated = []
+    for n in range(9, 0, -1):
+        older = f"{log_path}.{n}"
+        if os.path.exists(older):
+            rotated.append(older)
     series = []
-    with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            if SESSION_MARK in line:
-                series = []
-                continue
-            if "STATS: {" not in line:
-                continue
-            try:
-                when = datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f").timestamp()
-                stats = ast.literal_eval(line.split("STATS: ", 1)[1].strip())
-            except (ValueError, SyntaxError):
-                continue
-            series.append((when, stats))
+    for path in rotated + [log_path]:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if SESSION_MARK in line:
+                    series = []
+                    continue
+                if "STATS: {" not in line:
+                    continue
+                try:
+                    when = datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f").timestamp()
+                    stats = ast.literal_eval(line.split("STATS: ", 1)[1].strip())
+                except (ValueError, SyntaxError):
+                    continue
+                series.append((when, stats))
     if not series:
         return []
     start = series[0][0]
@@ -540,14 +680,22 @@ def _by_pid(stats: dict, prefix: str) -> int:
 def gates_from_log(log_path: str) -> Optional[dict]:
     """The in-place texture plan's gates W, R and M from a session's STATS
     (thresholds in docs/developer/in-place-texture-plan.md, T0), with the
-    numbers behind them. Counters exist from 2026-12-02 on."""
+    numbers behind them. Counters exist from 2026-12-02 on.
+
+    Counters run from the process's start: each is read as its change from
+    the first STATS line to the last, so the window is consistent even if
+    the session's start has rotated out of the log."""
     series = stats_series(log_path)
     if len(series) < 2:
         return None
     (t0, first), (t1, last) = series[0], series[-1]
     hours = max(1e-6, (t1 - t0) / 3600.0)
+
+    def counted(name):
+        return max(0, int(last.get(name, 0) or 0) - int(first.get(name, 0) or 0))
+
     written = {
-        kind: int(last.get(f"cache_write_bytes_{kind}", 0) or 0)
+        kind: counted(f"cache_write_bytes_{kind}")
         for kind in TEXTURE_WRITE_KINDS + ("sidecar", "chunks")
     }
     texture_written = sum(written[kind] for kind in TEXTURE_WRITE_KINDS)
@@ -559,19 +707,19 @@ def gates_from_log(log_path: str) -> Optional[dict]:
             "texture_written_gb": round(texture_written / GB, 2),
             "texture_kept_gb": round(kept / GB, 2),
             "excess_gb_per_hour": round(above / GB, 2),
-            "fsyncs": int(last.get("cache_fsyncs", 0) or 0),
+            "fsyncs": counted("cache_fsyncs"),
             "open": bool(texture_written > 1.5 * max(0, kept) or above > 2 * GB),
         }
-    built_s = int(last.get("live_read_us_built_total", 0) or 0) / 1e6
+    built_s = counted("live_read_us_built_total") / 1e6
     gate_r = None
     if last.get("live_reads_built") is not None or last.get("live_reads_waited") is not None:
         per_25_min = built_s / (hours * 60.0 / 25.0)
         gate_r = {
-            "reads_built": int(last.get("live_reads_built", 0) or 0),
+            "reads_built": counted("live_reads_built"),
             "reads_built_s": round(built_s, 1),
-            "reads_waited": int(last.get("live_reads_waited", 0) or 0),
-            "reads_waited_s": round(int(last.get("live_read_us_waited_total", 0) or 0) / 1e6, 1),
-            "reads_header": int(last.get("live_reads_header", 0) or 0),
+            "reads_waited": counted("live_reads_waited"),
+            "reads_waited_s": round(counted("live_read_us_waited_total") / 1e6, 1),
+            "reads_header": counted("live_reads_header"),
             "built_s_per_25_min": round(per_25_min, 1),
             "open": bool(per_25_min > 30.0),
         }
@@ -596,7 +744,7 @@ def gates_from_log(log_path: str) -> Optional[dict]:
             "share_of_worker_memory": round(share, 3) if share is not None else None,
             "open": bool(median > 500 * MB or (share is not None and share > 0.25)),
         }
-    rows = int(last.get("row_servable_count", 0) or 0)
+    rows = counted("row_servable_count")
     return {
         "session_minutes": round(hours * 60.0, 1),
         "written_mb_by_kind": {kind: round(value / MB, 1) for kind, value in written.items()},
@@ -605,8 +753,8 @@ def gates_from_log(log_path: str) -> Optional[dict]:
         "gate_m": gate_m,
         "row_to_servable": {
             "rows": rows,
-            "mean_ms": round(int(last.get("row_servable_ms_total", 0) or 0) / rows) if rows else None,
-            "over_1s": int(last.get("row_servable_over_1s", 0) or 0),
+            "mean_ms": round(counted("row_servable_ms_total") / rows) if rows else None,
+            "over_1s": counted("row_servable_over_1s"),
         },
     }
 
@@ -636,6 +784,17 @@ def render(card: dict) -> str:
             lines.append(
                 f"    level {level:>4}: {cell['opens']:>6} opens, ready {cell['ready_share']}"
                 f"  ({cell['ready']} / {cell['partly']} / {cell['built']})"
+            )
+    if card.get("segments"):
+        lines.append("")
+        lines.append("By segment (opens that read; ready share of those with a known level)")
+        for name, cell in card["segments"].items():
+            flown = (f"{cell['minutes']:>5} min {cell['km']:>6} km, AGL {cell['agl_p50_m']:>5} m, "
+                     f"{cell['gs_p50_mps']:>3} m/s" if "minutes" in cell else " " * 41)
+            lines.append(
+                f"  {name:<9} {flown}: {cell['opens']:>6} opens, ready "
+                f"{cell['ready_share_known_levels']}, by level {cell['ready_by_level']}, "
+                f"live wait {cell['live_wait_s']} s"
             )
     lines.append("")
     lines.append("Rings: where X-Plane first asked for a level in flight, to the near edge "

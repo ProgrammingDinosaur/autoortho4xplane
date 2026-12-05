@@ -151,3 +151,57 @@ def test_the_ring_constant_is_read_from_the_boundaries():
     assert abs(constant - k * 0.99) < 2
     fit = rings["paging_fits"]["top_of_file"]["8192"]
     assert fit["k"] > 1.3 * constant  # the interval fit's bias
+
+
+def _profile(*legs):
+    """Positions once a second: legs of (seconds, agl_m start, agl_m end, gs)."""
+    events, t = [], 0.0
+    for seconds, agl0, agl1, gs in legs:
+        for i in range(seconds):
+            agl = agl0 + (agl1 - agl0) * i / max(1, seconds - 1)
+            events.append({"t": t, "op": "pos", "lat": 20.0, "lon": -100.0,
+                           "agl_m": agl, "hdg": 0.0, "gs": gs})
+            t += 1.0
+    return events
+
+
+def test_one_flight_splits_into_its_segments():
+    events = _profile(
+        (60, 0, 0, 8),            # taxi              0-59
+        (60, 300, 300, 80),       # departure        60-119
+        (180, 2000, 6500, 150),   # climb           120-299 (below the cruise band)
+        (200, 10000, 10000, 220),  # cruise          300-499
+        (20, 5000, 5000, 220),    # a dip mid-cruise 500-519
+        (380, 10000, 10000, 220),  # cruise          520-899
+        (200, 5000, 1000, 180),   # descent         900-1099
+        (200, 500, 500, 90),      # low level, circuit 1100-1299
+        (20, 0, 0, 30),           # landing roll   1300-1319
+    )
+    segments = scorecard.Segments(scorecard.Positions(events))
+    expected = {-5: "loading", 30: "ground", 90: "departure", 200: "climb", 400: "cruise",
+                510: "cruise", 1000: "descent", 1200: "low", 1310: "ground"}
+    assert {t: segments.at(t) for t in expected} == expected
+    flown = segments.summary()
+    assert list(flown) == ["ground", "departure", "climb", "cruise", "descent", "low"]
+    assert flown["cruise"]["minutes"] == 10.0
+    assert flown["cruise"]["agl_p50_m"] == 10000
+
+    # The scorecard counts each open in its segment.
+    path = "/textures/100_200_BI16.dds"
+    events += [
+        {"t": 600.5, "op": "open", "path": path, "tier": "live", "size": SIZE_8192_BC1},
+        *_reads_for(2, SIZE_8192_BC1, path, 600.6),
+        {"t": 600.7, "op": "release", "path": path},
+    ]
+    events.sort(key=lambda e: e["t"])
+    card = scorecard.score(events)
+    assert card["segments"]["cruise"]["opens"] == 1
+    assert card["segments"]["cruise"]["ready_by_level"] == {"2": 0.0}
+    assert card["segments"]["low"]["opens"] == 0
+
+
+def test_a_helicopter_hop_is_slow_low_and_high():
+    events = _profile((30, 0, 0, 0), (60, 100, 100, 15), (60, 300, 300, 40),
+                      (60, 1500, 1500, 40))
+    segments = scorecard.Segments(scorecard.Positions(events))
+    assert [segments.at(t) for t in (10, 60, 120, 180)] == ["ground", "slow", "low", "high"]

@@ -15,7 +15,10 @@ Performance plan, item 0. Two ways to run:
 The trace is a file recorded with ``AO_READ_TRACE`` (autoortho/read_trace.py)
 or made by ``make_scenario.py``. Its ``pos`` events are fed to AutoOrtho by a
 fake X-Plane on the dataref UDP port, so ``flight_is_starting()`` goes false
-after the load as in a real flight.
+after the load as in a real flight. Reads native code answered in the
+recorded flight have no events of their own; they are put back from the
+levels on each release (``with_native_reads``; ``--no-native-reads`` replays
+only what was recorded).
 
 Before timing, orphaned broker processes of earlier runs are killed, the run
 refuses to start while other processes use more than one core (``--force``
@@ -50,7 +53,8 @@ sys.path.insert(0, HERE)
 
 import psutil  # noqa: E402
 
-from autoortho import read_trace  # noqa: E402
+import scorecard  # noqa: E402
+from autoortho import read_pattern, read_trace  # noqa: E402
 from fake_xplane import FakeXPlane, TracePositions, wait_for_subscriber  # noqa: E402
 from sampler import ProcessTreeSampler  # noqa: E402
 
@@ -165,18 +169,26 @@ def session_stats(log_path: str | None) -> tuple:
     yet), and that session's start line (None when the log does not show
     it). STATS counters run from the app's start, so a difference is only
     meaningful within one session: the last line before a restart, less
-    the first after it, gave negative counts (ready share plan, R15)."""
+    the first after it, gave negative counts (ready share plan, R15).
+
+    The log rotates at 10 MB (``autoortho.log.1`` to ``.5``, the highest the
+    oldest), about every 45 minutes: the rotated files beside ``log_path``
+    are read first, oldest first, as ``scorecard.stats_series`` does. Read
+    alone, the current file loses the start line at the first rotation, and
+    a two-hour replay looked like a restart (ref1's warm replay, 2026-12-04)."""
     if not log_path or not os.path.exists(log_path):
         return {}, None
+    rotated = [f"{log_path}.{n}" for n in range(9, 0, -1) if os.path.exists(f"{log_path}.{n}")]
     last = None
     session = None
-    with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            if "STATS: {" in line:
-                last = line
-            elif SESSION_MARK in line:
-                session = line.strip()
-                last = None
+    for path in rotated + [log_path]:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if "STATS: {" in line:
+                    last = line
+                elif SESSION_MARK in line:
+                    session = line.strip()
+                    last = None
     if last is None:
         return {}, session
     try:
@@ -200,6 +212,135 @@ def counter_deltas(before: dict, after: dict) -> dict:
 
 def is_texture(path: str) -> bool:
     return str(path).lower().endswith(".dds")
+
+
+# ------------------------------------------------- reads native code answered
+
+STANDIN_CHUNK = read_pattern.XPLANE_CHUNK
+
+
+def _sharpest_wanted(levels, reads) -> int | None:
+    """The sharpest level a sequence of ``(offset, length)`` reads wanted."""
+    cursor = read_pattern.ReadCursor()
+    wanted = set()
+    for offset, length in reads:
+        _header, level, _first = read_pattern.classify(levels, cursor, offset, length)
+        if level is not None:
+            wanted.add(int(level))
+    return min(wanted) if wanted else None
+
+
+def _standin_reads(levels, level: int) -> list:
+    """X-Plane's reads of a file it wants at ``level``, as read_pattern.py
+    describes them: the header chunk, then 64 KB chunks from the one holding
+    the level's start to the end of the file (make_scenario.py's rule)."""
+    end = levels[-1].endpos
+    reads = [(0, min(STANDIN_CHUNK, end))]
+    start = max(STANDIN_CHUNK, levels[level].startpos // STANDIN_CHUNK * STANDIN_CHUNK)
+    for offset in range(start, end, STANDIN_CHUNK):
+        reads.append((offset, min(STANDIN_CHUNK, end - offset)))
+    return reads
+
+
+def with_native_reads(events: list) -> tuple:
+    """``(events, counts)``: the trace with reads put back for the opens
+    native code answered in the recorded flight, and what was added.
+
+    Those reads have no events: the release carries only the levels they
+    wanted (``levels``, traces from 2026-12-02). Replayed without them, an
+    open that was ready in the flight read nothing, and fell out of the
+    scorecard's count (ref1's warm replay, 2026-12-04: 933 opens, 70 %
+    printed for 84 %).
+
+    X-Plane reads a level the same way every time (read_pattern.py): the
+    header chunk, then from the chunk holding the start of the sharpest
+    level it wants to the end of the file, in pieces the file system sizes.
+    So a native open gets the reads the trace recorded for opens of a file
+    of the same size that wanted the same sharpest level (their most common
+    sequence), or 64 KB stand-ins where the trace has none. They go right
+    after the open, as X-Plane reads as soon as it is answered (native opens
+    lasted 10 ms at the median in ref1). A native open that also has
+    recorded reads (it fell back to a live tile) is left as recorded."""
+    sizes = scorecard.sizes_from_reads(events)
+    opens = {}  # index of each open by its pairing key
+    recorded = defaultdict(list)  # open index -> its recorded (offset, length)
+    native = []  # (open index, sharpest native level)
+    current = {}
+    for index, event in enumerate(events):
+        op = event.get("op")
+        path = event.get("path")
+        if op not in ("open", "read", "release") or not path or not is_texture(path):
+            continue
+        key = event.get("fh") or path
+        if op == "open":
+            current[key] = index
+            opens[index] = event
+            continue
+        at = current.get(key)
+        if at is None:
+            continue
+        if op == "read":
+            try:
+                recorded[at].append((int(event["offset"]), int(event["length"])))
+            except (KeyError, TypeError, ValueError):
+                pass
+        else:
+            current.pop(key, None)
+            levels = [int(level) for level in event.get("levels") or ()]
+            if levels:
+                native.append((at, min(levels)))
+
+    def size_of(open_event):
+        size = open_event.get("size") or sizes.get(open_event["path"])
+        return int(size) if size else None
+
+    shapes = defaultdict(lambda: defaultdict(int))  # (size, level) -> reads -> opens
+    for at, reads in recorded.items():
+        size = size_of(opens[at])
+        layout = scorecard.dds_levels(size)
+        if not layout or not reads or reads[0][0] != 0:
+            continue  # without the header chunk it is not a whole sequence
+        sharpest = _sharpest_wanted(layout, reads)
+        if sharpest is not None:
+            shapes[(size, sharpest)][tuple(reads)] += 1
+
+    counts = {"opens": 0, "reads": 0, "from_trace": 0, "standin": 0,
+              "left_as_recorded": 0, "no_size": 0}
+    added = {}
+    for at, level in native:
+        if recorded.get(at):
+            counts["left_as_recorded"] += 1
+            continue
+        size = size_of(opens[at])
+        layout = scorecard.dds_levels(size)
+        if not layout:
+            counts["no_size"] += 1
+            continue
+        level = min(level, len(layout) - 1)
+        seen = shapes.get((size, level))
+        if seen:
+            # Most common first; the first seen wins a tie (dicts keep order).
+            reads = max(seen.items(), key=lambda item: item[1])[0]
+            counts["from_trace"] += 1
+        else:
+            reads = _standin_reads(layout, level)
+            counts["standin"] += 1
+        open_event = opens[at]
+        added[at] = [
+            {"t": open_event.get("t", 0.0), "op": "read", "path": open_event["path"],
+             "offset": offset, "length": length, "fh": open_event.get("fh"),
+             "synth": "native"}
+            for offset, length in reads
+        ]
+        counts["opens"] += 1
+        counts["reads"] += len(reads)
+    if not added:
+        return events, counts
+    out = []
+    for index, event in enumerate(events):
+        out.append(event)
+        out.extend(added.get(index, ()))
+    return out, counts
 
 
 # ------------------------------------------------------------------ replay
@@ -404,12 +545,22 @@ def main(argv=None) -> int:
     parser.add_argument("--out", default=os.path.join(HERE, "runs"))
     parser.add_argument("--force", action="store_true", help="run on a busy PC")
     parser.add_argument("--no-feed", action="store_true", help="no fake X-Plane")
+    parser.add_argument("--no-native-reads", action="store_true",
+                        help="replay only the reads the trace recorded, not the ones"
+                             " native code answered, as runs up to ref1's warm replay did")
     args = parser.parse_args(argv)
 
     events = read_trace.load(args.trace)
     if not events:
         print(f"{args.trace} holds no events", file=sys.stderr)
         return 2
+    native = None
+    if not args.no_native_reads:
+        events, native = with_native_reads(events)
+        print(f"Reads native code answered in the flight: {native['reads']} put back for"
+              f" {native['opens']} opens ({native['from_trace']} as the trace read the same"
+              f" level, {native['standin']} stand-ins; {native['left_as_recorded']} left as"
+              f" recorded, {native['no_size']} without a size)")
     killed = kill_orphaned_brokers()
     if killed:
         print(f"Killed {killed} orphaned broker process(es) of earlier runs")
@@ -473,6 +624,7 @@ def main(argv=None) -> int:
         if negative:
             failures.append(f"counters went down: {', '.join(negative)}")
     reads = replayer.summary()
+    reads["native_put_back"] = native  # None: replayed as recorded (--no-native-reads)
     if reads["errors"]:
         failures.append(f"{reads['errors']} texture opens or reads failed")
     result = {

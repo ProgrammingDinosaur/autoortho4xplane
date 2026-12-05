@@ -99,3 +99,36 @@ def test_a_log_without_the_counters_gives_no_gates(tmp_path):
     )
     gates = scorecard.gates_from_log(str(log))
     assert gates["gate_w"] is None and gates["gate_r"] is None and gates["gate_m"] is None
+
+
+def test_a_long_flight_is_read_across_rotated_logs(tmp_path):
+    gb = 1024 ** 3
+    log = tmp_path / "autoortho.log"
+    (tmp_path / "autoortho.log.1").write_text("".join([
+        "2026-12-02 10:00:00,000 - autoortho - INFO - AutoOrtho version: new\n",
+        _stats_line("2026-12-02 10:00:00,000", {"dds_cache_bytes:7": 10 * gb}),
+        _stats_line("2026-12-02 10:40:00,000", {"dds_cache_bytes:7": 10 * gb,
+                                                "cache_write_bytes_complete": gb}),
+    ]), encoding="utf-8")
+    log.write_text(_stats_line("2026-12-02 11:00:00,000", {
+        "dds_cache_bytes:7": 12 * gb, "cache_write_bytes_complete": 2 * gb,
+    }), encoding="utf-8")
+    gates = scorecard.gates_from_log(str(log))
+    assert gates["session_minutes"] == 60.0
+    assert gates["gate_w"]["texture_written_gb"] == 2.0
+    assert gates["gate_w"]["texture_kept_gb"] == 2.0
+    assert gates["gate_w"]["open"] is False
+
+    # The session's start rotated away: counters are read as changes over
+    # the window that is left, not as totals over it.
+    (tmp_path / "autoortho.log.1").unlink()
+    log.write_text("".join([
+        _stats_line("2026-12-02 10:40:00,000", {"dds_cache_bytes:7": 10 * gb,
+                                                "cache_write_bytes_complete": 5 * gb}),
+        _stats_line("2026-12-02 11:00:00,000", {"dds_cache_bytes:7": 11 * gb,
+                                                "cache_write_bytes_complete": 6 * gb}),
+    ]), encoding="utf-8")
+    gates = scorecard.gates_from_log(str(log))
+    assert gates["session_minutes"] == 20.0
+    assert gates["gate_w"]["texture_written_gb"] == 1.0
+    assert gates["gate_w"]["open"] is False
