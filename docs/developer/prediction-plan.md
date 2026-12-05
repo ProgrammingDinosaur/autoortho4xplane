@@ -4,8 +4,9 @@ Status: proposal (2026-11-24). P0's tools exist since 2026-12-02 (trace
 fields, scorecard, simulator, the in-place plan's counters). The reference
 flight ref1 was flown on 2026-12-04 and replayed warm three times: ready
 in flight 10 % cold, 100 % warm on the third replay (2026-12-05, after the
-ready share plan's R17 fix). Gate 0 and the cold baseline are not decided
-yet.
+ready share plan's R17 fix). Gate 0 passes on ref1 (2026-12-05: the
+patched prefetcher 97.6 % in flight at this PC's line) as on flight A;
+it is final after the helicopter hop. B0 is not measured yet.
 See "P0 status" under "P0 in detail".
 Related: [hybrid-read-path-plan.md](hybrid-read-path-plan.md) (how cheap a ready
 texture is to serve), [governor-behind-detection-plan.md](governor-behind-detection-plan.md)
@@ -843,10 +844,78 @@ for 95 % in flight cold and 99 % warm):
   builder, P3), so "current" is not today's system, which measured 10 %.
   The patched prefetcher clears the cold 95 % on this one run.
 
-**Still to do for P0:** the simulator checked against the measured cold
-flight and run as the matrix on ref1, which decides Gate 0; B0 and its
-gates; the helicopter hop. The warm baseline is the third replay
-(2026-12-05). Gates W, R and M are read on ref1 (the in-place plan, T0).
+### Gate 0 on ref1 (2026-12-05)
+
+`predict_sim.py` on `ref1.trace` with 20 KB chunks: the cold flight
+averaged 18.3 KB (10.1 GB in 541,508 chunks); the 9 KB default came from
+the flights of 2026-12-01. The matrix is in `sim-matrix-20kb.json` beside
+the trace.
+
+**The check against the measured cold flight.** Today's system is not one
+of the candidates (it builds no file from what it fetches, F3), so the
+check compares what can be compared, ask by ask:
+
+- **Downloads:** the current candidate fetched 521,255 chunks (10.4 GB);
+  the flight downloaded 541,505 (10.1 GB).
+- **What the flight had ready:** of the 935 opens ready in flight, the
+  current candidate had 897 ready (96 %).
+- **What X-Plane waited for:** of the 153 live builds that kept X-Plane
+  1 to 5 s, the current candidate had 130 not ready.
+- **What cannot be checked:** 5,793 of the 8,341 live opens in flight
+  waited under 0.1 s, as many where the candidate had the level ready as
+  where it did not (2,895 and 2,898). The wait policy caps the wait and
+  fills missing chunks from coarser imagery (208,303 times, ready share
+  plan R18), so a fast build does not say the chunks were there. For the
+  same reason the simulator's waits are the time to full detail, not
+  X-Plane's stall: 11,664 s for the current candidate against 887 s
+  measured.
+
+Nothing in the trace contradicts the model; its 56 % for the current
+prefetcher is not confirmed either.
+
+**The result** in flight, cold, zoom as flown, 8 cores:
+
+| Line | Current | Patched | Patched at level 4 |
+|---|---|---|---|
+| 5 Mbit/s | 4.7 % | 1.0 % | |
+| 20 Mbit/s | 21 % | 81.5 % | |
+| 24 Mbit/s | 28.5 % | 90.4 % | 84.6 % |
+| 28 Mbit/s | 38.4 % | 94.8 % | 91.8 % |
+| 30 Mbit/s | 43.5 % | 95.7 % | 93.3 % |
+| 32 Mbit/s | 47.0 % | 96.4 % | 94.4 % |
+| **36 Mbit/s (this PC)** | 56.1 % | **97.6 %** | 96.4 % |
+| 36 Mbit/s, 18.3 KB chunks | 60.1 % | 98.4 % | 97.7 % |
+| 100 Mbit/s | 71.1 % | 99.8 % | |
+
+- **Gate 0 passes on ref1** at this PC's line: 97.6 % (98.4 % with the
+  measured chunk size), as on flight A (99.97 %). Here the patched
+  prefetcher needs about 29 Mbit/s, against 9 on flight A (9 KB chunks
+  then, 20 now, and a cruise that loads level 4 over a wider area).
+- **Below that the load level runs short, not prediction.** Levels 0 to 3
+  stay at 99.4 to 99.7 % from 24 Mbit/s up. The misses are level-4 asks
+  not fetched in time by the load-ahead, which is the same in both
+  candidates: X-Plane reads an area's load level 20 to 45 s after its
+  `.ter` opens, and on a fast cruise those bursts outrun the line.
+  Fetching the load level earlier (P5's "next squares") is what would
+  lower the line this route needs.
+- **F6 again.** At 5 Mbit/s both collapse, the patched one further:
+  prefetch stops while X-Plane's reads are built. As on flight A, F6 goes
+  on the patch list.
+- **Zoom and cores.** One zoom level coarser, the patched prefetcher holds
+  99.8 % at 20 Mbit/s (78 % at 5); one finer, it reaches 92 % only at
+  100 Mbit/s. Cores never limit.
+- **The loading screen** is 84 % ready in both: a cold start reads its
+  first area before anything is predicted (P7).
+
+**What it decides.** By the stage's rule: ship the patches (F1, F2, F4
+and F8, with F6) and P3, and skip P2 and P4. Both fixed-wing traces pass.
+Gate 0 is final after the helicopter hop, the last reference trace: it
+flies below 25 m/s, where both candidates stop (F9), so F9 may join the
+patch list.
+
+**Still to do for P0:** B0 and its gates; the helicopter hop, which makes
+Gate 0 final. The warm baseline is the third replay (2026-12-05). Gates W,
+R and M are read on ref1 (the in-place plan, T0).
 
 ---
 

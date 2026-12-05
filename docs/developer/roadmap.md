@@ -8,7 +8,8 @@ decided, step 1c added for the native open; step 1b done. Updated
 2026-12-05: the reference flight (ref1) flown and replayed warm twice;
 K4 reopened by what the replays showed (R17) and fixed, step 2a added
 for its replay; gates W, R and M read on ref1. Step 2a done the same day:
-K4 closed, 100 % ready in flight warm.
+K4 closed, 100 % ready in flight warm. Gate 0 passes on ref1, final after
+the helicopter hop.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -22,7 +23,7 @@ changes state, change it here and in its plan's status line.
 | [performance-gap-plan.md](performance-gap-plan.md) | The gap to OrthoStudio XP Live | implemented in code; its baseline and definition of done are not measured (steps 2 and 11 below) |
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c), K2 closes on its flight; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a |
-| [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 not decided |
+| [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 passes on ref1 and flight A (patched prefetcher 97.6 % cold at this PC's line), final after the helicopter hop |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; gates read on ref1 (one route, provisional): W open, R closed, M open; W and M on the cold flight only |
 
 ## The sequence
@@ -34,7 +35,7 @@ Stage letters: K ready share, P prediction, T in-place texture.
 | 1 | Fly the central Mexico route twice with a read trace, read the traces | K1 to K6 | 2 flights | K2 and K6 closed or built; native reads on by default (K5); the cache budget | nothing | **done 2026-12-01**: K1, K3, K5, budget pass; K4 6.0 % (target 5 %); K2, K6 open (R14). The cache store race found by the review fixed |
 | 1b | Find the wait of native opens and releases (R14); native reads on by default on Windows; the trace counts native reads per handle, records `.ter` and `.dsf` opens and costs less (R16); the replay fails on read errors and reads counters per run | K5, K6, R15, R16 | S | | step 1 | done 2026-12-02. R14: a queue for the interpreter lock, which no Python change removes; K6 decided. Native reads on by default on Windows; trace, replay and sampler fixed. CI rebuilt the native libraries (aofast 1.2.0) |
 | 1c | The native open: `aofast.c` answers a ready texture's `getattr`, `open` and `release`; the first read calls Python once. Design first | K2, S5 of the hybrid plan | M to L | K2 closed on one flight | step 1b; its table of ready textures is the first piece of the texture table; may overlap step 2 | not started |
-| 2 | Measure: trace fields, simulator, scorecard, reference traces; memory, writes and live reads by kind; the performance plan's B0 and its gates | P0 (the in-place plan's T0 and the performance plan's B0 are part of it) | M | Gate 0 (patch the prefetcher or build the planner); gates W, R, M (how much of the in-place plan is built); the performance plan's open gates | step 1b | tools built 2026-12-02 (trace fields, scorecard, simulator, counters). Read from the 2026-12-01 flights: rings measured over the ground, F7 holds, Gate 0 passes provisionally on flight A (prediction plan, "P0 status"). Reference flight ref1 flown cold 2026-12-04 and replayed warm three times: ready in flight 10 % cold; 84 %, 86 % and, after step 2a, 100 % warm; F7 holds again; gates W open and M open on the cold flight only, R closed. The replay now puts back the reads native code answered. To do: Gate 0 from the simulator on ref1, B0 and its gates, the helicopter hop |
+| 2 | Measure: trace fields, simulator, scorecard, reference traces; memory, writes and live reads by kind; the performance plan's B0 and its gates | P0 (the in-place plan's T0 and the performance plan's B0 are part of it) | M | Gate 0 (patch the prefetcher or build the planner); gates W, R, M (how much of the in-place plan is built); the performance plan's open gates | step 1b | tools built 2026-12-02 (trace fields, scorecard, simulator, counters). Read from the 2026-12-01 flights: rings measured over the ground, F7 holds, Gate 0 passes provisionally on flight A (prediction plan, "P0 status"). Reference flight ref1 flown cold 2026-12-04 and replayed warm three times: ready in flight 10 % cold; 84 %, 86 % and, after step 2a, 100 % warm; F7 holds again; gates W open and M open on the cold flight only, R closed. The replay now puts back the reads native code answered. Gate 0 from the simulator on ref1 2026-12-05: passes (patched 97.6 % in flight at 36 Mbit/s, about 29 Mbit/s needed; current 56 %). To do: B0 and its gates, the helicopter hop (Gate 0 final) |
 | 2a | K4 again: partial entries served in flight from the levels they hold (ready share plan, R17); a third warm replay of ref1 | K4 | S | K4 closed; step 2's warm baseline | ref1's cache | **done 2026-12-05**: 9,319 of 9,319 opens that read in flight served from the cache, none refused or fallen back; K4 closed; the warm baseline |
 | 3 | True track, vertical speed, turn rate; the ring model saved per screen | P1 | S | path error under 5 degrees | nothing; may overlap step 2 | not started |
 | 4 | The texture file's format and its writer, not wired in; beside it, the planner in shadow with the texture table | T1, P2 | M, L | state block at the end of the file or a sidecar; Gate A | gate W for T1; Gate 0 and step 3 for P2 | not started |
@@ -80,7 +81,10 @@ W opened on the cold flight (3.0 GB an hour written above what was
 kept), R stayed closed, M opened (3.1 GB of tile buffers at the median).
 After step 2a a warm pass opens neither W nor M (0.07 GB written, no tile
 buffers), so both turn on what a cold flight builds through tiles.
-Gate 0 waits for the simulator on ref1. With R17 fixed, the paging model
+Gate 0 passes on ref1 (2026-12-05) as on flight A: if the helicopter hop
+keeps it, P2 and P4 fall away (steps 4 and 8 lose the planner) and the
+patches (F1, F2, F4, F8 and F6, perhaps F9) take a step of their own
+before P3. With R17 fixed, the paging model
 no longer decides which cache entries are served, only what is fetched
 ahead, so P1 matters for prefetch alone.
 
@@ -97,9 +101,10 @@ other plans point to it.
 ## Next action
 
 Step 2a is done (2026-12-05): K4 closed, and the warm baseline is 100 %
-ready in flight. The rest of step 2 is about the cold flight: the
-simulator on ref1 for Gate 0, checked first against the measured cold
-flight (10 % ready in flight; the simulator counts predicted levels as
-finished files, so its "current prefetcher" is not today's system); B0
-and its gates; the helicopter hop last. Step 1c's design (ready share
-plan, K6) can go beside them.
+ready in flight. Gate 0 passes on ref1 the same day (prediction plan,
+"Gate 0 on ref1"); the check against the measured cold flight found
+nothing against the simulator but could not confirm its current
+prefetcher either. The rest of step 2: B0 and its gates; the helicopter
+hop last, which makes Gate 0 final, and then the sequence is redrawn
+without P2 and P4 if it holds. Step 1c's design (ready share plan, K6)
+can go beside them.
