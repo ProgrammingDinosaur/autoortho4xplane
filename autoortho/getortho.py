@@ -14570,6 +14570,11 @@ class Tile(object):
         if length >= mm.length:
             self.get_mipmap(mipmap, time_budget=time_budget)
             return True
+
+        # Part of the base level waits for its chunks as all of it does.
+        time_budget, maxwait = self._with_base_level_wait(mipmap, time_budget)
+        if maxwait is None:
+            maxwait = self.get_maxwait()
         
         if TRACE_READS:
             log.debug(f"Retrieving {length} bytes from mipmap {mipmap} offset {offset}")
@@ -14640,7 +14645,7 @@ class Tile(object):
         wait_seconds = self._row_wait_seconds(
             mipmap,
             time_budget,
-            self.get_maxwait(),
+            maxwait,
         )
         coordinator = self._get_mipmap_build_coordinator(mipmap)
         action, revision = coordinator.begin_partial(
@@ -14663,7 +14668,7 @@ class Tile(object):
                 mipmap,
                 composition_startrow,
                 composition_endrow,
-                maxwait=self.get_maxwait(),
+                maxwait=maxwait,
                 time_budget=time_budget,
                 with_source_manifest=mipmap == 0,
                 missing_out=composed_missing,
@@ -15366,12 +15371,48 @@ class Tile(object):
             green_sources = frozenset(self._green_mipmaps)
         return self.dds.read_served(offset, length, green_sources)
 
+    def _base_level_wait(self, mipmap):
+        """The least a build of ``mipmap`` waits for its chunks, or None.
+
+        Only the base level (one low-zoom chunk) has one, and only while it
+        is not built: wait_bands.base_wait_seconds(), whatever the read's
+        own budget. Under ``smooth`` that budget is 0 s in flight, and on
+        every header read it was 0 s on the loading screen too, so the base
+        and every coarser level were painted missing colour for the whole
+        open (ready-share plan, R18).
+        """
+        if not streaming_options.flag("wait_bands"):
+            return None
+        dds = self.dds
+        if dds is None or not dds.mipmap_list:
+            return None
+        base = min(self.max_mipmap, len(dds.mipmap_list) - 1)
+        if mipmap != base or dds.mipmap_list[base].retrieved:
+            return None
+        return wait_bands.base_wait_seconds()
+
+    def _with_base_level_wait(self, mipmap, time_budget):
+        """``(time_budget, maxwait)`` for a build of ``mipmap``.
+
+        Unchanged, with ``maxwait`` None, unless it builds the base level:
+        then both are raised to at least ``_base_level_wait``, so the build
+        waits that long for its chunks even when the read's own budget and
+        row wait are 0 s.
+        """
+        base_wait = self._base_level_wait(mipmap)
+        if not base_wait:
+            return time_budget, None
+        if time_budget is not None and time_budget.remaining < base_wait:
+            bump("base_level_wait_floor")
+            time_budget = TimeBudget(base_wait)
+        return time_budget, max(self.get_maxwait(), base_wait)
+
     def _ensure_base_mipmap(self):
         """Build the base level (one low-zoom chunk) if it is not there yet.
 
-        The base level is what every placeholder is stretched from. Waiting
-        for it is bounded by the far band's wait: it is one chunk, usually on
-        disk.
+        The base level is what every placeholder is stretched from. It waits
+        for its chunk up to the far band's configured wait under every wait
+        policy (``_base_level_wait``): it is one chunk, usually on disk.
         """
         dds = self.dds
         if dds is None or not dds.mipmap_list:
@@ -15381,7 +15422,7 @@ class Tile(object):
             return
         wait = self.get_maxwait()
         if streaming_options.flag("wait_bands"):
-            wait = wait_bands.wait_seconds(wait_bands.FAR, False)
+            wait = wait_bands.base_wait_seconds()
             if self._read_band is None:
                 self._read_band = wait_bands.FAR
         try:
@@ -17346,7 +17387,8 @@ class Tile(object):
             log.warning(f"Incremental DDS cache store failed for {self.id} mm{mipmap}: {e}")
 
     @profiled_stage("dds.native_mipmap_build")
-    def _try_native_mipmap_build(self, mipmap: int, time_budget=None) -> bool:
+    def _try_native_mipmap_build(self, mipmap: int, time_budget=None,
+                                 maxwait=None) -> bool:
         """
         Try to build a single mipmap level using native aopipeline.
         
@@ -17366,7 +17408,8 @@ class Tile(object):
         Args:
             mipmap: Mipmap level to build (1-4 typically, 0 uses full aopipeline)
             time_budget: Optional TimeBudget for chunk collection and downloads
-            
+            maxwait: Longest wait for the chunks (``get_maxwait()`` when None)
+
         Returns:
             True if native build succeeded
             False if should fall back to Python path
@@ -17499,7 +17542,7 @@ class Tile(object):
                     wait_time = self._row_wait_seconds(
                         mipmap,
                         time_budget,
-                        self.get_maxwait(),
+                        self.get_maxwait() if maxwait is None else maxwait,
                     )
                     if wait_time > 0:
                         # Leave as soon as every outstanding chunk has settled,
@@ -18534,7 +18577,11 @@ class Tile(object):
         if mipmap > self.max_mipmap:
             mipmap = self.max_mipmap
 
-        wait_seconds = self.get_maxwait()
+        # The base level waits for its chunk under every wait policy, even
+        # when this read's own budget is spent (wait_bands.base_wait_seconds).
+        time_budget, maxwait = self._with_base_level_wait(mipmap, time_budget)
+
+        wait_seconds = self.get_maxwait() if maxwait is None else maxwait
         if time_budget is not None:
             wait_seconds = max(0.0, time_budget.remaining)
         deadline = time.monotonic() + wait_seconds
@@ -18549,7 +18596,7 @@ class Tile(object):
 
         success = False
         try:
-            result = self._get_mipmap_inner(mipmap, time_budget)
+            result = self._get_mipmap_inner(mipmap, time_budget, maxwait)
             success = bool(
                 result
                 and self.dds is not None
@@ -18560,8 +18607,14 @@ class Tile(object):
             coordinator.finish_full(revision, success)
 
     @profiled_stage("tile.mipmap_build")
-    def _get_mipmap_inner(self, mipmap, time_budget):
-        """Inner mipmap build logic.  No per-mipmap lock is held here."""
+    def _get_mipmap_inner(self, mipmap, time_budget, maxwait=None):
+        """Inner mipmap build logic.  No per-mipmap lock is held here.
+
+        ``maxwait`` replaces ``get_maxwait()`` as the longest wait for the
+        level's chunks (the base level's floor, see ``get_mipmap``).
+        """
+        if maxwait is None:
+            maxwait = self.get_maxwait()
         # Start timing FULL tile creation (download + compose + compress)
         tile_creation_start = time.monotonic()
 
@@ -18585,7 +18638,7 @@ class Tile(object):
         # ═══════════════════════════════════════════════════════════════════════
         # NATIVE MIPMAP BUILD: Try fast native path for all mipmaps (0-4)
         # ═══════════════════════════════════════════════════════════════════════
-        if self._try_native_mipmap_build(mipmap, time_budget):
+        if self._try_native_mipmap_build(mipmap, time_budget, maxwait=maxwait):
             log.debug(f"GET_MIPMAP: Native build succeeded for mipmap {mipmap}")
 
             try:
@@ -18603,7 +18656,7 @@ class Tile(object):
         composed_missing = []
         composed = self.get_img(
             mipmap,
-            maxwait=self.get_maxwait(),
+            maxwait=maxwait,
             time_budget=time_budget,
             with_source_manifest=mipmap == 0,
             missing_out=composed_missing,
