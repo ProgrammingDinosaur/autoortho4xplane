@@ -2,7 +2,7 @@
 
     python tools/bench/b0.py --bench D:\\ao-bench\\b0 --list
     python tools/bench/b0.py --bench D:\\ao-bench\\b0 --smoke
-    python tools/bench/b0.py --bench D:\\ao-bench\\b0 --run [--only ID ...] [--stop-after ID]
+    python tools/bench/b0.py --bench D:\\ao-bench\\b0 --run [--sections N] [--sides B1] [--only ID ...]
     python tools/bench/b0.py --bench D:\\ao-bench\\b0 --report
 
 docs/developer/performance-gap-plan.md, step 0, "Baseline B0" (the protocol
@@ -11,7 +11,16 @@ decided 2026-12-05). Two sides replay the same scenarios on this PC:
 * ``B0``: the code before the plan, commit ``f315eab8`` (the two fixes of
   2026-11-22) with ``ea45f412`` on top so that ``python -m autoortho``
   starts it, from a checkout of its own;
-* ``B1``: this branch.
+* ``B1``: this branch, from a checkout of its own frozen at the commit
+  rounds 1 and 2 ran (``bench/b1-b189b34a``, 2026-12-05), so that work on
+  the branch can go on between sections.
+
+B0 has no ``[streaming] texture_wait_policy``: it waits. B1 runs at that
+setting's packaged default, ``balanced``, whatever the user's config says
+(decided 2026-12-05, after rounds 1 and 2 ran B1 under the user's
+``smooth``, which never waits and so lowers imagery quality by design).
+A run finished with other settings than the protocol's is run again; its
+entry is kept in ``state.json`` under ``superseded``.
 
 Each round runs, with the side that goes first alternating from round to
 round so that the provider's speed over the day falls on both sides:
@@ -27,8 +36,23 @@ its own: a copy of the user's config with ``cache_dir`` and the run's
 settings changed. Cold runs get an empty cache folder with the terrain
 index copied in. The app is stopped through ``.poison`` after the replay.
 Nothing in the user's home or cache is touched. Finished runs are kept in
-``state.json`` and skipped, so a sequence can stop and resume. A run the
-replay refuses (a busy PC) stops the sequence.
+``state.json`` and skipped, so a sequence can stop and resume.
+
+**Sections and stopping points.** Each round is a section of about two
+hours, self-contained (both sides of every scenario run within it), so
+sections can run on different days: ``--sections 1`` runs the next one
+and stops. Between any two runs the sequence also stops when the bench
+folder holds a file named ``STOP`` (it removes the file); the run under
+way finishes first. A run the replay refuses at its start (a busy PC), or
+during which the PC's load outside AutoOrtho averaged over one core, is
+not counted and stops the sequence.
+
+**Two rounds may be enough.** A median of three values always lies between
+any two of them, so after two rounds ``--report`` knows the range each
+median will end in and marks a check decided when every value in those
+ranges gives the same verdict. If every check is decided, the third round
+cannot change one and may be skipped (the figures recorded are then the
+middles of two runs).
 
 The bench folder holds ``b0.json`` (this PC's paths), ``scenarios``
 (``load.trace``, ``cruise.trace`` and ``smoke.trace``, cut from a recorded
@@ -41,7 +65,7 @@ flame graphs), ``caches/<name>``, ``results`` (one replay JSON per run),
      "config": "C:/Users/<you>/.autoortho",
      "root": "D:/.../z_autoortho/scenery/z_ao_stream_xp12",
      "mountpoint": "D:/.../Custom Scenery/z_ao_stream_xp12",
-     "checkouts": {"B0": "D:/ao-bench/autoortho-b0", "B1": "D:/.../autoortho4xplane"}}
+     "checkouts": {"B0": "D:/ao-bench/autoortho-b0", "B1": "D:/ao-bench/autoortho-b1"}}
 
 X-Plane must not run (the fake X-Plane takes its UDP port), the PC must be
 idle, and neither checkout may change while a sequence runs.
@@ -50,6 +74,7 @@ idle, and neither checkout may change while a sequence runs.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import re
@@ -59,6 +84,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from typing import Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -70,7 +96,10 @@ TRACES = {"load": "load", "cruise-cold": "cruise", "cruise-cached": "cruise", "s
 FOUR_BROKERS = {("autoortho", "provider_broker_autoscale"): "False",
                 ("autoortho", "provider_broker_processes"): "4"}
 DIAG_OFF = {("diagnostics", "performance_profiling"): "False"}
-MOUNT_MARK = "Earth nav data"  # only the scenery root has it, not the placeholder
+# Every B1 run: the packaged default, not the user's choice (B0 has no such setting)
+B1_DEFAULTS = {("streaming", "texture_wait_policy"): "balanced"}
+MOUNT_MARK = "Earth nav data"  # the scenery root has it, and so does the placeholder,
+PLACEHOLDER_MARK = ".AO_PLACEHOLDER"  # which alone has this
 REPLAY_BUSY = 3  # replay.py's exit code when it refuses a busy PC
 
 
@@ -84,34 +113,88 @@ class Run:
     fresh: bool = True
     overrides: dict = field(default_factory=dict)
     profile: bool = False
+    section: int = 0
 
     @property
     def trace(self) -> str:
         return TRACES[self.scenario]
 
+    @property
+    def minutes(self) -> int:
+        """About how long the run takes, the app's start and stop included."""
+        return ESTIMATE_MIN[self.scenario]
+
+
+# Measured in rounds 1 and 2: the replay (a load replay ends at the trace's
+# last texture event, about 140 s) and the app's start and stop.
+ESTIMATE_MIN = {"load": 3, "cruise-cold": 21, "cruise-cached": 21, "smoke": 4}
+BUSY_CORES = 1.0  # other load during a run above this average spoils it
+STOP_FILE = "STOP"  # in the bench folder: stop at the next stopping point
+
 
 def protocol(rounds: int = 3) -> list:
-    """The runs of B0 and its gates, in order."""
+    """The runs of B0 and its gates, in order. Each round is a section
+    (about two hours) and the profiled run is the last one."""
     runs = []
 
-    def add(tag, side, scenario, label=None, cache=None, fresh=True, overrides=None, profile=False):
+    def add(section, tag, side, scenario, label=None, cache=None, fresh=True, overrides=None,
+            profile=False):
         label = label or side
         rid = f"{len(runs) + 1:02d}-{tag}-{scenario}-{label}"
-        runs.append(Run(rid, side, scenario, label, cache or rid, fresh, dict(overrides or {}), profile))
+        settings = {**(B1_DEFAULTS if side == "B1" else {}), **(overrides or {})}
+        runs.append(Run(rid, side, scenario, label, cache or rid, fresh, settings, profile,
+                        section))
 
     for r in range(1, rounds + 1):
         tag = f"r{r}"
         sides = ("B1", "B0") if r % 2 else ("B0", "B1")
         for side in sides:
-            add(tag, side, "load")
-        add(tag, "B1", "load", label="B1-4brokers", overrides=FOUR_BROKERS)
+            add(r, tag, side, "load")
+        add(r, tag, "B1", "load", label="B1-4brokers", overrides=FOUR_BROKERS)
         for side in sides:
-            add(tag, side, "cruise-cold", cache=f"{tag}-{side}-cruise")
-        add(tag, "B1", "cruise-cold", label="diag-off", overrides=DIAG_OFF)
+            add(r, tag, side, "cruise-cold", cache=f"{tag}-{side}-cruise")
+        add(r, tag, "B1", "cruise-cold", label="diag-off", overrides=DIAG_OFF)
         for side in sides:
-            add(tag, side, "cruise-cached", cache=f"{tag}-{side}-cruise", fresh=False)
-    add("profile", "B1", "cruise-cold", label="B1-profile", profile=True)
+            add(r, tag, side, "cruise-cached", cache=f"{tag}-{side}-cruise", fresh=False)
+    add(rounds + 1, "profile", "B1", "cruise-cold", label="B1-profile", profile=True)
     return runs
+
+
+def settings_of(run: Run) -> list:
+    """The settings a run changes, as recorded in ``state.json``."""
+    return sorted(f"{section}.{key}={value}" for (section, key), value in run.overrides.items())
+
+
+def is_done(entry: Optional[dict], run: Optional[Run]) -> bool:
+    """True when ``entry`` finished ``run`` with the protocol's settings.
+    Entries from before settings were recorded changed none."""
+    return (run is not None and bool(entry) and entry.get("status") == "done"
+            and entry.get("settings", []) == settings_of(run))
+
+
+def counted(state: dict, runs: list) -> tuple:
+    """The finished entries the report counts, ``[(id, entry)]``, and the
+    ids of those finished with other settings than the protocol's."""
+    by_id = {r.id: r for r in runs}
+    kept, other = [], []
+    for rid, entry in sorted(state["runs"].items()):
+        if entry.get("status") != "done" or not entry.get("result"):
+            continue
+        if is_done(entry, by_id.get(rid)):
+            kept.append((rid, entry))
+        else:
+            other.append(rid)
+    return kept, other
+
+
+def pick(runs: list, done: set, sections: int = 0, sides=None) -> list:
+    """The unfinished runs to do now: of the next ``sections`` sections that
+    have any (all when 0), and of ``sides`` only when given."""
+    todo = [r for r in runs if r.id not in done and (not sides or r.side in sides)]
+    if sections:
+        wanted = sorted({r.section for r in todo})[:sections]
+        todo = [r for r in todo if r.section in wanted]
+    return todo
 
 
 # ------------------------------------------------------------------ config
@@ -199,8 +282,32 @@ def trace_seconds(path: str) -> int:
     return int(last) + 1
 
 
+def cpu_busy_s() -> float:
+    """CPU seconds the whole PC has spent busy, all cores together."""
+    import psutil
+
+    times = psutil.cpu_times()
+    return float(times.user + times.system)
+
+
+def other_cores(result_path: str, busy_s: float, wall_s: float):
+    """The PC's average load outside AutoOrtho and the harness during a
+    run, in cores, or None when the run's JSON lacks what it needs."""
+    try:
+        with open(result_path, encoding="utf-8") as handle:
+            run = json.load(handle)
+        app = float(run["resources"]["total_cpu_s"])
+        harness = float(run.get("harness_cpu_s") or 0.0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return round(max(0.0, busy_s - app - harness) / max(1.0, wall_s), 2)
+
+
 def mounted(mountpoint: str) -> bool:
-    return os.path.isdir(os.path.join(mountpoint, MOUNT_MARK))
+    """True when the app's file system is mounted: the folder shows the
+    scenery root, not the placeholder the app leaves when it is stopped."""
+    return (os.path.isdir(os.path.join(mountpoint, MOUNT_MARK))
+            and not os.path.exists(os.path.join(mountpoint, PLACEHOLDER_MARK)))
 
 
 def wait_until(check, timeout: float, step: float = 1.0) -> bool:
@@ -367,8 +474,10 @@ class Bench:
             "--out", os.path.join(self.bench, "results"),
         ]
         self.log(f"{run.id}: replay {run.trace}.trace ({run.scenario}, {run.label})")
+        busy_before, clock_before = cpu_busy_s(), time.monotonic()
         replay = subprocess.run(replay_cmd, cwd=os.path.dirname(os.path.dirname(HERE)),
                                 env=self.harness_env(), capture_output=True, text=True)
+        busy_s, wall_s = cpu_busy_s() - busy_before, time.monotonic() - clock_before
         with open(os.path.join(run_dir, "replay.out"), "w", encoding="utf-8") as out:
             out.write(replay.stdout + replay.stderr)
         for proc in profilers:
@@ -385,6 +494,8 @@ class Bench:
             "replay_rc": replay.returncode, "clean_stop": clean,
             "result": match.group(1) if match else None,
         }
+        if match:
+            result["other_cores"] = other_cores(match.group(1), busy_s, wall_s)
         if replay.returncode == REPLAY_BUSY:
             result.update(status="refused", why="the PC was busy")
         elif replay.returncode != 0 or not match:
@@ -392,19 +503,39 @@ class Bench:
         elif "did not subscribe" in replay.stderr:
             # Without positions every read runs in loading-screen mode.
             result.update(status="failed", why="the app never subscribed to the fake X-Plane")
+        elif (result.get("other_cores") or 0.0) > BUSY_CORES:
+            # Someone used the PC during the run: its times are not evidence.
+            result.update(status="refused",
+                          why=f"the PC got busy during the run ({result['other_cores']} cores"
+                              " on average outside AutoOrtho)")
         else:
             result["status"] = "done"
         return result
 
     # -- sequences
-    def run_sequence(self, runs: list, only=None, stop_after=None) -> int:
+    def run_sequence(self, runs: list, only=None, stop_after=None, sections: int = 0,
+                     sides=None) -> int:
+        """Run what is unfinished. Between any two runs the sequence stops
+        when the bench folder holds a file named STOP (and removes it)."""
         state = self.state()
-        for run in runs:
-            if only and run.id not in only:
-                continue
-            if state["runs"].get(run.id, {}).get("status") == "done":
-                continue
-            result = self.run_one(run)
+        done = {r.id for r in runs if is_done(state["runs"].get(r.id), r)}
+        todo = pick(runs, done, sections, sides)
+        if only:
+            todo = [r for r in todo if r.id in only]
+        if todo:
+            self.log(f"sequence: {len(todo)} runs, about {sum(r.minutes for r in todo)} min"
+                     f" (sections {sorted({r.section for r in todo})})")
+        stop_file = os.path.join(self.bench, STOP_FILE)
+        for run in todo:
+            if os.path.exists(stop_file):
+                os.remove(stop_file)
+                self.log(f"stopped before {run.id}: the STOP file asked for it")
+                return 0
+            previous = state["runs"].get(run.id)
+            if previous and previous.get("status") == "done":
+                # Finished with other settings: kept, but no longer counted.
+                state.setdefault("superseded", []).append(dict(previous, id=run.id))
+            result = dict(self.run_one(run), settings=settings_of(run))
             state["runs"][run.id] = result
             self.save_state(state)
             self.log(f"{run.id}: {result['status']}"
@@ -415,6 +546,7 @@ class Bench:
                 return 1
             if stop_after and run.id == stop_after:
                 break
+        self.log("sequence finished")
         return 0
 
     def smoke(self, side: str) -> int:
@@ -437,84 +569,147 @@ def _median(values):
     return statistics.median(values) if values else None
 
 
+def _share(part, whole):
+    return part / whole if whole else None
+
+
+def run_metrics(run: dict) -> dict:
+    """``compare.metrics`` and the shares the plan judges: opens served
+    direct, mipmap-0 bytes served exact, near reads served real."""
+    row = dict(compare.metrics(run))
+    counters = run.get("counters") or {}
+    row["direct share"] = _share(counters.get("dds_direct_opens", 0), run["reads"].get("opens") or 0)
+    exact = counters.get("mm0_served_exact_bytes", 0)
+    row["mm0 exact share"] = _share(exact, exact + counters.get("mm0_served_lower_zl_bytes", 0)
+                                    + counters.get("mm0_served_missing_bytes", 0)
+                                    + counters.get("mm0_served_unknown_bytes", 0))
+    real = counters.get("near_reads_real", 0)
+    row["near real share"] = _share(real, real + counters.get("near_reads_standin", 0))
+    return row
+
+
 def summarize(results: list) -> dict:
-    """Per (scenario, label): the median of each metric over its runs, the
-    spread of total CPU (step 0) and the share of opens served direct."""
+    """Per (scenario, label): each metric's median over the runs, and the
+    range its median of three must end in. A median of three always lies
+    between any two of the three values, so with two runs the range is
+    theirs; with three or more it is the median itself; with one it is
+    unknown (None)."""
     groups = {}
     for run in results:
         groups.setdefault((run["scenario"], run["label"]), []).append(run)
     out = {}
     for key, runs in groups.items():
-        rows = [compare.metrics(r) for r in runs]
-        median = {name: _median([row[name] for row in rows]) for name in rows[0]}
+        rows = [run_metrics(r) for r in runs]
+        median, bounds = {}, {}
+        for name in rows[0]:
+            values = [row[name] for row in rows if isinstance(row[name], (int, float))]
+            median[name] = _median(values)
+            if len(values) >= 3:
+                bounds[name] = (median[name], median[name])
+            elif len(values) == 2:
+                bounds[name] = (min(values), max(values))
+            else:
+                bounds[name] = None
         cpu = [row["total CPU s"] for row in rows]
-        shares = []
-        for r in runs:
-            opens = r["reads"].get("opens") or 0
-            direct = (r.get("counters") or {}).get("dds_direct_opens", 0)
-            shares.append(direct / opens if opens else 0.0)
-        median["direct share"] = _median(shares)
-        median["runs"] = len(runs)
-        median["CPU spread"] = (max(cpu) - min(cpu)) / min(cpu) if len(cpu) > 1 and min(cpu) else None
-        out[key] = median
+        out[key] = {
+            "median": median, "bounds": bounds, "runs": len(runs),
+            "CPU spread": (max(cpu) - min(cpu)) / min(cpu) if len(cpu) > 1 and min(cpu) else None,
+        }
     return out
+
+
+def _judge(summary: dict, name: str, inputs: list, rule) -> Optional[tuple]:
+    """``(name, value, verdict)`` of one check, or None when a group it
+    needs has no runs. ``rule(*values)`` gives ``(value, passed)``; the
+    verdict is "pass" or "fail" when every corner of the inputs' ranges
+    agrees (more runs cannot change it), else "open"."""
+    medians, ranges = [], []
+    for group, metric in inputs:
+        cell = summary.get(group)
+        if cell is None or cell["median"].get(metric) is None:
+            return None
+        medians.append(cell["median"][metric])
+        ranges.append(cell["bounds"].get(metric))
+    value, _ = rule(*medians)
+    if any(r is None for r in ranges):
+        return name, value, "open"
+    outcomes = {rule(*corner)[1] for corner in itertools.product(*ranges)}
+    if len(outcomes) > 1:
+        return name, value, "open"
+    return name, value, "pass" if outcomes.pop() else "fail"
+
+
+def _down(new, old):
+    return 1 - new / max(1e-9, old)
 
 
 def checks(summary: dict) -> list:
-    """The plan's definition of done 5 to 9 and the gates of items 0, 2, 5
-    and 6, on the medians: ``(name, value, passed)``."""
+    """The plan's definition of done 5 to 10 and the gates of items 0, 2,
+    5 and 6: ``(name, value, verdict)`` with the value at the medians."""
     out = []
+    for key, cell in sorted(summary.items()):
+        if cell["CPU spread"] is not None and key[1] in ("B0", "B1"):
+            out.append((f"step 0: {key[0]}/{key[1]} total CPU spread (< 5 %)", cell["CPU spread"],
+                        "pass" if cell["CPU spread"] < 0.05 else "fail"))
+    cold0, cold1 = ("cruise-cold", "B0"), ("cruise-cold", "B1")
+    cached0, cached1 = ("cruise-cached", "B0"), ("cruise-cached", "B1")
+    load0, load1 = ("load", "B0"), ("load", "B1")
 
-    def get(scenario, label):
-        return summary.get((scenario, label))
+    def down_by(least):
+        return lambda new, old: (_down(new, old), _down(new, old) >= least)
 
-    for key, m in sorted(summary.items()):
-        if m["CPU spread"] is not None and key[1] in ("B0", "B1"):
-            out.append((f"step 0: {key[0]}/{key[1]} total CPU spread", m["CPU spread"],
-                        m["CPU spread"] < 0.05))
-    b0, b1 = get("cruise-cold", "B0"), get("cruise-cold", "B1")
-    if b0 and b1:
-        cpu = 1 - b1["total CPU s"] / b0["total CPU s"]
-        kernel = 1 - b1["worker kernel s"] / b0["worker kernel s"]
-        out.append(("DoD 5: cruise-cold total CPU down (>= 30 %)", cpu, cpu >= 0.30))
-        out.append(("DoD 5: cruise-cold worker kernel CPU down (>= 50 %)", kernel, kernel >= 0.50))
-    b0, b1 = get("cruise-cached", "B0"), get("cruise-cached", "B1")
-    if b1:
-        out.append(("DoD 6: cruise-cached opens direct (>= 70 %)", b1["direct share"],
-                    b1["direct share"] >= 0.70))
-    if b0 and b1:
-        ws = 1 - b1["worker WS median MB"] / b0["worker WS median MB"]
-        out.append(("DoD 6: cruise-cached worker median working set down (>= 25 %)", ws, ws >= 0.25))
-    b0, b1 = get("load", "B0"), get("load", "B1")
-    if b0 and b1:
-        out.append(("DoD 7: load time to the last read, B1 / B0 (<= 1)", b1["wall s"] / b0["wall s"],
-                    b1["wall s"] <= b0["wall s"]))
-    b1 = get("cruise-cold", "B1")
-    if b1:
-        out.append(("DoD 8: cruise processes (<= 4)", b1["processes"], b1["processes"] <= 4))
-        out.append(("DoD 8: cruise threads (< 150)", b1["threads"], b1["threads"] < 150))
-        out.append(("DoD 8: cruise helper processes MB (< 400)", b1["helpers WS MB"],
-                    b1["helpers WS MB"] < 400))
-        team = b1["teams released"] * compare.TEAM_REBUILD_MS / 1000.0 / max(1e-9, b1["worker CPU s"])
-        out.append(("item 6 gate: team rebuilds, share of worker CPU (< 1 % closes it)", team, team < 0.01))
-    off = get("cruise-cold", "diag-off")
-    if b1 and off:
-        cost = b1["total CPU s"] / off["total CPU s"] - 1
-        out.append(("DoD 9: diagnostics cost (<= 1 %)", cost, cost <= 0.01))
-    on, four = get("load", "B1"), get("load", "B1-4brokers")
-    if on and four:
-        ratio = on["wall s"] / four["wall s"] - 1
-        out.append(("item 5 gate: load time, brokers on demand against four (<= 5 %)", ratio,
-                    ratio <= 0.05))
+    candidates = [
+        ("DoD 5: cruise-cold total CPU down (>= 30 %)",
+         [(cold1, "total CPU s"), (cold0, "total CPU s")], down_by(0.30)),
+        ("DoD 5: cruise-cold worker kernel CPU down (>= 50 %)",
+         [(cold1, "worker kernel s"), (cold0, "worker kernel s")], down_by(0.50)),
+        ("DoD 6: cruise-cached opens direct (>= 70 %)",
+         [(cached1, "direct share")], lambda s: (s, s >= 0.70)),
+        ("DoD 6: cruise-cached worker median working set down (>= 25 %)",
+         [(cached1, "worker WS median MB"), (cached0, "worker WS median MB")], down_by(0.25)),
+        ("DoD 7: load time to the last read, B1 / B0 (<= 1)",
+         [(load1, "wall s"), (load0, "wall s")], lambda new, old: (new / old, new <= old)),
+        ("DoD 8: cruise processes (<= 4)", [(cold1, "processes")], lambda n: (n, n <= 4)),
+        ("DoD 8: cruise threads (< 150)", [(cold1, "threads")], lambda n: (n, n < 150)),
+        ("DoD 8: cruise helper processes MB (< 400)", [(cold1, "helpers WS MB")],
+         lambda mb: (mb, mb < 400)),
+        ("DoD 9: diagnostics cost (<= 1 %)",
+         [(cold1, "total CPU s"), (("cruise-cold", "diag-off"), "total CPU s")],
+         lambda on, off: (on / off - 1, on / off - 1 <= 0.01)),
+        ("item 5 gate: load time, brokers on demand against four (<= 5 % longer)",
+         [(load1, "wall s"), (("load", "B1-4brokers"), "wall s")],
+         lambda on, four: (on / four - 1, on / four - 1 <= 0.05)),
+        ("item 6 gate: team rebuilds, share of worker CPU (< 1 % closes it)",
+         [(cold1, "teams released"), (cold1, "worker CPU s")],
+         lambda teams, cpu: (teams * compare.TEAM_REBUILD_MS / 1000.0 / max(1e-9, cpu),
+                             teams * compare.TEAM_REBUILD_MS / 1000.0 / max(1e-9, cpu) < 0.01)),
+    ]
+    for scenario in ("load", "cruise-cold", "cruise-cached"):
+        new, old = (scenario, "B1"), (scenario, "B0")
+        candidates.append((f"DoD 10: {scenario} mipmap-0 bytes served exact, B1 against B0 (no lower)",
+                           [(new, "mm0 exact share"), (old, "mm0 exact share")],
+                           lambda a, b: (a - b, a >= b)))
+        if scenario == "cruise-cached":
+            # Reads native code answers (aofast) skip both counters; on a warm
+            # cache they are most reads, which leaves B1's near share of about
+            # a tenth of its near reads (rounds 1 and 2: 33 against B0's 349).
+            continue
+        candidates.append((f"DoD 10: {scenario} near reads served real, B1 against B0 (no lower)",
+                           [(new, "near real share"), (old, "near real share")],
+                           lambda a, b: (a - b, a >= b)))
+    for name, inputs, rule in candidates:
+        judged = _judge(summary, name, inputs, rule)
+        if judged is not None:
+            out.append(judged)
     return out
 
 
-def report(bench: Bench) -> int:
-    state = bench.state()
+def report(bench: Bench, runs: list) -> int:
+    kept, other = counted(bench.state(), runs)
+    for rid in other:
+        print(f"left out {rid}: finished with other settings than the protocol's (to run again)")
     results = []
-    for rid, entry in sorted(state["runs"].items()):
-        if entry.get("status") != "done" or not entry.get("result"):
-            continue
+    for rid, entry in kept:
         run = compare.load(entry["result"])
         if compare.failure(run):
             print(f"left out {rid}: {compare.failure(run)}")
@@ -524,14 +719,34 @@ def report(bench: Bench) -> int:
         print("no finished runs")
         return 1
     summary = summarize(results)
-    for (scenario, label), m in sorted(summary.items()):
-        print(f"{scenario}/{label} ({m['runs']} runs): total CPU {m['total CPU s']} s, worker kernel"
+
+    def pct(value):
+        return "-" if value is None else f"{value:.0%}"
+
+    for (scenario, label), cell in sorted(summary.items()):
+        m = cell["median"]
+        print(f"{scenario}/{label} ({cell['runs']} runs): total CPU {m['total CPU s']} s, worker kernel"
               f" {m['worker kernel s']} s, worker WS {m['worker WS median MB']} MB, wall {m['wall s']} s,"
-              f" direct {m['direct share']:.0%}, read p95 {m['read p95 ms']} ms")
+              f" direct {pct(m['direct share'])}, mm0 exact {pct(m['mm0 exact share'])},"
+              f" read p95 {m['read p95 ms']} ms")
     print()
-    for name, value, passed in checks(summary):
-        shown = f"{value:.1%}" if isinstance(value, float) and abs(value) < 10 else value
-        print(f"  {'PASS' if passed else 'FAIL'}  {name}: {shown}")
+    results_of_checks = checks(summary)
+    for name, value, verdict in results_of_checks:
+        # DoD 8 counts processes, threads and megabytes; the rest are shares or ratios
+        is_count = name.startswith("DoD 8")
+        shown = f"{value:.1%}" if isinstance(value, float) and not is_count else value
+        print(f"  {verdict.upper():4s}  {name}: {shown}")
+    still_open = [name for name, _, verdict in results_of_checks if verdict == "open"]
+    missing = sorted({f"{r.scenario}/{r.label}" for r in runs if not r.profile}
+                     - {f"{scenario}/{label}" for scenario, label in summary})
+    print()
+    if missing:
+        print(f"No finished runs yet of {', '.join(missing)}: the checks that need them are not"
+              " shown.")
+    if still_open:
+        print(f"{len(still_open)} checks still open: more runs (the next round) can decide them.")
+    elif not missing:
+        print("Every check is decided: further rounds cannot change a verdict.")
     return 0
 
 
@@ -547,6 +762,10 @@ def main(argv=None) -> int:
     action.add_argument("--run", action="store_true", help="run the protocol, skipping finished runs")
     action.add_argument("--report", action="store_true", help="medians, definition of done, gates")
     parser.add_argument("--side", default="B0", help="the side of --smoke")
+    parser.add_argument("--sections", type=int, default=0,
+                        help="run only the next N sections that have unfinished runs (a round"
+                             " is a section, about two hours; the profiled run is the last)")
+    parser.add_argument("--sides", nargs="*", help="run only these sides (B1 alone if B0 cannot run)")
     parser.add_argument("--only", nargs="*", help="run only these ids")
     parser.add_argument("--stop-after", help="stop after this id")
     args = parser.parse_args(argv)
@@ -556,18 +775,26 @@ def main(argv=None) -> int:
         if os.path.exists(os.path.join(args.bench, "state.json")):
             with open(os.path.join(args.bench, "state.json"), encoding="utf-8") as handle:
                 done = json.load(handle).get("runs", {})
-        for run in runs:
-            status = done.get(run.id, {}).get("status", "")
-            extra = ", ".join(f"{k}={v}" for (_, k), v in run.overrides.items())
-            print(f"{run.id:34s} {run.side}  cache {run.cache:18s}"
-                  f" {'fresh' if run.fresh else 'warm '}  {extra:55s} {status}")
+        for section in sorted({r.section for r in runs}):
+            in_section = [r for r in runs if r.section == section]
+            left = [r for r in in_section if not is_done(done.get(r.id), r)]
+            print(f"section {section}: {len(in_section)} runs, about"
+                  f" {sum(r.minutes for r in in_section)} min ({len(left)} left)")
+            for run in in_section:
+                status = done.get(run.id, {}).get("status", "")
+                if status == "done" and not is_done(done.get(run.id), run):
+                    status = "redo (other settings)"
+                extra = ", ".join(f"{k}={v}" for (_, k), v in run.overrides.items())
+                print(f"  {run.id:34s} {run.side}  ~{run.minutes:2d} min  cache {run.cache:18s}"
+                      f" {'fresh' if run.fresh else 'warm '}  {extra:55s} {status}")
         return 0
     bench = Bench(args.bench, load_settings(args.bench))
     if args.smoke:
         return bench.smoke(args.side)
     if args.run:
-        return bench.run_sequence(runs, only=set(args.only or []), stop_after=args.stop_after)
-    return report(bench)
+        return bench.run_sequence(runs, only=set(args.only or []), stop_after=args.stop_after,
+                                  sections=args.sections, sides=set(args.sides or []))
+    return report(bench, runs)
 
 
 if __name__ == "__main__":

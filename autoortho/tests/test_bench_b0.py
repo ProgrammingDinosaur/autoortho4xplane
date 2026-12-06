@@ -73,7 +73,11 @@ def test_the_protocol_alternates_sides_and_reuses_the_cold_cache():
     assert [r for r in runs if r.profile] == [runs[-1]]
     assert runs[-1].side == "B1" and runs[-1].scenario == "cruise-cold"
     four = [r for r in runs if r.label == "B1-4brokers"]
-    assert four and all(r.overrides == b0.FOUR_BROKERS and r.side == "B1" for r in four)
+    assert four and all(r.overrides == {**b0.B1_DEFAULTS, **b0.FOUR_BROKERS} and r.side == "B1"
+                        for r in four)
+    # B1 runs at the packaged wait policy whatever the user's config says; B0 has none.
+    assert all(r.overrides.items() >= b0.B1_DEFAULTS.items() for r in runs if r.side == "B1")
+    assert all(r.overrides == {} for r in runs if r.side == "B0")
 
 
 def test_the_run_config_changes_the_cache_and_the_run_settings_only():
@@ -97,7 +101,7 @@ def test_the_run_config_changes_the_cache_and_the_run_settings_only():
 
 
 def _result(scenario, label, cpu, kernel=10.0, ws=1000e6, wall=100.0, opens=100, direct=80,
-            processes=4, threads=120, teams=0):
+            processes=4, threads=120, teams=0, exact=900, lower=100, real=50, standin=50):
     procs = [
         {"role": "mount-worker", "cpu_s": cpu * 0.8, "kernel_s": kernel,
          "working_set_median": ws, "read_bytes": 0, "write_bytes": 0},
@@ -113,45 +117,203 @@ def _result(scenario, label, cpu, kernel=10.0, ws=1000e6, wall=100.0, opens=100,
         "resources": {"total_cpu_s": cpu, "total_kernel_s": kernel, "total_working_set_median": ws,
                       "total_working_set_peak": ws, "process_count_peak": processes,
                       "threads_total_median": threads, "processes": procs},
-        "counters": {"dds_direct_opens": direct, "native_teams_released": teams},
+        "counters": {"dds_direct_opens": direct, "native_teams_released": teams,
+                     "mm0_served_exact_bytes": exact, "mm0_served_lower_zl_bytes": lower,
+                     "mm0_served_missing_bytes": 0, "mm0_served_unknown_bytes": 0,
+                     "near_reads_real": real, "near_reads_standin": standin},
     }
 
 
-def test_the_report_judges_the_plan_on_medians():
+def _verdicts(results):
+    return {name: (value, verdict) for name, value, verdict in b0.checks(b0.summarize(results))}
+
+
+def _find(verdicts, prefix):
+    return [v for name, v in verdicts.items() if name.startswith(prefix)]
+
+
+def test_three_runs_are_judged_on_their_median():
     results = [
         _result("cruise-cold", "B0", 100.0, kernel=40.0),
         _result("cruise-cold", "B0", 104.0, kernel=40.0),
         _result("cruise-cold", "B0", 300.0, kernel=40.0),  # an outlier the median ignores
         _result("cruise-cold", "B1", 60.0, kernel=15.0),
         _result("cruise-cold", "B1", 61.0, kernel=15.0),
-        _result("cruise-cold", "diag-off", 60.0),
-        _result("cruise-cached", "B0", 50.0, ws=2000e6, opens=100, direct=10),
-        _result("cruise-cached", "B1", 20.0, ws=1000e6, opens=100, direct=90),
-        _result("load", "B0", 30.0, wall=300.0),
-        _result("load", "B1", 20.0, wall=280.0),
-        _result("load", "B1-4brokers", 22.0, wall=270.0),
+        _result("cruise-cold", "B1", 62.0, kernel=15.0),
     ]
     summary = b0.summarize(results)
-    assert summary[("cruise-cold", "B0")]["total CPU s"] == 104.0
-    assert summary[("cruise-cold", "B0")]["runs"] == 3
-    verdicts = {name.split(":")[0] + ":" + name.split(":")[1][:30]: passed
-                for name, value, passed in b0.checks(summary)}
-    by_start = lambda prefix: [p for n, p in verdicts.items() if n.startswith(prefix)]  # noqa: E731
-    assert by_start("DoD 5") == [True, True]  # CPU down 41 %, kernel down 62 %
-    assert by_start("DoD 6") == [True, True]  # 90 % direct; working set halved
-    assert by_start("DoD 7") == [True]
-    assert by_start("DoD 9") == [True]  # 60.5 against 60: under 1 %
-    assert by_start("item 5") == [True]  # 280 s against 270 s: 3.7 %
-    assert by_start("item 6") == [True]
-    # The B0 cruise-cold runs are 200 % apart: step 0 fails for them.
-    spread = [p for n, p in verdicts.items() if n.startswith("step 0") and "cruise-cold/B0" in n]
-    assert spread == [False]
+    assert summary[("cruise-cold", "B0")]["median"]["total CPU s"] == 104.0
+    assert summary[("cruise-cold", "B0")]["bounds"]["total CPU s"] == (104.0, 104.0)
+    verdicts = _verdicts(results)
+    cpu, kernel = _find(verdicts, "DoD 5")
+    assert cpu[1] == "pass" and abs(cpu[0] - (1 - 61.0 / 104.0)) < 1e-9
+    assert kernel[1] == "pass"
+    # B0's runs are 200 % apart: step 0 fails for them.
+    assert [v[1] for n, v in verdicts.items() if n.startswith("step 0: cruise-cold/B0")] == ["fail"]
 
 
-def test_list_prints_every_run(tmp_path, capsys):
-    (tmp_path / "state.json").write_text(json.dumps({"runs": {"01-r1-load-B1": {"status": "done"}}}),
-                                         encoding="utf-8")
+def test_two_runs_decide_a_check_only_when_their_range_cannot_change_it():
+    # Two runs a side: the median of three will lie between them.
+    decided = [
+        _result("cruise-cold", "B0", 100.0), _result("cruise-cold", "B0", 102.0),
+        _result("cruise-cold", "B1", 60.0), _result("cruise-cold", "B1", 64.0),
+    ]
+    assert _find(_verdicts(decided), "DoD 5: cruise-cold total")[0][1] == "pass"
+    # 30 % down is inside the range: 1 - 72/100 = 28 %, 1 - 68/102 = 33 %.
+    straddling = [
+        _result("cruise-cold", "B0", 100.0), _result("cruise-cold", "B0", 102.0),
+        _result("cruise-cold", "B1", 68.0), _result("cruise-cold", "B1", 72.0),
+    ]
+    assert _find(_verdicts(straddling), "DoD 5: cruise-cold total")[0][1] == "open"
+    # Far off the mark on every corner: decided as a failure.
+    failing = [
+        _result("cruise-cold", "B0", 100.0), _result("cruise-cold", "B0", 102.0),
+        _result("cruise-cold", "B1", 95.0), _result("cruise-cold", "B1", 99.0),
+    ]
+    assert _find(_verdicts(failing), "DoD 5: cruise-cold total")[0][1] == "fail"
+    # One run says nothing about where the median will end.
+    single = [_result("cruise-cold", "B0", 100.0), _result("cruise-cold", "B1", 10.0)]
+    assert _find(_verdicts(single), "DoD 5: cruise-cold total")[0][1] == "open"
+
+
+def test_the_other_checks_of_the_definition_of_done_and_the_gates():
+    results = []
+    for _ in range(3):
+        results += [
+            _result("cruise-cold", "B0", 100.0, kernel=40.0),
+            _result("cruise-cold", "B1", 60.0, kernel=15.0, processes=4, threads=140),
+            _result("cruise-cold", "diag-off", 59.7),
+            _result("cruise-cached", "B0", 50.0, ws=2000e6, direct=10),
+            _result("cruise-cached", "B1", 20.0, ws=1000e6, direct=90),
+            _result("load", "B0", 30.0, wall=300.0),
+            _result("load", "B1", 20.0, wall=280.0),
+            _result("load", "B1-4brokers", 22.0, wall=270.0),
+        ]
+    verdicts = _verdicts(results)
+    assert [v[1] for v in _find(verdicts, "DoD 6")] == ["pass", "pass"]  # 90 % direct; WS halved
+    assert [v[1] for v in _find(verdicts, "DoD 7")] == ["pass"]
+    assert [v[1] for v in _find(verdicts, "DoD 8")] == ["pass", "pass", "pass"]  # 4, 140, 100 MB
+    assert [v[1] for v in _find(verdicts, "DoD 9")] == ["pass"]  # 60 against 59.7: 0.5 %
+    assert [v[1] for v in _find(verdicts, "item 5")] == ["pass"]  # 280 s against 270 s: 3.7 %
+    assert [v[1] for v in _find(verdicts, "item 6")] == ["pass"]
+    assert all(v[1] != "open" for v in verdicts.values())
+
+
+def test_imagery_quality_is_no_lower_than_b0():
+    results = []
+    for _ in range(3):
+        results += [
+            _result("cruise-cold", "B0", 100.0, exact=800, lower=200, real=60, standin=40),
+            _result("cruise-cold", "B1", 60.0, exact=900, lower=100, real=50, standin=50),
+        ]
+    verdicts = _verdicts(results)
+    mm0, near = _find(verdicts, "DoD 10: cruise-cold")
+    assert mm0[1] == "pass" and abs(mm0[0] - 0.1) < 1e-9  # 90 % exact against 80 %
+    assert near[1] == "fail" and abs(near[0] + 0.1) < 1e-9  # 50 % real against 60 %
+    # No near reads at all on either side: nothing to judge.
+    quiet = [_result("load", side, 10.0, real=0, standin=0) for side in ("B0", "B1") for _ in range(3)]
+    assert not _find(_verdicts(quiet), "DoD 10: load near")
+    # Warm cache: native reads skip the counters, so only mipmap 0 is compared.
+    cached = [_result("cruise-cached", side, 10.0, real=5, standin=5) for side in ("B0", "B1")
+              for _ in range(3)]
+    assert [name for name in _verdicts(cached) if "DoD 10" in name] == [
+        "DoD 10: cruise-cached mipmap-0 bytes served exact, B1 against B0 (no lower)"]
+
+
+def test_sections_pick_the_next_unfinished_round():
+    runs = b0.protocol()
+    assert sorted({r.section for r in runs}) == [1, 2, 3, 4]
+    assert sum(r.minutes for r in runs if r.section == 1) == 3 * 3 + 5 * 21
+    done = {r.id for r in runs if r.section == 1}
+    nxt = b0.pick(runs, done, sections=1)
+    assert {r.section for r in nxt} == {2} and len(nxt) == 8
+    assert {r.section for r in b0.pick(runs, done, sections=2)} == {2, 3}
+    assert len(b0.pick(runs, set())) == 25
+    only_b1 = b0.pick(runs, set(), sides={"B1"})
+    assert only_b1 and all(r.side == "B1" for r in only_b1)
+
+
+def test_a_stop_file_ends_the_sequence_at_the_next_run(tmp_path):
+    config = tmp_path / "config"
+    config.write_text("[paths]\ncache_dir = x\n", encoding="utf-8")
+    bench = b0.Bench(str(tmp_path), {"config": str(config)})
+    ran = []
+
+    def fake_run_one(run):
+        ran.append(run.id)
+        (tmp_path / b0.STOP_FILE).write_text("", encoding="utf-8")
+        return {"status": "done", "minutes": 1.0}
+
+    bench.run_one = fake_run_one
+    runs = b0.protocol()
+    assert bench.run_sequence(runs) == 0
+    assert ran == [runs[0].id]
+    assert not (tmp_path / b0.STOP_FILE).exists()
+    state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert state["runs"][runs[0].id]["status"] == "done"
+    # Run again: the finished run is skipped.
+    assert bench.run_sequence(runs) == 0
+    assert ran == [runs[0].id, runs[1].id]
+
+
+def test_runs_finished_with_other_settings_are_run_again_and_kept(tmp_path):
+    config = tmp_path / "config"
+    config.write_text("[paths]\ncache_dir = x\n", encoding="utf-8")
+    runs = b0.protocol()
+    b1_load, b0_load = runs[0], runs[1]
+    assert (b1_load.side, b0_load.side) == ("B1", "B0")
+    # Before settings were recorded: B0's run changed none, B1's lacked the wait policy.
+    (tmp_path / "state.json").write_text(json.dumps({"runs": {
+        b1_load.id: {"status": "done", "result": "smooth.json"},
+        b0_load.id: {"status": "done", "result": "b0.json"},
+    }}), encoding="utf-8")
+    bench = b0.Bench(str(tmp_path), {"config": str(config)})
+    ran = []
+
+    def fake_run_one(run):
+        ran.append(run.id)
+        (tmp_path / b0.STOP_FILE).write_text("", encoding="utf-8")
+        return {"status": "done", "minutes": 1.0, "result": "balanced.json"}
+
+    bench.run_one = fake_run_one
+    assert bench.run_sequence(runs) == 0
+    assert ran == [b1_load.id]  # B0's run is skipped, the next one stopped by the file
+    state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert state["superseded"] == [{"status": "done", "result": "smooth.json", "id": b1_load.id}]
+    assert state["runs"][b1_load.id]["settings"] == ["streaming.texture_wait_policy=balanced"]
+    kept, other = b0.counted(state, runs)
+    assert [rid for rid, _ in kept] == [b1_load.id, b0_load.id] and other == []
+    state["runs"][b1_load.id]["settings"] = []
+    assert b0.counted(state, runs)[1] == [b1_load.id]
+
+
+def test_other_load_during_a_run_leaves_out_the_app_and_the_harness(tmp_path):
+    result = tmp_path / "run.json"
+    result.write_text(json.dumps({"resources": {"total_cpu_s": 100.0}, "harness_cpu_s": 10.0}),
+                      encoding="utf-8")
+    assert b0.other_cores(str(result), busy_s=230.0, wall_s=100.0) == 1.2
+    assert b0.other_cores(str(result), busy_s=90.0, wall_s=100.0) == 0.0
+    assert b0.other_cores(str(tmp_path / "missing.json"), 1.0, 1.0) is None
+
+
+def test_the_placeholder_is_not_taken_for_the_mount(tmp_path):
+    (tmp_path / "Earth nav data").mkdir()
+    assert b0.mounted(str(tmp_path))  # what the mounted scenery root shows
+    (tmp_path / ".AO_PLACEHOLDER").write_text("", encoding="utf-8")
+    assert not b0.mounted(str(tmp_path))  # the placeholder left after a stop
+    assert not b0.mounted(str(tmp_path / "missing"))
+
+
+def test_list_prints_every_run_by_section(tmp_path, capsys):
+    (tmp_path / "state.json").write_text(json.dumps({"runs": {
+        "01-r1-load-B1": {"status": "done", "settings": ["streaming.texture_wait_policy=balanced"]},
+        "02-r1-load-B0": {"status": "done"},
+        "03-r1-load-B1-4brokers": {"status": "done"},
+    }}), encoding="utf-8")
     assert b0.main(["--bench", str(tmp_path), "--list"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 25
-    assert lines[0].startswith("01-r1-load-B1") and lines[0].rstrip().endswith("done")
+    assert len(lines) == 25 + 4
+    assert lines[0].startswith("section 1: 8 runs") and "(6 left)" in lines[0]
+    assert "01-r1-load-B1" in lines[1] and lines[1].rstrip().endswith("done")
+    assert lines[2].rstrip().endswith("done")
+    assert lines[3].rstrip().endswith("redo (other settings)")

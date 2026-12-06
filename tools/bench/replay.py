@@ -638,6 +638,9 @@ def main(argv=None) -> int:
         "other_cores": round(others, 2),
         "log_level": config_log_level(args.home),
         "feed_packets": fake.packets_sent if fake is not None else 0,
+        # This harness's own CPU (reads, fake X-Plane, sampler): what a check
+        # of the PC's other load during the run must leave out.
+        "harness_cpu_s": round(time.process_time(), 2),
         "reads": reads,
         "resources": sampler.summary(),
         "counters": counters,
