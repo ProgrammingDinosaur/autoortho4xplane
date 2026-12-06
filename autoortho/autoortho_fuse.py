@@ -2501,17 +2501,22 @@ def _trace_position():
     camera = getortho.current_camera()
     if camera is None:
         return None
-    lat, lon, agl_m, hdg, speed = camera
+    lat, lon, agl_m, track, speed = camera
+    tracker = getattr(getortho, "datareftracker", None)
     position = {
         "lat": round(float(lat), 6),
         "lon": round(float(lon), 6),
         "agl_m": round(float(agl_m), 1),
-        "hdg": round(float(hdg or 0.0), 1),
+        # The magnetic heading, as before; the true track beside it.
+        "hdg": round(float(getattr(tracker, "hdg", None) or 0.0), 1),
+        "trk": round(float(track or 0.0), 1),
         "gs": round(float(speed or 0.0), 1),
+        "vs": round(float(getattr(tracker, "vertical_speed", 0.0) or 0.0), 1),
     }
+    if getattr(tracker, "scenery_loading", False):
+        position["loading"] = 1
     # The rings scale with X-Plane's window and field of view (prediction
     # plan, design part 2): the scorecard fits them per screen.
-    tracker = getattr(getortho, "datareftracker", None)
     width = getattr(tracker, "window_width", 0) or 0
     fov = getattr(tracker, "fov_deg", 0) or 0
     if width > 0:

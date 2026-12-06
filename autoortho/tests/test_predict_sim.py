@@ -104,6 +104,17 @@ def test_the_patched_prefetcher_has_the_textures_beside_the_line_ready():
     assert lead["had_s_p10"] > lead["needed_s_p50"] > 0
 
 
+def test_the_shipped_prefetcher_is_ready_whatever_the_radius_and_wastes_less():
+    events, track, demand = _straight_flight(columns=(-96, -48, 0, 48, 96))
+    capacity = ps.Capacity(line_mbps=100.0)
+    for radius in (40.0, 10.0):
+        shipped = ps.simulate(events, "shipped", capacity, RINGS, demand=demand, track=track,
+                              radius_nm=radius)
+        assert shipped["phases"]["flight"]["ready_share"] >= 0.95
+    patched = ps.simulate(events, "patched", capacity, RINGS, demand=demand, track=track)
+    assert shipped["waste_share"] < patched["waste_share"]
+
+
 def test_a_zoom_shift_costs_four_times_the_chunks_and_is_undone():
     events, track, demand = _straight_flight(seconds=300, columns=(0,))
     widths = {key: t.width for key, t in demand[0].items()}

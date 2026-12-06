@@ -24,15 +24,21 @@ capacity. No network, no X-Plane, seconds per run.
   within the radius of the path, looked at every cycle, ordered by the
   moment it crosses the ring of the level it needs, along the true track.
 
-Both get the load-ahead: when X-Plane loads an area (its ``.ter`` opens,
+* ``shipped``: the prefetcher as built (stage PF, 2026-12-06). It calls the
+  code's own rule (``autoortho/prefetch_corridor.py``) with the code's
+  constants: the speed limit (F9), the ring margin, the packaged lead, and
+  the share of downloads and builds prefetch keeps while X-Plane's reads
+  are built (F6).
+
+All get the load-ahead: when X-Plane loads an area (its ``.ter`` opens,
 traced since 2026-12-02; in older traces 30 s before a texture's first ask,
 as X-Plane reads the load level 20 to 45 s after opening an area's ``.ter``
-files), the level the rings give at that moment. Neither works while X-Plane's own reads are
-being built (F6, kept in both) or below 25 m/s (F9). As the plan asks, a
-planned level counts as a finished file (the level builder, P3, comes
-whichever candidate wins).
+files), the level the rings give at that moment. ``current`` and ``patched``
+do not work while X-Plane's own reads are being built (F6) or below 25 m/s
+(F9). As the plan asks, a planned level counts as a finished file (the level
+builder, P3, comes whichever candidate wins).
 
-**What both know exactly:** X-Plane's rings, as measured in the trace
+**What all know exactly:** X-Plane's rings, as measured in the trace
 (``scorecard.ring_analysis``: the distance it measures, the ring constant,
 and whether levels count from the top of the file, F7). The candidates
 differ in where they look, when and in what order, not in the ring model.
@@ -91,7 +97,7 @@ if HERE not in sys.path:
 
 import scorecard  # noqa: E402
 
-from autoortho import read_trace  # noqa: E402
+from autoortho import prefetch_corridor, read_trace, streaming_options  # noqa: E402
 
 LOAD_LEVEL = scorecard.LOAD_LEVEL
 NOT_READY = LOAD_LEVEL + 1
@@ -504,8 +510,12 @@ class Simulation:
                 self._dirty = True
 
     def _work(self, t, dt):
-        chunk_budget = self.capacity.chunks_per_s * dt
-        pixel_budget = self.capacity.pixels_per_s * dt
+        all_chunks = self.capacity.chunks_per_s * dt
+        all_pixels = self.capacity.pixels_per_s * dt
+        # F6: what prefetch keeps while X-Plane's reads are built.
+        share = self.planner.live_share if self.live and self.prefetch else 0.0
+        chunk_budget = all_chunks * (1.0 - share)
+        pixel_budget = all_pixels * (1.0 - share)
 
         def advance(job):
             nonlocal chunk_budget, pixel_budget
@@ -519,19 +529,29 @@ class Simulation:
                 pixel_budget -= took
             return job.chunks <= 0 and job.pixels <= 0
 
-        while self.live and (chunk_budget > 0 or pixel_budget > 0):
-            job = self.live[0]
-            if advance(job):
-                self.live.popleft()
-                self._complete(job, t + dt)
-            elif chunk_budget <= 0 and pixel_budget <= 0:
-                break
-            elif job.chunks > 0 and chunk_budget <= 0:
-                break
-            elif job.chunks <= 0 and pixel_budget <= 0:
-                break
+        def build_live():
+            while self.live and (chunk_budget > 0 or pixel_budget > 0):
+                job = self.live[0]
+                if advance(job):
+                    self.live.popleft()
+                    self._complete(job, t + dt)
+                elif chunk_budget <= 0 and pixel_budget <= 0:
+                    break
+                elif job.chunks > 0 and chunk_budget <= 0:
+                    break
+                elif job.chunks <= 0 and pixel_budget <= 0:
+                    break
+
+        build_live()
         if self.live:
-            return  # F6: prefetch waits while X-Plane's reads are built
+            if share <= 0.0:
+                return
+            left_chunks, left_pixels = chunk_budget, pixel_budget
+            chunk_budget, pixel_budget = all_chunks * share, all_pixels * share
+        else:
+            left_chunks = left_pixels = 0.0
+            chunk_budget += all_chunks * share
+            pixel_budget += all_pixels * share
         if self._dirty:
             self._order = sorted(self.prefetch.values(), key=lambda j: j.priority)
             self._dirty = False
@@ -551,6 +571,11 @@ class Simulation:
             if self.prefetch.pop((job.key, job.level), None) is not None:
                 self._dirty = True
                 self._complete(job, t + dt)
+        if self.live:
+            # What prefetch left of its share goes back to X-Plane's reads.
+            chunk_budget += left_chunks
+            pixel_budget += left_pixels
+            build_live()
 
     def run(self):
         start = min([self.track.start] + [a.t for a in self.asks[:1]] + [t for _k, t in self.loads[:1]])
@@ -610,6 +635,8 @@ class Simulation:
 
 
 class _Planner:
+    live_share = 0.0  # F6: prefetch waits while X-Plane's reads are built
+
     def __init__(self, textures, track, rings, radius_nm=40.0, lookahead_s=600.0,
                  min_speed=25.0, paging_lead_s=60.0):
         self.textures = textures
@@ -730,7 +757,45 @@ class PatchedPrefetcher(_Planner):
             sim.request(key, level, (1, t + when), "prefetch")
 
 
-PLANNERS = {"current": CurrentPrefetcher, "patched": PatchedPrefetcher}
+class ShippedPrefetcher(_Planner):
+    """The prefetcher as built: the code's own rule and constants."""
+
+    name = "shipped"
+    margin = prefetch_corridor.RING_MARGIN
+    plan_lead_s = float(streaming_options.DEFAULTS["paging_lead_seconds"])
+    # X-Plane's downloads go first; prefetch uses the slots they leave. At a
+    # full line, which is what the simulator models, that is none.
+    live_share = 0.0
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("min_speed", prefetch_corridor.MIN_SPEED_MPS)
+        super().__init__(*args, **kwargs)
+        # The code's rings count from the top of the file (F7).
+        own = 1.0 if self.rings.rule == "top_of_file" else 0.5
+        self.k = self.rings.k * own * self.margin
+
+    def cycle(self, sim, t):
+        (x, y), _agl, _hdg, _gs = self.track.at(t)
+        track, speed = self.track.true_track(t)
+        if speed < self.min_speed:
+            return
+        ux, uy = math.sin(math.radians(track)), math.cos(math.radians(track))
+        reach = speed * self.lookahead_s
+        for key, texture in self.textures.items():
+            dx, dy = texture.x - x, texture.y - y
+            along = dx * ux + dy * uy
+            across = dx * uy - dy * ux
+            width = prefetch_corridor.half_width_m(self.k, texture.size_m, self.radius_m)
+            if not (-width <= along <= reach + width and abs(across) <= width):
+                continue
+            for need in prefetch_corridor.needs(along, across, texture.size_m, speed,
+                                                self.plan_lead_s, self.k):
+                if need.level < sim.ready_level(key):
+                    sim.request(key, need.level, (1, t + need.when_s), "prefetch")
+
+
+PLANNERS = {"current": CurrentPrefetcher, "patched": PatchedPrefetcher,
+            "shipped": ShippedPrefetcher}
 
 
 # -------------------------------------------------------------------- run
@@ -822,7 +887,7 @@ def main(argv=None):
     rings = Rings.from_trace(events)
     demand = flight_demand(events)
     track = Track(events)
-    candidates = args.candidate or ["current", "patched"]
+    candidates = args.candidate or ["current", "patched", "shipped"]
     output = {"rings": vars(rings)}
 
     def run(candidate, capacity, zoom_shift):

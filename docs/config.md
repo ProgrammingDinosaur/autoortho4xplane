@@ -350,7 +350,7 @@ not set yourself (`[tuning] hardware_baseline`, on by default):
 | Predictive build memory | One texture of the target per background builder, within a quarter of the RAM limit (only raised) |
 | Parallel downloads ceiling | What the line (or the download limit) carries, with the connection test's speed per download, and half again to spare |
 | Prefetch radius | 30 nm scaled by how much room the line has over the need: 15 nm on a tight line, up to 60 nm with plenty |
-| Prefetch lookahead, prefetch lead time | 10 min and 60 s with room to spare; up to twice (lead 2.5x) as long as the line gets tight, so prefetch starts earlier |
+| Prefetch lookahead, prefetch lead time | 10 min and 90 s with room to spare; longer (up to 20 min and 120 s) as the line gets tight, so prefetch starts earlier |
 | Wait for near imagery | 1.5x the time one full near texture of the target takes on the line, 6 to 12 s (only raised) |
 | Wait while starting | 1.2x the time to load a new area, 60 to 120 s (only raised) |
 
@@ -394,7 +394,7 @@ jump), AutoOrtho records why:
 | Never queued it, though it lay ahead | *Prefetch corridor too short* | Prefetch lookahead |
 | Never queued it, while prefetch was paused | *Prefetch paused* | Nothing; Home names the pause (low memory, X-Plane's own downloads) when it keeps happening |
 | Never queued it, in a turn | — | Nothing (SimBrief routes cover planned turns) |
-| Queued only a coarser level than X-Plane wanted | *Prefetch asks for too little detail* | Prefetch lead time (`[streaming] paging_lead_seconds`, 30-180 s) |
+| Queued only a coarser level than X-Plane wanted | *Prefetch asks for too little detail* | Prefetch lead time (`[streaming] paging_lead_seconds`, 30-120 s) |
 | Queued it, but it was not ready in time | *Prefetch starts too late* | Prefetch lead time, then prefetch chunks per cycle (not while the line is full) |
 | It was ready, then left memory | *Memory cache too small* | Memory cache (only while AutoOrtho uses under 80 % of its RAM limit) |
 | It was ready and in memory | — | Nothing (a failed download, for example) |
@@ -602,7 +602,24 @@ strict_target_deadline_sec = 120
 partial_cache_promote_startup_max_tiles = 0
 ```
 
-`prefetch_max_chunks` bounds work published per producer cycle, while
+In flight AutoOrtho looks every few seconds at a corridor along the aircraft's
+true track: every texture in it, the detail level X-Plane will ask for within
+the next `[streaming] paging_lead_seconds` (90), and when. What X-Plane needs
+soonest is downloaded first. X-Plane asks for a texture's levels at distances
+that depend on its window and field of view; AutoOrtho measures them in flight
+and keeps them per window in `~/.autoortho-data/paging_rings.json`. The
+corridor always reaches as far to the side as X-Plane reads (about 30 to
+40 nm); `prefetch_radius_nm` can only widen it. Prefetch runs from about 10 kt,
+so helicopters and slow aircraft have it too.
+
+While X-Plane's own downloads run, prefetch of textures needed soon keeps
+`[streaming] prefetch_live_share` (0.25) of the download slots, after
+X-Plane's. The counters `prefetch_ledger_read_chunks` and
+`prefetch_ledger_unread_chunks` in the log's STATS lines say how much of what
+was prefetched X-Plane then read.
+
+`prefetch_max_chunks` bounds work published per producer cycle (at least 512
+chunks for the corridor's coarse levels, which cost little), while
 `prefetch_admission_burst` bounds one candidate's coordinator pass. Queue,
 candidate, tile, JPEG, and predictive-build limits are derived independently
 from provider and memory capacity. A lookahead of `0` permits unlimited route

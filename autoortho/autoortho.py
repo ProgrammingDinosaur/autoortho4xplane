@@ -711,6 +711,12 @@ class AOMount:
                                 "local_time_sec": float(dt.local_time_sec),
                                 "pressure_alt": float(dt.pressure_alt),
                                 "sun_pitch": float(dt.sun_pitch),
+                                "track": dt.track,
+                                "turn_rate": float(dt.turn_rate),
+                                "vertical_speed": float(dt.vertical_speed),
+                                "scenery_loading": bool(dt.scenery_loading),
+                                "window_width": float(dt.window_width),
+                                "fov_deg": float(dt.fov_deg),
                                 "timestamp": time.time(),
                             }
                         self._shared_store.set(

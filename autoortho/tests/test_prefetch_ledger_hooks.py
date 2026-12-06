@@ -107,6 +107,33 @@ def test_prefetch_tile_found_complete_is_done(real_prefetcher, ledger):
     assert entry.done_mip == 3
 
 
+def test_prefetch_tile_orders_by_deadline_and_counts_its_chunks(real_prefetcher, ledger):
+    real_prefetcher._prefetch_tile(
+        22880, 34320, 16, "BI", first_mip=2, source="paging", due_s=30.0, imminent=True
+    )
+    tile = real_prefetcher._tile_cacher.tiles[(22880, 34320, "BI", 16)]
+    chunks = [c for grid in tile.chunks.values() for c in grid]
+    assert chunks and {c.priority for c in chunks} == {110}
+    assert all(c.prefetch and c.prefetch_imminent for c in chunks)
+    entry = ledger.get(prefetch_ledger.ledger_key(22880, 34320, 16))
+    assert entry.queued_chunks == {2: 16, 3: 4, 4: 1}
+
+
+def test_coordinator_chunks_reach_the_ledger(ledger):
+    key = PrefetchKey("test", 22880, 34320, 16, 17, "BI")
+    getortho._ledger_coordinator_published(key, "velocity")
+    getortho._ledger_coordinator_chunks(key, 64, 20.0)
+    getortho._ledger_coordinator_chunks(key, 10, 15.0)
+    read_key = prefetch_ledger.ledger_key(22880, 34320, 16)
+    assert ledger.get(read_key).queued_chunks == {0: 74}
+
+
+def test_a_read_is_noted_in_the_ledger(ledger, monkeypatch):
+    monkeypatch.setattr(getortho, "current_camera", lambda: None)
+    getortho.note_texture_wanted("t", 22880, 34320, 16, 4096, 2)
+    assert ledger.read_level((22880, 34320, 16), time.monotonic()) == 2
+
+
 def test_truncated_prefetch_is_still_noted(real_prefetcher, ledger):
     submitted, complete = real_prefetcher._prefetch_tile(
         22880, 34320, 16, "BI", max_chunks=3, source="simbrief"
@@ -250,8 +277,11 @@ def _camera(monkeypatch, lat, lon, track=90.0, speed=120.0):
 
 def test_never_queued_off_the_track_is_wide(near_tile, ledger, bumps, monkeypatch):
     lat, lon = near_tile.centre
-    # 20 km south of the tile, flying east: the tile is 20 km off the track.
-    _camera(monkeypatch, lat - 20_000 / 111_320, lon, track=90.0)
+    # South of the tile, flying east: the tile lies near the corridor's edge.
+    size_m = paging_model.tile_size_m(lat, 16, getortho.Tile.width)
+    off = 0.9 * getortho.spatial_prefetcher.corridor_half_width_m(size_m)
+    assert off > 10 * 1852  # the corridor is wider than the radius set
+    _camera(monkeypatch, lat - off / 111_320, lon, track=90.0)
     near_tile._note_near_miss(0)
     assert bumps == ["near_miss_never_wide"]
 
@@ -303,7 +333,7 @@ def test_starting_slow_or_no_position_counts_nothing(near_tile, ledger, bumps, m
     near_tile._read_starting = True
     near_tile._note_near_miss(0)
     near_tile._read_starting = False
-    _camera(monkeypatch, *near_tile.centre, speed=10.0)
+    _camera(monkeypatch, *near_tile.centre, speed=3.0)
     near_tile._note_near_miss(0)
     monkeypatch.setattr(getortho, "current_camera", lambda: None)
     near_tile._note_near_miss(0)

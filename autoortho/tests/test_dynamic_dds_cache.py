@@ -2778,6 +2778,29 @@ def _settle(cache):
     return cache.remeasure_recent()
 
 
+def test_finest_level_says_what_the_file_can_serve(
+        cache_dir, mock_tile, sample_dds_bytes, monkeypatch):
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    far = _tile_at(cache_dir, 40)
+
+    def finest(tile, zoom=None):
+        return cache.finest_level(tile.row, tile.col, tile.maptype, tile.tilename_zoom,
+                                  tile.max_zoom if zoom is None else zoom)
+
+    try:
+        assert finest(mock_tile) is None
+        _store_coarse_levels(cache, far, first_level=3)
+        assert finest(far) == 3
+        assert cache.store(mock_tile.id, mock_tile.max_zoom, sample_dds_bytes, mock_tile)
+        assert finest(mock_tile) == 0
+        assert finest(mock_tile, mock_tile.max_zoom + 1) is None
+        # Another texture format: the entry would be built again.
+        monkeypatch.setattr(_mock_cfg_module.CFG.pydds, "format", "BC3")
+        assert finest(mock_tile) is None
+    finally:
+        cache.close()
+
+
 def test_allocated_size_of_a_plain_file_is_its_size(tmp_path):
     from autoortho.aopipeline.disk_usage import allocated_size
     path = str(tmp_path / "plain.dds")

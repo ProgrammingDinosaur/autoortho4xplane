@@ -21,6 +21,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Hashable, Iterable, Optional
 
+try:
+    from autoortho.prefetch_corridor import deadline_priority
+except ImportError:
+    from prefetch_corridor import deadline_priority
+
 log = logging.getLogger(__name__)
 
 # The coordinator's gauges are published at most this often (performance plan,
@@ -910,12 +915,15 @@ class PrefetchCoordinator:
         gauge: Optional[Callable[[str, int], None]] = None,
         on_publish: Optional[Callable[[PrefetchKey, str], None]] = None,
         on_complete: Optional[Callable[[PrefetchKey], None]] = None,
+        on_chunks: Optional[Callable[[PrefetchKey, int, float], None]] = None,
     ):
         self.tile_cacher = tile_cacher
         # Prefetch ledger hooks (prefetch_ledger.py): a speculative source
-        # published the key, and a candidate completed. Best effort.
+        # published the key, a candidate completed, and chunks of it were
+        # queued (how many, and its ETA). Best effort.
         self.on_publish = on_publish
         self.on_complete = on_complete
+        self.on_chunks = on_chunks
         self.chunk_getter = chunk_getter
         self.scenery_id = str(scenery_id)
         self.admission_burst = max(1, int(admission_burst))
@@ -2108,7 +2116,10 @@ class PrefetchCoordinator:
                 chunk.priority = 0
                 chunk.prefetch = False
             else:
-                chunk.priority = max(100, 100 + candidate.quality_class)
+                # The soonest needed first, then work without a deadline.
+                chunk.priority = deadline_priority(
+                    candidate.eta_seconds, candidate.quality_class
+                )
                 chunk.prefetch = True
                 chunk.prefetch_imminent = candidate.imminent
             status = self.chunk_getter.submit_prefetch(
@@ -2195,6 +2206,10 @@ class PrefetchCoordinator:
         self._metric("prefetch_chunks_scanned", scanned)
         self._metric("prefetch_chunks_cache_hits", cache_hits)
         self._metric("prefetch_chunks_admitted", submitted)
+        if submitted and PrefetchSource.LIVE not in candidate.sources:
+            self._notify(
+                self.on_chunks, candidate.key, submitted, candidate.eta_seconds
+            )
         self._report()
         if capacity_blocked:
             return PrefetchBatchResult(

@@ -2092,6 +2092,35 @@ class DynamicDDSCache:
         except Exception:
             return False
 
+    def finest_level(self, row: int, col: int, maptype: str,
+                     tilename_zoom: int, max_zoom: int) -> Optional[int]:
+        """The finest level an open could be served from the entry's file.
+
+        0 for a complete entry, k for one that holds level k and every
+        coarser one, None for nothing servable at this zoom and format. For
+        prefetch: two ``stat`` calls, and the entry is not touched.
+        """
+        if not self._enabled:
+            return None
+        try:
+            dds_path, ddm_path = self._paths_for(
+                row, col, maptype, tilename_zoom, max_zoom
+            )
+            tile_id = f"{row}_{col}_{maptype}_{tilename_zoom}"
+            info = self._direct_info(tile_id, dds_path, ddm_path)
+            if info is None or info.max_zl != max_zoom:
+                return None
+            if self._direct_info_stale(info, info.dds_size):
+                return None
+            if info.full:
+                return 0
+            if info.needs_healing or info.finest_run is None:
+                return None
+            return max(1, info.finest_run)
+        except Exception as exc:
+            log.debug(f"DDS cache level lookup failed: {exc}")
+            return None
+
     def get_staging_path(self, tile_id: str, max_zoom: int, tile) -> Optional[str]:
         """Get a temp file path for native direct-to-disk writes.
 

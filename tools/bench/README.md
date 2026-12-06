@@ -8,13 +8,13 @@ judges its items by. Every figure there should come from these, run on an idle P
 | `replay.py` | Replays a trace of X-Plane's texture opens and reads against a mount, feeds positions through a fake X-Plane, samples every AutoOrtho process, writes one JSON per run |
 | `compare.py` | Prints runs side by side and evaluates the plan's gates and definition-of-done checks against the first (baseline) run |
 | `cut_trace.py` | Cuts a recorded flight's trace into a scenario: a window cut by opens, so every file opened in it is kept whole and none opened before it is half read |
-| `b0.py` | The performance plan's baseline B0 and its gates: the old code against this branch, 25 runs in order with a fresh app and home each, resumable; `--list`, `--smoke`, `--run`, `--report` (medians, definition of done 5 to 9, the gates) |
+| `b0.py` | The performance plan's baseline B0 and its gates: the old code against this branch, 25 runs in order with a fresh app and home each, resumable and run by section (a round, about two hours) with a `STOP` file between runs; B1 at the packaged wait policy, a run finished with other settings run again; `--list`, `--smoke`, `--run`, `--report` (medians, definition of done 5 to 10, the gates, each pass, fail or open) |
 | `make_scenario.py` | Makes a synthetic trace along a straight route from a mount's texture list, until a recorded one exists |
 | `fake_xplane.py` | Answers AutoOrtho's dataref (RREF) subscriptions with the trace's positions |
 | `sampler.py` | Per-process CPU seconds (user, kernel), working set, private bytes, threads, read and write bytes |
 | `chunk_store_gate.py` | Step 3's decision gate: chunk writes and texture reads, one file per chunk against the packed store |
 | `scorecard.py` | The prediction plan's scorecard from a recorded trace: ready share by level and phase, the rings, F7, miss causes; with `--log`, the in-place plan's gates W, R and M |
-| `predict_sim.py` | The prediction plan's simulator: a trace's demand replayed through the current and the patched prefetcher and a capacity model (Gate 0), and the line, core and zoom matrix |
+| `predict_sim.py` | The prediction plan's simulator: a trace's demand replayed through the prefetcher as it was, as Gate 0 proposed to patch it and as shipped, and a capacity model (Gate 0), and the line, core and zoom matrix |
 
 ## 1. Record a trace
 
@@ -25,6 +25,13 @@ DDS open, read and release, and the aircraft position once a second:
 ```powershell
 $env:AO_READ_TRACE = "D:\ao-traces\vagar-east.trace"; python -m autoortho
 ```
+
+In `cmd.exe` write `set AO_READ_TRACE=D:\ao-traces\vagar-east.trace`, with no
+spaces around `=` and no quotes: with them `cmd` sets a variable whose name
+ends in a space, and nothing is traced. The trace file appears as soon as
+X-Plane opens scenery, so check that it exists and grows before flying. The
+variable stays set in that window: a later start from it appends to the same
+file.
 
 Fly the route, then quit. Cut the trace into the plan's three scenarios (the
 first five minutes for `load`, twenty minutes of cruise for the other two)
@@ -41,9 +48,12 @@ python tools/bench/cut_trace.py D:\ao-traces\ref1.trace --start 0 --minutes 2 --
 `b0.py` runs the whole B0 protocol from a bench folder holding `b0.json` (the
 python, config, scenery root, mountpoint and the two checkouts) and those
 scenarios; its docstring has the order and the rules. Start with
-`--smoke` (two minutes on the old code), then `--run`, which can be
-stopped and run again: finished runs are skipped. `--report` prints the
-medians and the plan's checks.
+`--smoke` (two minutes on the old code), then `--run --sections 1` for
+one round (about two hours), which can be stopped and run again:
+finished runs are skipped. To stop between runs, put a file named `STOP`
+in the bench folder. `--report` prints the medians and the plan's checks,
+each pass, fail or open; after two rounds, a third is needed only if some
+are open.
 
 Without a recording, `make_scenario.py` imitates X-Plane's reading pattern
 (read_pattern.py) along a straight route; say so when quoting its results:
@@ -129,10 +139,15 @@ logs and the session report next to the trace before AutoOrtho starts
 again: a new session rotates the old one out.
 
 `predict_sim.py` replays what X-Plane asked for (each texture's levels and
-when) through a model of the current prefetcher and of the patched one
-(F1, F2, F4, F8), with the rings the trace measured, and prints the ready
+when) through a model of the prefetcher before the patches (`current`), of
+Gate 0's patched one (`patched`: F1, F2, F4, F8) and of the one in the code
+(`shipped`: it calls `prefetch_corridor.py` with the packaged constants),
+with the rings the trace measured, and prints the ready
 share (also by segment), miss causes, waits, leads and waste of each. `--matrix` runs 5, 20
 and 100 Mbit/s against 4, 8 and 16 cores and zoom shifts -1, 0 and +1.
+Give it the flight's own chunk size with `--chunk-kb` (bytes downloaded over
+chunks downloaded in its session report: 16 to 20 KB on the reference
+flights; the default of 9 KB came from the first two).
 
 Both need traces recorded since 2026-12-02 for a full answer: older ones
 have no level for opens that native reads served (the release's
