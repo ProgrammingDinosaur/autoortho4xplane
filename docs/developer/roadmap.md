@@ -8,8 +8,12 @@ decided, step 1c added for the native open; step 1b done. Updated
 2026-12-05: the reference flight (ref1) flown and replayed warm twice;
 K4 reopened by what the replays showed (R17) and fixed, step 2a added
 for its replay; gates W, R and M read on ref1. Step 2a done the same day:
-K4 closed, 100 % ready in flight warm. Gate 0 passes on ref1, final after
-the helicopter hop.
+K4 closed, 100 % ready in flight warm. Gate 0 passes on ref1. B0's rounds
+1 and 2 ran the same day; B1's runs are to be run again at the packaged
+wait policy. Updated 2026-12-06: the slow flight (heli1) flown, Gate 0
+final: it passes. The sequence is redrawn without the planner (P2, P4)
+and with the prefetcher patches as step 3a; gates W, R and M read on
+heli1. Steps 3 and 3a built the same day; their replays are to do.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -20,31 +24,33 @@ changes state, change it here and in its plan's status line.
 | Plan | The question it answers | State |
 |---|---|---|
 | [resource-usage-plan.md](resource-usage-plan.md) | Where RAM and CPU go by design | implemented |
-| [performance-gap-plan.md](performance-gap-plan.md) | The gap to OrthoStudio XP Live | implemented in code; its baseline and definition of done are not measured (steps 2 and 11 below); B0's protocol set up 2026-12-05, not run |
+| [performance-gap-plan.md](performance-gap-plan.md) | The gap to OrthoStudio XP Live | implemented in code; its baseline and definition of done are not measured (steps 2 and 11 below); B0's rounds 1 and 2 ran 2026-12-05; this branch's runs are to be run again at the packaged wait policy before its figures count |
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
-| [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c), K2 closes on its flight; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a |
-| [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 passes on ref1 and flight A (patched prefetcher 97.6 % cold at this PC's line), final after the helicopter hop |
-| [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; gates read on ref1 (one route, provisional): W open, R closed, M open; W and M on the cold flight only |
+| [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c), K2 closes on its flight; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, not flown, not merged |
+| [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %), not replayed, not flown |
+| [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1 |
 
 ## The sequence
 
-Stage letters: K ready share, P prediction, T in-place texture.
+Stage letters: K ready share, P prediction (PF: the prefetcher patches
+that Gate 0 put in the planner's place), T in-place texture.
 
 | Step | What | Stages | Size | Decides | Needs | State |
 |---|---|---|---|---|---|---|
 | 1 | Fly the central Mexico route twice with a read trace, read the traces | K1 to K6 | 2 flights | K2 and K6 closed or built; native reads on by default (K5); the cache budget | nothing | **done 2026-12-01**: K1, K3, K5, budget pass; K4 6.0 % (target 5 %); K2, K6 open (R14). The cache store race found by the review fixed |
 | 1b | Find the wait of native opens and releases (R14); native reads on by default on Windows; the trace counts native reads per handle, records `.ter` and `.dsf` opens and costs less (R16); the replay fails on read errors and reads counters per run | K5, K6, R15, R16 | S | | step 1 | done 2026-12-02. R14: a queue for the interpreter lock, which no Python change removes; K6 decided. Native reads on by default on Windows; trace, replay and sampler fixed. CI rebuilt the native libraries (aofast 1.2.0) |
-| 1c | The native open: `aofast.c` answers a ready texture's `getattr`, `open` and `release`; the first read calls Python once. Design first | K2, S5 of the hybrid plan | M to L | K2 closed on one flight | step 1b; its table of ready textures is the first piece of the texture table; may overlap step 2 | not started |
-| 2 | Measure: trace fields, simulator, scorecard, reference traces; memory, writes and live reads by kind; the performance plan's B0 and its gates | P0 (the in-place plan's T0 and the performance plan's B0 are part of it) | M | Gate 0 (patch the prefetcher or build the planner); gates W, R, M (how much of the in-place plan is built); the performance plan's open gates | step 1b | tools built 2026-12-02 (trace fields, scorecard, simulator, counters). Read from the 2026-12-01 flights: rings measured over the ground, F7 holds, Gate 0 passes provisionally on flight A (prediction plan, "P0 status"). Reference flight ref1 flown cold 2026-12-04 and replayed warm three times: ready in flight 10 % cold; 84 %, 86 % and, after step 2a, 100 % warm; F7 holds again; gates W open and M open on the cold flight only, R closed. The replay now puts back the reads native code answered. Gate 0 from the simulator on ref1 2026-12-05: passes (patched 97.6 % in flight at 36 Mbit/s, about 29 Mbit/s needed; current 56 %). B0's protocol decided and set up 2026-12-05 (performance plan, section 0: the code before the plan against this branch, scenarios cut from ref1, `tools/bench/b0.py`), not run. To do: run B0 (about 6½ h of an idle PC), the helicopter hop (Gate 0 final) |
+| 1c | The native open: `aofast.c` answers a ready texture's `getattr`, `open` and `release`; the first read calls Python once. Design first | K2, S5 of the hybrid plan | M to L | K2 closed on one flight | step 1b; its table of ready textures is the first piece of the texture table; may overlap step 2 | design proposed 2026-12-05 (ready share plan, under K6): a late open in C for textures in a ready table, the first read calls Python once, an unread open never does. Its step 1 (2026-12-05): warm, every unread open is of a ready texture; cold, 10 % of them (26 % of their time), the rest being textures not ready (the late open left open). Go for its code given 2026-12-06 |
+| 2 | Measure: trace fields, simulator, scorecard, reference traces; memory, writes and live reads by kind; the performance plan's B0 and its gates | P0 (the in-place plan's T0 and the performance plan's B0 are part of it) | M | Gate 0 (patch the prefetcher or build the planner); gates W, R, M (how much of the in-place plan is built); the performance plan's open gates | step 1b | tools built 2026-12-02 (trace fields, scorecard, simulator, counters). Read from the 2026-12-01 flights: rings measured over the ground, F7 holds, Gate 0 passes provisionally on flight A (prediction plan, "P0 status"). Reference flight ref1 flown cold 2026-12-04 and replayed warm three times: ready in flight 10 % cold; 84 %, 86 % and, after step 2a, 100 % warm; F7 holds again; gates W open and M open on the cold flight only, R closed. The replay now puts back the reads native code answered. Gate 0 from the simulator on ref1 2026-12-05: passes (patched 97.6 % in flight at 36 Mbit/s, about 29 Mbit/s needed; current 56 %). B0's protocol decided and set up 2026-12-05 (performance plan, section 0: the code before the plan against this branch, scenarios cut from ref1, `tools/bench/b0.py`); later that day run by sections (a round each, about two hours, a third only if a check is still open), with imagery quality (definition of done 10) in its report. Rounds 1 and 2 ran 2026-12-05 (performance plan, "Baseline B0: rounds 1 and 2"): cached CPU halved, read p95 down three to five times in cruise, item 6 closed by its gate; definition of done 5, 6 (memory) and 8 fail; but B1 ran under the user's `smooth` wait policy, so 10 was not a fair comparison, and B1's runs are to be run again at `balanced` (2 × 5 runs, about 1 h 50 min, from a checkout frozen at `b189b34a`). The slow flight heli1 flown 2026-12-06 and simulated: patched 99 %, Gate 0 final, with F9 and a shorter lead added to the patches (prediction plan, "Gate 0 on heli1"). To do: that rerun |
 | 2a | K4 again: partial entries served in flight from the levels they hold (ready share plan, R17); a third warm replay of ref1 | K4 | S | K4 closed; step 2's warm baseline | ref1's cache | **done 2026-12-05**: 9,319 of 9,319 opens that read in flight served from the cache, none refused or fallen back; K4 closed; the warm baseline |
-| 3 | True track, vertical speed, turn rate; the ring model saved per screen | P1 | S | path error under 5 degrees | nothing; may overlap step 2 | not started |
-| 4 | The texture file's format and its writer, not wired in; beside it, the planner in shadow with the texture table | T1, P2 | M, L | state block at the end of the file or a sidecar; Gate A | gate W for T1; Gate 0 and step 3 for P2 | not started |
+| 3 | True track, vertical speed, turn rate; the ring model saved per screen; waste counted in the prefetch ledger | P1 | S | path error under 5 degrees | nothing; may overlap step 2 | **built 2026-12-06**, exit passes: 0.1 to 0.2 degrees at the median on the three traces (3 to 10 before); the ring constant fits at 3,665 to 3,685 and is kept per screen (prediction plan, "P1 and PF status") |
+| 3a | Today's prefetcher patched: a corridor around the path, looked at every cycle, ordered by ring crossing, along the true track, a share kept while X-Plane reads, from about 5 m/s, a lead of at most about 120 s | PF (F1, F2, F4, F8, F6, F9) | M | the simulator's numbers kept by the code; Gate B, read with step 6 | step 3 (true track, waste counted). B1 runs from a frozen checkout, so it does not wait for B0's rerun | added 2026-12-06 by Gate 0, in place of the planner; **built the same day**: the simulator with the code's rule and constants gives 100, 97.8 and 99.2 % in flight with 10 to 14 % waste. To do: a cold replay of ref1 and of heli1 (its exit), then a flight |
+| 4 | The texture file's format and its writer, not wired in. (The planner in shadow, P2, was here: skipped, Gate 0, 2026-12-06) | T1 | M | state block at the end of the file or a sidecar | gate W | not started |
 | 5 | The cache stores through the one writer | T2 | L | | T1 | not started |
-| 6 | Background jobs build coarse levels as files | P3 | M | gate W read again on P3's writes, if it was closed | step 5 if gate W is open; otherwise first, on today's storage | not started |
+| 6 | Background jobs build coarse levels as files | P3 | M | gate W read again on P3's writes, if it was closed | step 3a (what is fetched is what gets built). Not step 5: decided 2026-12-06, first, on today's storage | not started |
 | 7 | Native reads follow the file's live state | T3 | M | | T2, K5 closed, gate R | not started |
-| 8 | The planner on; then the load-level floor, with the texture table as the cache's index and level-0 eviction | P4, then P5 and T5 | L, S, M | Gate B | P2, P3; T2 for T5 | not started |
-| 9 | Tiles and the background builder build into the file | T4 | L | gate M, read again after step 8 | T3, step 8 done | not started |
-| 10 | Governor, start and route, yielding | P6, P7, P8 | M, M, S | | P4 | not started |
+| 8 | The load-level floor, with the texture table as the cache's index and level-0 eviction. (The planner on, P4, was here: skipped, Gate 0, 2026-12-06; Gate B moved to steps 3a and 6) | P5 and T5 | S, M | load-level reads ready: at least 95 % | steps 3a and 6; T2 for T5 | not started |
+| 9 | Tiles and the background builder build into the file | T4 | L | gate M, read again after step 8 | T3; steps 3a, 6 and 8 done | not started |
+| 10 | Governor, start and route, yielding | P6, P7, P8 | M, M, S | | steps 3a and 6 (P6's levers and P8's rules were the planner's: restated for the patched prefetcher) | not started |
 | 11 | Retire the old writers; wait or open in C if its gate opened; Linux and macOS (beta: recorded, not gating); comparison flights against OrthoStudio XP | T7, T6, P9, S4 of the hybrid plan | S | the performance plan's definition of done | everything above | not started |
 
 ## Rules of the order
@@ -53,21 +59,25 @@ Stage letters: K ready share, P prediction, T in-place texture.
   built (with `develop` merged for the prefetch admission fix).
 - **Measure before building.** Step 2 can cut whole steps (below).
 - **Storage before the stage that multiplies writes** (5 before 6) when
-  gate W says the writes cost: the planner writes many levels, and today
+  gate W says the writes cost: the level builder writes many levels, and today
   each one rewrites and syncs a JSON sidecar. If gate W is closed, P3
-  goes first on today's storage and counts its own writes.
+  goes first on today's storage and counts its own writes. *2026-12-06:*
+  the gate disagreed between the two routes, and P3 goes first.
 - **Windows decides.** Linux and macOS are beta for these plans (decision
   of 2026-11-26): their tests run and their numbers are recorded, and no
   stage waits on them.
 - **One branch at a time on the cache and on the tile from step 5 on.**
-  P4 and T4 change the same parts of `getortho.py` and never overlap.
-- **The riskiest stage last of its plan** (T4), after the planner has
-  changed how much is built through tiles.
+  P3 and T4 change the same parts of `getortho.py` and never overlap
+  (until 2026-12-06 this named P4, now skipped; step 3a changes the
+  prefetcher, not the tile).
+- **The riskiest stage last of its plan** (T4), after the patches and
+  the level builder have changed how much is built through tiles.
 
 ## What can fall away
 
 - **Gate 0 passes** (the patched prefetcher is enough): P2 and P4 are
-  skipped; the texture table is then built by T5 alone, if the in-place
+  skipped. **This happened on 2026-12-06.** The texture table is then
+  built by step 1c (its first piece) and T5 alone, if the in-place
   plan still needs it.
 - **Gate W stays closed on today's flights and on P3's:** T1 to T7 are
   not built. (Until 2026-12-01 gate W opened whenever P3 was planned,
@@ -81,10 +91,14 @@ W opened on the cold flight (3.0 GB an hour written above what was
 kept), R stayed closed, M opened (3.1 GB of tile buffers at the median).
 After step 2a a warm pass opens neither W nor M (0.07 GB written, no tile
 buffers), so both turn on what a cold flight builds through tiles.
-Gate 0 passes on ref1 (2026-12-05) as on flight A: if the helicopter hop
-keeps it, P2 and P4 fall away (steps 4 and 8 lose the planner) and the
-patches (F1, F2, F4, F8 and F6, perhaps F9) take a step of their own
-before P3. With R17 fixed, the paging model
+Gate 0 is final (2026-12-06): it passes on flight A, ref1 and heli1. P2
+and P4 fall away (steps 4 and 8 lose the planner) and the patches (F1, F2,
+F4, F8, F6, F9 and a lead of at most about 120 s) take a step of their own
+before P3: step 3a in the table above, redrawn the same day. On heli1
+gate W stayed closed (0.3 GB an hour written above what was kept), R
+stayed closed and M opened again (1.2 GB of tile buffers), so the two
+routes disagree on W alone, and with it on whether steps 4 and 5 come
+before step 6. With R17 fixed, the paging model
 no longer decides which cache entries are served, only what is fetched
 ahead, so P1 matters for prefetch alone.
 
@@ -95,19 +109,46 @@ other plans point to it.
 
 | Piece | Home | Used by |
 |---|---|---|
-| The texture table (one row per texture: what is ready, what X-Plane holds) | prediction plan, design part 1 | P2's planner, the cheap open (hybrid N3), the native open (K2, K6; step 1c builds its first piece: ready textures and their size), the in-place plan's index and eviction (T5) |
+| The texture table (one row per texture: what is ready, what X-Plane holds) | prediction plan, design part 1 | P2's planner (skipped 2026-12-06), the cheap open (hybrid N3), the native open (K2, K6; step 1c builds its first piece: ready textures and their size), the in-place plan's index and eviction (T5) |
 | The measurement stage (one replay harness, one scorecard, one "done when") | prediction plan, "P0 in detail" | Gate 0 and Gate A of the prediction plan; gates W, R, M of the in-place plan; the performance plan's baseline B0 and its gates |
 
 ## Next action
 
-Step 2a is done (2026-12-05): K4 closed, and the warm baseline is 100 %
-ready in flight. Gate 0 passes on ref1 the same day (prediction plan,
-"Gate 0 on ref1"); the check against the measured cold flight found
-nothing against the simulator but could not confirm its current
-prefetcher either. The rest of step 2: B0 and its gates, set up
-2026-12-05 and waiting for an idle PC (`b0.py --smoke`, then `--run`; the
-performance plan, section 0); the helicopter hop last, which makes Gate 0
-final, and then the sequence is redrawn without P2 and P4 if it holds.
-B0 must be measured before the prefetcher patches land, or its B1 side
-measures them too. Step 1c's design (ready share plan, K6)
-can go beside them.
+*2026-12-06.* Step 2 is done but for B0's rerun. Gate 0 is final (the slow
+flight heli1; prediction plan, "Gate 0 on heli1"): today's prefetcher is
+patched, the planner is not built, and the sequence above is redrawn
+(step 3a added; steps 4, 8 and 10 changed). Steps 3 and 3a are built, with
+the simulator's numbers kept; what they do in the running program is not
+measured yet.
+
+Waiting on a test or on an idle PC:
+
+- **R18's fix** (branch `fix/r18-coarse-missing-color`, confirmed on a
+  `load` replay, not flown, not merged): one load from the branch's
+  folder on ground not flown since the cache was emptied. If the distant
+  terrain is still black, there is a second defect (ready share plan,
+  "Implementation status", 2026-12-06).
+- **B1's runs again at the packaged wait policy** (`b0.py --run
+  --sections 1`, twice, about 1 h 50 min idle; the performance plan,
+  section 0), then its report; a third round only if a check stays open.
+  B1 runs from a checkout frozen at `b189b34a`, so code can land on the
+  branch before the rerun without being measured by it.
+- **Step 3a's exit:** a cold replay of ref1 (about two hours) and of heli1
+  (a bit over one), each into an empty cache of its own: miss causes other
+  than `late` under 5 % of the asks, and the waste counters beside the
+  simulator's waste. Before step 6, so that P3 starts from measured misses.
+
+Next code, proposed in this order:
+
+1. Step 6 (P3), which turns the corridor's downloads into files and keeps
+   a builder going while X-Plane reads. It is what step 3a's gain waits
+   for: without it a predicted coarse level is still built by X-Plane's
+   read.
+2. Step 1c's code (ready share plan, K6: design proposed 2026-12-05, go
+   given 2026-12-06; its first step, the count of ref1's unread opens, is
+   done). It may be written while the replays run, from this checkout: they
+   run from a frozen one.
+
+*Decided 2026-12-06:* step 6 comes before steps 4 and 5, on today's
+storage, and counts its own writes. Gate W opened on ref1 and stayed closed
+on heli1 (the in-place plan, T0); it is read again on P3's writes.

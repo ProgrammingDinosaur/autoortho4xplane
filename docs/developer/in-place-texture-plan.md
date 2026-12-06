@@ -3,7 +3,8 @@
 Date: 2026-11-26. **Status: proposal. Nothing here is implemented.**
 Gates W, R and M were read on the reference flight of 2026-12-04 (one
 route, so provisional): W open, R closed, M open, W and M on the cold
-flight only (the third warm replay, 2026-12-05). See T0.
+flight only (the third warm replay, 2026-12-05). Read again on the slow
+reference flight of 2026-12-06: W closed, R closed, M open. See T0.
 
 Related: [hybrid-read-path-plan.md](hybrid-read-path-plan.md) (closed: a
 ready texture is read in C at close to the speed of a plain file),
@@ -490,6 +491,28 @@ R17 opened. W and M open on the cold flight only, and both come down to
 what a cold flight builds through tiles. By the roadmap's rule T1 and T2
 come before P3. Nothing in this plan falls away on these numbers.
 
+*Read 2026-12-06 on heli1* (the prediction plan's slow reference flight,
+cold, a session of 74 minutes with 63 in the air and 96 km flown; code
+`b189b34a`; `D:\ao-traces\heli1\scorecard.json`):
+
+| | Cold flight | Gate |
+|---|---|---|
+| Texture written; kept | 2.98 GB; 2.63 GB | |
+| Written above kept, per hour | 0.29 GB (1.13 times what is kept) | **W closed** |
+| Written by kind | levels 1.27 GB, rows 1.11 GB, whole textures 0.67 GB, sidecars 0.007 GB; 5,982 `fsync`s | |
+| Built reads through Python, per 25 minutes | 7.3 s (4,512 reads, 21.5 s) | **R closed** |
+| Tile buffers, median; 90th percentile; share of the worker | 1.19 GB; 1.87 GB; 42 % | **M open** |
+| Row built to servable | 1,249 rows, 20 ms at the mean, none over 1 s | |
+
+Two routes are read now, as the rule asks. R is closed on both and M is
+open on both, on cold flights. W disagrees: it opened on ref1, a jet
+cruise that built 23 GB in two hours, and stayed closed on heli1, a slow
+flight that builds little. So ref1's reading alone puts T1 and T2 before
+P3; *decided 2026-12-06:* one route of two is not enough, P3 goes first on
+today's storage and W is read again on its writes. Gate 0 passed the same day: the planner (P2,
+P4) is not built, so T1 no longer runs beside P2, and what T3 and T4 wait
+for is the prefetcher patches and P3 (roadmap steps 3a and 6).
+
 ### T1. The state block and the writer
 
 `aopipeline/aotex.c` and `.h`, `AoTex.py`, added to the three Makefiles.
@@ -611,7 +634,10 @@ plan: T0 is measured with the prediction plan's P0; T1 runs beside P2; T2
 comes before the level builder (P3) if gate W is open on today's flights,
 otherwise P3 goes first on today's storage and W is read again on it; T3
 before the planner is switched on (P4); T5 (which needs T2) with P5; T4
-after P4, never together with it; T7 and T6 last.
+after P4, never together with it; T7 and T6 last. *2026-12-06:* Gate 0
+passed and P2 and P4 are skipped: where this says P4, read the
+prefetcher patches and P3 (roadmap steps 3a and 6), and T1 stands alone
+in step 4.
 
 ## Risks
 

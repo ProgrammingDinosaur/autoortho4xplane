@@ -10,7 +10,8 @@ reopened.** On the warm replays of the reference flight (roadmap step 2)
 the open refused partial entries in flight that held the level X-Plane
 read (R17). Fixed the same day. **2026-12-05: K4 closed** on a third
 warm replay: every open that read in flight came from the cache, and
-none was refused as too coarse. On the second flight 85 % of the textures came from the cache
+none was refused as too coarse. **2026-12-05: step 1c's design
+proposed** (under K6). On the second flight 85 % of the textures came from the cache
 file (0.6 % in flight 3 of 2026-11-25) and nothing was evicted. What
 still costs is the open and release of a ready texture: 4 ms and 2 ms at
 the median. That is not a fixed wait but a queue for the interpreter
@@ -386,7 +387,13 @@ downloaded 2.6 GB, against 0.3 GB in the second, which built none. Its
 loading screen waited 142 s on live tiles; the second waited 1 s. The
 first warm pass over a route flown short of bandwidth finishes the cold
 flight's work. Nothing to change here: fetching ahead is the prediction
-plan's.
+plan's. *Reopened 2026-12-05:* B0's replays of ref1's own windows, on the
+same line, built 9 such levels on `load` and 18 on `cruise-cold`, against
+16,128 and 2,076 to 3,194 on this branch (performance plan, "Baseline B0:
+rounds 1 and 2"), and a slow flight showed them as dark distant textures.
+So it is not bandwidth alone; to be found. *Found and fixed the same
+evening on branch `fix/r18-coarse-missing-color`, whose copy of this
+finding holds the rest; see "Implementation status", 2026-12-06.*
 
 ## The plan
 
@@ -630,6 +637,247 @@ the size `getattr` must report, kept right by Python when an entry is
 stored, healed or evicted, and when the target zoom of a texture changes.
 The design comes first, in this plan. On the flight after it, the two
 conditions above judge what is left: the first read's call into Python.
+
+### Step 1c: the native open (design, proposed 2026-12-05)
+
+K6's decision made concrete. Go for the code given 2026-12-06. B0's B1
+side runs from a frozen checkout, so it does not measure this.
+
+**What it saves.** In ref1 X-Plane opened textures 67,132 times, and
+11,458 of those opens read (17 %). The other 55,674 opened, asked the
+size and closed. Each costs three callbacks today (`getattr`, `open`,
+`release`), and each callback waits its turn for the interpreter lock
+(R14): flight B spent 213 s in opens and releases in 35 minutes, 4 ms
+and 2 ms at the median in bursts. On the third warm replay the
+scorecard's ready texture share was 99.9 %. With this design an open of
+a ready texture that reads nothing never calls Python, and one that
+reads calls it once, at its first read.
+
+**What C answers.** `aofast.c` takes four more fields of the mount's
+`fuse_operations`, as it took `read`: `getattr`, `fgetattr` (FUSE 2:
+Windows, macOS), `open` and `release`. It keeps the Python callbacks it
+replaced. For a path in the ready table (below):
+
+- `getattr` and `fgetattr` copy a stat template Python made once with
+  today's `_getattr_dds` values (mode 33206, one link, block size, uid,
+  gid), then write the row's size and the time now into it. Python passes
+  the offsets and widths of `st_size` and the three time fields from
+  mfusepy's `c_stat` (the seconds field is 4 bytes on Windows), so C
+  includes no FUSE header, as for `fh`. An `fgetattr` with any tagged
+  handle answers from its slot's size, even if the row is gone since.
+- `open` with read-only flags claims a slot in a new state, LAZY: no file
+  is opened. The slot keeps the row's id and size, and `fi->fh` gets the
+  tagged handle (tag, generation, slot), as a Python-registered open does
+  today. Other flags go to Python (every open in flight B had flags 0,
+  K0).
+- `release` of a LAZY slot frees it in C. For a slot a read bound to a
+  file (below), it waits for reads in flight as `aofast_unregister`
+  does, closes the file, frees the slot and queues a release note for
+  Python. A slot Python's own open registered still calls Python's
+  release, as today.
+
+Every other path goes to the Python callback, which answers as today,
+and so does anything C has a doubt about: a table miss, a path longer
+than the table keeps, no free slot, the switch off. A miss costs one hash
+and one compare.
+
+**The first read.** C's read finds the slot LAZY, moves it to BINDING
+with one compare-and-swap and hands the read to Python. Python's read
+sees a tagged handle it has no entry for and does today's open of the
+texture there, under a lock per handle: `open_disk_texture`, then one of
+two outcomes.
+
+- *Bind:* a new call, `aofast_bind`, registers the cache file into this
+  slot, which becomes ACTIVE with the same handle.
+- *Live tile:* when the entry is not servable any more (evicted,
+  rewritten, a live tile already open for the texture), Python opens a
+  live tile and marks the slot DISABLED, so every later read goes to
+  Python.
+
+Then Python answers the read the usual way. A second read of the same
+handle meanwhile sees BINDING, goes to Python and waits on the same lock.
+This is K2's "open late" (design 1) with the lateness in C. The reads
+after the first are native, as today. One texture keeps one source: the
+choice between direct and live is made once, at the first read.
+
+**The ready table.** It is the first piece of the texture table
+(prediction plan, design part 1), in C because the callbacks read it
+without Python. It holds one row per texture path X-Plane may ask for:
+
+- the path exactly as FUSE passes it (UTF-8, up to 128 bytes);
+- the size `getattr` must report;
+- a row id.
+
+It is an open-addressed hash table of 65,536 rows, read under a shared
+reader-writer lock (SRW lock on Windows, `pthread_rwlock` elsewhere) and
+written by Python under the exclusive one. When it is full a put is
+refused and counted, and the path stays with Python. Only the size lives
+in C. Everything else about the texture (row, column, map type, zoom,
+target zoom, cache key) lives in Python's half of the table, keyed by the
+row id. A miss is always safe.
+
+**How Python keeps it right.** The first read opens late and checks
+everything as today's open does. So a row promises one thing only: the
+size. A row that is stale in any other way costs nothing: an open that
+never reads served nothing, and one that reads finds out at the bind.
+Python puts a row when it knows a texture is servable at its current
+target zoom, and drops it when the size could change:
+
+- *Put:* after a Python open serves a texture from its cache file (the
+  path X-Plane used), and when the cache stores an entry that makes a
+  texture servable (the canonical path
+  `/textures/{row}_{col}_{maptype}{zoom}.dds`).
+- *Drop:* when the entry is evicted or invalidated, and when a Python open
+  of the path finds it not servable for a reason that will not pass
+  (stale, another zoom, needs healing).
+- *Clear:* when a setting changes the size of any texture (max zoom, the
+  near-airport zoom, the texture cap, the map type override, the DDS
+  format), when serving from disk or partial direct reads are turned off,
+  and at stop.
+- **Dynamic zoom: off.** With `max_zoom_mode = dynamic`, a texture's
+  target zoom follows the predicted altitude, so its size can change
+  between two opens. The native open stays off in that mode until it is
+  measured. Fixed is the default and this PC's setting.
+
+Seasons change no row: the colour table applies to reads, and the bind
+takes it as today's open does.
+
+**What Python still learns.** An open answered in C queues a note: the
+row id and the time. A thread drains the notes ten times a second, one
+turn of the lock per batch, and does what today's open does with them:
+`note_texture_requested` for load-ahead, and the cache's last-use time
+for eviction.
+
+A release note gives Python what today's release does: unpin the entry,
+close the `DiskTexture`, close a live tile, feed the wanted-level
+samples.
+
+The queue is a fixed ring of 65,536 notes, kept in order, so a release
+note follows its open's. When the ring is full, an open note is dropped
+and counted (a missed hint). A release note is never dropped: that
+release calls Python as today.
+
+Two costs, both accepted:
+
+- *A note's time is late by up to 100 ms.*
+- *An unread open pins nothing.* The entry of a texture X-Plane holds may
+  be evicted at the budget. A read after that binds to nothing and goes
+  live, as a miss does today. Eviction takes the oldest first, and the
+  notes keep the textures X-Plane opens newest.
+
+**The read trace.** With `AO_READ_TRACE` on, C times each `getattr`,
+`open` and `release` it answers and puts them in the same ring. The
+drain writes them as `getattr`, `open` (`tier: "native_open"`) and
+`release` events with the row's path, so the scorecard and K2 count them.
+Times come from the clock `time.monotonic()` uses (QueryPerformanceCounter
+on Windows, CLOCK_MONOTONIC elsewhere). C's time is the callback's own,
+without the file system's queue in front of it. So the replay also
+records open and release times on the client side (what X-Plane waits
+for), and K2 is read on both.
+
+**Starting.** A new setting, `[streaming] native_open`, is off by default
+until K2's run passes, then on wherever native reads are on (Windows).
+Python turns it on in C only after the first DDS access has started the
+flight tracker and the runtime services, which today's `getattr` and
+`open` start. Until then every callback is Python's.
+
+**Counters**, in STATS like the native read counters:
+
+- `native_getattr`, `native_opens`;
+- `native_opens_unread`: released in C without a read;
+- `native_late_opens`, split into `native_late_direct` and
+  `native_late_live`;
+- `native_releases_queued`, `native_notes_dropped`;
+- `native_ready_rows`, `native_ready_puts_refused`;
+- `native_ready_misses_dds`: table misses of paths ending in `.dds`.
+
+**Tests**, through ctypes as `test_native_reads.py` does:
+
+- the table: put, find, drop, clear, full, a long path;
+- an open and release with no read never calls Python (a counting
+  callback stays at 0);
+- open, read, read, release calls Python once, and the reads after the
+  first are native;
+- two threads making the first read together bind once;
+- a row whose entry was evicted binds to nothing and serves the read
+  byte-equal from a live tile;
+- an `fgetattr` after its row was dropped reports the opened size;
+- the stat template matches mfusepy's own fill;
+- the ring full: open notes are dropped, a release calls Python;
+- with the switch off, everything is exactly as today.
+
+On the mount, every order of K2's risks (open and release; open, read,
+release; two opens of one texture, one reading), and the fallback tests
+unchanged.
+
+**Order.**
+
+1. Before code, from ref1's cold trace and warm 3: the unread opens by
+   tier at open (*done 2026-12-05*: "Step 1's count" below). On a cold flight a texture that is not ready keeps
+   today's open, so the native share there is the ready share. Also
+   whether WinFsp calls `getattr` or `fgetattr` around each open.
+2. The table and `getattr`.
+3. Open, release, the bind and the notes.
+4. The trace events, and the replay's client-side times.
+5. A warm replay of ref1 with the switch on and off, then one flight. CI
+   builds the library (aofast 1.3.0).
+
+**Done when** K2's rule holds on the warm replay and then in a flight: an
+open that reads nothing takes under 0.5 ms at the median and under 15 s
+in all per 25 minutes, with byte equality and the fallback tests
+unchanged. Then K6's two conditions judge what is left: the first read's
+call into Python.
+
+**Risks.**
+
+- *The callbacks every path passes become C:* any fault takes the mount
+  down. So the fixed arrays, clipped lengths and slot rules of `aofast.c`
+  hold here too, and a doubt goes to Python.
+- *A lost release note would leak a pin:* release notes are never
+  dropped.
+- *A row wrong about the size would hand X-Plane a short or long file:*
+  rows are dropped on every store, eviction and setting change, and
+  dynamic zoom is off.
+
+**Left open.** On a cold flight the unread opens of textures that are
+not ready keep the Python open, and today that open creates the live
+tile. A late open for them too would cover cold flights: a size row for
+every DDS path, and the tile made at the first read. But it changes when
+tiles start, so it is not in this step. Step 1's count decides whether
+it is worth one.
+
+**Step 1's count (2026-12-05).** From ref1's cold trace and its third
+warm replay, pairing as `read_trace.summarize` does (a native open read
+something unless its release says `native_reads` 0). Times are the
+trace's own, measured inside the callbacks:
+
+| ref1 | Cold flight | Warm 3 |
+|---|---|---|
+| Texture opens, of which read nothing | 67,132, 55,674 | 67,132, 55,632 |
+| Unread opens of ready textures (tier `direct` or `partial` at open) | 5,448 (9.8 %): loading screen 0.2 %, in flight 13.2 % | 55,632 (100 %) |
+| Unread opens of textures not ready (tier `live`) | 50,226 (90.2 %) | 0 |
+| Their open time: ready, not ready | 28.9 s, 101.4 s | 55.4 s, - |
+| Their release time: ready, not ready | 9.6 s, 10.7 s (half the `live` releases carry a time) | 21.7 s, - |
+| Open median, every open of the tier: `partial`, `direct`, `live` | 4.49, 0.45, 0.48 ms | 0.37, 0.34 ms, - |
+| `getattr` on textures | 134,270 calls, 2.00 an open, 0.8 s | 134,264, 2.00 an open, 0.6 s |
+
+- **Warm, the native open covers every unread open.** Inside the
+  callbacks they cost 77 s over 131 minutes (14.7 s per 25 minutes, open
+  median 0.37 ms), at K2's line already. What these times leave out is
+  the queue for the interpreter lock in front of each callback (R14),
+  so the step is judged by step 4's client-side times, switch on
+  against switch off, not by the trace's.
+- **Cold, it covers 10 % of the unread opens but 26 % of their time:**
+  on a cold flight the ready opens are the slow ones (a `partial` open
+  takes 4.5 ms at the median beside the flight's downloads and builds).
+  The textures not ready hold the other 74 % (112 s in 131 minutes) and
+  90 % of the count, all of the loading screen's. That is the late open
+  above: worth its own design after this step, judged by the same
+  client-side times on a cold replay.
+- **Two `getattr` calls an open,** both cheap inside (0.8 s in all) but
+  each a turn for the lock. The trace's `getattr` events carry no handle,
+  so whether WinFsp's second call is a `fgetattr` stays for step 2, which
+  answers both.
 
 ## Found on the way, outside this plan
 
@@ -1159,10 +1407,50 @@ errors. Files in `D:\ao-traces\ref1\warm3` and `runs`.
 - **This replay is step 2's warm baseline.** The prediction plan's warm
   definition of done (99 % in flight) holds on ref1.
 
+**2026-12-06: R18 on the slow flight, and what the black textures are.**
+No code change on this branch.
+
+- **The cause and the fix are on branch `fix/r18-coarse-missing-color`**
+  (commit `893a2e26`, not merged, not pushed): under `smooth` the build
+  of a new texture's base level got no wait, so on a cold cache it and
+  every coarser level were painted in missing colour; the fix lets that
+  one build wait up to `far_wait_seconds` under every policy. The
+  branch's copy of R18 above holds the evidence, the fix and its
+  confirming replay (a `load` replay under `smooth`: 0 painted levels
+  against 16,128 to 16,218, the load no longer). Take that copy when the
+  branch is merged.
+- **The slow flight heli1** (prediction plan, "Gate 0 on heli1") ran
+  without the fix, under `smooth`: while X-Plane loaded the flight, 1,742
+  textures had no base chunk in time and 15,678 levels were painted, 9 a
+  texture (levels 5 to 13; level 4 was real). `29216_14864`, for one, was
+  stored with level 4 alone.
+- **What the user sees** on that flight: distant terrain newly loaded is
+  black, "no olive, literal black", until X-Plane reads finer levels
+  close by. Missing colour is a dark olive (66, 77, 55). The distance
+  and the moment fit R18; that painted levels show as black is not
+  explained.
+- **The black entries in X-Plane's texture browser are not this.** All
+  77 readable ones in the user's screenshot are water masks
+  (`<row>_<col>_ZL<z>.png`, which a `_sea_overlay.ter` names as its
+  `BORDER_TEX`): 8-bit greyscale files of the scenery package, not
+  imagery. 44 % of the flight's textures have one. No
+  stand-in mask was served, and the two decoded are over 99 % white: the
+  browser seems to draw them black whatever they hold.
+- **The test that is left**, the user's: start AutoOrtho from the
+  branch's folder and load on ground at least 300 km from anything flown
+  since the cache was emptied (X-Plane reads level 4 out to 290 km).
+  With the fix `lower_mipmaps_built_with_missing_color` should stay near
+  zero and `base_level_wait_floor` count about one per new texture. If
+  the distant terrain is black all the same, there is a second defect,
+  not looked for yet.
+
 ## What is left
 
 In the order of [roadmap.md](roadmap.md). Step 1b is done (2026-12-02);
 K4 closed 2026-12-05 (step 2a).
+
+R18's fix: the user's load test from its branch ("Implementation status",
+2026-12-06), then the merge, which is the user's call.
 
 Step 1c:
 
@@ -1170,6 +1458,8 @@ Step 1c:
    design first (what C answers, the table it reads, how Python keeps it
    right, the size `getattr` must match), then the code, then one flight.
    K2 closes on that flight. Needs CI's 1.2.0 libraries for its traces.
+   *Design proposed 2026-12-05* (under K6, "Step 1c"): a late open in C
+   for textures in a ready table; waits for review, and its code for B0.
 
 Not blocking: a second route flown twice at max zoom 16, for the rule
 that numbers come from two routes.
