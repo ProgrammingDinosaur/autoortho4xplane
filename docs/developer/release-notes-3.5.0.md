@@ -20,8 +20,11 @@ text. This part above the line does not.
   limits".
 - *Settled 2026-12-07:* the PYTHONPATH fix of 3.4.3 is merged in from
   `main`. It is not listed, because 3.4.3 users already have it.
-- **The upgrade section** describes what the code does. Read it again after
-  the upgrade test on a copy of a 3.4.3 cache.
+- *Settled 2026-12-07:* the upgrade section, tested on a copy of an old cache
+  (roadmap, "The upgrade test"). What it said about going back was wrong and is
+  corrected: 3.4.3 uses few of the built textures.
+- **The native open** is listed as an experiment, off by default. If the replay
+  and the flight say it ships on, it belongs under "Main changes".
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
   Home while the imagery cache is being moved.
 
@@ -79,8 +82,8 @@ The loading screen always waits for nearby scenery, whatever you choose.
 
 ### Heads-up when upgrading
 
-- **Your imagery cache is moved to the new format.** This runs in the background while AutoOrtho isn't streaming, and Home shows the progress. You can fly at any time: the move pauses for the flight and continues afterwards, and imagery that hasn't moved yet still works.
-- **Going back to 3.4.3 means downloading imagery again.** Older versions can't read the new files, and that includes imagery you downloaded on the map. Textures that are already built are kept. If you want to be able to go back, copy your cache folder before updating. Or keep the old format: close AutoOrtho 3.4.3, add `chunk_store = False` under `[cache]` in its config file (`.autoortho` in your user folder), and then install 3.5.0 by hand.
+- **Your imagery cache is moved to the new format.** This runs in the background while AutoOrtho isn't streaming, and Home shows the progress. You can fly at any time: the move pauses for the flight and continues afterwards, and imagery that hasn't moved yet still works. On my PC it took about a minute for 176,000 images (3 GB) on an SSD.
+- **Going back to 3.4.3 means downloading imagery again.** Older versions can't read the new files, and that includes imagery you downloaded on the map. They can't use most of the textures 3.5.0 has built either. If you want to be able to go back, copy your cache folder before updating. Or keep the old format: close AutoOrtho 3.4.3, add `chunk_store = False` under `[cache]` in its config file (`.autoortho` in your user folder), and then install 3.5.0 by hand.
 - The long-term cache folder keeps its old format.
 - On Linux and macOS, the faster reads outside Python are off by default because I haven't measured them there. To try them, set `native_direct_reads = True` under `[streaming]`.
 
@@ -95,6 +98,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 
 - Cached textures are served directly from their file, including textures that only have their lower detail levels, in flight and on the loading screen.
 - Windows: reads of cached textures are answered in native code (`native_direct_reads`).
+- Experimental, off by default: native code can also answer when X-Plane only opens a cached texture without reading it, which it does most of the time. To try it, set `native_open = True` under `[streaming]`. It needs the fixed maximum zoom level.
 - Downloaded imagery is kept in a packed store instead of one file per image (`chunk_store`). It also remembers for 30 days where the provider has no imagery, so open sea isn't requested again every session.
 - AutoOrtho starts with one download process and adds more only under load (`provider_broker_autoscale`), and the separate statistics process is gone.
 - Diagnostics and statistics cost much less, and the window refreshes less often when it's hidden or minimized.

@@ -708,7 +708,7 @@ stored, healed or evicted, and when the target zoom of a texture changes.
 The design comes first, in this plan. On the flight after it, the two
 conditions above judge what is left: the first read's call into Python.
 
-### Step 1c: the native open (design 2026-12-05, code 2026-12-06)
+### Step 1c: the native open (design 2026-12-05, code 2026-12-06, on a mount 2026-12-07)
 
 K6's decision made concrete. B0's B1 side runs from a frozen checkout, so
 it does not measure this.
@@ -719,9 +719,38 @@ the setting off by default: `aofast.c` 1.3.0, `AoFast.py`,
 `_bind_late` in `autoortho_fuse.py`, and the client-side open times in
 `tools/bench/replay.py` (`open_times`). `test_native_open.py` covers the
 test list below through mfusepy's own callbacks, with no FUSE driver under
-them. Not done: a run on a real mount, a Linux or macOS build, the warm
-replay with the switch on and off, and the flight. The bundled library is
-still 1.2.0, so the setting does nothing until CI has built 1.3.0.
+them.
+
+**State (2026-12-07).** Run on a real mount and merged: it goes into 3.5.0,
+still off by default. The release builds compile the native library from
+this source (`windows-native.yml`, `build_release.yml`), so a packaged app
+has aofast 1.3.0. The library files in the repository are still 1.2.0: when
+the app is started from source the setting does nothing until they are
+rebuilt.
+
+On Windows (WinFsp), from the cruise scenario's trace and its filled cache:
+
+- *The same bytes.* Four runs from identical copies of the cache, two with
+  the setting on and two off: all 15,417 reads are equal. One texture
+  changes between the two passes of a run, with the setting off too.
+- *What C answered.* 62,825 opens, of which 55,179 never reached Python. No
+  read error, no crash file, and the mount stopped cleanly each time.
+- *Times* (open, size and close from 16 threads, median): 16 to 18 ms off,
+  3.2 to 4.9 ms on. In a replay at 4 times the speed, opens that read
+  nothing took 7.2 ms off and 1.7 ms on (112 s against 28 s in all), and
+  opens that read 19.2 s against 4.3 s. The reads took 11.0 s off and
+  16.0 s on, because the first read now does the binding. The PC was in use
+  and the speed is not X-Plane's, so these say which way it goes. They are
+  not K2's numbers: its rule (0.5 ms) is judged on the warm replay of ref1
+  on an idle PC.
+
+On Linux (WSL, no mount): the library compiles without warnings,
+`test_native_open.py` and `test_native_reads.py` pass, and ThreadSanitizer
+reports no race in either (a deliberate race in the same setup is reported).
+macOS is not built.
+
+Not done: the warm replay of ref1 with the switch on and off, and the
+flight. They decide whether it ships on.
 
 The code differs from the design in five places:
 
@@ -1560,9 +1589,10 @@ Step 1c:
 1. **The native open** (S5 as K2's native answer, decided under K6): the
    design first (what C answers, the table it reads, how Python keeps it
    right, the size `getattr` must match), then the code, then one flight.
-   K2 closes on that flight. Needs CI's 1.2.0 libraries for its traces.
-   *Design proposed 2026-12-05* (under K6, "Step 1c"): a late open in C
-   for textures in a ready table; waits for review, and its code for B0.
+   K2 closes on that flight.
+   *Merged 2026-12-07*, off by default (under K6, "Step 1c"): it ran on a
+   real mount with the same bytes on and off. Left: the warm replay of ref1
+   on and off on an idle PC, then the flight.
 
 Not blocking: a second route flown twice at max zoom 16, for the rule
 that numbers come from two routes.
