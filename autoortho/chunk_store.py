@@ -1233,9 +1233,11 @@ def _normalize(cache_dir: str) -> str:
 def open_store(cache_dir: str, **kwargs) -> ChunkStore:
     """The process's store for ``cache_dir``, created on first use.
 
-    A new store whose folder still holds chunk files of the old layout gets
-    the legacy marker, so misses read those files through until they are
-    converted.
+    A store whose folder holds chunk files of the old layout gets the legacy
+    marker, so misses read those files through until they are converted. Not
+    only a new store: a version without it, or ``chunk_store`` off, writes
+    files again beside a folder already converted. The look stops at the
+    first such file, and a converted folder has few entries.
     """
     key = _normalize(cache_dir)
     store = _stores.get(key)
@@ -1244,11 +1246,10 @@ def open_store(cache_dir: str, **kwargs) -> ChunkStore:
     with _stores_lock:
         store = _stores.get(key)
         if store is None:
-            new_folder = not os.path.isdir(os.path.join(str(cache_dir), STORE_DIRNAME))
             options = dict(_store_kwargs)
             options.update(kwargs)
             store = ChunkStore(cache_dir, **options)
-            if new_folder and folder_has_legacy_chunks(cache_dir):
+            if not store.legacy_pending(max_age=0.0) and folder_has_legacy_chunks(cache_dir):
                 store.set_legacy_pending(True)
             _stores[key] = store
         return store

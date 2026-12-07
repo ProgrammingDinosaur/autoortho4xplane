@@ -18,7 +18,7 @@ def released(monkeypatch):
     )
     monkeypatch.setattr(getortho, "_get_native_dds", lambda: native)
     monkeypatch.setattr(getortho, "_native_cpu_budget", lambda: 8)
-    monkeypatch.setattr(getortho, "_native_team_keepers", {})
+    monkeypatch.setattr(getortho, "_native_team_mine", threading.local())
     monkeypatch.setattr(getortho, "_native_team_kept", 0)
     return calls
 
@@ -32,10 +32,12 @@ def _build_on_new_thread(threads):
 
 def test_threads_keep_teams_until_one_cpu_budget_is_kept(released):
     # Teams of 3 keep 2 workers each: four fit in a budget of 8, a fifth not.
-    keepers = [_build_on_new_thread(3) for _ in range(4)]
+    for _ in range(4):
+        _build_on_new_thread(3)
+    assert released == []
+    # Linux gives the new thread the id of the one before, which has exited.
     late = _build_on_new_thread(3)
     assert released == [late]
-    assert late not in keepers
 
 
 def test_a_keeper_keeps_its_team_across_builds(released):
@@ -63,8 +65,8 @@ def test_a_keeper_that_outgrows_the_cap_hands_its_share_on(released):
     getortho._settle_native_team(4)  # 3 workers: over the cap
     assert released == [threading.get_ident()]
     assert getortho._native_team_kept == 6
-    newcomer = _build_on_new_thread(3)
-    assert newcomer not in released
+    _build_on_new_thread(3)
+    assert len(released) == 1 and getortho._native_team_kept == 8
 
 
 def test_an_exited_keepers_share_is_not_handed_on(released):

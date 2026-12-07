@@ -2203,7 +2203,9 @@ class _native_build_context:
 
 # OpenMP worker threads that calling threads keep (see _settle_native_team).
 _native_team_lock = threading.Lock()
-_native_team_keepers = {}
+# ``workers``: what this thread keeps. Not a table by thread id: an id is used
+# again once its thread has exited, and the new thread passed for the keeper.
+_native_team_mine = threading.local()
 _native_team_kept = 0
 
 
@@ -2223,20 +2225,19 @@ def _settle_native_team(threads):
     """
     global _native_team_kept
     workers = max(0, int(threads or 1) - 1)
-    ident = threading.get_ident()
     budget = _native_cpu_budget()
+    kept = getattr(_native_team_mine, "workers", None)
+    if kept is not None and workers <= kept:
+        return
     with _native_team_lock:
-        kept = _native_team_keepers.get(ident)
-        if kept is not None and workers <= kept:
-            return
         grow = workers - (kept or 0)
         if workers <= max(1, budget // 4) and _native_team_kept + grow <= budget:
-            _native_team_keepers[ident] = workers
+            _native_team_mine.workers = workers
             _native_team_kept += grow
             return
         if kept is not None:
             # Freed below, so its share can go to another thread.
-            del _native_team_keepers[ident]
+            del _native_team_mine.workers
             _native_team_kept -= kept
     native = _get_native_dds()
     release = getattr(native, "release_thread_team", None)
