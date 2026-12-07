@@ -1614,6 +1614,7 @@ class AOMount:
     def mount_single(self, root, mountpoint, threading_enabled=True, blocking=True):
         if self.mount_workers or self._active_mountpoints:
             raise MountError("Previous mount workers have not stopped")
+        self._stop_chunk_converter()
         self._ensure_parent_services()
         self.mounts_running = True
         self._active_mountpoints = []

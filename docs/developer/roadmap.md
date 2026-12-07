@@ -15,7 +15,8 @@ final: it passes. The sequence is redrawn without the planner (P2, P4)
 and with the prefetcher patches as step 3a; gates W, R and M read on
 heli1. Steps 3 and 3a built and replayed the same day: their exit is
 met (decided, step 3a), a flight is to do. The 3.5.0 releases added ("Releases" below).
-Updated 2026-12-07: B1 run again at `balanced`; step 2 done.
+Updated 2026-12-07: B1 run again at `balanced`; step 2 done. Step 1c run on a
+real mount and merged for 3.5.0, off by default; the upgrade test passed.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -26,7 +27,7 @@ changes state, change it here and in its plan's status line.
 | Plan | The question it answers | State |
 |---|---|---|
 | [resource-usage-plan.md](resource-usage-plan.md) | Where RAM and CPU go by design | implemented |
-| [performance-gap-plan.md](performance-gap-plan.md) | The gap to OrthoStudio XP Live | implemented in code; its baseline and definition of done are not measured (steps 2 and 11 below); B0's rounds 1 and 2 ran 2026-12-05; this branch's runs are to be run again at the packaged wait policy before its figures count |
+| [performance-gap-plan.md](performance-gap-plan.md) | The gap to OrthoStudio XP Live | implemented in code; its baseline is measured (step 2, 2026-12-07): much cheaper on cached ground, no cheaper on new ground; definition of done 5 and 8 fail. Step 11 is left |
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c), K2 closes on its flight; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged 2026-12-07, not flown |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), not flown |
@@ -41,7 +42,7 @@ that Gate 0 put in the planner's place), T in-place texture.
 |---|---|---|---|---|---|---|
 | 1 | Fly the central Mexico route twice with a read trace, read the traces | K1 to K6 | 2 flights | K2 and K6 closed or built; native reads on by default (K5); the cache budget | nothing | **done 2026-12-01**: K1, K3, K5, budget pass; K4 6.0 % (target 5 %); K2, K6 open (R14). The cache store race found by the review fixed |
 | 1b | Find the wait of native opens and releases (R14); native reads on by default on Windows; the trace counts native reads per handle, records `.ter` and `.dsf` opens and costs less (R16); the replay fails on read errors and reads counters per run | K5, K6, R15, R16 | S | | step 1 | done 2026-12-02. R14: a queue for the interpreter lock, which no Python change removes; K6 decided. Native reads on by default on Windows; trace, replay and sampler fixed. CI rebuilt the native libraries (aofast 1.2.0) |
-| 1c | The native open: `aofast.c` answers a ready texture's `getattr`, `open` and `release`; the first read calls Python once. Design first | K2, S5 of the hybrid plan | M to L | K2 closed on one flight | step 1b; its table of ready textures is the first piece of the texture table; may overlap step 2 | design proposed 2026-12-05 (ready share plan, under K6): a late open in C for textures in a ready table, the first read calls Python once, an unread open never does. Its step 1 (2026-12-05): warm, every unread open is of a ready texture; cold, 10 % of them (26 % of their time), the rest being textures not ready (the late open left open). Code written 2026-12-06, off by default (`[streaming] native_open`), tested without a FUSE driver; on its own branch `feature/native-open` since 2026-12-07, so that it stays out of 3.5.0-rc-1; next CI's library (aofast 1.3.0), a warm replay on against off, one flight |
+| 1c | The native open: `aofast.c` answers a ready texture's `getattr`, `open` and `release`; the first read calls Python once. Design first | K2, S5 of the hybrid plan | M to L | K2 closed on one flight | step 1b; its table of ready textures is the first piece of the texture table; may overlap step 2 | design proposed 2026-12-05 (ready share plan, under K6): a late open in C for textures in a ready table, the first read calls Python once, an unread open never does. Its step 1 (2026-12-05): warm, every unread open is of a ready texture; cold, 10 % of them (26 % of their time), the rest being textures not ready (the late open left open). Code written 2026-12-06, off by default (`[streaming] native_open`). 2026-12-07: run on a real mount (same bytes on and off, no read errors), compiled and tested on Linux, and merged: it goes into 3.5.0. Left: a warm replay of ref1 on against off on an idle PC, and one flight. They decide whether it ships on |
 | 2 | Measure: trace fields, simulator, scorecard, reference traces; memory, writes and live reads by kind; the performance plan's B0 and its gates | P0 (the in-place plan's T0 and the performance plan's B0 are part of it) | M | Gate 0 (patch the prefetcher or build the planner); gates W, R, M (how much of the in-place plan is built); the performance plan's open gates | step 1b | tools built 2026-12-02 (trace fields, scorecard, simulator, counters). Read from the 2026-12-01 flights: rings measured over the ground, F7 holds, Gate 0 passes provisionally on flight A (prediction plan, "P0 status"). Reference flight ref1 flown cold 2026-12-04 and replayed warm three times: ready in flight 10 % cold; 84 %, 86 % and, after step 2a, 100 % warm; F7 holds again; gates W open and M open on the cold flight only, R closed. The replay now puts back the reads native code answered. Gate 0 from the simulator on ref1 2026-12-05: passes (patched 97.6 % in flight at 36 Mbit/s, about 29 Mbit/s needed; current 56 %). B0's protocol decided and set up 2026-12-05 (performance plan, section 0: the code before the plan against this branch, scenarios cut from ref1, `tools/bench/b0.py`); later that day run by sections (a round each, about two hours, a third only if a check is still open), with imagery quality (definition of done 10) in its report. Rounds 1 and 2 ran 2026-12-05 (performance plan, "Baseline B0: rounds 1 and 2"): cached CPU halved, read p95 down three to five times in cruise, item 6 closed by its gate; definition of done 5, 6 (memory) and 8 fail; but B1 ran under the user's `smooth` wait policy, so 10 was not a fair comparison, and B1's runs were run again at `balanced` on 2026-12-07 (performance plan, "B1 at `balanced`"): on cached ground CPU down 65 %, memory down 59 %, read p95 from 44 to 1.4 ms; on new ground no cheaper (CPU up 2.6 %, memory up 11 %); imagery quality not lower; definition of done 6 now passes, 5 and 8 fail. The slow flight heli1 flown 2026-12-06 and simulated: patched 99 %, Gate 0 final, with F9 and a shorter lead added to the patches (prediction plan, "Gate 0 on heli1"). **Done 2026-12-07** |
 | 2a | K4 again: partial entries served in flight from the levels they hold (ready share plan, R17); a third warm replay of ref1 | K4 | S | K4 closed; step 2's warm baseline | ref1's cache | **done 2026-12-05**: 9,319 of 9,319 opens that read in flight served from the cache, none refused or fallen back; K4 closed; the warm baseline |
 | 3 | True track, vertical speed, turn rate; the ring model saved per screen; waste counted in the prefetch ledger | P1 | S | path error under 5 degrees | nothing; may overlap step 2 | **built 2026-12-06**, exit passes: 0.1 to 0.2 degrees at the median on the three traces (3 to 10 before); the ring constant fits at 3,665 to 3,685 and is kept per screen (prediction plan, "P1 and PF status") |
@@ -63,7 +64,7 @@ built. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.md).
 
 | Release | Comes after | What it carries |
 |---|---|---|
-| **3.5.0-rc-1** (the beta) | step 3a proven, before step 6 | the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix. Step 1c stays out (branch `feature/native-open`) |
+| **3.5.0-rc-1** (the beta) | step 3a proven, before step 6 | the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix, step 1c (the native open, off by default; decided 2026-12-07) |
 | **3.5.0** | step 6 flown (Gate B), and no open rc report that loses data or stops a flight | the same, plus background jobs that build coarse levels as files: the gain in new areas. Step 1c on, if its flight closed K2 by then |
 | later, 3.6 at the earliest | gate W read on step 6's writes | the in-place texture stages (T1 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet |
 
@@ -74,14 +75,37 @@ built. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.md).
 | Step 3a's cold replays of ref1 and heli1, then one flight | the new prefetcher has only been replayed | replays: idle PC; flight: the user | replays done 2026-12-06, exit met (step 3a); flight to do |
 | R18's fix merged, and tried on one load | dark distant terrain in new areas under `smooth` | the user, at the start of step 3a's flight | merged 2026-12-07; load to do |
 | B1's runs again at `balanced`, and its report | imagery quality (definition of done 10) was not compared fairly, and B1's worker held 4.5 GB on a cold cache against B0's 1.7 GB | idle PC, about 2 h 20 min | **done 2026-12-07**: quality not lower than B0; 1.9 GB at `balanced`, so the 4.5 GB came with `smooth`, up to the memory limit. The notes say so under "Known limits" |
-| An upgrade from a 3.4.3 cache folder (a copy), with the packaged build: the chunk files move, a stop in the middle resumes, nothing is downloaded again; then back to 3.4.3 | the packed chunk store moves every user's imagery, and is the change that is hardest to take back | idle PC | to do |
+| An upgrade from a 3.4.3 cache folder (a copy), with the packaged build: the chunk files move, a stop in the middle resumes, nothing is downloaded again; then back to 3.4.3 | the packed chunk store moves every user's imagery, and is the change that is hardest to take back | idle PC | **done 2026-12-07** ("The upgrade test" below): no image lost, and the notes' part about going back corrected |
 | `main` merged in: `f6828223` (mount workers and `PYTHONPATH`, in 3.4.3) was on neither `develop` nor this branch | a 3.4.3 fix would be lost | | **done 2026-12-07** |
-| The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: a library without native reads, since rebuilt, and no FUSE driver on the test machine | idle PC; CI | per file done 2026-12-07 on the merged code (`7490a5f9`): all 150 files, the same 91 tests that fail or cannot run on this PC as on `b189b34a` and no new one; CI to do |
+| The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: one Windows test needs a FUSE library, which the test machine had not, and four Linux tests failed. (The "library without native reads" errors in its log are its own check that a broken library fails the tests.) | idle PC; CI | per file done 2026-12-07 with step 1c merged (`90c93b4d`): all 151 files, the same 91 tests that fail or cannot run on this PC as on `b189b34a` and no new one. CI: the causes are fixed and its list passes here on Windows and on Linux (WSL), on branch `ci/read-path-tests-update`; it has to be pushed and run |
 
 Definition of done 5 and 8 of the performance plan do not hold the rc back.
 8 misses its targets but is better than B0. 5 misses them too: on new
 ground the rc costs about what the old code did (CPU up 2.6 %, memory of
 all processes up 11 %), and the notes promise nothing there.
+
+**The upgrade test (2026-12-07).** A packaged build of this branch on a copy of
+a cache with 175,933 chunk files (3 GB), with 3.4.3 run from its tag. After
+every step all images were compared with the originals, byte by byte.
+
+| Step | Result |
+|---|---|
+| 3.4.3 reads half of the cruise scenario's textures | the cache is unchanged |
+| 3.5.0's window starts, and is killed at 30 % | nothing lost or damaged; 7 images in both places |
+| 3.5.0 mounts the half converted cache | as many images found and missed as in a repeated pass of 3.4.3 (17,736 and 56), nothing downloaded; the conversion pauses, and what is read moves over |
+| 3.5.0's window starts again | it resumes; all images are in the store. 113,740 files in 40 s |
+| 3.5.0 mounts the converted cache, native open off and on | the same bytes as on the half converted cache over what X-Plane uses of all 1,193 textures; with the native open on all 7,629 reads are the same |
+| Back to 3.4.3 | it runs. It downloads imagery again, removes built textures (700 of 1,193: it counts partly filled ones at full size) and does not use the ones that hold only distant levels. The draft notes said built textures are kept; corrected |
+| 3.5.0 again | it takes over the files 3.4.3 wrote in between (a fix of the same day, `1ed54572`) |
+| `chunk_store = False` | nothing is converted, and new images are written as files |
+
+1,179 of the 1,193 textures are the same from 3.4.3 and 3.5.0. In the other 14
+the levels from 5 down were made from another photo of the same place: the
+provider's own coarse image instead of the finer one halved. Most textures
+are like that in both versions (1,040 and 1,054).
+
+The test found one defect: mounting a single folder from the command line did not
+pause the conversion. "Start streaming" in the window did. Fixed (`38ac7e3d`).
 
 **How it is cut.** This branch goes to `develop`, then `release/3.5.0` is
 opened as a pull request to `main` with the notes as its text. As soon as it
@@ -177,9 +201,9 @@ Next code, proposed in this order:
    a builder going while X-Plane reads. It is what step 3a's gain waits
    for: without it a predicted coarse level is still built by X-Plane's
    read.
-2. Step 1c's measurement (ready share plan, K6). Its code is on branch
-   `feature/native-open`, off by default. It needs a library with aofast 1.3.0,
-   a warm replay of ref1 with the setting on and off, then one flight.
+2. Step 1c's measurement (ready share plan, K6). Its code is merged, off by
+   default. It needs a warm replay of ref1 with the setting on and off
+   (an idle PC, about two hours each), then one flight.
 
 *Decided 2026-12-06:* step 6 comes before steps 4 and 5, on today's
 storage, and counts its own writes. Gate W opened on ref1 and stayed closed
