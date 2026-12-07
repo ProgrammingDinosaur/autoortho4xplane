@@ -1,7 +1,8 @@
 # Release notes for 3.5.0 (draft)
 
-Preliminary, written 2026-12-06 for 3.5.0-rc-1. What must happen before the
-rc is in [roadmap.md](roadmap.md), "Releases". The text under the line is
+Preliminary, written 2026-12-06. There is no beta (decided 2026-12-07): this is
+the text of the stable 3.5.0. What must happen before it is in
+[roadmap.md](roadmap.md), "Releases". The text under the line is
 what goes into the release pull request; its text becomes the release's
 text. This part above the line does not.
 
@@ -28,17 +29,13 @@ text. This part above the line does not.
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
   Home while the imagery cache is being moved.
 
-**To add for the final 3.5.0:** step 6 (coarse levels built ahead as files),
-with the share of textures ready in a new area before and after. Take out
-"This is a release candidate" and the first known limit.
-
 ---
 
 # AutoOrtho Continued 3.5.0
 
 This update is about performance. AutoOrtho now does much less work for scenery you have already flown over, it looks for new scenery along the path you are really flying, and you can choose what happens when a texture isn't ready in time.
 
-**This is a release candidate.** It changes how your downloaded imagery is stored, so please read "Heads-up when upgrading" before you install it.
+**This version changes how your downloaded imagery is stored**, so please read "Heads-up when upgrading" before you install it.
 
 ## Main changes
 
@@ -89,7 +86,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 
 ### Known limits
 
-- **New areas are still mostly built when X-Plane asks for them.** Prefetch now downloads the right imagery ahead of you, but it isn't turned into finished textures ahead of time yet. That is the next step, planned for the final 3.5.0. Flying over a new area also costs about as much CPU and memory as before.
+- **New areas are still mostly built when X-Plane asks for them.** Prefetch now downloads the right imagery ahead of you, but it isn't turned into finished textures ahead of time yet. That is the next step, planned for 3.6.0. Flying over a new area also costs about as much CPU and memory as before.
 - **"Never wait in flight" uses more memory in new areas.** Textures that were shown with lower detail stay in memory until your memory limit is reached. On my test it was 4.5 GB instead of 2 GB. If that's too much for your PC, lower the memory limit or use Balanced.
 
 ## Full Changelog
@@ -128,4 +125,4 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - A read trace (`AO_READ_TRACE`) and replay tools in `tools/bench` to measure a recorded flight again without X-Plane.
 - `python -m autoortho` starts the app from the repository folder.
 
-*** The new imagery storage and the new prefetch are the big changes to test. If anything goes wrong, please open an issue and attach your `autoortho.log`, the performance report (Diagnostic tab) and any files under `.autoortho-data\crashes`.
+*** The new imagery storage and the new prefetch are the biggest changes in this version. If anything goes wrong, please open an issue and attach your `autoortho.log`, the performance report (Diagnostic tab) and any files under `.autoortho-data\crashes`.

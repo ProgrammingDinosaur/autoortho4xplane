@@ -17,6 +17,8 @@ heli1. Steps 3 and 3a built and replayed the same day: their exit is
 met (decided, step 3a), a flight is to do. The 3.5.0 releases added ("Releases" below).
 Updated 2026-12-07: B1 run again at `balanced`; step 2 done. Step 1c run on a
 real mount and merged for 3.5.0, off by default; the upgrade test passed.
+No beta: what is built is released as 3.5.0, and step 6 goes into 3.6.0
+(decided 2026-12-07).
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -58,17 +60,18 @@ that Gate 0 put in the planner's place), T in-place texture.
 
 ## Releases
 
-Added 2026-12-06. The sequence above is cut into two releases, so that what
+Added 2026-12-06. The sequence above is cut into releases, so that what
 is built gets used on other PCs before step 6 changes how textures are
-built. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.md).
+built. *Decided 2026-12-07:* no beta. What is built now is released as 3.5.0,
+and step 6 is 3.6.0. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.md).
 
 | Release | Comes after | What it carries |
 |---|---|---|
-| **3.5.0-rc-1** (the beta) | step 3a proven, before step 6 | the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix, step 1c (the native open, off by default; decided 2026-12-07) |
-| **3.5.0** | step 6 flown (Gate B), and no open rc report that loses data or stops a flight | the same, plus background jobs that build coarse levels as files: the gain in new areas. Step 1c on, if its flight closed K2 by then |
-| later, 3.6 at the earliest | gate W read on step 6's writes | the in-place texture stages (T1 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet |
+| **3.5.0** | the checks below | the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix, step 1c (the native open, off by default; decided 2026-12-07) |
+| **3.6.0** | step 6 flown (Gate B) | step 6: background jobs that build coarse levels as files, the gain in new areas. Step 1c on, if its replay and its flight close K2 by then. Problems reported from 3.5.0 come first |
+| later, after 3.6.0 | gate W read on step 6's writes | the in-place texture stages (T1 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet |
 
-**Before 3.5.0-rc-1:**
+**Before 3.5.0:**
 
 | What | Why | Who | State |
 |---|---|---|---|
@@ -76,12 +79,13 @@ built. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.md).
 | R18's fix merged, and tried on one load | dark distant terrain in new areas under `smooth` | the user, at the start of step 3a's flight | merged 2026-12-07; load to do |
 | B1's runs again at `balanced`, and its report | imagery quality (definition of done 10) was not compared fairly, and B1's worker held 4.5 GB on a cold cache against B0's 1.7 GB | idle PC, about 2 h 20 min | **done 2026-12-07**: quality not lower than B0; 1.9 GB at `balanced`, so the 4.5 GB came with `smooth`, up to the memory limit. The notes say so under "Known limits" |
 | An upgrade from a 3.4.3 cache folder (a copy), with the packaged build: the chunk files move, a stop in the middle resumes, nothing is downloaded again; then back to 3.4.3 | the packed chunk store moves every user's imagery, and is the change that is hardest to take back | idle PC | **done 2026-12-07** ("The upgrade test" below): no image lost, and the notes' part about going back corrected |
+| One short flight at the packaged settings (`balanced`); proposed 2026-12-07 | without an rc, 3.5.0 goes to everyone at once at these settings; ref1 and heli1 were flown under `smooth` | the user | to decide |
 | `main` merged in: `f6828223` (mount workers and `PYTHONPATH`, in 3.4.3) was on neither `develop` nor this branch | a 3.4.3 fix would be lost | | **done 2026-12-07** |
-| The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: one Windows test needs a FUSE library, which the test machine had not, and four Linux tests failed. (The "library without native reads" errors in its log are its own check that a broken library fails the tests.) | idle PC; CI | per file done 2026-12-07 with step 1c merged (`90c93b4d`): all 151 files, the same 91 tests that fail or cannot run on this PC as on `b189b34a` and no new one. CI: the causes are fixed and its list passes here on Windows and on Linux (WSL), on branch `ci/read-path-tests-update`; it has to be pushed and run |
+| The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: one Windows test needs a FUSE library, which the test machine had not, and four Linux tests failed. (The "library without native reads" errors in its log are its own check that a broken library fails the tests.) | idle PC; CI | per file done 2026-12-07 with step 1c merged (`90c93b4d`): all 151 files, the same 91 tests that fail or cannot run on this PC as on `b189b34a` and no new one. CI: the causes are fixed, and the run of 2026-12-07 passed every Windows and Linux job. GitHub had no Mac for the macOS job, so it has to be run again. 533 is to be merged |
 
-Definition of done 5 and 8 of the performance plan do not hold the rc back.
+Definition of done 5 and 8 of the performance plan do not hold 3.5.0 back.
 8 misses its targets but is better than B0. 5 misses them too: on new
-ground the rc costs about what the old code did (CPU up 2.6 %, memory of
+ground 3.5.0 costs about what the old code did (CPU up 2.6 %, memory of
 all processes up 11 %), and the notes promise nothing there.
 
 **The upgrade test (2026-12-07).** A packaged build of this branch on a copy of
@@ -108,11 +112,13 @@ The test found one defect: mounting a single folder from the command line did no
 pause the conversion. "Start streaming" in the window did. Fixed (`38ac7e3d`).
 
 **How it is cut.** This branch goes to `develop`, then `release/3.5.0` is
-opened as a pull request to `main` with the notes as its text. As soon as it
-is not a draft it publishes `3.5.0-rc-1`, and every push to it publishes the
-next rc. Merging it publishes the stable 3.5.0, so it stays open until step
-6 is in. Only users on the "Release candidates" update channel are offered
-an rc.
+opened as a pull request to `main` with the notes as its text, as a draft
+until everything above is done. Merging it publishes 3.5.0. A draft cannot
+be merged, and as soon as the pull request is not a draft the workflow
+publishes `3.5.0-rc-1` on its own (`release_candidate.yml`), as it did for
+3.4.0 to 3.4.3. It is then only the test of the release build, offered to users
+on the "Release candidates" update channel, and the merge follows once it has
+built. To have no rc at all, that workflow has to be changed first.
 
 ## Rules of the order
 
@@ -192,12 +198,11 @@ Waiting on a test or on an idle PC:
   cold replays met (decided 2026-12-06). Before step 6, so that P3 starts
   from measured misses.
 
-That flight, with the checks under "Releases", is what 3.5.0-rc-1 waits
-for.
+That flight, with the checks under "Releases", is what 3.5.0 waits for.
 
 Next code, proposed in this order:
 
-1. Step 6 (P3), which turns the corridor's downloads into files and keeps
+1. Step 6 (P3), for 3.6.0, which turns the corridor's downloads into files and keeps
    a builder going while X-Plane reads. It is what step 3a's gain waits
    for: without it a predicted coarse level is still built by X-Plane's
    read.
