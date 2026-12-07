@@ -1,0 +1,126 @@
+# Release notes for 3.5.0 (draft)
+
+Preliminary, written 2026-12-06 for 3.5.0-rc-1. What must happen before the
+rc is in [roadmap.md](roadmap.md), "Releases". The text under the line is
+what goes into the release pull request; its text becomes the release's
+text. This part above the line does not.
+
+**To settle before publishing:**
+
+- *Settled 2026-12-07:* the figures in the table. Medians of two runs at
+  the default settings (performance plan, "B1 at `balanced`"). The code
+  before this work is close to 3.4.3 but not the same, so the text says
+  "the code before this work".
+- *Settled 2026-12-07:* memory on an empty cache. 2.2 GB for all processes
+  against 2.0 GB at the default setting; the 4.5 GB came with "Never wait in
+  flight", and is under "Known limits".
+- **The dark distant terrain fix (R18)** must be merged. It is not listed,
+  because the defect came with "Never wait in flight", which no release has
+  yet. Without the fix it belongs under "Known limits".
+- **The PYTHONPATH fix of 3.4.3** must be merged in from `main` first. It is
+  not listed, because 3.4.3 users already have it.
+- **The upgrade section** describes what the code does. Read it again after
+  the upgrade test on a copy of a 3.4.3 cache.
+- **Screenshots** to add: "When scenery is not ready" on Essentials, and
+  Home while the imagery cache is being moved.
+
+**To add for the final 3.5.0:** step 6 (coarse levels built ahead as files),
+with the share of textures ready in a new area before and after. Take out
+"This is a release candidate" and the first known limit.
+
+---
+
+# AutoOrtho Continued 3.5.0
+
+This update is about performance. AutoOrtho now does much less work for scenery you have already flown over, it looks for new scenery along the path you are really flying, and you can choose what happens when a texture isn't ready in time.
+
+**This is a release candidate.** It changes how your downloaded imagery is stored, so please read "Heads-up when upgrading" before you install it.
+
+## Main changes
+
+### Scenery you already have is much cheaper
+
+When a texture is already in the cache, AutoOrtho now hands it to X-Plane straight from the file instead of building it in memory again. This includes distant textures, where only the lower detail levels were ever downloaded. On Windows most of those reads no longer go through Python at all.
+
+On a 20 minute cruise over an area that was already cached, compared with the code before this work:
+
+| | Before | 3.5.0 |
+|---|---|---|
+| CPU time used by AutoOrtho | 346 s | 120 s |
+| Memory used by AutoOrtho (median) | 2.1 GB | 0.9 GB |
+| Slowest texture reads (95th percentile) | 44 ms | 1.4 ms |
+
+In a replay of my test flight over a cache that already had the route, every texture X-Plane read in flight came from the cache.
+
+### Downloaded imagery is packed into a few files
+
+The imagery cache used to be one small file per image, easily a million files in one folder. It's now a few database files, one per 10 degree square of the map. Writing imagery takes at least ten times less CPU, your antivirus has far fewer new files to scan, and it takes less disk space.
+
+Your current cache moves over by itself, and nothing is downloaded again.
+
+### Prefetch follows your real path
+
+- AutoOrtho now follows the track you fly over the ground. Before it used the magnetic heading, which was 3 to 10 degrees off on my test flights.
+- It looks at every texture in a corridor around that path every few seconds and after a turn, and downloads first what X-Plane will need first.
+- It learns at which distance X-Plane asks for each detail level with your window size and field of view, and remembers it.
+- It keeps working while X-Plane is loading scenery, with a share of the download slots.
+- It starts from about 10 knots, so helicopters and slow aircraft get it too.
+
+### Choose what happens when scenery isn't ready
+
+There is a new setting, **When scenery is not ready**, on Essentials and in Settings > Streaming:
+
+- **Wait for full quality:** X-Plane waits for the sharp texture. It may pause on a slow connection.
+- **Balanced** (default): waits a few seconds for nearby scenery and half a second for far scenery, like before.
+- **Never wait in flight:** X-Plane gets the best imagery available right away. A blurry texture stays blurry until X-Plane loads that area again.
+
+The loading screen always waits for nearby scenery, whatever you choose.
+
+### Heads-up when upgrading
+
+- **Your imagery cache is moved to the new format.** This runs in the background while AutoOrtho isn't streaming, and Home shows the progress. You can fly at any time: the move pauses for the flight and continues afterwards, and imagery that hasn't moved yet still works.
+- **Going back to 3.4.3 means downloading imagery again.** Older versions can't read the new files, and that includes imagery you downloaded on the map. Textures that are already built are kept. If you want to be able to go back, copy your cache folder before updating. Or keep the old format: close AutoOrtho 3.4.3, add `chunk_store = False` under `[cache]` in its config file (`.autoortho` in your user folder), and then install 3.5.0 by hand.
+- The long-term cache folder keeps its old format.
+- On Linux and macOS, the faster reads outside Python are off by default because I haven't measured them there. To try them, set `native_direct_reads = True` under `[streaming]`.
+
+### Known limits
+
+- **New areas are still mostly built when X-Plane asks for them.** Prefetch now downloads the right imagery ahead of you, but it isn't turned into finished textures ahead of time yet. That is the next step, planned for the final 3.5.0. Flying over a new area also costs about as much CPU and memory as before.
+- **"Never wait in flight" uses more memory in new areas.** Textures that were shown with lower detail stay in memory until your memory limit is reached. On my test it was 4.5 GB instead of 2 GB. If that's too much for your PC, lower the memory limit or use Balanced.
+
+## Full Changelog
+
+**Performance**
+
+- Cached textures are served directly from their file, including textures that only have their lower detail levels, in flight and on the loading screen.
+- Windows: reads of cached textures are answered in native code (`native_direct_reads`).
+- Downloaded imagery is kept in a packed store instead of one file per image (`chunk_store`). It also remembers for 30 days where the provider has no imagery, so open sea isn't requested again every session.
+- AutoOrtho starts with one download process and adds more only under load (`provider_broker_autoscale`), and the separate statistics process is gone.
+- Diagnostics and statistics cost much less, and the window refreshes less often when it's hidden or minimized.
+- The texture cache is scanned much faster at start: 20,000 textures take about a second instead of a minute.
+
+**Prefetch**
+
+- Prefetch looks at a corridor along the true track, ordered by when X-Plane will need each texture.
+- The distances at which X-Plane asks for detail are measured and kept per window size and field of view.
+- Prefetch keeps a share of the download slots while X-Plane is reading (`prefetch_live_share`) and works from about 10 knots.
+
+**Fixes**
+
+- Textures built ahead of the aircraft were not saved to the texture cache with the default settings, so they were built again the next time.
+- Prefetch could rebuild the same finished 8192 px textures for a whole flight, using CPU and disk for nothing.
+- Loading near a coast could wait up to a minute for imagery that doesn't exist.
+- Mount workers could lose their connection to the main program for the rest of the flight, and with it the aircraft position and prefetch.
+- The texture cache counted partly filled textures at their full size, so it could remove scenery you had just flown over while using a fraction of its limit.
+- With a low memory limit, AutoOrtho could keep dropping and rebuilding textures without freeing any memory.
+- Saving a texture twice at the same time could leave a cached texture with missing parts.
+- When a texture read fails, X-Plane now gets the imagery AutoOrtho already has for it, if there is any, instead of a flat colour.
+- The scenery list no longer asks GitHub for release information at every refresh, which could also end in a crash report.
+- The config file is only written when something in it changed.
+
+**Developers**
+
+- A read trace (`AO_READ_TRACE`) and replay tools in `tools/bench` to measure a recorded flight again without X-Plane.
+- `python -m autoortho` starts the app from the repository folder.
+
+*** The new imagery storage and the new prefetch are the big changes to test. If anything goes wrong, please open an issue and attach your `autoortho.log`, the performance report (Diagnostic tab) and any files under `.autoortho-data\crashes`.
