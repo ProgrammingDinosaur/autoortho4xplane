@@ -388,6 +388,11 @@ class DynamicDDSCache:
         # In-flight healing guard (prevents duplicate patch work)
         self._healing_in_progress: set = set()
 
+        # Told of entries stored (entry_stored(key)) and deleted
+        # (entry_gone(key)), on whatever thread does it: the native open's
+        # table of ready textures (native_open.py).
+        self.entry_listener = None
+
         # Optional DiskBudgetManager reference, set by getortho after startup.
         self._budget_manager = None
 
@@ -494,8 +499,29 @@ class DynamicDDSCache:
             )
         if self._budget_manager is not None:
             self._budget_manager.account_dds(size - old_size)
+        self._tell("entry_stored", key)
         if over_limit:
             self._evict_lru_async()
+
+    def _tell(self, event: str, key) -> None:
+        listener = self.entry_listener
+        if listener is None:
+            return
+        try:
+            getattr(listener, event)(key)
+        except Exception as exc:
+            log.debug(f"DDS cache listener failed on {event}: {exc}")
+
+    def touch(self, keys) -> None:
+        """Count these entries as used now, as an open of them does: the
+        native open serves opens the cache does not see."""
+        now = time.time()
+        with self._lock:
+            for key in keys:
+                entry = self._entries.get(key)
+                if entry is not None:
+                    self._entries[key] = (*entry[:3], now)
+                    self._entries.move_to_end(key)
 
     def remeasure_recent(self) -> int:
         """Measure again the entries stored in the last minute.
@@ -554,6 +580,7 @@ class DynamicDDSCache:
         ddm_path: str,
     ) -> int:
         """Delete one entry and keep both accounting layers synchronized."""
+        self._tell("entry_gone", key)
         with self._lock:
             tracked = self._entries.pop(key, None)
             if tracked is not None:
@@ -3290,10 +3317,11 @@ class DynamicDDSCache:
                     self._current_size -= size
                     freed += size
                     self._evictions += 1
-                    to_delete.append((dds_path, ddm_path))
+                    to_delete.append((key, dds_path, ddm_path))
 
         # Delete files outside the lock
-        for dds_path, ddm_path in to_delete:
+        for key, dds_path, ddm_path in to_delete:
+            self._tell("entry_gone", key)
             self._delete_pair(dds_path, ddm_path)
 
         if freed > 0:

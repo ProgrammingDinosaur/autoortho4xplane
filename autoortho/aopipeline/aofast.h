@@ -10,6 +10,12 @@
  * read, and any read this code has a doubt about, is handed to the Python
  * callback it replaced, which answers it as before.
  *
+ * The native open (ready share plan, step 1c) takes `getattr`, `open` and
+ * `release` the same way. For a path Python put in the ready table, `open`
+ * gives out a handle with no file behind it; the first read asks Python once
+ * which file that is (the bind callback) and an open that never reads never
+ * calls Python.
+ *
  * Nothing here decides what a texture is: Python declares, at open, what a
  * handle may serve. The code includes no FUSE header; the offset of `fh` in
  * `struct fuse_file_info` is given at init.
@@ -30,7 +36,7 @@
   #define AOFAST_API __attribute__((__visibility__("default")))
 #endif
 
-#define AOFAST_VERSION "1.2.0"
+#define AOFAST_VERSION "1.3.0"
 
 /* Handles of registered textures carry this bit, the slot's generation and
  * its index: TAG | (generation << 16) | slot. */
@@ -43,6 +49,13 @@
 #define AOFAST_MOUNTS 32
 /* Season colour tables (65,536 RGB565 -> RGB565 entries) held at once. */
 #define AOFAST_TABLES 32
+
+/* The native open: rows of the ready table, the longest path it keeps
+ * (terminator included), notes waiting for Python, the largest struct stat. */
+#define AOFAST_ROWS 65536
+#define AOFAST_PATH_MAX 128
+#define AOFAST_NOTES 65536
+#define AOFAST_STAT_MAX 256
 
 /* The FUSE read callback signature (FUSE 2 and 3 alike). */
 typedef int (*aofast_read_fn)(const char *path, char *buf, size_t size,
@@ -151,5 +164,104 @@ AOFAST_API void aofast_classify(const int64_t *level_starts,
  * whole blocks of `data` (bytes of a DDS from `file_offset`) in place. */
 AOFAST_API void aofast_recolour(const uint16_t *table, char *data, int64_t file_offset,
                                 int64_t length, int32_t block_size);
+
+/* ------------------------------------------------------------------------
+ * The native open (ready share plan, step 1c)
+ * ---------------------------------------------------------------------- */
+
+/* FUSE 2's getattr; fgetattr (FUSE 2) and getattr (FUSE 3); open and release. */
+typedef int (*aofast_getattr_fn)(const char *path, void *st);
+typedef int (*aofast_fgetattr_fn)(const char *path, void *st, void *fi);
+typedef int (*aofast_fi_fn)(const char *path, void *fi);
+/* Python opens the texture behind a handle (aofast_bind or aofast_disable).
+ * Called by the first read; a second read meanwhile calls it too, and Python
+ * makes it wait. */
+typedef int (*aofast_bind_fn)(const char *path, uint64_t handle);
+
+enum { AOFAST_ENTRY_GETATTR = 0, AOFAST_ENTRY_FGETATTR = 1, AOFAST_ENTRY_OPEN = 2,
+       AOFAST_ENTRY_RELEASE = 3 };
+
+/* What C answered, in order, for Python to catch up on. */
+enum {
+    AOFAST_NOTE_OPEN = 1,      /* an open answered here */
+    AOFAST_NOTE_RELEASE = 2,   /* a bound open was released: Python must finish
+                                * it (aofast_unregister_counted), never dropped */
+    AOFAST_NOTE_UNREAD = 3,    /* released here without a read (trace only) */
+    AOFAST_NOTE_GETATTR = 4    /* answered here (trace only) */
+};
+typedef struct {
+    int32_t kind;
+    int32_t mount;
+    uint32_t row_id;
+    int32_t flags;
+    uint64_t handle;
+    int64_t tid;
+    int64_t end_ns;   /* aofast_now_ns when it was answered */
+    int64_t took_ns;
+} aofast_note;
+
+typedef struct {
+    int64_t getattrs;         /* answered here */
+    int64_t opens;            /* answered here */
+    int64_t opens_unread;     /* of those, released here without a read */
+    int64_t late_opens;       /* of those, whose first read asked Python */
+    int64_t releases_queued;
+    int64_t notes_dropped;
+    int64_t rows;
+    int64_t puts_refused;     /* table full or path too long */
+    int64_t misses_dds;       /* opens of a .dds that is not in the table */
+    int64_t no_slot;
+} aofast_open_stats;
+
+/* `mount` is what aofast_attach returned. `flags_offset` is the offset of
+ * `flags` in struct fuse_file_info. A callback the FUSE version lacks is
+ * NULL. Returns 1, or 0 (nothing changed). */
+AOFAST_API int32_t aofast_open_attach(int32_t mount, int32_t flags_offset,
+                                      aofast_getattr_fn getattr_fn,
+                                      aofast_fgetattr_fn fgetattr_fn, aofast_fi_fn open_fn,
+                                      aofast_fi_fn release_fn, aofast_bind_fn bind_fn);
+/* The callbacks to put in that mount's fuse_operations (AOFAST_ENTRY_*). */
+AOFAST_API void *aofast_open_entry(int32_t mount, int32_t which);
+/* The struct stat of a texture as Python fills it, and where its size (8
+ * bytes) and the seconds of its times (`time_width` bytes) are. Only while
+ * the mount's native open is off. */
+AOFAST_API int32_t aofast_open_template(int32_t mount, const void *st, int32_t st_size,
+                                        int32_t size_offset, const int32_t *time_offsets,
+                                        int32_t time_count, int32_t time_width);
+/* Off: every path goes to Python. Handles given out before still work. */
+AOFAST_API int32_t aofast_open_enable(int32_t mount, int32_t enabled);
+/* On: getattrs and unread releases leave notes too. */
+AOFAST_API void aofast_open_trace(int32_t enabled);
+
+/* One row per path: the size getattr reports and an id of Python's (not 0).
+ * A put of a known path replaces its row. 0: refused. */
+AOFAST_API int32_t aofast_ready_put(const char *path, int64_t size, uint32_t id);
+AOFAST_API int32_t aofast_ready_drop(const char *path);
+AOFAST_API void aofast_ready_clear(void);
+AOFAST_API int32_t aofast_ready_find(const char *path, int64_t *size, uint32_t *id);
+
+/* The size an open reported, or -1 when the handle is not open here. */
+AOFAST_API int64_t aofast_slot_size(uint64_t handle);
+/* Put a file behind a handle the native open gave out: aofast_register for a
+ * slot that exists. The size must be the one the open reported. Returns 1,
+ * or 0 (then disable the handle: Python serves it). */
+AOFAST_API int32_t aofast_bind(uint64_t handle, const char *path, int64_t size,
+                               int64_t mtime_ns, const int64_t *level_starts,
+                               int32_t level_count, int64_t row_start, int64_t row_bytes,
+                               int32_t rows, uint64_t verified, int32_t finest_level,
+                               int32_t block_size, int32_t table);
+#ifdef _WIN32
+AOFAST_API int32_t aofast_bind_w(uint64_t handle, const wchar_t *path, int64_t size,
+                                 int64_t mtime_ns, const int64_t *level_starts,
+                                 int32_t level_count, int64_t row_start, int64_t row_bytes,
+                                 int32_t rows, uint64_t verified, int32_t finest_level,
+                                 int32_t block_size, int32_t table);
+#endif
+
+/* The oldest notes, up to `cap`; returns how many. */
+AOFAST_API int32_t aofast_notes(aofast_note *out, int32_t cap);
+AOFAST_API void aofast_get_open_stats(aofast_open_stats *out);
+/* The clock of the notes. */
+AOFAST_API int64_t aofast_now_ns(void);
 
 #endif /* AOFAST_H */

@@ -11,6 +11,9 @@
  *    handed to Python, never to another texture's file.
  *  - The reference is dropped before Python is called, so Python may
  *    disable or unregister the slot from inside that call.
+ *  - A handle the native open gave out has no file until Python binds one.
+ *    Python is asked only after the slot left LAZY, so a release that finds
+ *    it LAZY knows Python never heard of the handle and ends it here.
  *  - Any doubt (row not checked, short read, error) hands the read to
  *    Python, which answers it as before. No error is returned to X-Plane.
  */
@@ -18,6 +21,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
   #ifndef WIN32_LEAN_AND_MEAN
@@ -27,6 +31,7 @@
 #else
   #include <errno.h>
   #include <fcntl.h>
+  #include <pthread.h>
   #include <sched.h>
   #include <sys/stat.h>
   #include <sys/types.h>
@@ -38,7 +43,13 @@
 
 #define XPLANE_CHUNK 65536
 
-enum { SLOT_FREE = 0, SLOT_ACTIVE = 1, SLOT_DISABLED = 2, SLOT_CLOSING = 3, SLOT_INIT = 4 };
+enum {
+    SLOT_FREE = 0, SLOT_ACTIVE = 1, SLOT_DISABLED = 2, SLOT_CLOSING = 3, SLOT_INIT = 4,
+    /* Only for opens answered here: */
+    SLOT_LAZY = 5,      /* open, never read: Python does not know the handle */
+    SLOT_BINDING = 6,   /* a read asked Python for the file */
+    SLOT_RELEASED = 7   /* released, waiting for Python to finish (a note) */
+};
 
 typedef struct {
     int32_t state;        /* atomic: SLOT_* */
@@ -65,6 +76,10 @@ typedef struct {
     int64_t header_chunk_end;
     int32_t wanted[AOFAST_MAX_LEVELS];  /* atomic: samples not yet drained */
     int32_t reads;        /* atomic: reads answered here for this open */
+    int32_t bound;        /* has (had) a file and counts in g_active */
+    int32_t late;         /* opened by the native open, not by aofast_register */
+    int32_t mount;        /* late only */
+    uint32_t row_id;      /* late only: the ready row it was opened from */
 } slot_t;
 
 static slot_t g_slots[AOFAST_SLOTS];
@@ -332,6 +347,11 @@ static int partial_ok(int32_t n, int32_t finest_level, int32_t block_size, int32
     return 1;
 }
 
+static uint64_t handle_of(int32_t idx) {
+    return AOFAST_TAG | ((uint64_t)LOAD(&g_slots[idx].generation) << 16) | (uint64_t)idx;
+}
+
+/* Fill a slot no read uses yet and make it ACTIVE. 0: refused. */
 static uint64_t publish(int32_t idx, int64_t size, const int64_t *starts, int32_t n,
                         int64_t row_start, int64_t row_bytes, int32_t rows, uint64_t verified,
                         int32_t finest_level, int32_t block_size, int32_t table) {
@@ -360,10 +380,11 @@ static uint64_t publish(int32_t idx, int64_t size, const int64_t *starts, int32_
     STORE(&s->cursor_lock, 0);
     for (int32_t i = 0; i < AOFAST_MAX_LEVELS; i++) STORE(&s->wanted[i], 0);
     STORE(&s->reads, 0);
-    uint32_t gen = LOAD(&s->generation);
+    s->bound = 1;
     ADD(&g_active, 1);
+    uint64_t handle = handle_of(idx);
     STORE(&s->state, SLOT_ACTIVE);
-    return AOFAST_TAG | ((uint64_t)gen << 16) | (uint64_t)idx;
+    return handle;
 }
 
 #ifdef _WIN32
@@ -383,6 +404,7 @@ AOFAST_API uint64_t aofast_register_w(const wchar_t *path, int64_t size, int64_t
         return 0;
     }
     g_slots[idx].file = h;
+    g_slots[idx].late = 0;
     uint64_t handle = publish(idx, size, level_starts, level_count, row_start, row_bytes, rows,
                               verified, finest_level, block_size, table);
     if (handle == 0) {
@@ -427,6 +449,7 @@ AOFAST_API uint64_t aofast_register(const char *path, int64_t size, int64_t mtim
         return 0;
     }
     g_slots[idx].fd = fd;
+    g_slots[idx].late = 0;
     uint64_t handle = publish(idx, size, level_starts, level_count, row_start, row_bytes, rows,
                               verified, finest_level, block_size, table);
     if (handle == 0) {
@@ -467,7 +490,11 @@ AOFAST_API int32_t aofast_disable(uint64_t handle) {
     if (s == NULL) return 0;
     ADD(&s->refs, 1);
     int32_t ok = 0;
-    if (LOAD(&s->generation) == gen) ok = cas32(&s->state, SLOT_ACTIVE, SLOT_DISABLED);
+    if (LOAD(&s->generation) == gen) {
+        ok = cas32(&s->state, SLOT_ACTIVE, SLOT_DISABLED) ||
+             cas32(&s->state, SLOT_LAZY, SLOT_DISABLED) ||
+             cas32(&s->state, SLOT_BINDING, SLOT_DISABLED);
+    }
     SUB(&s->refs, 1);
     return ok;
 }
@@ -497,7 +524,9 @@ AOFAST_API int32_t aofast_unregister_counted(uint64_t handle, aofast_sample *out
     slot_t *s = slot_of(handle, &gen);
     if (s == NULL || LOAD(&s->generation) != gen) return -1;
     if (!cas32(&s->state, SLOT_ACTIVE, SLOT_CLOSING) &&
-        !cas32(&s->state, SLOT_DISABLED, SLOT_CLOSING)) {
+        !cas32(&s->state, SLOT_DISABLED, SLOT_CLOSING) &&
+        !cas32(&s->state, SLOT_RELEASED, SLOT_CLOSING) &&
+        !cas32(&s->state, SLOT_BINDING, SLOT_CLOSING)) {
         return -1;
     }
     /* Reads that took a reference before CLOSING finish with the file. */
@@ -510,8 +539,9 @@ AOFAST_API int32_t aofast_unregister_counted(uint64_t handle, aofast_sample *out
     close_file(s);
     if (s->table >= 0) SUB(&g_table_refs[s->table], 1);
     s->table = -1;
+    if (s->bound) SUB(&g_active, 1);
+    s->bound = 0;
     ADD(&s->generation, 1);
-    SUB(&g_active, 1);
     STORE(&s->state, SLOT_FREE);
     return count;
 }
@@ -631,6 +661,8 @@ static int rows_checked(slot_t *s, int64_t offset, int64_t end) {
     return (LOAD(&s->verified) & mask) == mask;
 }
 
+static void late_bind(slot_t *s, const char *path, uint64_t fh);
+
 AOFAST_API int aofast_read_mount(int32_t mount, const char *path, char *buf, size_t size,
                                  int64_t offset, void *fi) {
     if (mount < 0 || mount >= AOFAST_MOUNTS) return 0;
@@ -647,6 +679,10 @@ AOFAST_API int aofast_read_mount(int32_t mount, const char *path, char *buf, siz
     if (s == NULL) return to_python(python_read, path, buf, size, offset, fi, NULL);
 
     ADD(&s->refs, 1);
+    int32_t state = LOAD(&s->state);
+    if ((state == SLOT_LAZY || state == SLOT_BINDING) && LOAD(&s->generation) == gen) {
+        late_bind(s, path, fh);
+    }
     if (LOAD(&s->state) != SLOT_ACTIVE || LOAD(&s->generation) != gen) {
         SUB(&s->refs, 1);
         return to_python(python_read, path, buf, size, offset, fi, &g_deferred_closed);
@@ -760,4 +796,624 @@ static const aofast_read_fn g_entries[AOFAST_MOUNTS] = {
 AOFAST_API aofast_read_fn aofast_entry(int32_t mount) {
     if (mount < 0 || mount >= AOFAST_MOUNTS) return NULL;
     return g_entries[mount];
+}
+
+/* ------------------------------------------------------------------------
+ * The native open (ready share plan, step 1c)
+ * ---------------------------------------------------------------------- */
+
+#ifdef _WIN32
+static SRWLOCK g_rows_lock = SRWLOCK_INIT;
+static SRWLOCK g_notes_lock = SRWLOCK_INIT;
+  #define ROWS_READ() AcquireSRWLockShared(&g_rows_lock)
+  #define ROWS_READ_END() ReleaseSRWLockShared(&g_rows_lock)
+  #define ROWS_WRITE() AcquireSRWLockExclusive(&g_rows_lock)
+  #define ROWS_WRITE_END() ReleaseSRWLockExclusive(&g_rows_lock)
+  #define NOTES_LOCK() AcquireSRWLockExclusive(&g_notes_lock)
+  #define NOTES_UNLOCK() ReleaseSRWLockExclusive(&g_notes_lock)
+static int64_t thread_id(void) { return (int64_t)GetCurrentThreadId(); }
+
+AOFAST_API int64_t aofast_now_ns(void) {
+    static int64_t frequency = 0;
+    LARGE_INTEGER t;
+    int64_t f = LOAD(&frequency);
+    if (f == 0) {
+        QueryPerformanceFrequency(&t);
+        f = t.QuadPart;
+        STORE(&frequency, f);
+    }
+    QueryPerformanceCounter(&t);
+    return (t.QuadPart / f) * 1000000000LL + (t.QuadPart % f) * 1000000000LL / f;
+}
+#else
+static pthread_rwlock_t g_rows_lock = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t g_notes_lock = PTHREAD_MUTEX_INITIALIZER;
+  #define ROWS_READ() pthread_rwlock_rdlock(&g_rows_lock)
+  #define ROWS_READ_END() pthread_rwlock_unlock(&g_rows_lock)
+  #define ROWS_WRITE() pthread_rwlock_wrlock(&g_rows_lock)
+  #define ROWS_WRITE_END() pthread_rwlock_unlock(&g_rows_lock)
+  #define NOTES_LOCK() pthread_mutex_lock(&g_notes_lock)
+  #define NOTES_UNLOCK() pthread_mutex_unlock(&g_notes_lock)
+static int64_t thread_id(void) { return (int64_t)(uintptr_t)pthread_self(); }
+
+AOFAST_API int64_t aofast_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+#endif
+
+typedef struct {
+    aofast_getattr_fn getattr_fn;
+    aofast_fgetattr_fn fgetattr_fn;
+    aofast_fi_fn open_fn;
+    aofast_fi_fn release_fn;
+    aofast_bind_fn bind_fn;
+    int32_t enabled;                   /* atomic */
+    int32_t st_size;                   /* 0: no template yet */
+    int32_t size_offset;
+    int32_t time_count;
+    int32_t time_width;
+    int32_t time_offsets[3];
+    unsigned char st[AOFAST_STAT_MAX];
+} open_mount_t;
+
+static open_mount_t g_open[AOFAST_MOUNTS];
+static int32_t g_flags_offset = -1;
+static int32_t g_open_trace = 0;
+
+static int64_t g_getattrs, g_opens, g_unread, g_late, g_queued, g_dropped, g_refused,
+    g_misses_dds, g_no_slot;
+
+/* -- the ready table: an index of row numbers over a pool of rows --------- */
+
+#define INDEX_SIZE (AOFAST_ROWS * 2)  /* a power of two, at most half full */
+#define INDEX_MASK (INDEX_SIZE - 1)
+
+typedef struct {
+    int64_t size;
+    uint32_t id;
+    uint32_t hash;
+    char path[AOFAST_PATH_MAX];
+} row_t;
+
+static row_t *g_rows;         /* AOFAST_ROWS of them, from the first put on */
+static int32_t *g_index;      /* row + 1, or 0 */
+static int32_t *g_free_rows;  /* a stack of free row numbers */
+static int32_t g_free_count;
+static int64_t g_row_count;
+
+/* The path's hash and length; length 0 when it cannot be in the table. */
+static uint32_t hash_path(const char *path, size_t *length) {
+    uint32_t h = 2166136261u;
+    size_t n = 0;
+    *length = 0;
+    for (; path[n] != '\0'; n++) {
+        if (n + 1 >= AOFAST_PATH_MAX) return 0;
+        h = (h ^ (unsigned char)path[n]) * 16777619u;
+    }
+    *length = n;
+    return h ^ (h >> 15);
+}
+
+/* The index position of a path, or -1. Under either lock. The index is at
+ * most half full, so the search ends. */
+static int32_t find_position(const char *path, size_t length, uint32_t hash) {
+    if (g_index == NULL) return -1;
+    for (uint32_t i = hash & INDEX_MASK;; i = (i + 1) & INDEX_MASK) {
+        int32_t row = g_index[i];
+        if (row == 0) return -1;
+        const row_t *r = &g_rows[row - 1];
+        if (r->hash == hash && memcmp(r->path, path, length + 1) == 0) return (int32_t)i;
+    }
+}
+
+AOFAST_API int32_t aofast_ready_find(const char *path, int64_t *size, uint32_t *id) {
+    size_t length;
+    if (path == NULL) return 0;
+    uint32_t hash = hash_path(path, &length);
+    if (length == 0) return 0;
+    int32_t found = 0;
+    ROWS_READ();
+    int32_t at = find_position(path, length, hash);
+    if (at >= 0) {
+        const row_t *r = &g_rows[g_index[at] - 1];
+        if (size != NULL) *size = r->size;
+        if (id != NULL) *id = r->id;
+        found = 1;
+    }
+    ROWS_READ_END();
+    return found;
+}
+
+static int make_table(void) {
+    if (g_rows != NULL) return 1;
+    row_t *rows = (row_t *)calloc(AOFAST_ROWS, sizeof(row_t));
+    int32_t *index = (int32_t *)calloc(INDEX_SIZE, sizeof(int32_t));
+    int32_t *free_rows = (int32_t *)malloc(AOFAST_ROWS * sizeof(int32_t));
+    if (rows == NULL || index == NULL || free_rows == NULL) {
+        free(rows);
+        free(index);
+        free(free_rows);
+        return 0;
+    }
+    for (int32_t i = 0; i < AOFAST_ROWS; i++) free_rows[i] = AOFAST_ROWS - 1 - i;
+    g_free_count = AOFAST_ROWS;
+    g_free_rows = free_rows;
+    g_index = index;
+    g_rows = rows;
+    return 1;
+}
+
+AOFAST_API int32_t aofast_ready_put(const char *path, int64_t size, uint32_t id) {
+    size_t length = 0;
+    uint32_t hash = path != NULL ? hash_path(path, &length) : 0;
+    int32_t ok = 0;
+    if (length > 0 && size > 0) {
+        ROWS_WRITE();
+        if (make_table()) {
+            int32_t at = find_position(path, length, hash);
+            if (at >= 0) {
+                row_t *r = &g_rows[g_index[at] - 1];
+                r->size = size;
+                r->id = id;
+                ok = 1;
+            } else if (g_free_count > 0) {
+                int32_t row = g_free_rows[--g_free_count];
+                row_t *r = &g_rows[row];
+                r->size = size;
+                r->id = id;
+                r->hash = hash;
+                memcpy(r->path, path, length + 1);
+                uint32_t i = hash & INDEX_MASK;
+                while (g_index[i] != 0) i = (i + 1) & INDEX_MASK;
+                g_index[i] = row + 1;
+                ADD(&g_row_count, 1);
+                ok = 1;
+            }
+        }
+        ROWS_WRITE_END();
+    }
+    if (!ok) ADD(&g_refused, 1);
+    return ok;
+}
+
+AOFAST_API int32_t aofast_ready_drop(const char *path) {
+    size_t length;
+    if (path == NULL) return 0;
+    uint32_t hash = hash_path(path, &length);
+    if (length == 0) return 0;
+    int32_t found = 0;
+    ROWS_WRITE();
+    int32_t at = find_position(path, length, hash);
+    if (at >= 0) {
+        g_free_rows[g_free_count++] = g_index[at] - 1;
+        SUB(&g_row_count, 1);
+        /* Close the gap: a later row of the run moves up when the hole is
+         * not before its own first position, so no search meets a hole on
+         * the way to a row. */
+        uint32_t hole = (uint32_t)at;
+        for (uint32_t j = (hole + 1) & INDEX_MASK; g_index[j] != 0; j = (j + 1) & INDEX_MASK) {
+            uint32_t home = g_rows[g_index[j] - 1].hash & INDEX_MASK;
+            if (((j - home) & INDEX_MASK) >= ((j - hole) & INDEX_MASK)) {
+                g_index[hole] = g_index[j];
+                hole = j;
+            }
+        }
+        g_index[hole] = 0;
+        found = 1;
+    }
+    ROWS_WRITE_END();
+    return found;
+}
+
+AOFAST_API void aofast_ready_clear(void) {
+    ROWS_WRITE();
+    if (g_rows != NULL) {
+        memset(g_index, 0, INDEX_SIZE * sizeof(int32_t));
+        for (int32_t i = 0; i < AOFAST_ROWS; i++) g_free_rows[i] = AOFAST_ROWS - 1 - i;
+        g_free_count = AOFAST_ROWS;
+        STORE(&g_row_count, 0);
+    }
+    ROWS_WRITE_END();
+}
+
+/* -- the notes ------------------------------------------------------------ */
+
+/* Places hints may not take, so that a release finds room. */
+#define NOTES_FOR_RELEASES 4096
+
+static aofast_note g_notes[AOFAST_NOTES];
+static uint32_t g_notes_head, g_notes_count;  /* under g_notes_lock */
+
+static int push_note(int32_t kind, int32_t mount, uint32_t row_id, int32_t flags, uint64_t handle,
+                     int64_t end_ns, int64_t took_ns) {
+    uint32_t limit =
+        kind == AOFAST_NOTE_RELEASE ? AOFAST_NOTES : AOFAST_NOTES - NOTES_FOR_RELEASES;
+    int ok = 0;
+    NOTES_LOCK();
+    if (g_notes_count < limit) {
+        aofast_note *n = &g_notes[(g_notes_head + g_notes_count) % AOFAST_NOTES];
+        n->kind = kind;
+        n->mount = mount;
+        n->row_id = row_id;
+        n->flags = flags;
+        n->handle = handle;
+        n->tid = thread_id();
+        n->end_ns = end_ns;
+        n->took_ns = took_ns;
+        g_notes_count++;
+        ok = 1;
+    }
+    NOTES_UNLOCK();
+    if (!ok && kind != AOFAST_NOTE_RELEASE) ADD(&g_dropped, 1);
+    return ok;
+}
+
+AOFAST_API int32_t aofast_notes(aofast_note *out, int32_t cap) {
+    int32_t count = 0;
+    if (out == NULL) return 0;
+    NOTES_LOCK();
+    while (count < cap && g_notes_count > 0) {
+        out[count++] = g_notes[g_notes_head];
+        g_notes_head = (g_notes_head + 1) % AOFAST_NOTES;
+        g_notes_count--;
+    }
+    NOTES_UNLOCK();
+    return count;
+}
+
+/* -- mounts --------------------------------------------------------------- */
+
+AOFAST_API int32_t aofast_open_attach(int32_t mount, int32_t flags_offset,
+                                      aofast_getattr_fn getattr_fn,
+                                      aofast_fgetattr_fn fgetattr_fn, aofast_fi_fn open_fn,
+                                      aofast_fi_fn release_fn, aofast_bind_fn bind_fn) {
+    if (mount < 0 || mount >= AOFAST_MOUNTS || flags_offset < 0) return 0;
+    if (open_fn == NULL || release_fn == NULL || bind_fn == NULL) return 0;
+    if (getattr_fn == NULL && fgetattr_fn == NULL) return 0;
+    open_mount_t *m = &g_open[mount];
+    STORE(&m->enabled, 0);
+    m->st_size = 0;
+    STORE(&m->getattr_fn, getattr_fn);
+    STORE(&m->fgetattr_fn, fgetattr_fn);
+    STORE(&m->open_fn, open_fn);
+    STORE(&m->release_fn, release_fn);
+    STORE(&m->bind_fn, bind_fn);
+    STORE(&g_flags_offset, flags_offset);
+    return 1;
+}
+
+AOFAST_API int32_t aofast_open_template(int32_t mount, const void *st, int32_t st_size,
+                                        int32_t size_offset, const int32_t *time_offsets,
+                                        int32_t time_count, int32_t time_width) {
+    if (mount < 0 || mount >= AOFAST_MOUNTS || st == NULL || time_offsets == NULL) return 0;
+    open_mount_t *m = &g_open[mount];
+    if (LOAD(&m->enabled)) return 0;
+    if (st_size <= 0 || st_size > AOFAST_STAT_MAX) return 0;
+    if (size_offset < 0 || size_offset + 8 > st_size) return 0;
+    if (time_count < 0 || time_count > 3 || (time_width != 4 && time_width != 8)) return 0;
+    for (int32_t i = 0; i < time_count; i++) {
+        if (time_offsets[i] < 0 || time_offsets[i] + time_width > st_size) return 0;
+    }
+    memcpy(m->st, st, (size_t)st_size);
+    memcpy(m->time_offsets, time_offsets, sizeof(int32_t) * (size_t)time_count);
+    m->size_offset = size_offset;
+    m->time_count = time_count;
+    m->time_width = time_width;
+    m->st_size = st_size;
+    return 1;
+}
+
+AOFAST_API int32_t aofast_open_enable(int32_t mount, int32_t enabled) {
+    if (mount < 0 || mount >= AOFAST_MOUNTS) return 0;
+    open_mount_t *m = &g_open[mount];
+    if (enabled && (m->st_size == 0 || LOAD(&m->open_fn) == NULL || LOAD(&g_fh_offset) < 0)) {
+        return 0;
+    }
+    STORE(&m->enabled, enabled ? 1 : 0);
+    return 1;
+}
+
+AOFAST_API void aofast_open_trace(int32_t enabled) { STORE(&g_open_trace, enabled ? 1 : 0); }
+
+AOFAST_API void aofast_get_open_stats(aofast_open_stats *out) {
+    if (out == NULL) return;
+    out->getattrs = LOAD(&g_getattrs);
+    out->opens = LOAD(&g_opens);
+    out->opens_unread = LOAD(&g_unread);
+    out->late_opens = LOAD(&g_late);
+    out->releases_queued = LOAD(&g_queued);
+    out->notes_dropped = LOAD(&g_dropped);
+    out->rows = LOAD(&g_row_count);
+    out->puts_refused = LOAD(&g_refused);
+    out->misses_dds = LOAD(&g_misses_dds);
+    out->no_slot = LOAD(&g_no_slot);
+}
+
+/* -- getattr -------------------------------------------------------------- */
+
+AOFAST_API int64_t aofast_slot_size(uint64_t handle) {
+    uint32_t gen;
+    slot_t *s = slot_of(handle, &gen);
+    if (s == NULL) return -1;
+    int64_t size = -1;
+    ADD(&s->refs, 1);
+    int32_t state = LOAD(&s->state);
+    if ((state == SLOT_LAZY || state == SLOT_BINDING || state == SLOT_ACTIVE ||
+         state == SLOT_DISABLED) && LOAD(&s->generation) == gen) {
+        size = s->size;
+    }
+    SUB(&s->refs, 1);
+    return size;
+}
+
+/* Answer from the open's own size, or else from the table. 0: ask Python. */
+static int answer_getattr(int32_t mount, const char *path, void *st, void *fi) {
+    open_mount_t *m = &g_open[mount];
+    if (st == NULL || path == NULL || !LOAD(&m->enabled)) return 0;
+    int trace = LOAD(&g_open_trace);
+    int64_t started = trace ? aofast_now_ns() : 0;
+    int64_t size = -1, row_size = -1;
+    uint32_t id = 0;
+    if (fi != NULL) {
+        uint64_t fh;
+        memcpy(&fh, (const char *)fi + LOAD(&g_fh_offset), sizeof fh);
+        size = aofast_slot_size(fh);
+    }
+    if ((size < 0 || trace) && aofast_ready_find(path, &row_size, &id) && size < 0) {
+        size = row_size;
+    }
+    if (size < 0) return 0;
+    unsigned char *out = (unsigned char *)st;
+    memcpy(out, m->st, (size_t)m->st_size);
+    memcpy(out + m->size_offset, &size, sizeof size);
+    int64_t now = (int64_t)time(NULL);
+    int32_t now32 = (int32_t)now;
+    for (int32_t i = 0; i < m->time_count; i++) {
+        if (m->time_width == 8) {
+            memcpy(out + m->time_offsets[i], &now, sizeof now);
+        } else {
+            memcpy(out + m->time_offsets[i], &now32, sizeof now32);
+        }
+    }
+    ADD(&g_getattrs, 1);
+    if (trace && id != 0) {
+        int64_t end = aofast_now_ns();
+        push_note(AOFAST_NOTE_GETATTR, mount, id, 0, 0, end, end - started);
+    }
+    return 1;
+}
+
+#define NO_ENTRY (-2)  /* -ENOENT; a callback that is missing was never installed */
+
+static int getattr_mount(int32_t mount, const char *path, void *st) {
+    if (answer_getattr(mount, path, st, NULL)) return 0;
+    aofast_getattr_fn fn = LOAD(&g_open[mount].getattr_fn);
+    return fn != NULL ? fn(path, st) : NO_ENTRY;
+}
+
+static int fgetattr_mount(int32_t mount, const char *path, void *st, void *fi) {
+    if (answer_getattr(mount, path, st, fi)) return 0;
+    aofast_fgetattr_fn fn = LOAD(&g_open[mount].fgetattr_fn);
+    return fn != NULL ? fn(path, st, fi) : NO_ENTRY;
+}
+
+/* -- open ----------------------------------------------------------------- */
+
+static int ends_with_dds(const char *path) {
+    size_t n = strlen(path);
+    return n >= 4 && memcmp(path + n - 4, ".dds", 4) == 0;
+}
+
+static int answer_open(int32_t mount, const char *path, void *fi) {
+    if (path == NULL || fi == NULL || !LOAD(&g_open[mount].enabled)) return 0;
+    int64_t started = aofast_now_ns();
+    int32_t flags;
+    memcpy(&flags, (const char *)fi + LOAD(&g_flags_offset), sizeof flags);
+    if ((flags & 3) != 0) return 0;  /* not read-only */
+    int64_t size;
+    uint32_t id;
+    if (!aofast_ready_find(path, &size, &id)) {
+        if (ends_with_dds(path)) ADD(&g_misses_dds, 1);
+        return 0;
+    }
+    int32_t idx = claim_slot();
+    if (idx < 0) {
+        ADD(&g_no_slot, 1);
+        return 0;
+    }
+    slot_t *s = &g_slots[idx];
+#ifdef _WIN32
+    s->file = NULL;
+#else
+    s->fd = -1;
+#endif
+    s->size = size;
+    s->level_count = 0;
+    s->table = -1;
+    s->bound = 0;
+    s->late = 1;
+    s->mount = mount;
+    s->row_id = id;
+    for (int32_t i = 0; i < AOFAST_MAX_LEVELS; i++) STORE(&s->wanted[i], 0);
+    STORE(&s->reads, 0);
+    uint64_t handle = handle_of(idx);
+    STORE(&s->state, SLOT_LAZY);
+    memcpy((char *)fi + LOAD(&g_fh_offset), &handle, sizeof handle);
+    ADD(&g_opens, 1);
+    int64_t end = aofast_now_ns();
+    push_note(AOFAST_NOTE_OPEN, mount, id, flags, handle, end, end - started);
+    return 1;
+}
+
+static int open_mount(int32_t mount, const char *path, void *fi) {
+    if (answer_open(mount, path, fi)) return 0;
+    aofast_fi_fn fn = LOAD(&g_open[mount].open_fn);
+    return fn != NULL ? fn(path, fi) : NO_ENTRY;
+}
+
+/* A read of a handle that has no file yet: ask Python for it. Called with a
+ * reference and returns with one; none is held while Python runs. */
+static void late_bind(slot_t *s, const char *path, uint64_t fh) {
+    int32_t mount = s->mount;
+    if (cas32(&s->state, SLOT_LAZY, SLOT_BINDING)) ADD(&g_late, 1);
+    SUB(&s->refs, 1);
+    if (mount >= 0 && mount < AOFAST_MOUNTS) {
+        aofast_bind_fn fn = LOAD(&g_open[mount].bind_fn);
+        if (fn != NULL) fn(path, fh);
+    }
+    ADD(&s->refs, 1);
+}
+
+/* The slot of a late open that may take this file, or NULL. */
+static slot_t *bindable(uint64_t handle, int64_t size, const int64_t *starts, int32_t n,
+                        int64_t row_start, int64_t row_bytes, int32_t rows, int32_t finest_level,
+                        int32_t block_size, int32_t table) {
+    uint32_t gen;
+    slot_t *s = slot_of(handle, &gen);
+    if (s == NULL || starts == NULL || LOAD(&s->generation) != gen) return NULL;
+    /* A read that came to Python another way: from here the handle is
+     * Python's to release. */
+    if (cas32(&s->state, SLOT_LAZY, SLOT_BINDING)) ADD(&g_late, 1);
+    if (LOAD(&s->state) != SLOT_BINDING || !s->late || s->size != size) return NULL;
+    if (!layout_ok(size, starts, n, row_start, row_bytes, rows)) return NULL;
+    if (!partial_ok(n, finest_level, block_size, table)) return NULL;
+    return s;
+}
+
+#ifdef _WIN32
+AOFAST_API int32_t aofast_bind_w(uint64_t handle, const wchar_t *path, int64_t size,
+                                 int64_t mtime_ns, const int64_t *level_starts,
+                                 int32_t level_count, int64_t row_start, int64_t row_bytes,
+                                 int32_t rows, uint64_t verified, int32_t finest_level,
+                                 int32_t block_size, int32_t table) {
+    slot_t *s = bindable(handle, size, level_starts, level_count, row_start, row_bytes, rows,
+                         finest_level, block_size, table);
+    HANDLE h;
+    if (s == NULL || path == NULL || !open_checked_w(path, size, mtime_ns, &h)) return 0;
+    s->file = h;
+    if (publish((int32_t)(handle & 0xffff), size, level_starts, level_count, row_start, row_bytes,
+                rows, verified, finest_level, block_size, table) == 0) {
+        close_file(s);
+        return 0;
+    }
+    return 1;
+}
+
+AOFAST_API int32_t aofast_bind(uint64_t handle, const char *path, int64_t size,
+                               int64_t mtime_ns, const int64_t *level_starts,
+                               int32_t level_count, int64_t row_start, int64_t row_bytes,
+                               int32_t rows, uint64_t verified, int32_t finest_level,
+                               int32_t block_size, int32_t table) {
+    wchar_t wide[1024];
+    if (path == NULL ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 1024) <= 0) {
+        return 0;
+    }
+    return aofast_bind_w(handle, wide, size, mtime_ns, level_starts, level_count, row_start,
+                         row_bytes, rows, verified, finest_level, block_size, table);
+}
+#else
+AOFAST_API int32_t aofast_bind(uint64_t handle, const char *path, int64_t size,
+                               int64_t mtime_ns, const int64_t *level_starts,
+                               int32_t level_count, int64_t row_start, int64_t row_bytes,
+                               int32_t rows, uint64_t verified, int32_t finest_level,
+                               int32_t block_size, int32_t table) {
+    slot_t *s = bindable(handle, size, level_starts, level_count, row_start, row_bytes, rows,
+                         finest_level, block_size, table);
+    int fd;
+    if (s == NULL || path == NULL || !open_checked(path, size, mtime_ns, &fd)) return 0;
+    s->fd = fd;
+    if (publish((int32_t)(handle & 0xffff), size, level_starts, level_count, row_start, row_bytes,
+                rows, verified, finest_level, block_size, table) == 0) {
+        close_file(s);
+        return 0;
+    }
+    return 1;
+}
+#endif
+
+/* -- release -------------------------------------------------------------- */
+
+static int answer_release(int32_t mount, void *fi) {
+    if (fi == NULL || LOAD(&g_fh_offset) < 0) return 0;
+    uint64_t fh;
+    memcpy(&fh, (const char *)fi + LOAD(&g_fh_offset), sizeof fh);
+    uint32_t gen;
+    slot_t *s = slot_of(fh, &gen);
+    if (s == NULL || LOAD(&s->generation) != gen || !s->late) return 0;
+    int64_t started = aofast_now_ns();
+    uint32_t id = s->row_id;
+    if (cas32(&s->state, SLOT_LAZY, SLOT_CLOSING)) {
+        /* Never read: Python never heard of this handle. */
+        while (LOAD(&s->refs) != 0) yield_cpu();
+        ADD(&s->generation, 1);
+        STORE(&s->state, SLOT_FREE);
+        ADD(&g_unread, 1);
+        if (LOAD(&g_open_trace)) {
+            int64_t end = aofast_now_ns();
+            push_note(AOFAST_NOTE_UNREAD, mount, id, 0, fh, end, end - started);
+        }
+        return 1;
+    }
+    if (cas32(&s->state, SLOT_ACTIVE, SLOT_RELEASED)) {
+        while (LOAD(&s->refs) != 0) yield_cpu();
+        close_file(s);
+        int64_t end = aofast_now_ns();
+        if (!push_note(AOFAST_NOTE_RELEASE, mount, id, 0, fh, end, end - started)) {
+            return 0;  /* no room: Python finishes it now */
+        }
+        ADD(&g_queued, 1);
+        return 1;
+    }
+    return 0;  /* Python serves this open, so Python releases it */
+}
+
+static int release_mount(int32_t mount, const char *path, void *fi) {
+    if (answer_release(mount, fi)) return 0;
+    aofast_fi_fn fn = LOAD(&g_open[mount].release_fn);
+    return fn != NULL ? fn(path, fi) : 0;
+}
+
+/* -- one entry point per mount and callback ------------------------------- */
+
+#define EACH_MOUNT(X)                                                                        \
+    X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)    \
+    X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29)      \
+    X(30) X(31)
+
+#define OPEN_ENTRIES(k)                                                                      \
+    static int getattr_entry_##k(const char *path, void *st) {                               \
+        return getattr_mount(k, path, st);                                                   \
+    }                                                                                        \
+    static int fgetattr_entry_##k(const char *path, void *st, void *fi) {                    \
+        return fgetattr_mount(k, path, st, fi);                                              \
+    }                                                                                        \
+    static int open_entry_##k(const char *path, void *fi) {                                  \
+        return open_mount(k, path, fi);                                                      \
+    }                                                                                        \
+    static int release_entry_##k(const char *path, void *fi) {                               \
+        return release_mount(k, path, fi);                                                   \
+    }
+EACH_MOUNT(OPEN_ENTRIES)
+
+#define GETATTR_OF(k) getattr_entry_##k,
+#define FGETATTR_OF(k) fgetattr_entry_##k,
+#define OPEN_OF(k) open_entry_##k,
+#define RELEASE_OF(k) release_entry_##k,
+static const aofast_getattr_fn g_getattr_entries[AOFAST_MOUNTS] = {EACH_MOUNT(GETATTR_OF)};
+static const aofast_fgetattr_fn g_fgetattr_entries[AOFAST_MOUNTS] = {EACH_MOUNT(FGETATTR_OF)};
+static const aofast_fi_fn g_open_entries[AOFAST_MOUNTS] = {EACH_MOUNT(OPEN_OF)};
+static const aofast_fi_fn g_release_entries[AOFAST_MOUNTS] = {EACH_MOUNT(RELEASE_OF)};
+
+AOFAST_API void *aofast_open_entry(int32_t mount, int32_t which) {
+    if (mount < 0 || mount >= AOFAST_MOUNTS) return NULL;
+    switch (which) {
+        case AOFAST_ENTRY_GETATTR: return (void *)g_getattr_entries[mount];
+        case AOFAST_ENTRY_FGETATTR: return (void *)g_fgetattr_entries[mount];
+        case AOFAST_ENTRY_OPEN: return (void *)g_open_entries[mount];
+        case AOFAST_ENTRY_RELEASE: return (void *)g_release_entries[mount];
+        default: return NULL;
+    }
 }

@@ -85,6 +85,13 @@ except ImportError:
     import dds_fallback
     import debug_faults
 
+try:
+    from autoortho import native_open, streaming_options, texture_plan
+except ImportError:
+    import native_open
+    import streaming_options
+    import texture_plan
+
 # AO_DEBUG_FAIL_DDS: make chosen texture reads fail on purpose (debug_faults.py).
 _DDS_FAULTS = debug_faults.DdsFaults.from_env()
 
@@ -109,6 +116,11 @@ _native_registry_lock = threading.Lock()
 # P0). None without a trace. Guarded by _native_registry_lock.
 _native_trace_levels = None
 _native_drain_started = False
+# The native open ([streaming] native_open): the process's _NativeOpens, once a
+# mount installed it. Set under _native_registry_lock.
+_native_opens = None
+NATIVE_OPEN_TICK_S = 0.1
+_NATIVE_TAG = 1 << 62  # AoFast.TAG: in every handle native code knows
 
 
 def _aofast():
@@ -188,6 +200,7 @@ class native_reads_for:
             log.warning(f"Native texture reads unavailable: {exc}")
             return ao
         ao._native_candidate = native
+        ao._fuse_module = module
         _native_pending.ao = ao
         return ao
 
@@ -206,10 +219,22 @@ def _start_native_drain(native):
 
     def loop():
         last = {}
+        next_samples = time.monotonic() + 1.0
         while True:
-            time.sleep(1.0)
+            opens = _native_opens
+            time.sleep(NATIVE_OPEN_TICK_S if opens is not None else 1.0)
+            if opens is not None:
+                try:
+                    opens.tick()
+                except Exception as exc:
+                    log.debug(f"Native open drain failed: {exc}")
+            if time.monotonic() < next_samples:
+                continue
+            next_samples = time.monotonic() + 0.95
             try:
                 _drain_native_once(native, last)
+                if opens is not None:
+                    opens.count()
             except Exception as exc:
                 log.debug(f"Native read drain failed: {exc}")
 
@@ -256,6 +281,141 @@ def _drain_native_once(native, last):
         if delta > 0:
             _bump_stat(f"dds_native_{name}", delta)
     last.update(stats)
+
+
+class _NativeOpens:
+    """The native open of this process's mounts (ready share plan, step 1c).
+
+    ``aofast.c`` answers ``getattr``, ``open`` and ``release`` of the paths in
+    the ready table. Ten times a second :meth:`tick` follows the settings,
+    puts what the cache stored since, and catches up on what was answered:
+    the load-ahead's hint and the cache's last use for an open, the closing of
+    the cache file for a release. An open's first read comes to
+    ``AutoOrtho._bind_late``.
+    """
+
+    COUNTED = {
+        "getattrs": "native_getattr", "opens": "native_opens",
+        "opens_unread": "native_opens_unread", "late_opens": "native_late_opens",
+        "releases_queued": "native_releases_queued", "notes_dropped": "native_notes_dropped",
+        "puts_refused": "native_ready_puts_refused", "misses_dds": "native_ready_misses_dds",
+        "no_slot": "native_open_no_slot",
+    }
+
+    def __init__(self, native):
+        self.native = native
+        self.table = native_open.ReadyTable(native, self._probe)
+        self._mounts = {}  # mount index -> AutoOrtho
+        self._enabled = set()
+        self._lock = threading.Lock()  # mounts, and one drain at a time
+        self._counted = {}
+
+    def attach(self, mount, ao):
+        with self._lock:
+            self._mounts[mount] = ao
+        if ao._read_trace is not None:
+            self.native.trace_opens(True)
+
+    def detach(self, mount):
+        """After the mount's loop: nothing is answered any more."""
+        self.native.enable_opens(mount, False)
+        with self._lock:
+            self._enabled.discard(mount)
+            self._drain()
+            self._mounts.pop(mount, None)
+
+    def tick(self):
+        with self._lock:
+            settings = None
+            for ao in self._mounts.values():
+                settings = ao._native_open_settings()
+                break
+            self.table.use_settings(settings)
+            if settings is not None:
+                cache = getortho.dynamic_dds_cache
+                if cache.entry_listener is not self.table:
+                    cache.entry_listener = self.table
+            for mount, ao in self._mounts.items():
+                wanted = settings is not None and ao._native_open_may_start()
+                if wanted != (mount in self._enabled):
+                    self._enable(mount, ao, wanted)
+            self._drain()
+        if settings is not None:
+            self.table.take_stored()
+
+    def _enable(self, mount, ao, wanted):
+        if wanted and not self.native.set_open_template(mount, ao._stat_template()):
+            return
+        if self.native.enable_opens(mount, wanted):
+            (self._enabled.add if wanted else self._enabled.discard)(mount)
+            log.info(f"Native texture opens {'on' if wanted else 'off'} for {ao.root}")
+
+    def count(self):
+        stats = self.native.open_stats()
+        for name, counter in self.COUNTED.items():
+            delta = stats[name] - self._counted.get(name, 0)
+            if delta > 0:
+                _bump_stat(counter, delta)
+        self._counted = stats
+        try:
+            getortho.set_stat(f"native_ready_rows:{os.getpid()}", stats["rows"])
+        except Exception:  # statistics only
+            pass
+
+    def _probe(self, texture):
+        """``(size, tier)`` when the cache can serve this texture now."""
+        cache = getortho.dynamic_dds_cache
+        if cache is None:
+            return None
+        for ao in list(self._mounts.values()):
+            return ao._probe_ready(cache, texture)
+        return None
+
+    def _drain(self):
+        while True:
+            notes = self.native.notes()
+            if not notes:
+                break
+            self._handle(notes)
+        self.table.notes_drained()
+
+    def _handle(self, notes):
+        aofast = _aofast()
+        clock = time.monotonic_ns() - self.native.now_ns()
+        asked, keys = set(), set()
+        for note in notes:
+            ao = self._mounts.get(note.mount)
+            ended = (note.end_ns + clock) / 1e9
+            if note.kind == aofast.NOTE_RELEASE:
+                if ao is None:
+                    self.native.unregister(note.handle)
+                else:
+                    ao._finish_native_release(note, ended)
+                continue
+            row = self.table.row(note.row_id)
+            if row is None:
+                continue
+            texture = row.texture
+            if note.kind == aofast.NOTE_OPEN:
+                asked.add((texture.row, texture.col, texture.zoom))
+                keys.add(texture.key)
+            trace = ao._read_trace if ao is not None else None
+            if trace is None:
+                continue
+            fields = {"ms": round(note.took_ns / 1e6, 4), "tid": note.tid, "native_open": True}
+            if note.kind == aofast.NOTE_OPEN:
+                trace.event_at(ended, "open", texture.path, tier=row.tier, native=True,
+                               flags=note.flags, fh=note.handle, size=row.size, **fields)
+            elif note.kind == aofast.NOTE_UNREAD:
+                trace.event_at(ended, "release", texture.path, fh=note.handle,
+                               native_reads=0, **fields)
+            elif note.kind == aofast.NOTE_GETATTR:
+                trace.event_at(ended, "getattr", texture.path, **fields)
+        for row, col, zoom in asked:
+            getortho.note_texture_requested(row, col, zoom)
+        cache = getortho.dynamic_dds_cache
+        if keys and cache is not None:
+            cache.touch(keys)
 
 
 def _bump_stat(name, value=1):
@@ -865,7 +1025,7 @@ class _DirectHandle:
 
     __slots__ = (
         "texture", "live", "lock", "native", "native_reads", "native_table",
-        "native_served", "native_levels",
+        "native_served", "native_levels", "path", "tile", "standin_size",
     )
 
     def __init__(self, texture, native=0, native_reads=None, native_table=-1):
@@ -883,6 +1043,13 @@ class _DirectHandle:
         # With a read trace: the levels those reads wanted, sorted (None: not
         # native, or no trace).
         self.native_levels = None
+        # Opens native code answered (_bind_late): the path, (row, col,
+        # maptype, zoom), and the size to fill with a placeholder when the
+        # texture outgrew what X-Plane was told. ``texture`` is None unless
+        # the open has a cache file.
+        self.path = None
+        self.tile = None
+        self.standin_size = None
 
 
 class _KeyLocks:
@@ -961,6 +1128,9 @@ class AutoOrtho(Operations):
     _native = None
     _native_mount = -1
     _native_candidate = None
+    # The native open, once installed for this mount (_NativeOpens).
+    _native_opens = None
+    _fuse_module = None
     _virtual_files = {}
     _virtual_lock = threading.Lock()
     _stream_fallback = set()
@@ -1041,6 +1211,8 @@ class AutoOrtho(Operations):
         self._direct = {}
         self._direct_lock = threading.Lock()
         self._direct_fh = itertools.count(1 << 32)
+        # First reads of opens native code answered (_bind_late), by handle.
+        self._late_locks = _KeyLocks()
 
         self.use_ns = kwargs.get("use_ns", False)
 
@@ -1623,20 +1795,24 @@ class AutoOrtho(Operations):
         if TRACE_READS:
             log.debug("GETATTR: Fetch for path: %s", path)
 
-        attrs = {
-            'st_atime': now, 
-            'st_ctime': now, 
+        attrs = self._dds_attrs(dds_size, now)
+        if TRACE_READS:
+            log.debug(f"GETATTR: ATTRS: {attrs}")
+        return attrs
+
+    def _dds_attrs(self, size, now):
+        """What getattr says of a texture (the native open copies it)."""
+        return {
+            'st_atime': now,
+            'st_ctime': now,
             'st_mtime': now,
             'st_mode': 33206,
             'st_blksize': 32768,
             'st_nlink': 1,
             'st_uid': self.default_uid,
             'st_gid': self.default_gid,
-            'st_size': dds_size,
+            'st_size': size,
         }
-        if TRACE_READS:
-            log.debug(f"GETATTR: ATTRS: {attrs}")
-        return attrs
 
     def _getattr_poison(self, now):
         """Handle poison pill for shutdown."""
@@ -1926,9 +2102,14 @@ class AutoOrtho(Operations):
             tile_id = f"{row}_{col}_{maptype}_{zoom}"
             trace_started = time.monotonic() if self._read_trace is not None else None
             getortho.note_texture_requested(row, col, zoom)
+            # What the texture's size depends on, read before it is opened.
+            opens = self._native_opens
+            settings = self._native_open_settings() if opens is not None else None
             # A finished texture is served from its cache file, with no
             # tile in memory (see disk_texture.py).
             direct = getortho.open_disk_texture(self.tc, row, col, maptype, zoom)
+            if settings is not None:
+                self._note_ready(opens, settings, path, row, col, maptype, zoom, direct)
             if direct is not None:
                 native = self._native
                 fh, table = (
@@ -2078,23 +2259,220 @@ class AutoOrtho(Operations):
             return
         self._native = native
         self._native_mount = mount
-        _start_native_drain(native)
         log.info(f"Native texture reads on for {self.root} ({native.version})")
+        try:
+            self._install_native_opens(native, mount, ops)
+        except Exception as exc:
+            log.warning(f"Native texture opens not installed: {exc}")
+        _start_native_drain(native)
 
     def _detach_native(self):
+        opens, self._native_opens = self._native_opens, None
+        if opens is not None:
+            opens.detach(self._native_mount)
         native, self._native = self._native, None
         if native is not None:
             native.uninstall(self._native_mount)
             self._native_mount = -1
 
-    def _register_native(self, native, texture):
+    # -- native open (ready share plan, step 1c) -------------------------------
+
+    def _install_native_opens(self, native, mount, ops):
+        """Let native code answer opens of ready textures too."""
+        global _native_opens
+        if not streaming_options.flag("native_open"):
+            return
+        if not getattr(native, "opens_supported", False):
+            log.warning(f"Native texture opens need a newer library ({native.version})")
+            return
+        if _DDS_FAULTS.active:
+            return  # injected read faults are Python's
+        offset = self._fuse_module.fuse_file_info.flags.offset
+        if not native.install_opens(mount, ops, offset, self._bind_callback):
+            log.warning("Native texture opens not installed: a FUSE callback is missing")
+            return
+        with _native_registry_lock:
+            if _native_opens is None:
+                _native_opens = _NativeOpens(native)
+            opens = _native_opens
+        opens.attach(mount, self)
+        self._native_opens = opens
+
+    def _stat_template(self):
+        """A texture's ``struct stat`` as mfusepy fills it."""
+        module = self._fuse_module
+        st = module.c_stat()
+        module.set_st_attrs(st, self._dds_attrs(0, 0))
+        seconds = module.c_timespec.tv_sec
+        return _aofast().StatTemplate(
+            data=bytes(st),
+            size_offset=module.c_stat.st_size.offset,
+            time_offsets=tuple(
+                getattr(module.c_stat, name).offset + seconds.offset
+                for name in ("st_atimespec", "st_mtimespec", "st_ctimespec")
+            ),
+            time_width=seconds.size,
+        )
+
+    def _native_open_may_start(self):
+        """The first textures go through Python: they start the flight
+        tracker and the background services."""
+        return self._ft_started and self._runtime_services_started
+
+    def _native_open_settings(self):
+        """Everything a texture's size depends on, or None: no native open."""
+        cache = getortho.dynamic_dds_cache
+        if cache is None or not getattr(cache, "serve_from_disk", False):
+            return None
+        if getortho.is_shutdown_requested() or not streaming_options.flag("native_open"):
+            return None
+        tc = self.tc
+        options = CFG.autoortho
+        if "dynamic" in (str(tc.max_zoom_mode).lower(), str(options.max_zoom_mode).lower()):
+            return None  # the size follows the predicted altitude
+        return (
+            id(cache), tc.target_zoom_level, tc.target_zoom_level_near_airports,
+            str(options.using_custom_tiles), str(CFG.pydds.format), str(CFG.pydds.compressor),
+            texture_plan.cap_from_config(CFG), str(tc.maptype_override),
+            str(getattr(options, "maptype_override", "")),
+            streaming_options.flag("partial_direct_reads"),
+        )
+
+    def _note_ready(self, opens, settings, path, row, col, maptype, zoom, direct):
+        """An open in Python: tell the ready table what it found."""
+        try:
+            if direct is not None:
+                _row, _col, rest = direct.tile_id.split("_", 2)
+                texture = native_open.Texture(
+                    path, row, col, rest.rsplit("_", 1)[0], zoom, direct.max_zoom, direct.key
+                )
+                tier = "partial" if getattr(direct, "finest_level", 0) else "direct"
+                opens.table.note_served(texture, direct.size, tier, settings)
+                return
+            resolved = self.tc._resolve_maptype(row, col, maptype, zoom)
+            max_zoom = self.tc._get_target_zoom_level(zoom, row=row, col=col)
+            key = getortho.dynamic_dds_cache._tile_key(f"{row}_{col}_{resolved}_{zoom}", max_zoom)
+            opens.table.note_asked(
+                native_open.Texture(path, row, col, resolved, zoom, max_zoom, key)
+            )
+        except Exception as exc:  # the next open comes to Python again
+            log.debug(f"Ready table: {path}: {exc}")
+
+    def _probe_ready(self, cache, texture):
+        row, col, zoom = texture.row, texture.col, texture.zoom
+        if self.tc._get_target_zoom_level(zoom, row=row, col=col) != texture.max_zoom:
+            return None
+        level = cache.finest_level(row, col, texture.maptype, zoom, texture.max_zoom)
+        if level is None or (level and not streaming_options.flag("partial_direct_reads")):
+            return None
+        size = getortho._expected_dds_size(*getortho._tile_dimensions(zoom, texture.max_zoom))
+        return size, "partial" if level else "direct"
+
+    def _bind_callback(self, path, handle):
+        try:
+            self._bind_late(path.decode("utf-8", "surrogateescape"), int(handle))
+        except Exception as exc:
+            # The read comes to _read next, which tries again and can fall back.
+            log.error(f"Late open of {path} failed: {exc}")
+        return 0
+
+    def _bind_late(self, path, fh):
+        """The first read of an open native code answered: do the open now.
+
+        Either the texture's cache file goes behind the handle and native code
+        answers this read and the next ones, or Python serves the open, from
+        the file or from a live tile. Returns its :class:`_DirectHandle`, or
+        None when no such open exists. A second read meanwhile waits here for
+        the first.
+        """
+        lock = self._late_locks.checkout(fh)
+        lock.acquire()
+        try:
+            direct = self._direct.get(fh)
+            if direct is None:
+                direct = self._open_late(path, fh)
+                if direct is not None:
+                    with self._direct_lock:
+                        self._direct[fh] = direct
+            return direct
+        finally:
+            self._late_locks.release(fh, lock)
+
+    def _open_late(self, path, fh):
+        native = self._native or self._native_candidate
+        row, col, maptype, zoom = self.dds_re.match(path).groups()
+        row, col, zoom = int(row), int(col), int(zoom)
+        maptype = self._resolve_dds_maptype(maptype)
+        told = native.slot_size(fh)
+        if told < 0:
+            return None
+        texture = getortho.open_disk_texture(self.tc, row, col, maptype, zoom)
+        if texture is not None and texture.size != told:
+            # A setting changed the texture's size since X-Plane was told it.
+            texture.close()
+            texture = None
+        handle = _DirectHandle(texture, native=fh, native_reads=native)
+        handle.path = path
+        handle.tile = (row, col, maptype, zoom)
+        if texture is not None:
+            bound, handle.native_table = self._register_native(native, texture, late=fh)
+            if not bound:
+                native.disable(fh)  # served from the file, in Python
+            self._set_dds_size_cached(row, col, maptype, zoom, texture.size)
+            _bump_stat("native_late_direct")
+            return handle
+        native.disable(fh)
+        opens = self._native_opens
+        if opens is not None:
+            opens.table.note_unservable(path)
+        max_zoom = self.tc._get_target_zoom_level(zoom, row=row, col=col)
+        size = getortho._expected_dds_size(*getortho._tile_dimensions(zoom, max_zoom))
+        if size > told > 0:
+            # X-Plane would not see the end of this file, where the coarse
+            # levels are: a placeholder of the size it was told, until it
+            # loads the texture again.
+            log.warning(f"{path} is now {size} bytes and X-Plane was told {told}")
+            _bump_stat("native_late_outgrown")
+            handle.standin_size = told
+            return handle
+        tile = self.tc._open_tile(row, col, maptype, zoom)
+        handle.live = True
+        try:
+            self._set_dds_size_cached(row, col, maptype, zoom, tile.dds.total_size)
+        except Exception:
+            log.debug(f"Late open: no size for the tile at {path}")
+        _bump_stat("native_late_live")
+        return handle
+
+    def _finish_native_release(self, note, ended):
+        """A release native code answered: what is left of it for Python."""
+        fh = int(note.handle)
+        with self._direct_lock:
+            direct = self._direct.pop(fh, None)
+        if direct is None:
+            (self._native or self._native_candidate).unregister(fh)
+            return
+        try:
+            self._close_direct(direct, direct.tile)
+        except Exception as exc:
+            log.error(f"Closing a texture after its release failed: {exc}")
+        if self._read_trace is not None:
+            self._read_trace.event_at(
+                ended, "release", direct.path, ms=round(note.took_ns / 1e6, 4),
+                tid=note.tid, fh=fh, native_reads=direct.native_served,
+                levels=direct.native_levels, native_open=True,
+            )
+
+    def _register_native(self, native, texture, late=0):
         """``(tagged handle, season table entry)`` of a texture native code
-        can answer, or ``(0, -1)``."""
+        can answer, or ``(0, -1)``. ``late``: the handle to put it behind."""
         try:
             spec = texture.native_spec()
             if spec is None:
                 return 0, -1
-            handle, table = native.register(**spec)
+            handle, table = (
+                native.bind(late, **spec) if late else native.register(**spec)
+            )
         except Exception as exc:
             log.debug(f"Native registration of {texture.tile_id} failed: {exc}")
             return 0, -1
@@ -2128,7 +2506,7 @@ class AutoOrtho(Operations):
                 levels = _native_trace_levels.pop(direct.native, set())
                 levels.update(int(level) for level, _count in samples or ())
                 direct.native_levels = sorted(levels) if levels else None
-        if samples:
+        if samples and direct.texture is not None:
             _feed_native_samples(direct.texture, samples)
 
     def _create(self, path, mode, fi=None):
@@ -2172,6 +2550,26 @@ class AutoOrtho(Operations):
             col = int(col)
             zoom = int(zoom)
             maptype = self._resolve_dds_maptype(maptype)
+            direct = self._direct.get(fh) if fh else None
+            if (
+                direct is None and fh and fh & _NATIVE_TAG
+                and self._native_opens is not None
+                and not getortho.is_shutdown_requested()
+            ):
+                try:
+                    direct = self._bind_late(path, fh)
+                except Exception as exc:
+                    # Never an error to X-Plane: it would crash on it.
+                    log.error(f"Late open of {path} failed again: {exc}")
+                    return self._fallback_dds(
+                        row, col, maptype, zoom, offset, length, "late_open_failed"
+                    )
+            if direct is not None and direct.standin_size:
+                fmt = CFG.pydds.format
+                length = max(0, min(length, direct.standin_size - offset))
+                return dds_fallback.fallback_bytes(
+                    offset, length, dds_fallback.header_for_size(direct.standin_size, fmt), fmt
+                )
             # A read at or past the end gets nothing and one that straddles
             # it is cut at the end, as a plain file answers. Without this a
             # live texture answered every read with a full piece, so a
@@ -2189,7 +2587,6 @@ class AutoOrtho(Operations):
                 return self._fallback_dds(row, col, maptype, zoom, offset, length, "shutdown")
             if _DDS_FAULTS.active and _DDS_FAULTS.should_fail(row, col, zoom):
                 return self._fallback_dds(row, col, maptype, zoom, offset, length, "injected")
-            direct = self._direct.get(fh) if fh else None
             if direct is not None and not direct.live:
                 try:
                     return direct.texture.read(offset, length)
@@ -2462,16 +2859,24 @@ class AutoOrtho(Operations):
             with self._direct_lock:
                 direct = self._direct.pop(fh, None)
             if direct is not None:
-                # Waits for native reads in flight, then closes the slot.
-                self._unregister_native(direct)
-                with direct.lock:
-                    direct.texture.close()
-                    live = direct.live
-                if live:
-                    self.tc._close_tile(row, col, maptype, zoom)
+                self._close_direct(direct, (row, col, maptype, zoom))
+                return 0
+            if self._native_opens is not None and fh & _NATIVE_TAG:
+                # Its first read failed before anything was opened.
+                (self._native or self._native_candidate).unregister(fh)
                 return 0
         self.tc._close_tile(row, col, maptype, zoom)
         return 0
+
+    def _close_direct(self, direct, tile):
+        # Waits for native reads in flight, then closes the slot.
+        self._unregister_native(direct)
+        with direct.lock:
+            if direct.texture is not None:
+                direct.texture.close()
+            live = direct.live
+        if live:
+            self.tc._close_tile(*tile)
 
     # X-Plane never writes to files in the FUSE mount
     def _fsync(self, path, fdatasync, fh):

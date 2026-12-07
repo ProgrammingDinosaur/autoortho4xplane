@@ -566,6 +566,11 @@ texture_wait_policy = balanced
 # textures at once. Off, or a library without it: reads go through Python.
 # On by default on Windows; off on Linux and macOS, where it is not measured.
 native_direct_reads = {system_type == "windows"}
+# Answer X-Plane's opens of ready textures in native code too. X-Plane opens a
+# texture about seven times for each time it reads it; with this on only an
+# open that reads calls Python. Experimental. Needs native_direct_reads and
+# max_zoom_mode = fixed. Takes effect at the next start.
+native_open = False
 
 [pydds]
 # ISPC or STB for dds file compression
