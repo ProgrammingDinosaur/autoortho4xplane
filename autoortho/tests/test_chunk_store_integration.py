@@ -139,6 +139,23 @@ def test_converter_resumes_after_a_stop(tmp_path, store_on):
     assert len(store.get_many("BI", 16, [(1000 + i, 2000) for i in range(200)])) == 200
 
 
+def test_files_an_older_version_wrote_after_the_conversion_are_taken_over(tmp_path, store_on):
+    # Converted, then back to 3.4.3 (or chunk_store off), which writes files
+    # again beside the store, then updated once more.
+    _legacy_files(tmp_path, 4)
+    assert chunk_migration.LegacyChunkConverter(str(tmp_path)).run().finished
+    chunk_store.close_all()
+    first, second = _legacy_files(tmp_path, 2, zoom=17)
+
+    store = chunk_store.open_store(str(tmp_path))
+    assert store.legacy_pending()
+    assert chunk_store.read_chunk_path(first) == _jpeg(0)
+    converter = chunk_migration.LegacyChunkConverter(str(tmp_path))
+    assert converter.needed() and converter.run().finished
+    assert not os.path.exists(second) and not store.legacy_pending(max_age=0)
+    assert len(store.get_many("BI", 17, [(1000, 2000), (1001, 2000)])) == 2
+
+
 def test_progress_text():
     progress = chunk_migration.Progress(total=1000, moved=250)
     assert "25 %" in progress.text()
