@@ -77,6 +77,11 @@ COUNTERS = (
     "reads_wanted_real", "reads_wanted_standin",
     # Ready share plan: the cache's evictions, partial entries while loading.
     "dds_cache_evicted", "dds_direct_loading_opens", "dds_direct_loading_fallbacks",
+    # Its step 1c, the native open.
+    "native_getattr", "native_opens", "native_opens_unread", "native_late_opens",
+    "native_late_direct", "native_late_live", "native_late_outgrown",
+    "native_releases_queued", "native_notes_dropped", "native_ready_puts_refused",
+    "native_ready_misses_dds", "native_open_no_slot",
     *(f"wait_policy_{p}_{k}" for p in ("quality", "balanced", "smooth")
       for k in ("reads", "read_ms_total", "near_standins")),
 )
@@ -357,6 +362,10 @@ class Replayer:
         self.errors = 0  # texture opens and reads that failed: the run fails
         self.scenery_errors = 0  # .ter and .dsf opens the root may not have
         self.bytes_read = 0
+        # What X-Plane waits for around its reads: one (read?, open ms,
+        # close ms) per texture open, with the file system's own share.
+        self.opens = []
+        self._opening = {}  # open file -> [read?, open ms]
         self._lanes = defaultdict(queue.Queue)
         self._handles = {}
         self._pool = queue.Queue()
@@ -382,8 +391,11 @@ class Replayer:
         # the trace has one (2026-12-02 on); otherwise the path does.
         key = event.get("fh") or event["path"]
         if op == "open":
+            started = time.perf_counter()
             try:
                 fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                if is_texture(event["path"]):
+                    self._opening[fd] = [False, (time.perf_counter() - started) * 1000.0]
                 self._handles.setdefault(key, []).append(fd)
             except OSError:
                 if is_texture(event["path"]):
@@ -401,6 +413,9 @@ class Replayer:
                 except OSError:
                     self.errors += 1
                     return
+            opening = self._opening.get(fd)
+            if opening is not None and not opened_here:
+                opening[0] = True
             started = time.monotonic()
             try:
                 os.lseek(fd, int(event["offset"]), os.SEEK_SET)
@@ -421,10 +436,17 @@ class Replayer:
         elif op == "release":
             fds = self._handles.get(key)
             if fds:
+                fd = fds.pop()
+                # Before the close: the number may be another open's after it.
+                opening = self._opening.pop(fd, None)
+                started = time.perf_counter()
                 try:
-                    os.close(fds.pop())
+                    os.close(fd)
                 except OSError:
                     pass
+                if opening is not None:
+                    closing = (time.perf_counter() - started) * 1000.0
+                    self.opens.append((opening[0], opening[1], closing))
 
     def _work(self) -> None:
         while True:
@@ -476,6 +498,24 @@ class Replayer:
                     pass
         return time.monotonic() - self.started
 
+    def open_times(self) -> dict:
+        """Texture opens and closes as a program sees them, the ones that
+        read nothing apart (ready share plan, K2 and step 1c)."""
+        out = {}
+        for name, wanted in (("unread", False), ("read", True)):
+            pairs = [(o, c) for read, o, c in self.opens if read == wanted]
+            row = {"count": len(pairs)}
+            for part, values in (
+                ("open", sorted(o for o, _c in pairs)), ("close", sorted(c for _o, c in pairs)),
+            ):
+                at = lambda p, v=values: round(v[min(len(v) - 1, int(len(v) * p))], 3) if v else None
+                row.update({
+                    f"{part}_ms_p50": at(0.50), f"{part}_ms_p95": at(0.95),
+                    f"{part}_ms_total": round(sum(values), 1),
+                })
+            out[name] = row
+        return out
+
     def summary(self) -> dict:
         lat = sorted(self.latencies) or [0.0]
 
@@ -497,6 +537,7 @@ class Replayer:
             "read_ms_p99": pct(0.99),
             "read_ms_max": round(lat[-1], 2),
             "read_ms_total": round(sum(self.latencies), 1),
+            "open_times": self.open_times(),
             "slowest_reads": [
                 {"ms": round(ms, 1), "path": path, "offset": offset, "t": t}
                 for ms, path, offset, t in self.slowest[:20]
@@ -659,6 +700,12 @@ def main(argv=None) -> int:
         f"p95 {result['reads']['read_ms_p95']} ms  max {result['reads']['read_ms_max']} ms  "
         f"CPU {result['resources']['total_cpu_s']} s"
     )
+    for name, row in reads["open_times"].items():
+        print(
+            f"{name} opens {row['count']}  open p50 {row['open_ms_p50']} ms "
+            f"p95 {row['open_ms_p95']} ms  close p50 {row['close_ms_p50']} ms  "
+            f"total {(row['open_ms_total'] + row['close_ms_total']) / 1000.0:.1f} s"
+        )
     if reads["scenery_errors"]:
         print(f"{reads['scenery_errors']} .ter or .dsf opens failed (not counted against the run)")
     if worker is not None:

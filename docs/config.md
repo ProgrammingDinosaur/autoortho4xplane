@@ -767,6 +767,19 @@ It is on by default on Windows, where it has been flown. On Linux and macOS it
 stays off by default: it works there, but it has not been measured. Set it to
 False to turn it off; set it to True to try it on Linux or macOS.
 
+### Native open (`native_open`)
+- **Type:** Boolean
+- **Default:** False
+- **Config file:** `[streaming]` `native_open = False`
+
+Experimental. X-Plane opens a texture about seven times for each time it reads
+it. With this on, native code also answers those opens for textures that are
+ready in the cache, and AutoOrtho's Python side hears only of an open that
+reads. Needs `native_direct_reads` and the fixed maximum zoom
+(`max_zoom_mode = fixed`); with dynamic zoom it stays inactive. If a texture is
+no longer in the cache when X-Plane reads it, it is built as usual. Takes effect
+at the next start.
+
 ### Apple Maps Caveat
 
 When using Apple Maps (`APPLE`) as your imagery source, downloads **always use the Python HTTP client** instead of the native libcurl client. This is because Apple Maps requires:

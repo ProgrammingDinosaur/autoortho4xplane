@@ -37,6 +37,10 @@ both from 2026-12-02). A position may carry X-Plane's window width ``w``
 and field of view ``fov``, which scale the rings. ``.ter`` and ``.dsf`` opens and
 releases are recorded with tier ``ter`` or ``dsf``: when X-Plane loads an
 area, against the position (prediction plan, P0).
+With the native open (ready share plan, step 1c) native code answers some
+opens, releases and getattrs: they carry ``native_open``, their ``ms`` is the
+time inside the native callback, and an open's ``tier`` is what its cache
+entry was when it was last looked at.
 An open's ``tier`` is what will answer it (``direct``, ``partial``, ``live``;
 ``native`` when native reads do). A read's ``tier`` is the
 path that answered it: ``direct`` or ``partial`` (the cache file),
@@ -98,6 +102,14 @@ class ReadTrace:
 
     def event(self, op: str, path: str, **fields) -> None:
         self._pending.append((self._now(), op, path, fields))
+
+    def event_at(self, when: float, op: str, path: str, **fields) -> None:
+        """An event that ended at ``when`` (``time.monotonic()``): what native
+        code answered, which reaches Python up to a tenth of a second later
+        (``load`` sorts by time)."""
+        if self._t0 is None:
+            self._t0 = when
+        self._pending.append((round(when - self._t0, 4), op, path, fields))
 
     def _position_loop(self) -> None:
         while not self._stop.wait(1.0):

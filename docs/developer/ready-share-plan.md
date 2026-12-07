@@ -708,10 +708,43 @@ stored, healed or evicted, and when the target zoom of a texture changes.
 The design comes first, in this plan. On the flight after it, the two
 conditions above judge what is left: the first read's call into Python.
 
-### Step 1c: the native open (design, proposed 2026-12-05)
+### Step 1c: the native open (design 2026-12-05, code 2026-12-06)
 
-K6's decision made concrete. Go for the code given 2026-12-06. B0's B1
-side runs from a frozen checkout, so it does not measure this.
+K6's decision made concrete. B0's B1 side runs from a frozen checkout, so
+it does not measure this.
+
+**State (2026-12-06).** Items 2 to 4 of the order below are written, with
+the setting off by default: `aofast.c` 1.3.0, `AoFast.py`,
+`native_open.py` (Python's half of the ready table), `_NativeOpens` and
+`_bind_late` in `autoortho_fuse.py`, and the client-side open times in
+`tools/bench/replay.py` (`open_times`). `test_native_open.py` covers the
+test list below through mfusepy's own callbacks, with no FUSE driver under
+them. Not done: a run on a real mount, a Linux or macOS build, the warm
+replay with the switch on and off, and the flight. The bundled library is
+still 1.2.0, so the setting does nothing until CI has built 1.3.0.
+
+The code differs from the design in five places:
+
+- *The first read binds, then C answers it.* C calls `bind(path, handle)`
+  instead of handing the read itself to Python. Python serves that read
+  only when the texture cannot be bound. The wanted-level samples and the
+  read count of an open are then complete.
+- *Rows are put only for paths X-Plane used.* A scenery's files keep the
+  name of the map they were made with, while the cache entry has the map
+  chosen. So a stored entry gives no path: `ReadyTable` remembers the path
+  of each texture X-Plane asked for and puts that one.
+- *A bound open's slot is freed by Python.* Its release closes the file in
+  C and queues the note. The slot waits, in a state RELEASED, until Python
+  has read the note, so its samples are not lost.
+- *The trace keeps its tiers.* A native open is written as `direct` or
+  `partial` with `native_open: true`, not as a tier of its own, so the
+  scorecard, the summary and the replay read it unchanged.
+- *A texture that outgrew the size X-Plane was told* (a setting changed
+  between an open and its first read) gets a placeholder of the told size
+  until X-Plane loads it again (`native_late_outgrown`).
+
+The seconds field of a Windows `stat` is 8 bytes, not the 4 the design
+says; the code takes the width from mfusepy.
 
 **What it saves.** In ref1 X-Plane opened textures 67,132 times, and
 11,458 of those opens read (17 %). The other 55,674 opened, asked the

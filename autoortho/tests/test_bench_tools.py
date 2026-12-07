@@ -267,6 +267,36 @@ def test_replay_against_plain_files(tmp_path):
     assert summary["opens"] == 1
 
 
+def test_replay_times_unread_opens_apart(tmp_path):
+    textures = tmp_path / "textures"
+    textures.mkdir()
+    path = "/textures/1_2_BI16.dds"
+    (textures / "1_2_BI16.dds").write_bytes(b"x" * 1000)
+    events = [
+        {"t": 0.0, "op": "open", "path": path, "fh": 1},
+        {"t": 0.0, "op": "open", "path": path, "fh": 2},
+        {"t": 0.0, "op": "read", "path": path, "fh": 2, "offset": 0, "length": 100},
+        {"t": 0.0, "op": "release", "path": path, "fh": 1},
+        {"t": 0.0, "op": "release", "path": path, "fh": 2},
+    ]
+    replayer = replay.Replayer(str(tmp_path), events, threads=2)
+    assert replayer.open_times()["unread"]["open_ms_p50"] is None
+    replayer.run()
+    times = replayer.summary()["open_times"]
+    assert times["unread"]["count"] == times["read"]["count"] == 1
+    assert times["unread"]["open_ms_p50"] > 0 and times["read"]["close_ms_total"] >= 0
+
+
+def test_read_trace_takes_events_from_before(tmp_path):
+    path = str(tmp_path / "t.trace")
+    trace = read_trace.ReadTrace(path)
+    trace.event("read", "/textures/1_2_BI16.dds", offset=0)
+    trace.event_at(time.monotonic() - 0.05, "open", "/textures/1_2_BI16.dds", native_open=True)
+    trace.close()
+    events = read_trace.load(path)
+    assert [e["op"] for e in events] == ["open", "read"] and events[0]["native_open"]
+
+
 def test_sampler_measures_this_process():
     sampler = ProcessTreeSampler(os.getpid(), interval=0.05).start()
     sum(i * i for i in range(300_000))
