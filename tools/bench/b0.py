@@ -575,7 +575,8 @@ def _share(part, whole):
 
 def run_metrics(run: dict) -> dict:
     """``compare.metrics`` and the shares the plan judges: opens served
-    direct, mipmap-0 bytes served exact, near reads served real."""
+    direct, mipmap-0 bytes served exact, near reads answered with a
+    stand-in."""
     row = dict(compare.metrics(run))
     counters = run.get("counters") or {}
     row["direct share"] = _share(counters.get("dds_direct_opens", 0), run["reads"].get("opens") or 0)
@@ -583,8 +584,14 @@ def run_metrics(run: dict) -> dict:
     row["mm0 exact share"] = _share(exact, exact + counters.get("mm0_served_lower_zl_bytes", 0)
                                     + counters.get("mm0_served_missing_bytes", 0)
                                     + counters.get("mm0_served_unknown_bytes", 0))
-    real = counters.get("near_reads_real", 0)
-    row["near real share"] = _share(real, real + counters.get("near_reads_standin", 0))
+    # A count, not a share of the near reads: the reads native code answers
+    # (aofast) are not in near_reads_real, so B1's share falls with every read
+    # it serves from a file. They are never stand-ins: a cache entry holds no
+    # level with missing colour, and a read of a level it does not hold goes
+    # to Python. Both sides replay the same trace, so the counts compare.
+    standins = counters.get("near_reads_standin", 0)
+    seen = standins + counters.get("near_reads_real", 0) + counters.get("dds_native_reads", 0)
+    row["near stand-ins"] = standins if seen else None
     return row
 
 
@@ -689,14 +696,9 @@ def checks(summary: dict) -> list:
         candidates.append((f"DoD 10: {scenario} mipmap-0 bytes served exact, B1 against B0 (no lower)",
                            [(new, "mm0 exact share"), (old, "mm0 exact share")],
                            lambda a, b: (a - b, a >= b)))
-        if scenario == "cruise-cached":
-            # Reads native code answers (aofast) skip both counters; on a warm
-            # cache they are most reads, which leaves B1's near share of about
-            # a tenth of its near reads (rounds 1 and 2: 33 against B0's 349).
-            continue
-        candidates.append((f"DoD 10: {scenario} near reads served real, B1 against B0 (no lower)",
-                           [(new, "near real share"), (old, "near real share")],
-                           lambda a, b: (a - b, a >= b)))
+        candidates.append((f"DoD 10: {scenario} near reads served a stand-in, B1 less B0 (no more)",
+                           [(new, "near stand-ins"), (old, "near stand-ins")],
+                           lambda a, b: (a - b, a <= b)))
     for name, inputs, rule in candidates:
         judged = _judge(summary, name, inputs, rule)
         if judged is not None:
@@ -732,8 +734,9 @@ def report(bench: Bench, runs: list) -> int:
     print()
     results_of_checks = checks(summary)
     for name, value, verdict in results_of_checks:
-        # DoD 8 counts processes, threads and megabytes; the rest are shares or ratios
-        is_count = name.startswith("DoD 8")
+        # DoD 8 counts processes, threads and megabytes, and DoD 10 reads;
+        # the rest are shares or ratios
+        is_count = name.startswith("DoD 8") or "stand-in" in name
         shown = f"{value:.1%}" if isinstance(value, float) and not is_count else value
         print(f"  {verdict.upper():4s}  {name}: {shown}")
     still_open = [name for name, _, verdict in results_of_checks if verdict == "open"]

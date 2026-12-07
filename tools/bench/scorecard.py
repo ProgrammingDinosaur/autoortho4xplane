@@ -677,6 +677,15 @@ def _by_pid(stats: dict, prefix: str) -> int:
     )
 
 
+def _last_with(series, prefix: str) -> dict:
+    """The last STATS line that has the gauge. A mount worker takes its own
+    gauges back when it stops, so a line written after that has none."""
+    for _when, stats in reversed(series):
+        if any(name.startswith(prefix) for name in stats):
+            return stats
+    return {}
+
+
 def gates_from_log(log_path: str) -> Optional[dict]:
     """The in-place texture plan's gates W, R and M from a session's STATS
     (thresholds in docs/developer/in-place-texture-plan.md, T0), with the
@@ -699,7 +708,8 @@ def gates_from_log(log_path: str) -> Optional[dict]:
         for kind in TEXTURE_WRITE_KINDS + ("sidecar", "chunks")
     }
     texture_written = sum(written[kind] for kind in TEXTURE_WRITE_KINDS)
-    kept = _by_pid(last, "dds_cache_bytes:") - _by_pid(first, "dds_cache_bytes:")
+    kept = (_by_pid(_last_with(series, "dds_cache_bytes:"), "dds_cache_bytes:")
+            - _by_pid(first, "dds_cache_bytes:"))
     gate_w = None
     if any(written.values()):
         above = (texture_written - max(0, kept)) / hours

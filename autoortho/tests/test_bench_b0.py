@@ -101,7 +101,8 @@ def test_the_run_config_changes_the_cache_and_the_run_settings_only():
 
 
 def _result(scenario, label, cpu, kernel=10.0, ws=1000e6, wall=100.0, opens=100, direct=80,
-            processes=4, threads=120, teams=0, exact=900, lower=100, real=50, standin=50):
+            processes=4, threads=120, teams=0, exact=900, lower=100, real=50, standin=50,
+            native=0):
     procs = [
         {"role": "mount-worker", "cpu_s": cpu * 0.8, "kernel_s": kernel,
          "working_set_median": ws, "read_bytes": 0, "write_bytes": 0},
@@ -120,7 +121,8 @@ def _result(scenario, label, cpu, kernel=10.0, ws=1000e6, wall=100.0, opens=100,
         "counters": {"dds_direct_opens": direct, "native_teams_released": teams,
                      "mm0_served_exact_bytes": exact, "mm0_served_lower_zl_bytes": lower,
                      "mm0_served_missing_bytes": 0, "mm0_served_unknown_bytes": 0,
-                     "near_reads_real": real, "near_reads_standin": standin},
+                     "near_reads_real": real, "near_reads_standin": standin,
+                     "dds_native_reads": native},
     }
 
 
@@ -209,15 +211,22 @@ def test_imagery_quality_is_no_lower_than_b0():
     verdicts = _verdicts(results)
     mm0, near = _find(verdicts, "DoD 10: cruise-cold")
     assert mm0[1] == "pass" and abs(mm0[0] - 0.1) < 1e-9  # 90 % exact against 80 %
-    assert near[1] == "fail" and abs(near[0] + 0.1) < 1e-9  # 50 % real against 60 %
+    assert near == (10, "fail")  # 50 stand-ins against 40
     # No near reads at all on either side: nothing to judge.
     quiet = [_result("load", side, 10.0, real=0, standin=0) for side in ("B0", "B1") for _ in range(3)]
     assert not _find(_verdicts(quiet), "DoD 10: load near")
-    # Warm cache: native reads skip the counters, so only mipmap 0 is compared.
-    cached = [_result("cruise-cached", side, 10.0, real=5, standin=5) for side in ("B0", "B1")
-              for _ in range(3)]
-    assert [name for name in _verdicts(cached) if "DoD 10" in name] == [
-        "DoD 10: cruise-cached mipmap-0 bytes served exact, B1 against B0 (no lower)"]
+
+
+def test_near_reads_native_code_answered_do_not_count_against_b1():
+    # B1 at `balanced`, 2026-12-07: as many stand-ins as B0, and half of B0's
+    # real reads answered natively, where they are not counted.
+    cold = [_result("cruise-cold", "B0", 10.0, real=237, standin=114) for _ in range(3)]
+    cold += [_result("cruise-cold", "B1", 10.0, real=111, standin=114, native=586) for _ in range(3)]
+    assert _find(_verdicts(cold), "DoD 10: cruise-cold near") == [(0, "pass")]
+    # Warm cache: every near read native, none counted at all.
+    cached = [_result("cruise-cached", "B0", 10.0, real=236, standin=113) for _ in range(3)]
+    cached += [_result("cruise-cached", "B1", 10.0, real=0, standin=0, native=15000) for _ in range(3)]
+    assert _find(_verdicts(cached), "DoD 10: cruise-cached near") == [(-113, "pass")]
 
 
 def test_sections_pick_the_next_unfinished_round():

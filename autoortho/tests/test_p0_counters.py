@@ -132,3 +132,18 @@ def test_a_long_flight_is_read_across_rotated_logs(tmp_path):
     assert gates["session_minutes"] == 20.0
     assert gates["gate_w"]["texture_written_gb"] == 1.0
     assert gates["gate_w"]["open"] is False
+
+
+def test_the_cache_kept_survives_the_worker_stopping_before_the_last_line(tmp_path):
+    # The worker takes its gauges back when it stops; the parent logs once more.
+    gb = 1024 ** 3
+    log = tmp_path / "autoortho.log"
+    log.write_text("".join([
+        _stats_line("2026-12-06 20:00:00,000", {"bytes_dl": 1}),
+        _stats_line("2026-12-06 20:59:50,000", {"dds_cache_bytes:7": 3 * gb,
+                                                "cache_write_bytes_complete": 3 * gb}),
+        _stats_line("2026-12-06 21:00:00,000", {"cache_write_bytes_complete": 4 * gb}),
+    ]), encoding="utf-8")
+    w = scorecard.gates_from_log(str(log))["gate_w"]
+    assert w["texture_written_gb"] == 4.0 and w["texture_kept_gb"] == 3.0
+    assert w["excess_gb_per_hour"] == 1.0 and w["open"] is False
