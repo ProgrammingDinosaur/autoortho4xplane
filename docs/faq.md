@@ -408,8 +408,9 @@ Suggested start script:
 ulimit -n 524288
 cd your_autoortho4xplane_directory
 source .venv/bin/activate
-PYTHONPATH=/your_autoortho4xplane_directory/autoortho python -m autoortho &
+python -m autoortho &
 ```
+*(Do not set `PYTHONPATH=.../autoortho`: putting the inner `autoortho/` folder on `PYTHONPATH` shadows the `autoortho` package with `autoortho/autoortho.py` and prevents mount workers from starting.)*
 
 Thanks to "clumsynick" for this fix!
 
