@@ -526,6 +526,11 @@ not built yet. It sets the existing wait settings together:
   levels, unbuilt ones upscaled from coarser ones); the downloads go on behind
   it. X-Plane keeps what it read until it loads that area again, so a blurry
   texture stays blurry until then, even after the sharp one is built.
+- Under every choice, a new texture's lowest-resolution image (one low-zoom
+  tile, which every coarser level and every blurry stand-in is made from)
+  waits up to `far_wait_seconds` (0.5 s), unless it is already downloaded.
+  Without it there is nothing to show but `missing_color`, and X-Plane would
+  keep that dark texture in the distance until it loads the area again.
 - Every choice waits on the loading screen: X-Plane is not drawing then.
 - Wait settings you set by hand (`band_max_wait_seconds`, `far_wait_seconds`,
   and `prefetch_quality_mode` under *Wait for full quality*) keep their own

@@ -557,7 +557,8 @@ partial_direct_reads = True
 # balanced = near reads wait band_max_wait_seconds, far reads far_wait_seconds,
 # then lower-resolution imagery; smooth = never wait, show the best imagery at
 # hand at once (it stays until X-Plane loads that area again). Every policy
-# waits near_wait_seconds while a flight loads. Wait settings set by hand keep
+# waits near_wait_seconds while a flight loads, and lets a new texture's
+# lowest-resolution image wait far_wait_seconds. Wait settings set by hand keep
 # their own value.
 texture_wait_policy = balanced
 # Answer reads of complete textures served from their cache file in native
