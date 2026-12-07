@@ -30,7 +30,7 @@
   #define AOFAST_API __attribute__((__visibility__("default")))
 #endif
 
-#define AOFAST_VERSION "1.1.0"
+#define AOFAST_VERSION "1.2.0"
 
 /* Handles of registered textures carry this bit, the slot's generation and
  * its index: TAG | (generation << 16) | slot. */
@@ -126,6 +126,11 @@ AOFAST_API int32_t aofast_disable(uint64_t handle);
  * how many, or -1 if the handle was not registered. */
 AOFAST_API int32_t aofast_unregister(uint64_t handle, aofast_sample *out,
                                      int32_t cap);
+/* aofast_unregister, and the reads answered here for this open (past-end
+ * reads included, reads handed to Python not) in `*reads_out` when it is
+ * not NULL: the read trace's count per open (ready share plan, R15). */
+AOFAST_API int32_t aofast_unregister_counted(uint64_t handle, aofast_sample *out,
+                                             int32_t cap, int32_t *reads_out);
 /* Pending wanted-level samples of every slot, reset as they are read. */
 AOFAST_API int32_t aofast_drain(aofast_sample *out, int32_t cap);
 AOFAST_API void aofast_get_stats(aofast_stats *out);

@@ -1023,11 +1023,13 @@ class DynamicDDSCache:
         """Write DDM metadata atomically."""
         tmp = ddm_path + f".tmp.{os.getpid()}"
         try:
+            text = json.dumps(meta, separators=(",", ":"))
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(meta, f, separators=(",", ":"))
+                f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, ddm_path)
+            DynamicDDSCache._count_write("sidecar", len(text), fsyncs=1)
         except Exception:
             # Clean up temp file on failure
             try:
@@ -1353,6 +1355,7 @@ class DynamicDDSCache:
             # Data must reach disk before the DDM starts referencing it.
             records.flush()
             os.fsync(records.fileno())
+        DynamicDDSCache._count_write("rows", len(header) + len(data), fsyncs=1)
 
     def _new_partial_ddm(self, tile, max_zoom: int) -> dict:
         dds_format, compressor = self._get_format_and_compressor()
@@ -1548,6 +1551,9 @@ class DynamicDDSCache:
             pending["rows"][row_index] = {
                 "data": row_data, "total": total, "manifest": manifest,
                 "completion_callback": completion_callback,
+                # When the row was first built: until it is persisted, no
+                # file can serve it (a newer revision keeps the first time).
+                "queued": old["queued"] if old is not None else time.monotonic(),
             }
             self._partial_row_queue_bytes = queued_bytes + len(row_data)
             self._partial_row_condition.notify()
@@ -1573,6 +1579,14 @@ class DynamicDDSCache:
                             self._partial_row_persisted += 1
                         else:
                             self._partial_row_not_persisted += 1
+                    if success and item.get("queued") is not None:
+                        # Row built to servable from the file (prediction
+                        # plan, "P0 in detail").
+                        waited_ms = int((time.monotonic() - item["queued"]) * 1000)
+                        self._bump("row_servable_ms_total", waited_ms)
+                        self._bump("row_servable_count")
+                        if waited_ms > 1000:
+                            self._bump("row_servable_over_1s")
                     callback = item.get("completion_callback")
                     if callback is not None:
                         try:
@@ -1586,6 +1600,7 @@ class DynamicDDSCache:
                     self._partial_row_active = False
                     self._partial_row_condition.notify_all()
 
+    @profiled_stage("cache.dds_store_row", tile_arg=1)
     def _persist_queued_row(self, key, tile, row_index: int, item: dict) -> bool:
         """Persist one queued row; an unexpected error fails only that row.
 
@@ -1673,10 +1688,9 @@ class DynamicDDSCache:
           ``store_incremental`` wrote into the sparse file are enough
           (performance plan, item 4). A read finer than ``finest_level``
           falls back to a live tile.
-        * when ``any_level`` is set and ``min_level`` is None (no aircraft
-          position, so the paging model names no level: X-Plane's loading
-          screen), populated from any level to the last (ready share plan,
-          K3).
+        * when ``any_level`` is set and ``min_level`` is None, populated
+          from any level to the last (ready share plan, K3 and K4): what
+          the mount asks for, on the loading screen and in flight.
 
         A compressed entry that is otherwise servable is rewritten
         uncompressed in the background, so a later open can be direct.
@@ -1711,10 +1725,8 @@ class DynamicDDSCache:
                     return None
                 finest = info.finest_run
                 if min_level is None and any_level:
-                    # No level is known: X-Plane is loading and there is no
-                    # aircraft position yet. Most textures are read then, so
-                    # the entry is served from whatever it holds; a read of
-                    # a finer level moves that open to a live tile.
+                    # Served from whatever the entry holds; a read of a
+                    # finer level moves that open to a live tile.
                     if finest is None:
                         self._bump("dds_direct_skip_partial_coarse")
                         return None
@@ -2035,6 +2047,7 @@ class DynamicDDSCache:
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp, dds_path)
+                self._count_write("promote", len(raw), fsyncs=1)
                 self._remember_rows_checked(dds_path, manifests, len(raw))
                 meta["disk_compression"] = "none"
                 self._write_ddm(ddm_path, meta)
@@ -2078,6 +2091,35 @@ class DynamicDDSCache:
             return self._mm0_cache_complete(meta)
         except Exception:
             return False
+
+    def finest_level(self, row: int, col: int, maptype: str,
+                     tilename_zoom: int, max_zoom: int) -> Optional[int]:
+        """The finest level an open could be served from the entry's file.
+
+        0 for a complete entry, k for one that holds level k and every
+        coarser one, None for nothing servable at this zoom and format. For
+        prefetch: two ``stat`` calls, and the entry is not touched.
+        """
+        if not self._enabled:
+            return None
+        try:
+            dds_path, ddm_path = self._paths_for(
+                row, col, maptype, tilename_zoom, max_zoom
+            )
+            tile_id = f"{row}_{col}_{maptype}_{tilename_zoom}"
+            info = self._direct_info(tile_id, dds_path, ddm_path)
+            if info is None or info.max_zl != max_zoom:
+                return None
+            if self._direct_info_stale(info, info.dds_size):
+                return None
+            if info.full:
+                return 0
+            if info.needs_healing or info.finest_run is None:
+                return None
+            return max(1, info.finest_run)
+        except Exception as exc:
+            log.debug(f"DDS cache level lookup failed: {exc}")
+            return None
 
     def get_staging_path(self, tile_id: str, max_zoom: int, tile) -> Optional[str]:
         """Get a temp file path for native direct-to-disk writes.
@@ -2195,6 +2237,7 @@ class DynamicDDSCache:
                 f.write(header_bytes)
                 _extend_sparse(f, total_size)
             os.replace(tmp, dds_path)
+            self._count_write("level", len(header_bytes))
             return True
         except Exception:
             try:
@@ -2326,6 +2369,7 @@ class DynamicDDSCache:
                     os.fsync(f.fileno())
                 os.replace(tmp_dds, dds_path)
                 tmp_dds = None
+                self._count_write("complete", len(disk_bytes), fsyncs=1)
                 if disk_compression == "none":
                     # The bytes were checked against their row manifests above.
                     self._remember_rows_checked(dds_path, mm0_manifest, len(dds_bytes))
@@ -2370,7 +2414,7 @@ class DynamicDDSCache:
                     pass
             return False
 
-    @profiled_stage("cache.dds_store_incremental", tile_arg=1)
+    @profiled_stage("cache.dds_store_coarser", tile_arg=1)
     def _store_coarser_levels(self, tile, max_zoom, dds_bytes):
         """Persist mipmaps 1+ of a build whose mipmap 0 is not all real."""
         try:
@@ -2420,6 +2464,28 @@ class DynamicDDSCache:
         except Exception:
             pass
 
+    @staticmethod
+    def _count_write(kind, nbytes, fsyncs=0):
+        """Bytes this cache wrote to disk, by kind, counted where each write
+        is decided (in-place texture plan, gate W; prediction plan, "P0 in
+        detail"). STATS ``cache_write_bytes_<kind>`` and
+        ``cache_writes_<kind>``, and ``cache_fsyncs``. Kinds: ``complete``
+        (a whole texture put in place), ``staging`` (a built file written
+        once more on its way in: copied or compressed), ``level`` (single
+        levels, ``store_incremental``), ``rows`` (row records), ``sidecar``
+        (``.ddm`` metadata), ``promote`` (a compressed entry rewritten
+        plain), ``recompress`` (an entry compressed in the background) and
+        ``heal`` (chunks patched into an entry)."""
+        if nbytes:
+            DynamicDDSCache._bump(f"cache_write_bytes_{kind}", int(nbytes))
+        DynamicDDSCache._bump(f"cache_writes_{kind}")
+        if fsyncs:
+            DynamicDDSCache._bump("cache_fsyncs", int(fsyncs))
+
+    # The store paths timed (prediction plan, "P0 in detail"). Until
+    # 2026-12-02 "cache.dds_store_incremental" sat on _store_coarser_levels,
+    # which almost never runs, so level stores were never timed.
+    @profiled_stage("cache.dds_store_incremental", tile_arg=1)
     def store_incremental(self, tile_id: str, max_zoom: int,
                           row: int, col: int, maptype: str,
                           tilename_zoom: int,
@@ -2575,6 +2641,8 @@ class DynamicDDSCache:
                 os.replace(tmp, dds_path)
                 tmp = None
                 disk_size = len(disk_bytes)
+                # Compressed: the whole file is written for its new levels.
+                self._count_write("level", len(disk_bytes))
             else:
                 # Uncompressed path: seek-write in place (original behavior)
                 if not os.path.isfile(dds_path):
@@ -2585,6 +2653,9 @@ class DynamicDDSCache:
                         startpos, _length = mipmap_offsets[idx]
                         f.seek(startpos)
                         f.write(data)
+                self._count_write(
+                    "level", sum(len(data) for data in new_mipmaps.values())
+                )
 
                 disk_compression = "none"
                 try:
@@ -2628,6 +2699,7 @@ class DynamicDDSCache:
                 except OSError:
                     pass
 
+    @profiled_stage("cache.dds_store_from_file", tile_arg=1)
     def store_from_file(self, tile_id: str, max_zoom: int,
                         source_path: str, tile,
                         mm0_missing_indices: Optional[List[int]] = None,
@@ -2801,6 +2873,9 @@ class DynamicDDSCache:
                     f.flush()
                     os.fsync(f.fileno())
                 disk_size = len(disk_bytes)
+                # The build wrote the raw file first; this is its second write.
+                self._count_write("staging", source_size)
+                self._count_write("complete", disk_size, fsyncs=1)
             else:
                 disk_compression = "none"
                 if completed is not None and not staged_in_place:
@@ -2830,6 +2905,12 @@ class DynamicDDSCache:
                 # The compression branch already synced its writable handle.
                 with open(tmp_dds, "r+b") as committed_dds:
                     os.fsync(committed_dds.fileno())
+                # The build's own write is the texture's; a copy (not a link,
+                # not the staged file itself) writes it a second time.
+                copied = not staged_in_place and not linked
+                if copied:
+                    self._count_write("staging", source_size)
+                self._count_write("complete", disk_size, fsyncs=1)
 
             # Write DDM metadata and retire any superseded partial rows. The
             # file is put in place under the same lock as its metadata (see
@@ -3546,6 +3627,7 @@ class DynamicDDSCache:
                         with open(tmp, "wb") as f:
                             f.write(compressed)
                         os.replace(tmp, dds_path)
+                        self._count_write("recompress", len(compressed))
 
                         meta["disk_compression"] = self._compression
                         self._write_ddm(ddm_path, meta)
@@ -3757,9 +3839,11 @@ class DynamicDDSCache:
                 with open(tmp, "wb") as f:
                     f.write(compressed)
                 os.replace(tmp, dds_path)
+                self._count_write("heal", len(compressed))
 
             else:
                 # Uncompressed: seek-write in place (original path)
+                healed_bytes = 0
                 with open(dds_path, "r+b") as f:
                     for idx, jpeg_data in chunk_jpegs.items():
                         cx = idx % chunks_per_row
@@ -3804,6 +3888,7 @@ class DynamicDDSCache:
 
                                 f.seek(file_offset)
                                 f.write(stripe)
+                                healed_bytes += len(stripe)
 
                                 if mm.buffer is not None:
                                     mem_offset = file_offset - mm.startpos
@@ -3817,6 +3902,7 @@ class DynamicDDSCache:
                         patched_ok.add(idx)
 
                     f.flush()
+                    self._count_write("heal", healed_bytes)
                     with open(dds_path, "rb") as patched_file:
                         row_data = {}
                         for start, length in self._patched_row_ranges(

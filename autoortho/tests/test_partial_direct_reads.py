@@ -46,7 +46,6 @@ def cache(tmp_path, monkeypatch):
     monkeypatch.setattr(getortho.CFG.pydds, "format", "BC1")
     monkeypatch.setattr(getortho.CFG.pydds, "serve_from_disk", True, raising=False)
     monkeypatch.setattr(getortho, "season_colour_table", lambda *a: None)
-    getortho._partial_direct_stats = getortho._PartialDirectStats()
     c = DynamicDDSCache(cache_dir=str(tmp_path), max_size_mb=0, enabled=True)
     monkeypatch.setattr(getortho, "dynamic_dds_cache", c)
     yield c
@@ -67,6 +66,18 @@ def _store_partial(cache, dds, first_level):
 
 def _wants(monkeypatch, level):
     monkeypatch.setattr(getortho, "paging_target_mip", lambda *a, **k: level)
+
+
+def _in_flight(monkeypatch):
+    """An aircraft position: X-Plane is flying, not loading."""
+    monkeypatch.setattr(getortho, "current_camera", lambda: (19.4, -99.1, 900.0, 90.0, 80.0))
+
+
+def _counted(monkeypatch):
+    bumps = []
+    real = getortho.bump
+    monkeypatch.setattr(getortho, "bump", lambda name, *a, **k: (bumps.append(name), real(name, *a, **k)))
+    return bumps
 
 
 def test_far_texture_is_served_from_its_coarse_levels(cache, monkeypatch):
@@ -108,10 +119,52 @@ def test_read_of_a_finer_level_falls_back_without_condemning_the_file(cache, mon
     assert getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM) is not None
 
 
-def test_not_served_when_the_wanted_level_is_not_stored(cache, monkeypatch):
-    _store_partial(cache, _full_dds(), 4)
-    _wants(monkeypatch, 3)
-    assert getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM) is None
+def test_in_flight_served_when_the_model_asks_finer_than_the_entry(cache, monkeypatch):
+    """The warm replays of 2026-12-04: the entry held level 3, X-Plane read
+    level 3, and the paging model asked for level 2, so the open went to a
+    live tile, which rebuilt level 3 and nothing finer, in every pass. The
+    entry is served from what it holds; only a read of level 2 falls back."""
+    dds = _full_dds()
+    _store_partial(cache, dds, 3)
+    _in_flight(monkeypatch)
+    _wants(monkeypatch, 2)
+    bumps = _counted(monkeypatch)
+    levels = _levels()
+    texture = getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM)
+    assert texture is not None
+    try:
+        assert texture.finest_level == 3
+        start = levels[3].startpos // 65536 * 65536
+        assert texture.read(start, len(dds) - start)[levels[3].startpos - start:] == dds[levels[3].startpos:]
+    finally:
+        texture.close()
+    texture = getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM)
+    try:
+        with pytest.raises(disk_texture.DiskTextureLevelMissing):
+            texture.read(levels[2].startpos, levels[2].length)
+    finally:
+        texture.close()
+    assert bumps.count("dds_direct_partial_opens") == 2
+    assert "dds_direct_partial_fallbacks" in bumps
+    # In flight: not counted as the loading screen's.
+    assert "dds_direct_loading_opens" not in bumps
+    assert "dds_direct_loading_fallbacks" not in bumps
+
+
+def test_in_flight_fallbacks_do_not_make_later_opens_refuse(cache, monkeypatch):
+    """There is no margin any more: however many opens fell back, the next
+    open of an entry is served from what it holds."""
+    _store_partial(cache, _full_dds(), 3)
+    _in_flight(monkeypatch)
+    _wants(monkeypatch, 1)
+    levels = _levels()
+    for _ in range(60):
+        texture = getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM)
+        assert texture is not None
+        with pytest.raises(disk_texture.DiskTextureLevelMissing):
+            texture.read(levels[1].startpos, levels[1].length)
+        texture.close()
+    assert getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM) is not None
 
 
 def _no_position(monkeypatch):
@@ -123,9 +176,7 @@ def test_loading_screen_serves_a_partial_entry_from_what_it_holds(cache, monkeyp
     dds = _full_dds()
     _store_partial(cache, dds, 4)
     _no_position(monkeypatch)
-    bumps = []
-    real = getortho.bump
-    monkeypatch.setattr(getortho, "bump", lambda name, *a, **k: (bumps.append(name), real(name, *a, **k)))
+    bumps = _counted(monkeypatch)
     texture = getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM)
     assert texture is not None
     levels = _levels()
@@ -141,23 +192,22 @@ def test_loading_screen_serves_a_partial_entry_from_what_it_holds(cache, monkeyp
     assert "dds_direct_loading_opens" in bumps
     assert "dds_direct_loading_fallbacks" in bumps
     assert "dds_direct_partial_fallbacks" in bumps
-    # The paging model made no guess here: its margin is not judged by it.
-    stats = getortho._partial_direct_stats
-    assert stats.opens == 0 and stats.fallbacks == 0
 
 
-def test_loading_screen_rule_needs_no_position_and_the_setting(cache, monkeypatch):
+def test_partial_rule_ignores_the_model_and_needs_the_setting(cache, monkeypatch):
     _store_partial(cache, _full_dds(), 4)
-    # In flight the model's level decides, even when it is mipmap 0.
-    monkeypatch.setattr(getortho, "current_camera", lambda: (19.4, -99.1, 900.0, 90.0, 80.0))
-    _wants(monkeypatch, None)
-    assert getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM) is None
-    _wants(monkeypatch, 0)
-    assert getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM) is None
-    # Off with partial direct reads.
-    _no_position(monkeypatch)
+    _in_flight(monkeypatch)
+    # Whatever level the model names, or none, or mipmap 0.
+    for level in (None, 0, 1, 4, 6):
+        _wants(monkeypatch, level)
+        texture = getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM)
+        assert texture is not None and texture.finest_level == 4
+        texture.close()
+    # Off with partial direct reads, flying or loading.
     monkeypatch.setattr(getortho.streaming_options, "flag",
                         lambda name: False if name == "partial_direct_reads" else True)
+    assert getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM) is None
+    _no_position(monkeypatch)
     assert getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM) is None
 
 
@@ -184,22 +234,8 @@ def test_off_switch(cache, monkeypatch):
     assert getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM) is None
 
 
-def test_frequent_fallbacks_ask_for_one_level_finer(cache, monkeypatch):
-    stats = getortho._partial_direct_stats
-    for _ in range(60):
-        stats.note_open()
-    for _ in range(10):
-        stats.note_fallback()
-    _wants(monkeypatch, 3)
-    assert getortho._partial_direct_level(ROW, COL, ZOOM, ZOOM) == 2
-    _store_partial(cache, _full_dds(), 3)
-    assert getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM) is None
-
-
 def test_partial_counters(cache, monkeypatch):
-    bumps = []
-    real = getortho.bump
-    monkeypatch.setattr(getortho, "bump", lambda name, *a, **k: (bumps.append(name), real(name, *a, **k)))
+    bumps = _counted(monkeypatch)
     _store_partial(cache, _full_dds(), 3)
     _wants(monkeypatch, 3)
     texture = getortho.open_disk_texture(_Cacher(), ROW, COL, "BI", ZOOM)

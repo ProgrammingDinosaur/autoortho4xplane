@@ -1,6 +1,21 @@
 # Prediction plan: every texture ready before X-Plane asks
 
-Status: proposal (2026-11-24). Nothing here is implemented.
+Status: proposal (2026-11-24). P0's tools exist since 2026-12-02 (trace
+fields, scorecard, simulator, the in-place plan's counters). The reference
+flight ref1 was flown on 2026-12-04 and replayed warm three times: ready
+in flight 10 % cold, 100 % warm on the third replay (2026-12-05, after the
+ready share plan's R17 fix). Gate 0 passes on ref1 (2026-12-05: the
+patched prefetcher 97.6 % in flight at this PC's line) as on flight A,
+and on the slow flight heli1 (2026-12-06: 99 %), which makes it final:
+the prefetcher is patched, and P2 and P4 are skipped. P1 and PF were built
+the same day (see "P1 and PF status"): the simulator with the code's own rule
+and constants keeps Gate 0's numbers. Replayed cold the same day: ref1
+passes PF's exit; heli1 was over the limit as written, and PF's exit is
+taken as met, its `done` misses going to P3's (decided 2026-12-06); not
+flown.
+B0's rounds 1 and 2 ran 2026-12-05, and B1's runs again at the packaged
+wait policy 2026-12-07 (the performance plan, section 0).
+See "P0 status" under "P0 in detail".
 Related: [hybrid-read-path-plan.md](hybrid-read-path-plan.md) (how cheap a ready
 texture is to serve), [governor-behind-detection-plan.md](governor-behind-detection-plan.md)
 (the miss causes the governor reads today), [performance-gap-plan.md](performance-gap-plan.md),
@@ -252,7 +267,10 @@ variation (over 15 degrees in Alaska or Greenland) and by wind drift, and the
 average lags a turn by half a minute. Vertical speed is not read at all.
 
 **F9. Nothing runs below 50 kt.** `MIN_SPEED_MPS = 25`. A helicopter, a slow
-climb or a taxi gets no velocity prefetch.
+climb or a taxi gets no velocity prefetch. *2026-12-06: on the patch list
+(Gate 0 on heli1): the limit goes down to about 5 m/s, together with a lead
+of at most about two minutes, because today's lead grows as the aircraft
+slows.*
 
 **F10. The governor steers levers that do not control the outcome.** Radius
 is a spacing (F1). Lead time changes a level guess that is made once (F2). And
@@ -302,6 +320,11 @@ This is the rule the plan rests on. It comes from OrthoStudio's probe flights
   the same rule four times closer.
 - Distance is from the aircraft, in three dimensions. Camera views do not
   matter. At cruise a texture straight below is already 10 to 12 km away.
+  *2026-12-02:* the flights of 2026-12-01 say otherwise. At cruise the rings
+  double from level to level when measured over the ground to the texture's
+  near edge (ratios 1.96 to 1.99), and not in three dimensions to its centre
+  (1.54 to 1.93). The scorecard picks whichever distance doubles best, and
+  the simulator uses it (P0 status below).
 - The rings scale with the screen: a wider image or a narrower field of view
   moves every ring out.
 
@@ -338,6 +361,13 @@ the governor tunes the rest per PC and line.
 ---
 
 ## Design
+
+*2026-12-06: Gate 0 passed, so the planner of parts 1, 3, 4 and 6 is not
+built (stages P2 and P4 are skipped). Today's prefetcher is patched instead
+(stage PF in the implementation plan). The ring model (part 2), the level
+builder (5), the floor (7), start and arrival (8) and eviction (9) stand.
+The design is kept as written: it is what Gate B falls back to if the
+patches do not reach in flight what the simulator gives them.*
 
 The parts below are pure Python on top of builders and caches that exist.
 Nothing is specific to an operating system.
@@ -376,7 +406,9 @@ the in-place texture plan, `ready_level` and `complete` are read from the
 texture file's state block. Whether the table is also saved to disk is decided
 by the start scan's time at 50,000 entries (0.9 s for 20,000 today, from the
 directory listing alone). Whichever stage is built first, P2 or T5, builds the
-table for every use listed here.
+table for every use listed here. *2026-12-06: P2 is skipped (Gate 0). The
+first piece is the native open's table of ready textures (roadmap step 1c);
+the rest is T5's, if the in-place plan is built.*
 
 ### 2. The ring model
 
@@ -434,8 +466,9 @@ Prediction must end in a file, not in chunks (F3).
 - **Levels 1 and coarser.** Download the chunks of that level's zoom (64 or
   fewer), encode the level, derive the coarser levels from it by halving when
   they are missing, and write them into the texture's cache file in the format
-  `store_incremental` already writes. `open_direct(min_level=...)` then serves
-  the texture with no build. Partly filled files and their direct reads exist
+  `store_incremental` already writes. The direct open then serves the
+  texture from the levels it holds, with no build (since 2026-12-04 in
+  flight too, ready share plan R17). Partly filled files and their direct reads exist
   since `3d91866d`; what is new is that a background job fills them, not only
   a live read.
 - **Level 0.** The existing full-quality path stays: `PrefetchCoordinator`
@@ -614,6 +647,17 @@ as the off switches.
 - **Reference flights.** Three scripted flights (a jet leg with a turn, a low
   GA circuit, a helicopter hop), flown cold and warm. OrthoStudio's test pilot
   can fly them; its AutoOrtho runner is Mac-only today.
+  *Decided 2026-12-02:* the jet leg and the circuit are one flight: take-off
+  from an airport with zoom-18 textures in an area the cache does not hold,
+  a climb, at least 20 minutes of cruise with a 45 to 90 degree turn, a
+  descent to 450 to 900 m above the ground 40 to 50 km out, 10 to 15 minutes
+  low, a full circuit and a landing at another airport with zoom-18
+  textures. The scorecard and the simulator split it by segment
+  (`scorecard.Segments`). Its warm pass is a replay of its trace against the
+  cache it filled, not a second flight. The helicopter hop comes last.
+  *Flown 2026-12-06* as heli1, with an ultralight in place of the
+  helicopter: what the hop is for is flight below 25 m/s (F9), and a slow
+  aeroplane gives it ("Gate 0 on heli1").
 
 ---
 
@@ -624,18 +668,23 @@ Each stage ships alone. Sizes: S under 200 lines, M under 600, L more.
 | Stage | Content | Main files | Size | Gate or exit |
 |---|---|---|---|---|
 | P0 Measure | Trace fields, simulator, scorecard, three reference traces. Re-baseline the current branch. Settle F7 from the trace. Run the simulator on two candidates: the current prefetcher, and the current prefetcher with F1, F2, F4 and F8 patched. Both are scored with predicted levels counted as finished files, because the level builder (P3, which fixes F3) is needed whichever candidate wins. | `read_pattern.py`, `diagnostics.py`, new `tools/bench/predict_sim.py` | M | The baseline ready share and ring fit are recorded. **Gate 0:** if the patched prefetcher reaches the definition of done on the traces, ship the patches and P3, and skip P2 and P4. Otherwise its score is the bar the planner must beat at Gate A. |
-| P1 Inputs | True track, vertical speed, turn rate, scenery-loading flag. Save the ring model per screen. Waste accounting in the ledger. | `datareftrack.py`, `paging_model.py`, `prefetch_ledger.py`, `governor.py` (profiles) | S | Path error on the traces under 5 degrees. |
-| P2 Planner in shadow | Texture table and a pure planner module (no `getortho` import, injected clock, like `prefetch_ledger`). It acts on nothing; it logs what it would have had ready. | new `texture_table.py`, new `level_plan.py`, hooks in `getortho.py` | L | **Gate A:** on the reference traces the shadow plan names at least 95 % of X-Plane's opens (texture and level) a full lead ahead, with waste under 30 %. If not, fix the model before going on. |
+| P1 Inputs | True track, vertical speed, turn rate, scenery-loading flag. Save the ring model per screen. Waste accounting in the ledger. | `datareftrack.py`, `paging_model.py`, `prefetch_ledger.py`, `governor.py` (profiles) | S | Path error on the traces under 5 degrees. **Built 2026-12-06, exit passes** (0.1 to 0.2 degrees at the median over the next 30 s). |
+| PF Prefetcher patches (added 2026-12-06 by Gate 0; **built and replayed the same day**, a flight to do) | Today's prefetcher, patched. Every texture within the radius of the path, not only those under the centre line (F1). Looked at every cycle, so its level rises as the aircraft approaches (F2). Ordered by the moment it crosses the ring of the level it needs (F4). Along the true track (F8, from P1). Prefetch keeps a share while X-Plane's reads are built (F6). From about 5 m/s (F9). A lead of at most about 120 s. | new `prefetch_corridor.py`, `getortho.py` (`SpatialPrefetcher`), `prefetch.py`, `paging_model.py` | M | Proposed: the simulator, run again with the constants the code ends with, keeps Gate 0's numbers on the three traces (95 % ready, waste under 25 %); on a cold replay of ref1 and heli1 the session's miss causes other than `late` fall under 5 % of the asks. **Gate B** (80 % ready on a cold reference flight, CPU not above the baseline) is read on this stage and P3 together. |
+| P2 Planner in shadow. **Skipped** (Gate 0, 2026-12-06) | Texture table and a pure planner module (no `getortho` import, injected clock, like `prefetch_ledger`). It acts on nothing; it logs what it would have had ready. | new `texture_table.py`, new `level_plan.py`, hooks in `getortho.py` | L | **Gate A:** on the reference traces the shadow plan names at least 95 % of X-Plane's opens (texture and level) a full lead ahead, with waste under 30 %. If not, fix the model before going on. |
 | P3 Level builder | Background jobs that write levels 1 and coarser into cache files. (F11, keeping the levels live row builds complete, was built as K4 of the ready share plan.) | `getortho.py` (`BackgroundDDSBuilder`), `dynamic_dds_cache.py` | M | A level built in the background is served directly and returns the same bytes as a live build. |
-| P4 Planner on | Setting `[streaming] planner = off / shadow / on`. The plan feeds the level builder and the level-0 coordinator. The old producers stop when it is on. | `getortho.py`, `prefetch.py`, `aoconfig.py`, `settings_registry.py` | L | **Gate B:** ready share at least 80 % on a cold reference flight, CPU not above the baseline. The old path stays the default until this passes. |
+| P4 Planner on. **Skipped** (Gate 0, 2026-12-06) | Setting `[streaming] planner = off / shadow / on`. The plan feeds the level builder and the level-0 coordinator. The old producers stop when it is on. | `getortho.py`, `prefetch.py`, `aoconfig.py`, `settings_registry.py` | L | **Gate B:** ready share at least 80 % on a cold reference flight, CPU not above the baseline. The old path stays the default until this passes. |
 | P5 Floor | Load level at `.ter` open and for the next squares; base levels evicted last. | `load_ahead.py`, `disk_budget_manager.py` | S | Load-level reads ready: at least 95 %. |
 | P6 Governor | Signals, miss causes, levers, rules, start values, texts for Home and Tuning, retired settings. | `governor.py`, `tuning_plan.py`, `settings_registry.py`, `home_snapshot.py` | M | Simulator matrix: the levers settle within range in every cell, and no cell ends with a lever at its limit while waste is above 25 %. |
 | P7 Start and route | Start position, airport block, pre-flight preparation, arrival. (F12, a partial-entry level on the loading screen, was built as K3 of the ready share plan; P7 only picks the level from the distance to the start.) | `getortho.py`, `flighttrack.py`, UI | M | A start at a known airport waits for no near read after the loading screen. |
 | P8 Yield and caps | Yield rules; the height-aware detail cap as a governed option. | `level_plan.py`, `governor.py` | S | No frame-time regression on the reference flights. |
 | P9 Platforms | Reference flights on Linux and macOS. | none | S | Linux and macOS are beta for these plans (decision of 2026-11-26): the flights are recorded and their numbers published, and Windows decides the definition of done. |
 
-Order: P0 and P1 first. P2 and P3 can run side by side. P4 needs both. P5 to
-P8 in any order after P4. The hybrid plan's step N3 (the in-memory index for a
+Order, redrawn 2026-12-06 after Gate 0: P0 and P1 first, then PF, then P3;
+P5 to P8 in any order after PF and P3. P2 and P4 are skipped. P6's levers
+and P8's yield rules were written for the planner (`plan_*`,
+`level_plan.py`) and are restated for the patched prefetcher when PF is
+designed. (Before Gate 0: P2 and P3 side by side, P4 after both, P5 to P8
+after P4.) The hybrid plan's step N3 (the in-memory index for a
 cheap `open`) and P2's texture table are the same structure: whoever builds
 one should build it for both. The in-place texture plan's table (T5) is that
 structure too (design part 1 specifies it for all). The stages of every open
@@ -695,6 +744,513 @@ gates W, R and M in [in-place-texture-plan.md](in-place-texture-plan.md),
 which keeps their thresholds, and B0 with its gates in
 [performance-gap-plan.md](performance-gap-plan.md).
 
+### P0 status (2026-12-02)
+
+**Built** (roadmap step 2's code; how to run the tools is in
+[tools/bench/README.md](../../tools/bench/README.md)):
+
+- Trace fields. Every open carries the file's size. A release of a natively
+  served open carries the levels X-Plane read through `aofast` (`levels`;
+  until now those opens had no level in the trace). Positions carry the
+  window width and field of view (`w`, `fov`). `.ter` and `.dsf` opens are
+  traced (step 1b).
+- `tools/bench/scorecard.py`: ready share by level and phase, X-Plane's
+  wait by level, the rings, which distance X-Plane measures, the ring
+  constant, F7, miss causes from the session report, and with `--log` the
+  in-place plan's gates W, R and M from the STATS counters.
+- `tools/bench/predict_sim.py`: Gate 0's two candidates over a trace's
+  demand, with a capacity model and the matrix (5, 20 and 100 Mbit/s; 4, 8
+  and 16 cores; zoom shifts -1, 0 and +1).
+- The in-place plan's counters (T0), listed there.
+
+**Read from the flights of 2026-12-01** (flight A cold, flight B warm,
+`D:\ao-traces\mx-a.trace` and `mx-b.trace`; recorded before the new fields):
+
+- X-Plane measures over the ground. The 8192 px zoom-16 textures (9 km
+  wide) were first asked for levels 0 to 3 at 8.4, 16.5, 32.6 to 32.8 and
+  64.6 to 65.2 km from their near edge (medians, both flights): each ring
+  twice the last (1.96 to 1.99). In 3-D to the centre the ratios are 1.54
+  to 1.93.
+- F7 holds. Counted from the top of the file, the ring constant is 3,696
+  for 8192 px files and 3,786 for the 4096 px zoom-18 ones; counted in each
+  file's own pixels, 7,393 against 3,786. Only 19 to 20 zoom-18 asks back
+  it (no airport approach), so the reference flights should end with one.
+- `paging_model.fit` lands √2 high on these samples (5,360 against 3,696).
+  It treats a sample as anywhere inside its level's band and takes the
+  band's geometric middle, but a first ask sits on the ring itself, the
+  band's lower end. The fit P1 saves should read first asks as boundaries.
+- Level 4 is the load level: read when an area loads, 197 to 306 km away,
+  at no ring. The fits leave it out.
+- The measured ready share by level is 0 at every level on both traces,
+  which says nothing: those traces have a level only for opens served
+  through Python, the misses. The baseline needs traces with `levels`.
+
+**Gate 0, provisional, on flight A only.** The simulator at this PC's line
+(36 Mbit/s) and 8 cores, zoom as flown, cold:
+
+| | Current prefetcher | Patched (F1, F2, F4, F8) |
+|---|---|---|
+| Ready in flight | 68.9 % | 99.97 % |
+| Misses | 949 never planned by the prefetcher, 65 planned too coarse, 1 late | 1 never planned |
+| X-Plane's waits | 2,485 s | 1 s |
+| Waste | 23 % | 16 % |
+| Lead at level 0 (10th percentile) | 56 s | 112 s (4.7 s needed) |
+
+- The patched prefetcher holds 99.97 % down to 9 Mbit/s and collapses below
+  8 (10 % at 7 Mbit/s); the current one falls gradually (42 % at 9 Mbit/s).
+  One zoom level finer (zoom 18 for these textures), the patched one needs
+  more than 20 Mbit/s; one coarser, 5 Mbit/s is enough. Cores never limit.
+- Below capacity both collapse because prefetch stops while X-Plane's reads
+  are built (F6, kept in both candidates as the stage defines them): the
+  live builds never catch up and nothing is prefetched again. So F6 belongs
+  on the patch list, or the governor must shed detail before the line runs
+  out.
+- Flight B's demand is not usable: with only the misses carrying a level,
+  its asks are a biased half of the flight.
+- Limits (in the simulator's docstring): the textures are those X-Plane
+  opened, so waste is a lower bound; area loads are taken 30 s before a
+  texture's first ask (no `.ter` opens in these traces); asks keep their
+  recorded times, where X-Plane would wait and ask later, which overstates
+  how deep the collapse goes, not that it happens; the prefetch
+  coordinator is not modelled.
+
+Gate 0 is decided on the reference traces. On flight A the patched
+prefetcher reaches the cold definition of done at this PC's capacity.
+
+**Still to do for P0:** see the end of the next section.
+
+### P0 status: the reference flight (2026-12-04)
+
+**The flight.** ref1, cold: 11 minutes on the ground, a 3-minute departure,
+a 9-minute climb, 66 minutes of cruise (691 km at 9.4 km above the ground,
+with a turn), a 7-minute descent, 25 minutes low (145 km at 350 m), a
+landing at an airport with zoom-18 textures. Its warm passes are replays
+of its trace against the cache it filled. Files in `D:\ao-traces\ref1`;
+the run itself is in the ready share plan ("Implementation status",
+2026-12-04).
+
+**Ready share by segment** (opens that read; the definition of done asks
+for 95 % in flight cold and 99 % warm):
+
+| | Cold | Warm 2 | Warm 3 (2026-12-05) |
+|---|---|---|---|
+| Loading screen | 0 % | 99.9 % | 100 % |
+| Ground | 59 % | 86 % | 100 % |
+| Departure | 3 % | 99 % | 100 % |
+| Climb | 0 % | 92 % | 100 % |
+| Cruise | 1 % | 85 % | 100 % |
+| Descent | 38 % | 78 % | 100 % |
+| Low | 47 % | 86 % | 100 % |
+| **In flight** | **10 %** | **85.6 %** | **100 %** (9,319 of 9,319) |
+
+- **The warm misses were not prediction's.** The open refused partial
+  entries that held the level X-Plane read (ready share plan, R17). With
+  the fix the third replay (roadmap step 2a) served every open that read
+  in flight from the cache, at every level, and X-Plane waited 0.4 s on
+  live tiles in all, on the loading screen. **This is the warm baseline:
+  the warm definition of done (99 %) is met on ref1.** What is left for
+  prediction is the cold flight.
+- **The cold flight ran short.** The chunk budget ran out 208,303 times
+  and 16,245 levels were built with missing colour, which are never
+  stored (ready share plan, R18). This is the gap the prefetcher has to
+  close. *Corrected 2026-12-05:* the 16,245 levels were not the
+  prefetcher's gap but `smooth` giving the base-level build of each new
+  texture no wait on the loading screen (R18; fixed, merged
+  2026-12-07). The 208,303 exhausted budgets are
+  `smooth` filling reads in flight from lower zooms, as designed.
+- **The paging model decides less.** Until R17's fix it also decided which
+  partial cache entries an open could serve. Now it decides only what is
+  fetched ahead, so P1's ring model matters for prefetch alone.
+- **The rings again.** The 8192 px textures were first asked for levels 0
+  to 3 at 8.2, 16.2, 32.1 and 63.9 km from their near edge, over the
+  ground; the 4096 px zoom-18 textures of the airport approach at 2.1,
+  4.1, 8.1 and 16.0 km. Level 4 loads 202 to 219 km out (medians).
+- **F7 holds** with 118 zoom-18 asks (19 to 20 on 2026-12-01). From the
+  top of the file the ring constant is 3,687 for 8192 px and 3,748 for
+  4096 px; in each file's own pixels 7,374 against 3,748. The in-flight
+  fit still lands about √2 high (10,567 in own pixels for 8192 px).
+- **The simulator on ref1** (36 Mbit/s, 8 cores, zoom as flown,
+  `sim-36mbit-20kb.json`): in flight the current prefetcher 56 %, the
+  patched one 97.6 %; X-Plane's waits 11,664 s against 333 s; waste 29 %
+  against 14 %. Both count predicted levels as finished files (the level
+  builder, P3), so "current" is not today's system, which measured 10 %.
+  The patched prefetcher clears the cold 95 % on this one run.
+
+### Gate 0 on ref1 (2026-12-05)
+
+`predict_sim.py` on `ref1.trace` with 20 KB chunks: the cold flight
+averaged 18.3 KB (10.1 GB in 541,508 chunks); the 9 KB default came from
+the flights of 2026-12-01. The matrix is in `sim-matrix-20kb.json` beside
+the trace.
+
+**The check against the measured cold flight.** Today's system is not one
+of the candidates (it builds no file from what it fetches, F3), so the
+check compares what can be compared, ask by ask:
+
+- **Downloads:** the current candidate fetched 521,255 chunks (10.4 GB);
+  the flight downloaded 541,505 (10.1 GB).
+- **What the flight had ready:** of the 935 opens ready in flight, the
+  current candidate had 897 ready (96 %).
+- **What X-Plane waited for:** of the 153 live builds that kept X-Plane
+  1 to 5 s, the current candidate had 130 not ready.
+- **What cannot be checked:** 5,793 of the 8,341 live opens in flight
+  waited under 0.1 s, as many where the candidate had the level ready as
+  where it did not (2,895 and 2,898). The wait policy caps the wait and
+  fills missing chunks from coarser imagery (208,303 times, ready share
+  plan R18), so a fast build does not say the chunks were there. For the
+  same reason the simulator's waits are the time to full detail, not
+  X-Plane's stall: 11,664 s for the current candidate against 887 s
+  measured.
+
+Nothing in the trace contradicts the model; its 56 % for the current
+prefetcher is not confirmed either.
+
+**The result** in flight, cold, zoom as flown, 8 cores:
+
+| Line | Current | Patched | Patched at level 4 |
+|---|---|---|---|
+| 5 Mbit/s | 4.7 % | 1.0 % | |
+| 20 Mbit/s | 21 % | 81.5 % | |
+| 24 Mbit/s | 28.5 % | 90.4 % | 84.6 % |
+| 28 Mbit/s | 38.4 % | 94.8 % | 91.8 % |
+| 30 Mbit/s | 43.5 % | 95.7 % | 93.3 % |
+| 32 Mbit/s | 47.0 % | 96.4 % | 94.4 % |
+| **36 Mbit/s (this PC)** | 56.1 % | **97.6 %** | 96.4 % |
+| 36 Mbit/s, 18.3 KB chunks | 60.1 % | 98.4 % | 97.7 % |
+| 100 Mbit/s | 71.1 % | 99.8 % | |
+
+- **Gate 0 passes on ref1** at this PC's line: 97.6 % (98.4 % with the
+  measured chunk size), as on flight A (99.97 %). Here the patched
+  prefetcher needs about 29 Mbit/s, against 9 on flight A (9 KB chunks
+  then, 20 now, and a cruise that loads level 4 over a wider area).
+- **Below that the load level runs short, not prediction.** Levels 0 to 3
+  stay at 99.4 to 99.7 % from 24 Mbit/s up. The misses are level-4 asks
+  not fetched in time by the load-ahead, which is the same in both
+  candidates: X-Plane reads an area's load level 20 to 45 s after its
+  `.ter` opens, and on a fast cruise those bursts outrun the line.
+  Fetching the load level earlier (P5's "next squares") is what would
+  lower the line this route needs.
+- **F6 again.** At 5 Mbit/s both collapse, the patched one further:
+  prefetch stops while X-Plane's reads are built. As on flight A, F6 goes
+  on the patch list.
+- **Zoom and cores.** One zoom level coarser, the patched prefetcher holds
+  99.8 % at 20 Mbit/s (78 % at 5); one finer, it reaches 92 % only at
+  100 Mbit/s. Cores never limit.
+- **The loading screen** is 84 % ready in both: a cold start reads its
+  first area before anything is predicted (P7).
+
+**What it decides.** By the stage's rule: ship the patches (F1, F2, F4
+and F8, with F6) and P3, and skip P2 and P4. Both fixed-wing traces pass.
+The slow flight, the last reference trace, is next.
+
+### Gate 0 on heli1, final (2026-12-06)
+
+**The flight.** An ultralight in place of the helicopter, cold, from
+Querétaro west: 63 minutes in the air, 96 km, 327 m above the ground at
+the median, 42 minutes of it below 25 m/s. Three scenery squares loaded in
+flight at 24.8 m/s (about 4,200 texture opens in 30 s). Code `b189b34a`,
+`smooth`. Files in `D:\ao-traces\heli1`.
+
+A first attempt the same morning was not traced (`D:\ao-traces\heli0-untraced`:
+in `cmd`, `set AO_READ_TRACE = "..."` sets a variable whose name ends in a
+space; `tools/bench/README.md` now gives the form).
+
+**Measured** (`scorecard.json`; 21,706 texture opens, 3,015 of which read):
+
+| Segment | Time | Opens that read | Ready | X-Plane's wait on live tiles |
+|---|---|---|---|---|
+| Loading screen | | 2,139 | 0 % | 406.5 s |
+| Ground | 5.1 min | 34 | 2.9 % | 5.1 s |
+| Low (25 m/s and above) | 21.5 min, 33 km | 524 | 1.7 % | 46.8 s |
+| Slow (below 25 m/s) | 41.9 min, 61 km | 318 | 1.9 % | 52.0 s |
+| **After loading** | | **876** | **1.8 %** (16) | 103.9 s |
+
+- **Ready after loading: 1.8 %** (ref1 10 %), by level 3 of 33, 4 of 52,
+  7 of 89, 2 of 197 and 0 of 505 for levels 0 to 4. It is as low above
+  25 m/s as below it, so the speed limit is not what today's system lacks
+  first: nothing it fetches becomes a file (F3).
+- **No file call in flight took over 1 s**: 15 of 10,788 opens and reads
+  took over 250 ms, the slowest 0.43 s (`smooth`).
+- **The rings are ref1's.** 8192 px textures were first asked for levels 0
+  to 3 at 8.2, 16.4, 32.8 and 65.5 km from their near edge; 4096 px ones
+  at 2.1, 4.1, 8.2 and 16.4 km (18 asks). Level 4 loads 214 km out at the
+  median and up to 291 km. **F7 holds** (366 samples; the ring constant
+  from the top of the file is 3,665 and 3,670).
+- **The session's own miss causes** (the governor's, 27 in all): 18
+  `never_paused`, 4 `never_inside`, 4 `coarse`, 1 `late`. It downloaded
+  1.29 GB in 84,122 chunks (16.4 KB each) and called itself "Often
+  blurry".
+- **On the loading screen** 1,742 new textures got their base level and
+  every coarser one painted in missing colour, 15,678 levels (ready share
+  plan, R18; this flight ran without its fix).
+- **Gates** (in-place plan, T0): W closed (0.29 GB an hour written above
+  what was kept), R closed (7.3 s per 25 minutes), M open (1.19 GB of
+  tile buffers at the median, 42 % of the worker).
+
+**The simulator** at 36 Mbit/s, 20 KB chunks, 8 cores. The check that can
+be made: the current candidate fetched 75,109 chunks, the flight 84,122
+(16.4 KB each).
+
+| In flight, cold | Ready | Below 25 m/s | Waste | Chunks |
+|---|---|---|---|---|
+| Current | 63.1 % | 32.7 % | 13 % | 75,109 |
+| Patched (F1, F2, F4, F8) | 99.0 % | 99.4 % | **39 %** | 115,765 |
+| Patched, speed limit 5 m/s | 99.2 % | 99.7 % | **47 %** | 133,861 |
+| Patched, lead at most 120 s | 97.4 % | 95.3 % | 6 % | 77,657 |
+| **Patched, limit 5 m/s, lead at most 120 s** | **99.2 %** | 99.7 % | **9 %** | 79,497 |
+
+- **The ready share passes** (95 %), as on flight A and ref1. The line it
+  needs is about 31 Mbit/s with 20 KB chunks and 25 with the measured
+  16.4 KB. Again the load level runs short first, when the three squares
+  load at once.
+- **The waste does not, as the patches were specified.** The definition of
+  done asks for under 25 %. The candidate keeps today's lead
+  (`paging_split`): the time to fly a quarter of the radius, the gap
+  between two plans, which grows as the aircraft slows (13 minutes at
+  25 m/s). With F2 patched there is no such gap. A lead of at most 120 s
+  brings the waste under 25 % on all three flights and costs no ready
+  share once the speed limit is lowered too:
+
+| Limit 5 m/s, lead at most 120 s | Ready | Waste | Chunks (flown) |
+|---|---|---|---|
+| Flight A | 99.97 % | 15 % | 208,316 |
+| ref1 | 97.6 % | 9 % | 556,251 (541,505) |
+| heli1 | 99.2 % | 9 % | 79,497 (84,122) |
+
+- **F9 goes on the patch list.** On this flight the limit of 25 m/s costs
+  only 0.2 points, but only because the aircraft kept crossing it (93 %
+  of its moving time was between 20 and 30 m/s). With the limit above its
+  top speed, which is what an aircraft that never reaches 25 m/s gets
+  today, the patched prefetcher falls to 61 % in flight and 30 % in the
+  slow segment. The two changes belong together: a lower limit alone
+  raises the waste, a shorter lead alone loses level 1 to 3 asks while
+  the limit holds prefetch back.
+- **Slow lines stay open.** The definition of done's 10 Mbit/s with four
+  cores (90 % ready) holds on flight A (99.97 %), not on heli1 (42 %) nor
+  ref1 (4 %). The misses are the load level and what F6 stops behind it.
+  F6's patch is not in the simulator's candidates, so its effect is not
+  known yet; the load level is P5's.
+- **The speed limit alone**, patched, lead as today: 99.2 % at 0.5, 5 and
+  15 m/s, 99.0 % at 25, 87 % at 30, 61 % from 35 up. Waste 47, 47, 43 and
+  39 % at the first four.
+- **The lead alone**, patched, limit 25 m/s: at most 300 s 99.0 % (waste
+  17 %), 180 s 98.2 % (9 %), 120 s 97.4 % (6 %), 60 s 93.5 % (2 %). With
+  the limit at 5 m/s every one of them gives 99.2 % (waste 23, 13, 9 and
+  3 %), so the cap can go lower than 120 s here; ref1 and flight A lose
+  nothing at 60 s either (97.6 % and 99.91 %).
+- **The line**, patched as specified: 77 % at 20 Mbit/s, 89 % at 24, 93 %
+  at 28, 95 % at 30, 96 % at 32, 99 % at 36; with 16.4 KB chunks 91 % at
+  20, 94 % at 24, 98 % at 28. Levels 0 to 2 stay at 97 to 100 % from
+  10 Mbit/s up; level 4 falls first (63 % at 20 Mbit/s, 9 % at 10).
+- **Zoom and cores** (the matrix): one zoom level coarser, 99.8 % at
+  20 Mbit/s and 63 % at 5; one finer, 92 % at 100 Mbit/s and 7 % at 20.
+  Cores never limit the patched prefetcher.
+- **The loading screen** is 83 % ready in both candidates, as on ref1
+  (84 %): P7's.
+- **Limits.** As before: waste is a lower bound (the textures are those
+  X-Plane opened), predicted levels count as finished files (P3), and
+  the rings are known exactly. F6's patch and the lead cap are not
+  candidates of `predict_sim.py` itself: the cap and the limit were
+  varied by the two scripts named below.
+
+The runs are in `sim-36mbit-20kb.json`, `sim-matrix-20kb.json`,
+`sim-speed-limit-20kb.json` and `sim-lead-cap.json` beside the trace, with
+the two scripts that varied the limit and the lead (`heli_sim.py`,
+`lead_sim.py`).
+
+**Gate 0 is final: it passes at this PC's line.** Ship the patches and P3,
+and skip P2 and P4. The patches are F1, F2, F4, F8, F6, F9 (the limit down
+to about 5 m/s) and a lead of at most about 120 s.
+
+### P1 and PF status (2026-12-06)
+
+Built, with tests; replayed (PF's exit, below), not flown. All 149 test files were run
+one by one: the 91 tests that fail on this PC are the same ones that fail on
+a clean checkout of `b189b34a`.
+
+**P1.**
+
+- **The path** comes from positions a few seconds apart
+  (`datareftrack.PathEstimator`), not from a dataref, so a replay has it
+  too. A baseline of at least 5 s and 40 m; a gap or a jump starts again.
+  It gives the true track and the turn rate. Everything that extrapolates
+  the path uses it (the prefetcher, the averager behind altitude-based
+  quality, the DSF filter).
+- **Path error on the traces**, the track against the direction flown over
+  the next 30 s, median and 90th percentile. **The exit (under 5 degrees)
+  passes** at the median; what is left is turns.
+
+  | | Flight A | ref1 | heli1 |
+  |---|---|---|---|
+  | Magnetic heading (until now) | 10.5 / 11.3 | 9.3 / 13.9 | 3.3 / 5.5 |
+  | True track | 0.1 / 3.0 | 0.1 / 7.8 | 0.2 / 4.4 |
+  | True track, not turning | 0.1 / 0.2 | 0.1 / 2.4 | 0.2 / 0.8 |
+
+- **The ring model** counts over the ground and from the top of the file
+  (F7), and reads each first ask of a level as a point on its ring. Fed
+  the traces' asks it lands at 3,685, 3,681 and 3,665, and has its first
+  fit after 3, 7 and 15 minutes. The fit is kept per window width and
+  field of view (`~/.autoortho-data/paging_rings.json`), so the next
+  flight starts with it.
+- **Found: the workers never had the window and the field of view.** The
+  parent did not pass them on, so every worker's model started from 8,000
+  in the texture's own pixels and no trace holds them. They are in the
+  shared flight state now, with the track, turn rate, vertical speed and
+  the scenery-loading flag. The last four are in the trace's position
+  events (except the turn rate) and nothing acts on vertical speed or the
+  flag yet.
+- **Waste**: the ledger counts the chunks queued per level and, five
+  minutes later (or three after they were due), whether X-Plane read that
+  level or a sharper one: `prefetch_ledger_read_chunks` and
+  `prefetch_ledger_unread_chunks`. The governor does not read them yet (P6).
+
+**PF.** The rule is in `prefetch_corridor.py`, which the prefetcher and the
+simulator's new candidate `shipped` both call, so the simulator scores the
+code's rule and constants. What it does not run is the code around the rule
+(the queues, the download gate, the coordinator's builds): that is for the
+replays.
+
+| | Patch | In the code |
+|---|---|---|
+| F1 | A corridor | Every texture of the scenery in it: files by name at zooms 14 to 17, the airport index, or the streamed package's list. A plan takes about 13 ms (150 ms the first) on the North America package, every 5 s |
+| F2 | Looked at again | Every 5 s, and at once after a turn of 10 degrees |
+| F4 | Urgency | The moment the aircraft crosses the ring of the level; it is the download priority too, and undated work (DSF, route) goes last |
+| F8 | True track | From P1, with the speed of the moment, not a 60 s average |
+| F6 | A share while X-Plane reads | Prefetch of what is due keeps `prefetch_live_share` (25 %) of the download slots; X-Plane's downloads are still admitted first. Until now any live download stopped all prefetch but a trickle |
+| F9 | Slow flight | From 5 m/s |
+| | The lead | `paging_lead_seconds` 90 (was 60, with a quarter of the radius flown and 30 s on top: 110 s at 170 m/s, six minutes at 40); the governor and the tuning plan stay within 30 to 120 |
+
+**Constants, from a sweep on the three traces** (36 Mbit/s, 8 cores): rings
+widened by 1.06 (1.12 is no readier and wastes 2 to 8 points more, 1.00
+loses 0.2 points on ref1), lead 90 s (60, 90 and 120 s are equally ready;
+waste grows by up to 4 points a step, and real builds need more room than
+the simulator's).
+
+**The numbers kept** (ready in flight, waste; cold, 36 Mbit/s):
+
+| Candidate | Flight A | ref1 | heli1 |
+|---|---|---|---|
+| `current` | 68.9 %, 23 % | 56.1 %, 29 % | 63.1 %, 13 % |
+| `patched` (Gate 0) | 99.97 %, 16 % | 97.6 %, 14 % | 99.0 %, 39 % |
+| `shipped` | 100 %, 14 % | 97.8 %, 10 % | 99.2 %, 13 % |
+
+Levels 0 to 3 are ready at 100 % on flight A and ref1 and at 97 to 100 % on
+heli1; what is missing is the load level (P5). The loading screen is as it
+was (P7).
+
+**Found while building:**
+
+- **The radius setting cut the corridor.** Gate 0 was scored at 40 nm, but
+  the packaged radius is 30 and the tuning plan and governor go down to 15
+  and 10. At 30 nm the same rule gives 97.3, 94.2 and 97.5 %; at 10 nm 84.5,
+  80.1 and 73.4 %. X-Plane reads level 3 out to its ring wherever the setting
+  ends (about 54 km for a zoom-16 texture at 47 degrees, 80 km at the
+  equator), and covering it costs about 4 % more chunks. The corridor
+  therefore always reaches that ring, and the setting can only widen it.
+- **With a map chosen, the prefetcher found no textures.** It looked for
+  terrain files named after the chosen map (`..._APPLE16.ter`), but a
+  scenery's files keep the map they were made with (`BI`). It then guessed:
+  at most 5 by 5 textures around each point, at the zoom set as the maximum,
+  which need not be the scenery's. The corridor looks by the scenery's own
+  names. The SimBrief route still guesses (P7).
+- **A level skipped.** With a lead that spans two rings, a texture first
+  seen close by was due at its sharpest level only, though X-Plane reads
+  the coarser one first. A level due within 20 s is fetched on its own
+  before the sharper one.
+
+- **The batch per second.** One 8192 px texture at level 1 is 340 chunks, so
+  a small batch would hold a cold start on a fast line to about one such
+  texture a second. The corridor may queue 512 chunks a cycle, which is the
+  most the download queue holds.
+
+**Left to other stages:**
+
+- P3: one background builder that keeps building while X-Plane reads (the
+  other half of F6; it reworks `BackgroundDDSBuilder`), and coarse levels
+  as files. Until then a predicted coarse level is downloaded, not built:
+  X-Plane's read builds it from imagery at hand (F3).
+- P6: the radius lever no longer narrows the corridor, so "behind, wide"
+  and the network easing need other levers (the lead, the share); waste as
+  the signal that pushes a lever down.
+- P7: the route's textures from the scenery's list, as the corridor's.
+
+**PF's exit** is a cold replay of ref1 and heli1 each (an idle PC): miss
+causes other than `late` under 5 % of the asks, and the waste counters
+beside the simulator's waste. Both were replayed 2026-12-06: ref1
+passes, heli1 does not as the limit was written (below). *Decided the same
+day by the user:* `done` misses (the imagery in, the level not built) are
+judged at P3's exit, and PF's exit is met.
+
+**ref1, cold replay of PF (2026-12-06, 124 minutes, code `d46a1656`,
+`smooth`, empty cache).** Run folder `D:/ao-bench/pf/runs/01-ref1-cold-PF`.
+The flight column is ref1 as flown on older code with X-Plane running, so
+the waits are not a clean comparison; the replay has no X-Plane beside it.
+
+| ref1, cold | As flown 2026-12-04 | Replay of PF |
+|---|---|---|
+| Blurry near reads, by cause: `late`, `done`, `coarse`, `never_*` | 204, 82, 376, 50 | 459, 15, 1, 0 |
+| Causes other than `late` | 508 of 712 (71 %) | 16 of 475 (3.4 %); 2.8 % of the 581 near reads counted |
+| Prefetched chunks never read (waste) | not counted | 12.2 % (simulator: 10 %) |
+| Ready in flight, opens that read | 936 of 9,280 (10.1 %) | 1,083 of 9,275 (11.7 %) |
+| The same, levels 0 to 3 | 13.5 % | 17.6 % |
+| Live wait in flight | 886 s | 834 s |
+| Downloaded | 10.1 GB | 10.3 GB |
+
+- **PF passes its exit on ref1.** The plan names the textures X-Plane reads,
+  at the right level, and wastes little.
+- **The ready share hardly moved, as expected without P3.** Ready means
+  served from a file, and nothing turns the corridor's downloads into files
+  before X-Plane reads. The simulator's 97.8 % assumes a builder.
+- **Two kinds of open are left for P3 and P5.** At levels 0 to 3, 2,508 of
+  3,592 opens had a file with coarser levels and fell back to a live tile.
+  At level 4, 5,233 of 5,683 opens were built live, 64 % of all the flight's
+  opens that were not ready.
+- **`late` does not say the download was late.** A coarse level is noted as
+  done only when prefetch submits it again and finds every chunk there, and
+  the corridor does not submit it again. So `late` holds both "still
+  downloading" and "downloaded, not built". When a near or middle read gave
+  up on chunks in flight, they came within 1 s in 3,796 of 3,838 cases
+  (99 %; as flown 94 %), but that does not separate the two either. Before
+  P3 is judged, the ledger must note when a coarse level's last chunk
+  arrives.
+
+**heli1, cold replay of PF (2026-12-06, 70 minutes, code `d46a1656`,
+`smooth`, empty cache).** Run folder `D:/ao-bench/pf/runs/02-heli1-cold-PF`,
+no read errors. The flight column ran on `b189b34a` with X-Plane beside it.
+
+| heli1, cold | As flown 2026-12-06 | Replay of PF |
+|---|---|---|
+| Blurry near reads, by cause: `late`, `done`, `coarse`, `never_*` | 1, 0, 4, 22 | 65, 8, 0, 0 |
+| Causes other than `late` | 26 of 27 (96 %) | **8 of 73 (11 %)**; 7.3 % of the 110 near reads counted |
+| Prefetched chunks never read (waste) | not counted | 22.6 % (simulator: 13 %) |
+| Ready after loading, opens that read | 16 of 876 (1.8 %) | 14 of 843 (1.7 %) |
+| Live wait after loading | 103.9 s | 54.7 s |
+| Gates W, R, M | closed, closed, open | closed (0.66 GB an hour), closed, open (0.86 GB) |
+
+- **The exit is not met as written** (under 5 %), on a small count. All 8
+  are `done`, with the reason `coarser_tile_state`: the imagery was in, and
+  the tile's finest built level was coarser than X-Plane wanted. 15 of
+  ref1's 16 are the same.
+- **What PF decides is right on both flights.** Of the misses, none on heli1
+  and one on ref1 was a texture never queued or queued too coarse. Building
+  what was fetched is P3's work, so `done` is judged at P3's exit and
+  PF's is taken as met (the user's decision, 2026-12-06).
+- **The waste is under the definition of done's 25 %, and 1.7 times the
+  simulator's.** The simulator cannot count textures X-Plane never opened,
+  so its figure is a lower bound. 8,136 of the 9,106 unread chunks were
+  judged in the first 35 minutes, while the aircraft was still turning; on
+  the steady track after that 4 % were not read. That points to the
+  corridor fetching along tracks the aircraft then left, which is not
+  proven. The flight after this is where to look at it.
+- `scorecard.py` first gave gate W as open with nothing kept: the worker
+  had taken its cache gauge back before the last STATS line. It now reads
+  the last line that has the gauge.
+
+**P0 is done (2026-12-07).** B0 and its gates are in the performance plan,
+section 0 (two rounds, B1 at `balanced`). The warm baseline is the third replay
+(2026-12-05). Gates W,
+R and M are read on ref1 (the in-place plan, T0).
+
 ---
 
 ## Risks
@@ -734,12 +1290,24 @@ gate this list):
 - In the simulator matrix the governor settles every plan lever inside its
   range.
 
+*Where it stands (2026-12-06).* Cold: 10 % measured on ref1 and 1.8 % on
+heli1; the simulator gives the patched prefetcher with the level builder
+97.6 to 99.97 % at 36 Mbit/s on the three traces. Warm: met on ref1
+(100 %, third replay). No read over 1 s in flight: none on heli1. Waste:
+9 to 15 % in the simulator with the lead capped. The 10 Mbit/s line: open
+(Gate 0 on heli1: 42 % there and 4 % on ref1). Time in texture reads,
+CPU and the governor's levers: not measured against this list yet; the
+levers were the planner's and are restated with the patches (PF).
+
 ---
 
 ## Open questions
 
 1. Does X-Plane count levels from the top of an 8192 px file here, as
-   OrthoStudio found on a Mac (F7)? P0 answers it.
+   OrthoStudio found on a Mac (F7)? P0 answers it. *2026-12-02: yes on the
+   flights of 2026-12-01, on few zoom-18 samples (P0 status); a reference
+   flight ending with an airport approach confirms it.* *2026-12-04:
+   confirmed on ref1 with 118 zoom-18 asks.*
 2. Does X-Plane send position datarefs while the loading screen is up? If so
    the start needs no guess.
 3. How many degree squares does X-Plane load ahead with your scenery-distance

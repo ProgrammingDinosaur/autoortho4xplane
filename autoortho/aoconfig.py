@@ -264,7 +264,9 @@ prefetch_max_chunks = 64
 # Maximum chunks materialized by one candidate admission pass.
 prefetch_admission_burst = 64
 # Prefetch radius in nautical miles (10-150)
-# Tiles within this radius of the flight path are prefetched
+# Tiles within this radius of the flight path are prefetched. Along the
+# current path it can only widen the corridor: X-Plane reads tiles out to a
+# distance of its own (about 30 to 40 nm), and that is always covered.
 # Used by both velocity-based and SimBrief prefetching
 prefetch_radius_nm = 30
 # Live imagery quality policy:
@@ -504,14 +506,16 @@ low_zoom_base_max_zoom = 12
 # Prefetch each tile only to the mipmap X-Plane will want at its distance,
 # instead of every mipmap. Far tiles then cost one low-zoom chunk.
 paging_prefetch = True
-# Paging constant k: X-Plane wants mipmap n while the distance to the tile's
-# near edge, in the tile's own pixels, is below 2^n * k. 0 guesses it from
-# X-Plane's window and field of view, then measures it in flight.
+# Paging constant k: X-Plane wants mipmap n while the distance over the ground
+# to the tile's near edge, in pixels of a 4096 px texture, is below 2^n * k.
+# 0 guesses it from X-Plane's window and field of view, measures it in flight,
+# and keeps what it measured for the next flight with that window.
 paging_k = 0
 # Fetch the level the aircraft will need this many seconds from now.
-# Auto-tuning may raise it (30-180 s) when blurry tiles were prefetched only
-# at a coarser level or too late; a value set here is never changed.
-paging_lead_seconds = 60
+# Auto-tuning may change it (30-120 s) when blurry tiles were prefetched only
+# at a coarser level or too late; a value set here is never changed. A longer
+# lead fetches more that X-Plane never reads.
+paging_lead_seconds = 90
 # X-Plane opens all terrain (.ter) files of a scenery tile 20-45 s before it
 # reads their textures. Queue those textures as soon as their .ter is opened.
 ter_load_ahead = True
@@ -534,6 +538,9 @@ band_priorities = True
 # Keep prefetch running (at lower priority) while X-Plane reads tiles,
 # instead of pausing it. False restores the pause.
 prefetch_during_live_reads = True
+# Share of the download slots that prefetch of textures needed soon may use
+# while X-Plane's own downloads run (0.1 to 0.5). X-Plane's go first.
+prefetch_live_share = 0.25
 # Apply season colors when bytes are served, by recoloring the DXT block
 # endpoints, instead of baking them into built and cached textures. Changing
 # season settings then never invalidates the cache.
@@ -550,13 +557,15 @@ partial_direct_reads = True
 # balanced = near reads wait band_max_wait_seconds, far reads far_wait_seconds,
 # then lower-resolution imagery; smooth = never wait, show the best imagery at
 # hand at once (it stays until X-Plane loads that area again). Every policy
-# waits near_wait_seconds while a flight loads. Wait settings set by hand keep
+# waits near_wait_seconds while a flight loads, and lets a new texture's
+# lowest-resolution image wait far_wait_seconds. Wait settings set by hand keep
 # their own value.
 texture_wait_policy = balanced
 # Answer reads of complete textures served from their cache file in native
 # code, without Python (aopipeline/aofast.c): faster when X-Plane reads many
 # textures at once. Off, or a library without it: reads go through Python.
-native_direct_reads = False
+# On by default on Windows; off on Linux and macOS, where it is not measured.
+native_direct_reads = {system_type == "windows"}
 
 [pydds]
 # ISPC or STB for dds file compression

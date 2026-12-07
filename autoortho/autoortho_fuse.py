@@ -104,6 +104,10 @@ _native_hook_lock = threading.Lock()
 _native_hooked = set()  # ids of the mfusepy modules whose fuse_main_real is wrapped
 _native_registry = {}  # tagged handle -> DiskTexture, for the drained samples
 _native_registry_lock = threading.Lock()
+# With a read trace: tagged handle -> the levels native reads of that open
+# wanted, drained once a second and written on its release (prediction plan,
+# P0). None without a trace. Guarded by _native_registry_lock.
+_native_trace_levels = None
 _native_drain_started = False
 
 
@@ -116,7 +120,9 @@ def _aofast():
 
 
 def _native_reads_setting():
-    value = getattr(getattr(CFG, "streaming", None), "native_direct_reads", False)
+    value = getattr(
+        getattr(CFG, "streaming", None), "native_direct_reads", system_type == "windows"
+    )
     if isinstance(value, str):
         return value.strip().lower() in ("true", "1", "yes", "on")
     return bool(value)
@@ -210,6 +216,14 @@ def _start_native_drain(native):
     threading.Thread(target=loop, name="AO-native-reads", daemon=True).start()
 
 
+def _trace_native_levels():
+    """Keep the levels native reads want per open, for the read trace."""
+    global _native_trace_levels
+    with _native_registry_lock:
+        if _native_trace_levels is None:
+            _native_trace_levels = {}
+
+
 def _feed_native_samples(texture, samples):
     for level, count in samples:
         for _ in range(min(int(count), 4)):
@@ -223,6 +237,14 @@ def _drain_native_once(native, last):
     if by_handle:
         with _native_registry_lock:
             textures = {h: _native_registry.get(h) for h in by_handle}
+            levels = _native_trace_levels
+            if levels is not None:
+                # Only for opens still registered: a release pops its entry.
+                for handle, samples in by_handle.items():
+                    if textures.get(handle) is not None:
+                        levels.setdefault(handle, set()).update(
+                            int(level) for level, _count in samples
+                        )
         for handle, samples in by_handle.items():
             texture = textures.get(handle)
             if texture is not None:
@@ -841,7 +863,10 @@ class _DirectHandle:
     served by a live tile (holding a tile reference until release).
     """
 
-    __slots__ = ("texture", "live", "lock", "native", "native_reads", "native_table")
+    __slots__ = (
+        "texture", "live", "lock", "native", "native_reads", "native_table",
+        "native_served", "native_levels",
+    )
 
     def __init__(self, texture, native=0, native_reads=None, native_table=-1):
         self.texture = texture
@@ -852,6 +877,12 @@ class _DirectHandle:
         self.native = native
         self.native_reads = native_reads
         self.native_table = native_table
+        # Reads native code answered for this open, known at release (None:
+        # not native, or a library that does not count them).
+        self.native_served = None
+        # With a read trace: the levels those reads wanted, sorted (None: not
+        # native, or no trace).
+        self.native_levels = None
 
 
 class _KeyLocks:
@@ -949,6 +980,8 @@ class AutoOrtho(Operations):
         self.root = os.path.abspath(root)
         self.cache_dir = cache_dir
         self._read_trace = read_trace.from_environment(position=_trace_position)
+        if self._read_trace is not None:
+            _trace_native_levels()
 
         getortho.clear_shutdown_request()
         # Shared workers pass one TileCacher to every mount they serve.
@@ -1325,11 +1358,13 @@ class AutoOrtho(Operations):
                 return self._getattr_dds(path, m, now)
             # Timed like an open: the file system asks this for every open,
             # and it waits for its turn the same way (ready share plan, R8).
+            # No pid: its lookup is a foreign call, and the open after it
+            # carries the pid already (R16).
             started = time.monotonic()
             attrs = self._getattr_dds(path, m, now)
             trace.event(
                 "getattr", path, ms=round((time.monotonic() - started) * 1000.0, 3),
-                tid=threading.get_ident(), pid=_get_fuse_pid_for_log(),
+                tid=threading.get_ident(),
             )
             return attrs
         elif path.endswith(".poison"):
@@ -1830,7 +1865,7 @@ class AutoOrtho(Operations):
     # ============
 
     #@locked
-    def open(self, path, flags):
+    def _open_path(self, path, flags):
 
         full_path = self._full_path(path)
         if TRACE_READS:
@@ -1912,7 +1947,8 @@ class AutoOrtho(Operations):
                     self._trace_open(
                         path, trace_started,
                         "partial" if getattr(direct, "finest_level", 0) else "direct",
-                        native=bool(native), flags=flags,
+                        native=bool(native), flags=flags, fh=fh,
+                        size=getattr(direct, "size", None),
                     )
                 return fh
             with profile_span(
@@ -1927,7 +1963,12 @@ class AutoOrtho(Operations):
                 log.debug(f"OPEN: Failed getting cache size for tile at {path}")
                 pass
             if trace_started is not None:
-                self._trace_open(path, trace_started, "live", flags=flags)
+                size = None
+                try:
+                    size = t.dds.total_size
+                except Exception:
+                    pass
+                self._trace_open(path, trace_started, "live", flags=flags, size=size)
             return 0
 
         if path.endswith('AOISWORKING'):
@@ -1972,19 +2013,41 @@ class AutoOrtho(Operations):
             return os.open(full_path, flags | os.O_BINARY)
         return os.open(full_path, flags)
 
-    def _trace_open(self, path, started, tier, native=False, flags=None):
+    def _trace_open(self, path, started, tier, native=False, flags=None, fh=None, size=None):
         """A texture open in the read trace, timed like a read: ``t`` is when
         it ended, ``ms`` how long it took, ``tier`` what will answer it,
         ``flags`` the open flags the file system passed and ``pid`` the
-        process that asked (what the opens that read nothing are, and whose)."""
+        process that asked (what the opens that read nothing are, and whose).
+        ``fh`` pairs the open with its reads and release (none for a live
+        open, whose handle is 0). ``size`` is the file's size, from which a
+        read's offset gives its level."""
         trace = self._read_trace
         if trace is None:
             return
         trace.event(
             "open", path, ms=round((time.monotonic() - started) * 1000.0, 3),
             tier=tier, native=True if native else None, tid=threading.get_ident(),
-            pid=_get_fuse_pid_for_log(), flags=flags,
+            pid=_get_fuse_pid_for_log(), flags=flags, fh=fh or None,
+            size=int(size) if size else None,
         )
+
+    _SCENERY_TRACED = (".ter", ".dsf")
+
+    def open(self, path, flags):
+        """:meth:`_open_path`; with a read trace, ``.ter`` and ``.dsf`` opens
+        are recorded too (tier ``ter`` or ``dsf``): when X-Plane loads an
+        area, against the aircraft's position (prediction plan, P0)."""
+        trace = self._read_trace
+        if trace is None or path[-4:].lower() not in self._SCENERY_TRACED:
+            return self._open_path(path, flags)
+        started = time.monotonic()
+        fh = self._open_path(path, flags)
+        trace.event(
+            "open", path, ms=round((time.monotonic() - started) * 1000.0, 3),
+            tier=path[-3:].lower(), tid=threading.get_ident(),
+            pid=_get_fuse_pid_for_log(), flags=flags, fh=fh or None,
+        )
+        return fh
 
     def _switch_direct_to_live(self, direct, row, col, maptype, zoom):
         """Serve the rest of a direct open from a live tile.
@@ -2054,13 +2117,17 @@ class AutoOrtho(Operations):
         if not direct.native or native is None:
             return
         try:
-            samples = native.unregister(direct.native)
+            samples, direct.native_served = native.unregister_counted(direct.native)
             native.release_table(direct.native_table)
         except Exception as exc:
             log.error(f"Native read slot release failed: {exc}")
             samples = []
         with _native_registry_lock:
             _native_registry.pop(direct.native, None)
+            if _native_trace_levels is not None:
+                levels = _native_trace_levels.pop(direct.native, set())
+                levels.update(int(level) for level, _count in samples or ())
+                direct.native_levels = sorted(levels) if levels else None
         if samples:
             _feed_native_samples(direct.texture, samples)
 
@@ -2089,7 +2156,7 @@ class AutoOrtho(Operations):
         trace.event(
             "read", path, offset=int(offset), length=int(length),
             ms=round((time.monotonic() - started) * 1000.0, 2),
-            tier=tier, tid=threading.get_ident(), got=len(data),
+            tier=tier, tid=threading.get_ident(), got=len(data), fh=fh or None,
         )
         return data
 
@@ -2128,8 +2195,8 @@ class AutoOrtho(Operations):
                     return direct.texture.read(offset, length)
                 except disk_texture.DiskTextureFailed as exc:
                     if isinstance(exc, disk_texture.DiskTextureLevelMissing):
-                        # A partial entry: X-Plane came closer than the
-                        # paging model expected. Expected, not a fault.
+                        # A partial entry: X-Plane read a finer level than
+                        # it holds. Expected, not a fault.
                         log.debug(f"Direct read of {path} wants a finer level, serving it live: {exc}")
                     elif isinstance(exc, disk_texture.DiskTextureStale):
                         log.debug(f"Cache entry of {path} changed during the open, serving it live: {exc}")
@@ -2354,12 +2421,14 @@ class AutoOrtho(Operations):
                 del self._redirected_dsf_fhs[fh]
         
         dds_match = self.dds_re.match(path)
+        trace = self._read_trace
         if dds_match:
-            trace = self._read_trace
             if trace is None:
                 return self._release_dds(dds_match, fh)
             # ``t`` is when the release ended and ``ms`` how long it took,
-            # as for an open.
+            # as for an open. ``native_reads``: the reads native code
+            # answered for this open, which the trace has no events for.
+            direct = self._direct.get(fh) if fh else None
             started = time.monotonic()
             try:
                 return self._release_dds(dds_match, fh)
@@ -2367,8 +2436,12 @@ class AutoOrtho(Operations):
                 trace.event(
                     "release", path,
                     ms=round((time.monotonic() - started) * 1000.0, 3),
-                    tid=threading.get_ident(),
+                    tid=threading.get_ident(), fh=fh or None,
+                    native_reads=direct.native_served if direct is not None else None,
+                    levels=direct.native_levels if direct is not None else None,
                 )
+        if trace is not None and path[-4:].lower() in self._SCENERY_TRACED:
+            trace.event("release", path, tid=threading.get_ident(), fh=fh or None)
         if fh in self._virtual_files:
             with self._virtual_lock:
                 self._virtual_files.pop(fh, None)
@@ -2428,14 +2501,29 @@ def _trace_position():
     camera = getortho.current_camera()
     if camera is None:
         return None
-    lat, lon, agl_m, hdg, speed = camera
-    return {
+    lat, lon, agl_m, track, speed = camera
+    tracker = getattr(getortho, "datareftracker", None)
+    position = {
         "lat": round(float(lat), 6),
         "lon": round(float(lon), 6),
         "agl_m": round(float(agl_m), 1),
-        "hdg": round(float(hdg or 0.0), 1),
+        # The magnetic heading, as before; the true track beside it.
+        "hdg": round(float(getattr(tracker, "hdg", None) or 0.0), 1),
+        "trk": round(float(track or 0.0), 1),
         "gs": round(float(speed or 0.0), 1),
+        "vs": round(float(getattr(tracker, "vertical_speed", 0.0) or 0.0), 1),
     }
+    if getattr(tracker, "scenery_loading", False):
+        position["loading"] = 1
+    # The rings scale with X-Plane's window and field of view (prediction
+    # plan, design part 2): the scorecard fits them per screen.
+    width = getattr(tracker, "window_width", 0) or 0
+    fov = getattr(tracker, "fov_deg", 0) or 0
+    if width > 0:
+        position["w"] = int(width)
+    if fov > 0:
+        position["fov"] = round(float(fov), 1)
+    return position
 
 
 def run(ao, mountpoint, name="", nothreads=False):

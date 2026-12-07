@@ -247,7 +247,7 @@ def levers_for(cfg, limits=None) -> Dict[str, LeverSpec]:
                   10, 10, 80, unit="nm", group="prefetch"),
         # Read at call time (streaming_options), so live with no hook.
         LeverSpec(PAGING_LEAD_LEVER, "Prefetch lead time",
-                  15, 30, 180, unit="s", group="prefetch"),
+                  15, 30, 120, unit="s", group="prefetch"),
         # The template's 64 is the floor: never lowered below the default.
         LeverSpec(PREFETCH_CHUNKS_LEVER, "Prefetch chunks per cycle",
                   64, 64, 2048, group="prefetch"),

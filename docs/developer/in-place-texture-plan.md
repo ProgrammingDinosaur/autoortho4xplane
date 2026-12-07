@@ -1,6 +1,10 @@
 # In-place texture plan: one file per texture, built where it is served
 
 Date: 2026-11-26. **Status: proposal. Nothing here is implemented.**
+Gates W, R and M were read on the reference flight of 2026-12-04 (one
+route, so provisional): W open, R closed, M open, W and M on the cold
+flight only (the third warm replay, 2026-12-05). Read again on the slow
+reference flight of 2026-12-06: W closed, R closed, M open. See T0.
 
 Related: [hybrid-read-path-plan.md](hybrid-read-path-plan.md) (closed: a
 ready texture is read in C at close to the speed of a plain file),
@@ -431,6 +435,19 @@ plan, under "P0 in detail": the same replay and the same scorecard, one
 "done when". No behaviour changes; counters and gauges only. Counting
 writes where each is decided follows OrthoStudio's `writes.py`.
 
+*2026-12-02:* the counters exist (STATS lines, per worker):
+`cache_write_bytes_<kind>` and `cache_writes_<kind>` for `complete`,
+`staging`, `level`, `rows`, `sidecar`, `promote`, `recompress` and `heal`,
+plus `cache_write_bytes_chunks` and `cache_fsyncs`;
+`tile_buffer_bytes_open` and `tile_buffer_bytes_closed` (also profile
+gauges); `live_reads_header`, `live_reads_built` and `live_reads_waited`,
+each with `live_read_us_<kind>_total`; the profile stages
+`cache.dds_store_incremental` (moved to `store_incremental`),
+`cache.dds_store_coarser`, `cache.dds_store_from_file` and
+`cache.dds_store_row`; and `row_servable_ms_total`, `row_servable_count`
+and `row_servable_over_1s`. `tools/bench/scorecard.py --log` reads the
+gates below from them. They are still to be read on a replay or flight.
+
 What stays here is what those numbers decide.
 
 **Gates**, in absolute terms (the hybrid plan's lesson: a share of a
@@ -453,6 +470,48 @@ small number opens nothing useful):
 
 **Done when** P0 is done and each gate is marked open or closed here,
 with its numbers.
+
+*Read 2026-12-04 on ref1* (the prediction plan's reference flight, cold,
+131 minutes, and its two warm replays; `scorecard.py --log`, files in
+`D:\ao-traces\ref1`). One route, so provisional: the rule asks for two.
+
+| | Cold flight | Warm 1 | Warm 2 | Warm 3 | Gate |
+|---|---|---|---|---|---|
+| Texture written; kept | 23.2 GB; 16.7 GB | 3.7 GB; 17.1 GB | 2.1 GB; 17.2 GB | 0.07 GB; 17.2 GB | |
+| Written above kept, per hour | 3.0 GB | none | none | none | **W open** (cold: above 2 GB an hour; 1.39 times what is kept) |
+| Written by kind (cold) | rows 9.3 GB, whole textures 7.6 GB, levels 6.9 GB, sidecars 0.05 GB; 34,248 `fsync`s | | | | |
+| Built reads through Python, per 25 minutes | 12.2 s | 4.3 s | 0.2 s | 0.0 s | **R closed** (30 s) |
+| Tile buffers, median; share of the worker | 3.1 GB; 44 % | 1.2 GB; 46 % | 1.1 GB; 35 % | 0; 0 % | **M open** (500 MB, a quarter) |
+
+Warm 3 is the replay of 2026-12-05, after the ready share plan's R17 fix:
+no texture went to a live tile in flight. The warm passes before it wrote
+3.3 and 2.0 GB of whole textures and held over 1 GB in tile buffers; on
+warm 3 those were 0.04 GB and nothing, so both came from the live tiles
+R17 opened. W and M open on the cold flight only, and both come down to
+what a cold flight builds through tiles. By the roadmap's rule T1 and T2
+come before P3. Nothing in this plan falls away on these numbers.
+
+*Read 2026-12-06 on heli1* (the prediction plan's slow reference flight,
+cold, a session of 74 minutes with 63 in the air and 96 km flown; code
+`b189b34a`; `D:\ao-traces\heli1\scorecard.json`):
+
+| | Cold flight | Gate |
+|---|---|---|
+| Texture written; kept | 2.98 GB; 2.63 GB | |
+| Written above kept, per hour | 0.29 GB (1.13 times what is kept) | **W closed** |
+| Written by kind | levels 1.27 GB, rows 1.11 GB, whole textures 0.67 GB, sidecars 0.007 GB; 5,982 `fsync`s | |
+| Built reads through Python, per 25 minutes | 7.3 s (4,512 reads, 21.5 s) | **R closed** |
+| Tile buffers, median; 90th percentile; share of the worker | 1.19 GB; 1.87 GB; 42 % | **M open** |
+| Row built to servable | 1,249 rows, 20 ms at the mean, none over 1 s | |
+
+Two routes are read now, as the rule asks. R is closed on both and M is
+open on both, on cold flights. W disagrees: it opened on ref1, a jet
+cruise that built 23 GB in two hours, and stayed closed on heli1, a slow
+flight that builds little. So ref1's reading alone puts T1 and T2 before
+P3; *decided 2026-12-06:* one route of two is not enough, P3 goes first on
+today's storage and W is read again on its writes. Gate 0 passed the same day: the planner (P2,
+P4) is not built, so T1 no longer runs beside P2, and what T3 and T4 wait
+for is the prefetcher patches and P3 (roadmap steps 3a and 6).
 
 ### T1. The state block and the writer
 
@@ -575,7 +634,10 @@ plan: T0 is measured with the prediction plan's P0; T1 runs beside P2; T2
 comes before the level builder (P3) if gate W is open on today's flights,
 otherwise P3 goes first on today's storage and W is read again on it; T3
 before the planner is switched on (P4); T5 (which needs T2) with P5; T4
-after P4, never together with it; T7 and T6 last.
+after P4, never together with it; T7 and T6 last. *2026-12-06:* Gate 0
+passed and P2 and P4 are skipped: where this says P4, read the
+prefetcher patches and P3 (roadmap steps 3a and 6), and T1 stands alone
+in step 4.
 
 ## Risks
 

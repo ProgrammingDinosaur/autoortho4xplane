@@ -212,6 +212,30 @@ def test_a_file_truncated_under_the_slot_goes_to_python(native, mount, tmp_path)
         native.unregister(handle)
 
 
+def test_unregister_counts_the_reads_answered_natively(native, mount, tmp_path):
+    """Ready share plan, R15: the read trace learns at release how many reads
+    native code answered for the open. Reads handed to Python are not
+    counted (they have trace events of their own); past-end reads are."""
+    path, data, levels, rows, row_bytes = _texture_file(tmp_path, 1024)
+    if native._unregister_counted is None:
+        pytest.skip("library before aofast 1.2.0")
+    handle = _register(native, path, data, levels, rows, row_bytes, verified=[0])
+    row2 = levels[0].startpos + 2 * row_bytes
+    tail = levels[1].startpos
+    assert mount.read(handle, tail, 4096) == data[tail:tail + 4096]
+    assert mount.read(handle, 0, 128) == data[:128]
+    assert mount.read(handle, row2, 4096) == bytes([Mount.PY_BYTE]) * 4096  # Python
+    assert mount.read(handle, len(data), 4096) == b""  # past the end
+    samples, reads = native.unregister_counted(handle)
+    assert reads == 3
+    assert isinstance(samples, list)
+    # A handle no longer registered says so.
+    assert native.unregister_counted(handle) == ([], None)
+    # A new open of the slot starts from zero.
+    handle = _register(native, path, data, levels, rows, row_bytes)
+    assert native.unregister_counted(handle)[1] == 0
+
+
 def test_wanted_levels_are_drained_once(native, mount, tmp_path):
     path, data, levels, rows, row_bytes = _texture_file(tmp_path, 1024)
     handle = _register(native, path, data, levels, rows, row_bytes)
@@ -422,3 +446,69 @@ def test_native_reads_stay_on_with_a_read_trace(monkeypatch):
         assert autoortho_fuse._native_pending.ao is None
     finally:
         sys.modules.pop(fake_module.__name__, None)
+
+
+def test_a_traced_release_carries_the_levels_native_reads_wanted(monkeypatch):
+    """Prediction plan, P0: with a read trace, the levels the native reads
+    of one open wanted (drained once a second, the rest at release) reach
+    its release, so the scorecard knows what a ready texture was read for."""
+    from autoortho import autoortho_fuse
+
+    class Texture:
+        def __init__(self):
+            self.wanted = []
+
+        def note_wanted_level(self, level):
+            self.wanted.append(level)
+
+    class FakeNative:
+        def __init__(self):
+            self.pending = [(7, 3, 2), (8, 1, 1)]
+
+        def drain(self):
+            pending, self.pending = self.pending, []
+            return pending
+
+        def stats(self):
+            return {}
+
+        def unregister_counted(self, handle):
+            return [(1, 1)], 5
+
+        def release_table(self, table):
+            pass
+
+    texture = Texture()
+    monkeypatch.setattr(autoortho_fuse, "_native_registry", {7: texture})
+    monkeypatch.setattr(autoortho_fuse, "_native_trace_levels", {})
+    native = FakeNative()
+    autoortho_fuse._drain_native_once(native, {})
+    # Handle 8 is not registered (released meanwhile): nothing kept for it.
+    assert autoortho_fuse._native_trace_levels == {7: {3}}
+    direct = autoortho_fuse._DirectHandle(texture, native=7, native_reads=native)
+    autoortho_fuse.AutoOrtho._unregister_native(None, direct)
+    assert direct.native_levels == [1, 3]
+    assert direct.native_served == 5
+    assert autoortho_fuse._native_trace_levels == {}
+    assert texture.wanted  # the paging model still gets its samples
+
+
+def test_untraced_releases_keep_no_levels(monkeypatch):
+    from autoortho import autoortho_fuse
+
+    class FakeNative:
+        def unregister_counted(self, handle):
+            return [(2, 1)], 1
+
+        def release_table(self, table):
+            pass
+
+    class Texture:
+        def note_wanted_level(self, level):
+            pass
+
+    monkeypatch.setattr(autoortho_fuse, "_native_registry", {})
+    monkeypatch.setattr(autoortho_fuse, "_native_trace_levels", None)
+    direct = autoortho_fuse._DirectHandle(Texture(), native=7, native_reads=FakeNative())
+    autoortho_fuse.AutoOrtho._unregister_native(None, direct)
+    assert direct.native_levels is None

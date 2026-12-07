@@ -85,6 +85,21 @@ def wait_seconds(band, starting):
     return configured_wait_seconds(band, starting)
 
 
+def base_wait_seconds():
+    """How long building a texture's base level may wait for its chunk.
+
+    The base level is one low-zoom chunk, and every coarser level and every
+    stand-in is made from it. Built without that chunk it is missing colour,
+    and X-Plane keeps a coarse level it read until it opens the texture
+    again: distant textures stay dark (ready-share plan, R18). So the base
+    waits the far band's configured wait under every policy, ``smooth``
+    included, on the loading screen and in flight. A policy may lengthen it
+    (``quality``), never shorten it. A chunk already in memory or on disk
+    costs no wait.
+    """
+    return max(wait_seconds(FAR, False), configured_wait_seconds(FAR, False))
+
+
 # The bands are the only wait policy: the values below replace the retired
 # [autoortho] maxwait, suspend_maxwait, tile_time_budget and use_time_budget.
 

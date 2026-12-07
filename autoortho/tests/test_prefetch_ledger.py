@@ -164,3 +164,47 @@ def test_cross_track():
     assert pl.cross_track_m(1000.0, 90.0, 0.0) == 1000.0
     assert abs(pl.cross_track_m(1000.0, 0.0, 0.0)) < 1e-9
     assert pl.cross_track_m(1000.0, 270.0, 0.0) == -1000.0
+
+
+# ------------------------------------------------------------ waste
+
+
+def test_chunks_of_levels_never_read_are_waste():
+    ledger = PrefetchLedger()
+    ledger.note_queued("a", 0, "velocity", 0.0)
+    ledger.note_chunks("a", {0: 256, 1: 64, 2: 16}, 0.0, due_s=30.0)
+    ledger.note_queued("b", 3, "paging", 0.0)
+    ledger.note_chunks("b", {3: 4, 4: 1}, 0.0)
+    ledger.note_read("a", 1, 40.0)  # level 1 and the coarser ones
+    assert ledger.settle(pl.SETTLE_AFTER_S - 1) == (0, 0)
+    assert ledger.settle(pl.SETTLE_AFTER_S) == (64 + 16, 256 + 5)
+    assert ledger.settle(pl.SETTLE_AFTER_S + 1) == (0, 0)  # once
+    ledger.note_chunks("b", {2: 16}, 400.0)                # more of it later
+    ledger.note_read("b", 2, 450.0)
+    assert ledger.settle(400.0 + pl.SETTLE_AFTER_S) == (16, 0)
+
+
+def test_chunks_are_not_judged_before_they_are_due():
+    ledger = PrefetchLedger()
+    ledger.note_queued("a", 2, "paging", 0.0)
+    ledger.note_chunks("a", {2: 16}, 0.0, due_s=500.0)
+    assert ledger.settle(500.0 + pl.SETTLE_PAST_DUE_S - 1) == (0, 0)
+    assert ledger.settle(500.0 + pl.SETTLE_PAST_DUE_S) == (0, 16)
+    ledger.note_chunks("unknown", {2: 16}, 0.0)
+    assert ledger.settle(5000.0) == (0, 0)
+
+
+def test_the_finest_level_read_is_kept_for_a_while():
+    ledger = PrefetchLedger(max_entries=2)
+    ledger.note_read("a", 3, 0.0)
+    ledger.note_read("a", 1, 1.0)
+    ledger.note_read("a", 2, 2.0)
+    assert ledger.read_level("a", 3.0) == 1
+    assert ledger.read_level("a", 3.0 + ledger.ttl_s) is None
+    ledger.note_read("a", 3, 10.0 + ledger.ttl_s)  # read anew after a long time
+    assert ledger.read_level("a", 11.0 + ledger.ttl_s) == 3
+    ledger.note_read("b", 0, 2000.0)
+    ledger.note_read("c", 0, 2000.0)
+    assert ledger.read_level("a", 2000.0) is None
+    # Reads alone never change what a blurry read is blamed on.
+    assert ledger.classify_miss("b", 0, 2001.0) == "never"

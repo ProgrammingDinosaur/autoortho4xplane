@@ -4,7 +4,12 @@ Date: 2026-11-22. Status: implemented in code on 2026-11-22 (items 0 to 5 and 7;
 item 6 waits on its gate). Measured so far: item 3's decision gate and a smoke
 test of a real mount worker. Not measured yet: the baseline B0, the other gates,
 and the definition of done. They need flights and replays on this PC; see
-"Implementation status" at the end.
+"Implementation status" at the end. B0's protocol was decided and set up on
+2026-12-05 (section 0): the code before the plan against this branch, on
+scenarios cut from the reference flight. Rounds 1 and 2 ran the same day
+("Baseline B0: rounds 1 and 2"), and this branch's runs again on 2026-12-07
+at the packaged wait policy ("B1 at `balanced`"), which are the figures that
+count: much cheaper on ground already cached, no cheaper on new ground.
 
 The goal is for AutoOrtho to use less CPU and RAM than OrthoStudio XP Live on the
 same flight, and to make X-Plane wait less. This plan covers what was left out
@@ -104,6 +109,238 @@ parent during `cruise-cold` and keep the three flame graphs with the baseline.
 
 **Done when** two runs of the same scenario on an idle PC differ by less than 5 %
 in total CPU seconds, and B0 is written down.
+
+**The protocol, decided 2026-12-05.** Items 1 to 5 and 7 were built on
+2026-11-22, before B0 was measured, so B0 is now the code before them, run
+beside this branch. Set up 2026-12-05, rounds 1 and 2 run the same day
+(below); `tools/bench/b0.py`
+runs it and its docstring holds the details.
+
+- **Two sides.** *B0* is commit `f315eab8` (develop with the two fixes)
+  with `ea45f412` on top, the startup fix that lets `python -m autoortho`
+  start it, and nothing else, from a checkout of its own (local branch
+  `bench/b0-f315eab8`). *B1* is this branch, since 2026-12-05 from a
+  checkout of its own frozen at the commit rounds 1 and 2 ran (local
+  branch `bench/b1-b189b34a`), so work on the branch can go on between
+  sections. The difference covers all the
+  work since 2026-11-22, the hybrid read path and the ready share plan
+  included, not each item; the definition of done does not ask per item.
+- **Scenarios cut from ref1**, the prediction plan's reference flight of
+  2026-12-04, with `tools/bench/cut_trace.py`: `load` is its first five
+  minutes (the loading screen and the ground; 16,834 texture opens),
+  `cruise-cold` and `cruise-cached` its busiest 20 minutes of cruise,
+  t 2,687 to 3,887 s at FL310 with the turn (17,852 texture opens). In the
+  flight those windows downloaded 0.5 and 2.6 GB. The cuts are 15 to
+  16 MB each and stay beside the bench, not in the repository.
+- **Order.** Three rounds. Each runs `load` on both sides, `load` on B1
+  with four brokers and no autoscale (item 5's gate), `cruise-cold` on
+  both, `cruise-cold` on B1 with diagnostics off (item 2, definition of
+  done 9), and `cruise-cached` on both, each on the cache its own cold run
+  filled. The side that goes first alternates by round, so the provider's
+  speed over the day falls on both. Then one `cruise-cold` on B1 under
+  `py-spy record --gil` (worker, one broker, parent): its times are not
+  used, its flame graphs are of the code the next steps change.
+- **Isolation.** Every run starts the app afresh with a home of its own: a
+  copy of the user's config with only `cache_dir` and the run's settings
+  changed. B1 runs at the packaged `[streaming] texture_wait_policy`,
+  `balanced`, whatever the user's config says: B0 has no such setting and
+  waits (decided 2026-12-05 after rounds 1 and 2, which ran B1 under the
+  user's `smooth`). A run finished with other settings than the
+  protocol's is run again; `state.json` keeps it under `superseded`. Cold runs get an empty cache folder with the terrain index
+  copied in. The user's home and cache are not touched. The app is
+  stopped through `.poison`.
+- **Judged on the medians** of the three runs (`b0.py --report`): definition
+  of done 5, 6 (working set), 7 and 10 (imagery quality, per scenario: the
+  share of mipmap-0 bytes served exact and of near reads served real, B1 no
+  lower than B0) against B0; 6 (direct share), 8 and 9 on B1; the gates of
+  items 5 and 6; step 0's repeatability on each side. The first half of 7
+  (no read waits longer than the slowest download it depended on) is not in
+  a replay's output and stays open.
+- **If B0 cannot run.** A two-minute replay on B0 (`--smoke`) comes first.
+  If it fails, only B1 is measured: 5, 6 (working set) and 7 are marked
+  not measurable against B0, and the plan is judged on the rest and on the
+  comparison with OrthoStudio XP (1 to 4).
+- **Cost.** 25 runs, about 6 hours of an idle PC: about two hours a round
+  (measured: a `load` run takes 3 minutes, not the 7 first estimated, a
+  cruise run 21) and 21 minutes for the profiled run. About 30 GB downloaded from Bing, and up to 80 GB
+  of bench caches on D: until they are deleted. The runs are not shortened:
+  a faster replay or a shorter cruise would change the load the plan's
+  figures are about, and 20 minutes of cruise is what the definition of
+  done names.
+- **Sections and stopping points** (decided 2026-12-05). Each round is a
+  section of about two hours, self-contained (both sides of every scenario
+  run in it), so sections can run on different days: `--run --sections 1`
+  runs the next one and stops. Finished runs are kept and skipped. Between
+  any two runs (at most 21 minutes apart) the sequence stops when the bench
+  folder holds a file named `STOP`; the run under way finishes first. A run
+  the replay refuses at its start (a busy PC), or during which the PC's load
+  outside AutoOrtho averaged more than one core, is not counted and stops
+  the sequence, so a user coming back mid-run spoils no figure.
+- **Two rounds may be enough.** A median of three lies between any two of
+  its values, so after two rounds `--report` knows the range each median
+  will end in and marks a check decided when every value in those ranges
+  gives the same verdict. If every check is decided, round 3 cannot change
+  one and is skipped (the figures recorded are the middles of two runs);
+  if some are open, round 3 runs. The profiled run is last and only gives
+  flame graphs, so it can wait until the next steps need them.
+- **The real flight** of this section is not repeated on B0: the replays
+  carry the comparison, and ref1 is the flight on B1.
+
+### Baseline B0: rounds 1 and 2 (2026-12-05)
+
+Rounds 1 and 2 ran on 2026-12-05, 17:03 to 21:09, with a pause at 19:21
+(run 12 refused: the PC got busy, 1.27 cores outside AutoOrtho; run again
+at 19:27). All 16 runs finished with no read error. **B1 ran under the
+user's `texture_wait_policy = smooth`**, so its figures below are
+provisional: its runs are to be run again at `balanced` (B0's stand), and
+the verdicts are read again then.
+
+Medians of two runs (`b0.py --report`); CPU and memory are the app's
+processes, the read time is X-Plane's side of the replay:
+
+| | load B0 | load B1 | cruise-cold B0 | cruise-cold B1 | cruise-cached B0 | cruise-cached B1 |
+|---|---|---|---|---|---|---|
+| Total CPU, s | 129 | 106 | 583 | 504 | 346 | 160 |
+| Worker kernel CPU, s | 54 | 37 | 203 | 138 | 120 | 47 |
+| Worker working set, median MB | 950 | 935 | 1,653 | 4,493 | 1,837 | 1,508 |
+| Time to the last read, s | 153 | 140 | 1,200 | 1,199 | 1,199 | 1,199 |
+| Read p95, ms | 179 | 223 | 95 | 28 | 44 | 9 |
+| Opens served direct | 0 % | 0 % | 0 % | 9 % | 0 % | 95 % |
+| Mipmap-0 bytes served exact | 100 % | 100 % | 100 % | 96 % | 100 % | 100 % |
+| Near reads served real (as counted) | 6 of 22 | 6 of 23 | 237 of 351 | 49 of 288 | 235 of 347 | 15 of 33 |
+
+B1 with four brokers and no autoscale: 109 s CPU and 139 s to the last
+read on `load`; B1 with diagnostics off: 517 s CPU on `cruise-cold`.
+
+**Verdicts as run** (under `smooth`):
+
+- *Decided, pass:* definition of done 6 (direct share, 95 %), 8 (helper
+  processes, 179 MB), 9 (diagnostics cost: within noise, -2.6 %); item 5's
+  gate (on-demand brokers 0.7 % slower to load than four); item 6's gate
+  (team rebuilds 0.7 % of worker CPU, under the 1 % that closes item 6).
+- *Decided, fail:* 5 (cruise-cold total CPU down 14 %, needs 30 %; worker
+  kernel down 32 %, needs 50 %); 6 (cruise-cached worker working set down
+  18 %, needs 25 %); 8 (8.5 processes at the peak, needs at most 4; 207
+  threads, needs under 150, and B0 has about 210); 10 on `cruise-cold`
+  (mipmap-0 exact 4 points lower, near reads real 51 points lower).
+- *Open:* 7 (load: 0.91 of B0's time to the last read, B0's two runs 167
+  and 139 s) and 10's near reads on `load`.
+- *Step 0's repeatability:* B0 within 2 % on every scenario; B1 11 % on
+  `cruise-cached` and 7 % on `load`.
+
+**What the runs showed besides the verdicts.**
+
+- **Definition of done 10 was not a fair comparison.** The bench copies
+  the user's config, which sets `texture_wait_policy = smooth` (never wait,
+  show the imagery at hand); B0 has no such setting and waits. B1's
+  `smooth` served 141 near stand-ins by policy on `cruise-cold`, and 4 %
+  of mipmap-0 bytes from a lower zoom. The protocol now runs B1 at
+  `balanced` (section 0, "Isolation").
+- **Native reads are not in the quality counters.** Reads `aofast.c`
+  answers skip the counters behind both shares. On `cruise-cached` they are
+  12,884 of 17,249 reads, which leaves B1's near share of 33 near reads
+  against B0's 349; the report no longer judges near reads there.
+  Mipmap 0 is still compared on the reads Python served.
+- **B1's worker holds 2.7 times B0's memory on a cold cache** (4.5 GB at
+  the median, 7.7 GB at the peak, against 1.7 and 2.6 GB); no check covers
+  it. This PC's `cache_mem_limit` is 8 GB, and `smooth` lets builds go on
+  after their reads are answered: the run at `balanced` tells which.
+- **B1 builds far more coarse levels with missing colour.** From each
+  run's own log (`lower_mipmaps_built_with_missing_color`,
+  `chunk_budget_exhausted_local_fallback`): `load` 9 levels and 1
+  exhausted budget on B0 against 16,128 and 1,984 on B1; `cruise-cold`
+  18 and 3 on B0 against 2,076 to 3,194 and 64,031 to 69,347 on B1. Same
+  trace, same line, so not bandwidth alone, against what the ready share
+  plan's R18 concluded from ref1 (16,245 such levels). The user saw it on
+  a slow flight of 2026-12-05: distant textures newly loaded showed dark
+  (missing colour is RGB 66, 77, 55) until X-Plane read their finer levels
+  close by. *Found the same evening* (ready share plan, R18): the build
+  of a new texture's base level at its first header read was given no
+  wait under `smooth`, the loading screen included, so on a cold cache
+  its one chunk never came in time and that level and every coarser one
+  were painted in missing colour (1,984 textures on `load`, all of
+  them). B0 and `balanced` wait `far_wait_seconds` (0.5 s) there. Fixed
+  on branch `fix/r18-coarse-missing-color`, merged 2026-12-07: that build
+  now waits at least `far_wait_seconds` under every policy. A `load`
+  replay under `smooth` with the fix painted no level (ready share
+  plan, R18). *2026-12-06:* the slow reference flight,
+  flown without the fix, painted 15,678 levels while loading, and the
+  user sees them as black, not olive, which is not explained yet; the
+  fix waits for a load on ground not flown (ready share plan,
+  "Implementation status").
+- **Load times are noisy at their tail.** Read p95 on `load` ranged 154 to
+  293 ms on B1 and 153 to 204 ms on B0 across the two rounds; the first
+  B0 load run (167 s, a 39 s read) was the slowest of all.
+
+### B1 at `balanced` (2026-12-07)
+
+B1's ten runs again, 09:04 to 11:16, at the packaged
+`texture_wait_policy = balanced`, from the checkout frozen at `b189b34a`
+(so without steps 3 and 3a). No read error in any run. B0's runs are those
+of 2026-12-05. These replace B1's figures above.
+
+Medians of two runs (`b0.py --report`); memory is the median over the run:
+
+| | load B0 | load B1 | cruise-cold B0 | cruise-cold B1 | cruise-cached B0 | cruise-cached B1 |
+|---|---|---|---|---|---|---|
+| Total CPU, s | 129 | 135 | 583 | 598 | 346 | 120 (139 and 101) |
+| Worker kernel CPU, s | 54 | 53 | 203 | 169 | 120 | 40 |
+| Worker working set, MB | 950 | 985 | 1,653 | 1,906 | 1,837 | 630 |
+| All processes, MB | | | 2,029 | 2,243 | 2,141 | 872 |
+| Time to the last read, s | 153 | 139 | 1,200 | 1,200 | 1,199 | 1,199 |
+| Read p95, ms | 179 | 147 | 95 | 127 | 44 | 1.4 |
+| Opens served direct | 0 % | 9 % | 0 % | 11 % | 0 % | 99 % |
+| Mipmap-0 bytes served exact | 100 % | 100 % | 100 % | 100 % | 100 % | 100 % |
+| Near reads served a stand-in, per run | 17, 16 | 17, 16 | 114, 114 | 116, 111 | 112, 113 | 0, 0 |
+
+**Verdicts:**
+
+- *Pass:* definition of done 6, both parts (99 % direct; worker working set
+  down 66 %, needs 25 %); 8's helper processes (237 MB); item 5's gate
+  (0.1 % slower to load than four brokers); item 6's gate (0.5 %); 10 on
+  `cruise-cached`.
+- *Fail:* 5 (`cruise-cold` total CPU 2.6 % **up**, needs 30 % down; worker
+  kernel down 17 %, needs 50 %); 8's processes (8, needs 4) and threads
+  (194, needs under 150).
+- *Open, and not worth a third round* (proposed): 7 (0.91 of B0's time, but
+  B0's faster run equals B1's two: 139 s); 9 (diagnostics cost 1.9 %, the
+  two runs without them are 4 % apart); 10 on `load` and `cruise-cold`,
+  where the two sides are equal within what B0's own runs differ by.
+- *Step 0's repeatability* fails on `cruise-cached` B1: 139 and 101 s. The
+  first run downloaded 129 MB and the second 72 MB, so they did not have
+  the same work left; probably because round 1's cold run, which filled the
+  first one's cache, had the slower downloads. Both are far under B0's
+  345 and 347 s.
+
+**What it answers.**
+
+- **Imagery quality is not lower** (definition of done 10). The check as
+  first written failed (near reads served real: 49 % against 68 % on
+  `cruise-cold`, 0 against 27 % on `load`), because reads native code
+  answers are not in `near_reads_real`: B1's real near reads fell from 237
+  to about 110, and its stand-ins stayed the same. Native code cannot serve
+  a stand-in by that counter's own rule: a level with missing colour is
+  never stored in an entry (`_try_incremental_dds_store`,
+  `_store_coarser_levels`), and a read of a level the entry does not hold
+  goes to Python. The report now compares the number of stand-ins, which
+  the same trace makes comparable, on every scenario. All reads with a
+  wanted level agree: 2,564 stand-ins on B0, 2,563 and 2,561 on B1.
+- **The 4.5 GB on a cold cache came with `smooth`.** At `balanced` the
+  worker holds 1.9 GB at the median and 3.1 to 3.3 GB at the peak, against
+  1.7 and 2.6 GB on B0. Under `smooth` no downloaded data was released after a
+  build (`jpeg_bytes_released_after_build` 0, against 1.37 GB at
+  `balanced`) and no closed tile was dropped as being on disk
+  (`tiles_dropped_disk_backed` 0 against 60): both need a texture that is
+  complete, and one answered with a stand-in is not. Closed tiles then pile
+  up (3.5 GB of buffers against 1.4 GB) until the memory limit evicts them
+  (`cache_mem_limit`, 8 GB here). Read from the counters and the code, not
+  tested with a change.
+- **Coarse levels painted in missing colour** (R18) are as rare as on B0:
+  0 and 9 on `load`, 0 and 92 on `cruise-cold`, against 16,128 and 2,076 to
+  3,194 under `smooth`.
+- **New ground is no cheaper than before this plan.** The 14 % less CPU
+  that `smooth` showed on `cruise-cold` goes with work it did not do (a
+  third of the bytes written as complete textures).
 
 ## 1. Reads stop waiting for chunks that have settled
 
@@ -531,6 +768,37 @@ this plan asks for.
   or made with `make_scenario.py` and labelled synthetic.
 - **Not done: B0.** Three runs of three scenarios and the Vágar flight are
   still to do, on an idle PC.
+- *2026-12-05: B0 set up, not run* (protocol in section 0):
+  `tools/bench/cut_trace.py` (a scenario cut by opens, so every file
+  opened in the window is kept whole and none opened before it is half
+  read) and `tools/bench/b0.py` (the 25 runs in order, resumable, with
+  `--list`, `--smoke`, `--run` and `--report`), tests in
+  `test_bench_b0.py`. B0's checkout is `D:\ao-bench\autoortho-b0` (its
+  imports and native libraries load); the bench folder is
+  `D:\ao-bench\b0` with `b0.json` and the three scenarios cut from ref1.
+- *2026-12-05, later: sections, stopping points, imagery quality.* `b0.py`
+  runs by section (`--sections N`, `--sides B1`), stops at the next run
+  when the bench folder holds `STOP`, refuses a run during which the PC's
+  other load averaged over one core (`replay.py` now writes its own CPU
+  time, `harness_cpu_s`, so it can be left out), judges definition of done
+  10 per scenario, and marks each check pass, fail or open from the range
+  its median of three must end in. The mount check now tells the stopped
+  app's placeholder (which also has `Earth nav data`) from the mount.
+- *2026-12-05, after rounds 1 and 2: B1 at the packaged wait policy.*
+  Rounds 1 and 2 ran (section 0, "Baseline B0: rounds 1 and 2"). B1 ran
+  under the user's `smooth`, so every B1 run now sets
+  `texture_wait_policy = balanced`; `state.json` records each run's
+  settings, a run finished with others is run again (the old entry kept
+  under `superseded`) and the report leaves it out until then. B1 runs
+  from a checkout frozen at `b189b34a` (`D:/ao-bench/autoortho-b1`, local
+  branch `bench/b1-b189b34a`). The report no longer judges near reads on
+  `cruise-cached` (native reads skip the counters), prints definition of
+  done 8 as counts, and names the groups with no finished runs. Run
+  estimates corrected: 3 minutes a `load` run, 21 a cruise run.
+- *2026-12-07: B1 run again at `balanced`* (section 0, "B1 at
+  `balanced`"). The report judges near reads by the number of stand-ins
+  instead of the share served real, on every scenario (`b0.py`, test in
+  `test_bench_b0.py`).
 
 ### 1. Reads stop waiting for settled chunks
 
@@ -694,10 +962,10 @@ this plan asks for.
 | # | Status |
 |---|---|
 | 1 to 4 (against OrthoStudio) | Not measured: needs flights with its `fly.py` tooling |
-| 5 to 9 (against B0) | Not measured: needs B0 and the replays (`compare.py` checks them) |
-| 10 (imagery quality) | Not measured |
+| 5 to 9 (against B0) | Two rounds, B1 at `balanced` 2026-12-07 (section 0, "B1 at `balanced`"): 5 fails (new ground costs as much CPU as before), 6 passes, 7 open (B1 no slower in any run), 8 fails on processes and threads, 9 open (1.9 %, within noise) |
+| 10 (imagery quality) | Not lower than B0: the same mipmap-0 bytes exact (99.97 % or more) and as many near stand-ins, within what B0's runs differ by. Under `smooth` it is lower by design |
 | 11 (tests) | Every test file run on its own; no failure that clean HEAD does not have |
 | 12 (hour-long flights) | Not done |
 | 13 (million-file cache taken over) | Converter and read-through built and tested on small folders; not run on the real cache |
 | 14 (settings) | `chunk_store`, `partial_direct_reads`, `provider_broker_autoscale` in `aoconfig.py` (so the registry), documented in `docs/config.md` |
-| 15 (this file) | This section; to be updated with B0 and the measured results |
+| 15 (this file) | This section, with B0's two rounds and B1 at `balanced` (2026-12-07) |

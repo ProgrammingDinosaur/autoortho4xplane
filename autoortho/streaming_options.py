@@ -7,8 +7,10 @@ packaged default.
 
 try:
     from autoortho.aoconfig import CFG
+    from autoortho.utils.constants import system_type
 except ImportError:  # direct execution / PyInstaller layout
     from aoconfig import CFG
+    from utils.constants import system_type
 
 _TRUE = ("true", "1", "yes", "on")
 
@@ -18,7 +20,7 @@ DEFAULTS = {
     "low_zoom_base_max_zoom": 12,
     "paging_prefetch": True,
     "paging_k": 0.0,
-    "paging_lead_seconds": 60.0,
+    "paging_lead_seconds": 90.0,
     "ter_load_ahead": True,
     "wait_bands": True,
     "near_wait_seconds": 60.0,
@@ -26,11 +28,14 @@ DEFAULTS = {
     "far_wait_seconds": 0.5,
     "band_priorities": True,
     "prefetch_during_live_reads": True,
+    "prefetch_live_share": 0.25,
     "read_time_colours": True,
     "real_from_index": True,
     "partial_direct_reads": True,
     "texture_wait_policy": "balanced",
-    "native_direct_reads": False,
+    # Ready share plan, K5: on where it was flown (Windows); Linux and macOS
+    # are beta for it.
+    "native_direct_reads": system_type == "windows",
 }
 
 

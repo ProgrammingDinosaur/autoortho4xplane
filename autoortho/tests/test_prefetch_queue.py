@@ -398,6 +398,33 @@ def test_imminent_background_share_is_bounded_and_refilled(monkeypatch):
         controller.live_read_end()
 
 
+def test_imminent_prefetch_keeps_a_share_of_the_slots_under_live_downloads(monkeypatch):
+    original = getortho.streaming_options.number
+    share = {"value": 0.25}
+    monkeypatch.setattr(
+        getortho.streaming_options, "number",
+        lambda name: share["value"] if name == "prefetch_live_share" else original(name),
+    )
+    controller = getortho.LivePressureController(token_capacity=1)
+    controller.update_download_pressure(True, prefetch_in_flight=0, slots=64)
+    assert controller.is_under_pressure("network")
+    # Below 16 of 64 slots: allowed, and no token is spent on it.
+    for used in (0, 10, 15):
+        controller.update_download_pressure(True, prefetch_in_flight=used)
+        assert controller.allow_imminent(consume=True)
+    assert controller.imminent_tokens() == 1
+    # The share is used up: by tokens, as before.
+    controller.update_download_pressure(True, prefetch_in_flight=16)
+    assert controller.allow_imminent(consume=True)
+    assert not controller.allow_imminent(consume=True)
+    # The setting is bounded: half the slots at most.
+    share["value"] = 5.0
+    controller.update_download_pressure(True, prefetch_in_flight=31)
+    assert controller.allow_imminent()
+    controller.update_download_pressure(True, prefetch_in_flight=32)
+    assert not controller.allow_imminent()
+
+
 def test_build_pressure_hysteresis_clears_while_network_remains_live(monkeypatch):
     _live_reads_pause_prefetch(monkeypatch)
     controller = getortho.LivePressureController(

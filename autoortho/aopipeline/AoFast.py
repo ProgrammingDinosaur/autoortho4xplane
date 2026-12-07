@@ -118,6 +118,16 @@ class NativeReads:
         lib.aofast_disable.restype = c_int32
         lib.aofast_unregister.argtypes = [c_uint64, POINTER(Sample), c_int32]
         lib.aofast_unregister.restype = c_int32
+        # aofast 1.2.0: also the reads answered natively per open (the read
+        # trace's count, ready share plan R15). Older libraries lack it.
+        try:
+            counted = lib.aofast_unregister_counted
+        except AttributeError:
+            counted = None
+        if counted is not None:
+            counted.argtypes = [c_uint64, POINTER(Sample), c_int32, POINTER(c_int32)]
+            counted.restype = c_int32
+        self._unregister_counted = counted
         lib.aofast_drain.argtypes = [POINTER(Sample), c_int32]
         lib.aofast_drain.restype = c_int32
         lib.aofast_get_stats.argtypes = [POINTER(Stats)]
@@ -305,6 +315,18 @@ class NativeReads:
         out = (Sample * MAX_LEVELS)()
         n = self._lib.aofast_unregister(int(handle), out, MAX_LEVELS)
         return [(out[i].level, out[i].count) for i in range(max(0, n))]
+
+    def unregister_counted(self, handle):
+        """:meth:`unregister`, and how many reads native code answered for
+        the open: ``(samples, reads)``. ``reads`` is None with a library
+        that does not count them, or when the handle was not registered."""
+        if self._unregister_counted is None:
+            return self.unregister(handle), None
+        out = (Sample * MAX_LEVELS)()
+        reads = c_int32(-1)
+        n = self._unregister_counted(int(handle), out, MAX_LEVELS, ctypes.byref(reads))
+        samples = [(out[i].level, out[i].count) for i in range(max(0, n))]
+        return samples, (int(reads.value) if n >= 0 else None)
 
     def drain(self, cap=1024):
         """Pending samples of every slot: ``[(handle, level, count)]``."""

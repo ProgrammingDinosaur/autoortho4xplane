@@ -99,18 +99,19 @@ def test_warm_uses_base_level_without_position(monkeypatch):
         def _get_target_zoom_level(self, zoom, row=None, col=None):
             return zoom
 
-    monkeypatch.setattr(getortho, "is_prefetch_runtime_allowed", lambda: True)
+    monkeypatch.setattr(getortho, "is_prefetch_runtime_allowed", lambda **_k: True)
     monkeypatch.setattr(getortho, "current_camera", lambda: None)
     monkeypatch.setattr(getortho.spatial_prefetcher, "_tile_cacher", Cacher())
     monkeypatch.setattr(
         getortho.spatial_prefetcher,
         "_prefetch_tile",
-        lambda row, col, zoom, maptype=None, max_chunks=None, first_mip=0, source="": (
-            calls.append((first_mip, source)) or (1, True)
+        lambda row, col, zoom, maptype=None, max_chunks=None, first_mip=0, source="",
+        imminent=False: (
+            calls.append((first_mip, source, imminent)) or (1, True)
         ),
     )
     assert getortho.load_ahead_warm(0, 0, "BI", 16)
-    assert calls == [(4, "ter")]
+    assert calls == [(4, "ter", True)]
 
 
 def test_tile_index_follows_the_queue():

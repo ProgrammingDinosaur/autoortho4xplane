@@ -350,7 +350,7 @@ not set yourself (`[tuning] hardware_baseline`, on by default):
 | Predictive build memory | One texture of the target per background builder, within a quarter of the RAM limit (only raised) |
 | Parallel downloads ceiling | What the line (or the download limit) carries, with the connection test's speed per download, and half again to spare |
 | Prefetch radius | 30 nm scaled by how much room the line has over the need: 15 nm on a tight line, up to 60 nm with plenty |
-| Prefetch lookahead, prefetch lead time | 10 min and 60 s with room to spare; up to twice (lead 2.5x) as long as the line gets tight, so prefetch starts earlier |
+| Prefetch lookahead, prefetch lead time | 10 min and 90 s with room to spare; longer (up to 20 min and 120 s) as the line gets tight, so prefetch starts earlier |
 | Wait for near imagery | 1.5x the time one full near texture of the target takes on the line, 6 to 12 s (only raised) |
 | Wait while starting | 1.2x the time to load a new area, 60 to 120 s (only raised) |
 
@@ -394,7 +394,7 @@ jump), AutoOrtho records why:
 | Never queued it, though it lay ahead | *Prefetch corridor too short* | Prefetch lookahead |
 | Never queued it, while prefetch was paused | *Prefetch paused* | Nothing; Home names the pause (low memory, X-Plane's own downloads) when it keeps happening |
 | Never queued it, in a turn | — | Nothing (SimBrief routes cover planned turns) |
-| Queued only a coarser level than X-Plane wanted | *Prefetch asks for too little detail* | Prefetch lead time (`[streaming] paging_lead_seconds`, 30-180 s) |
+| Queued only a coarser level than X-Plane wanted | *Prefetch asks for too little detail* | Prefetch lead time (`[streaming] paging_lead_seconds`, 30-120 s) |
 | Queued it, but it was not ready in time | *Prefetch starts too late* | Prefetch lead time, then prefetch chunks per cycle (not while the line is full) |
 | It was ready, then left memory | *Memory cache too small* | Memory cache (only while AutoOrtho uses under 80 % of its RAM limit) |
 | It was ready and in memory | — | Nothing (a failed download, for example) |
@@ -526,6 +526,11 @@ not built yet. It sets the existing wait settings together:
   levels, unbuilt ones upscaled from coarser ones); the downloads go on behind
   it. X-Plane keeps what it read until it loads that area again, so a blurry
   texture stays blurry until then, even after the sharp one is built.
+- Under every choice, a new texture's lowest-resolution image (one low-zoom
+  tile, which every coarser level and every blurry stand-in is made from)
+  waits up to `far_wait_seconds` (0.5 s), unless it is already downloaded.
+  Without it there is nothing to show but `missing_color`, and X-Plane would
+  keep that dark texture in the distance until it loads the area again.
 - Every choice waits on the loading screen: X-Plane is not drawing then.
 - Wait settings you set by hand (`band_max_wait_seconds`, `far_wait_seconds`,
   and `prefetch_quality_mode` under *Wait for full quality*) keep their own
@@ -602,7 +607,24 @@ strict_target_deadline_sec = 120
 partial_cache_promote_startup_max_tiles = 0
 ```
 
-`prefetch_max_chunks` bounds work published per producer cycle, while
+In flight AutoOrtho looks every few seconds at a corridor along the aircraft's
+true track: every texture in it, the detail level X-Plane will ask for within
+the next `[streaming] paging_lead_seconds` (90), and when. What X-Plane needs
+soonest is downloaded first. X-Plane asks for a texture's levels at distances
+that depend on its window and field of view; AutoOrtho measures them in flight
+and keeps them per window in `~/.autoortho-data/paging_rings.json`. The
+corridor always reaches as far to the side as X-Plane reads (about 30 to
+40 nm); `prefetch_radius_nm` can only widen it. Prefetch runs from about 10 kt,
+so helicopters and slow aircraft have it too.
+
+While X-Plane's own downloads run, prefetch of textures needed soon keeps
+`[streaming] prefetch_live_share` (0.25) of the download slots, after
+X-Plane's. The counters `prefetch_ledger_read_chunks` and
+`prefetch_ledger_unread_chunks` in the log's STATS lines say how much of what
+was prefetched X-Plane then read.
+
+`prefetch_max_chunks` bounds work published per producer cycle (at least 512
+chunks for the corridor's coarse levels, which cost little), while
 `prefetch_admission_burst` bounds one candidate's coordinator pass. Queue,
 candidate, tile, JPEG, and predictive-build limits are derived independently
 from provider and memory capacity. A lookahead of `0` permits unlimited route
@@ -720,16 +742,15 @@ A texture whose finished DDS is in the cache is served straight from the file,
 without building it in memory (`[pydds] serve_from_disk`). Most textures X-Plane
 loads are far away and read at 512 px or less, so their full resolution is never
 downloaded; their coarse levels are in the cache all the same. With this on, such
-a texture is also served from its file when the file holds the level X-Plane
-wants now (from the aircraft's distance) and every coarser one. If X-Plane comes
-closer and reads a finer level, that open switches to a live tile, which costs
-what it would have cost without direct reads. When more than one partial open in
-ten switches, AutoOrtho asks partial files for one level finer.
+a texture is also served from its file, from the finest level the file holds and
+every coarser one. If X-Plane comes closer and reads a finer level, that open
+switches to a live tile, which costs what it would have cost without direct
+reads.
 
 ### Native direct reads (`native_direct_reads`)
 - **Type:** Boolean
-- **Default:** False
-- **Config file:** `[streaming]` `native_direct_reads = False`
+- **Default:** True on Windows; False on Linux and macOS
+- **Config file:** `[streaming]` `native_direct_reads = True`
 
 With this on, reads of a texture served from its cache file are answered by
 native code in the mount (part of the aopipeline library) instead of Python:
@@ -740,8 +761,11 @@ once or AutoOrtho is busy building others. Native code answers only what
 Python declared when the texture was opened; a read of a level a partial file
 lacks, a row not yet checked, and any read it has a doubt about go through
 Python as before. Off, or with a library built before this feature, the mount reads
-through Python only. Takes effect at the next start; off while
-`AO_READ_TRACE` records a trace.
+through Python only. Takes effect at the next start.
+
+It is on by default on Windows, where it has been flown. On Linux and macOS it
+stays off by default: it works there, but it has not been measured. Set it to
+False to turn it off; set it to True to try it on Linux or macOS.
 
 ### Apple Maps Caveat
 

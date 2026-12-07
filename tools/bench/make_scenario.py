@@ -120,7 +120,7 @@ def main(argv=None):
             })
         in_range = []
         for tex in known:
-            distance = paging_model.camera_distance_m(lat, lon, args.agl_m, tex["lat"], tex["lon"])
+            distance = paging_model.ground_distance_m(lat, lon, tex["lat"], tex["lon"])
             if distance <= radius:
                 in_range.append((distance, tex))
         in_range.sort(key=lambda item: item[0])
@@ -128,7 +128,7 @@ def main(argv=None):
         for distance, tex in in_range:
             if tex["path"] in open_now:
                 continue
-            mip = model.mip_for(distance, tex["size_m"], args.size_px)
+            mip = model.mip_for(distance, tex["size_m"])
             open_now[tex["path"]] = mip
             events.append({"t": round(t, 3), "op": "open", "path": tex["path"]})
             for offset, length in reads_for(args.size_px, mip):

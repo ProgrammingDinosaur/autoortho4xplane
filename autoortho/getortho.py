@@ -69,11 +69,19 @@ except ImportError:
     from dxt_upscale import painted_missing_chunks
 
 try:
-    from autoortho import load_ahead, low_zoom_base, paging_model, read_pattern, streaming_options
+    from autoortho import (
+        load_ahead,
+        low_zoom_base,
+        paging_model,
+        prefetch_corridor,
+        read_pattern,
+        streaming_options,
+    )
 except ImportError:
     import load_ahead
     import low_zoom_base
     import paging_model
+    import prefetch_corridor
     import read_pattern
     import streaming_options
 
@@ -102,11 +110,14 @@ held_textures = texture_plan.HeldTextures()
 tile_ledger = prefetch_ledger.PrefetchLedger()
 
 
-def _ledger_queued(row, col, zoom, mip, source):
+def _ledger_queued(row, col, zoom, mip, source, chunks=None, due_s=None):
+    """``chunks``: how many chunks of each level were queued ({level: count})."""
     try:
-        tile_ledger.note_queued(
-            prefetch_ledger.ledger_key(row, col, zoom), mip, source, time.monotonic()
-        )
+        key = prefetch_ledger.ledger_key(row, col, zoom)
+        now = time.monotonic()
+        tile_ledger.note_queued(key, mip, source, now)
+        if chunks:
+            tile_ledger.note_chunks(key, chunks, now, due_s)
     except Exception as exc:  # statistics only
         log.debug(f"Prefetch ledger queue note failed: {exc}")
 
@@ -143,6 +154,13 @@ def _ledger_coordinator_published(key, source):
 
 def _ledger_coordinator_complete(key):
     _ledger_done(key.tile_row, key.tile_col, key.terrain_zoom, 0)
+
+
+def _ledger_coordinator_chunks(key, count, eta_s):
+    tile_ledger.note_chunks(
+        prefetch_ledger.ledger_key(key.tile_row, key.tile_col, key.terrain_zoom),
+        {0: count}, time.monotonic(), eta_s,
+    )
 
 try:
     from autoortho.ram_brake import DiskBrake, RamBrake
@@ -1492,6 +1510,10 @@ class LivePressureController:
         self._tokens = self._token_capacity
         self._live_reads = 0
         self._download_live_pressure = False
+        # Prefetch downloads in flight, and the slots they share with live
+        # ones (0: not known, only tokens then).
+        self._prefetch_in_flight = 0
+        self._download_slots = 0
         self._network_pressure = False
         self._build_pressure = False
         self._network_clear_since = self._clock()
@@ -1568,9 +1590,13 @@ class LivePressureController:
             generation = self._generation
         self._notify(listeners, generation)
 
-    def update_download_pressure(self, active):
+    def update_download_pressure(self, active, *, prefetch_in_flight=None, slots=None):
         with self._condition:
             self._download_live_pressure = bool(active)
+            if slots is not None:
+                self._download_slots = max(0, int(slots))
+            if prefetch_in_flight is not None:
+                self._prefetch_in_flight = max(0, int(prefetch_in_flight))
             listeners = self._update_locked()
             generation = self._generation
         self._notify(listeners, generation)
@@ -1600,9 +1626,22 @@ class LivePressureController:
         with self._condition:
             return int(self._tokens + 1e-9)
 
+    def _prefetch_share_free_locked(self):
+        if self._download_slots <= 0:
+            return False
+        share = min(0.5, max(0.1, streaming_options.number("prefetch_live_share")))
+        return self._prefetch_in_flight < max(1, int(self._download_slots * share))
+
     def allow_imminent(self, *, consume=False):
+        """Whether prefetch X-Plane needs soon may download now.
+
+        While X-Plane's own downloads run it keeps ``prefetch_live_share`` of
+        the download slots (live work is still admitted first): a pause would
+        only turn the next textures into live downloads. Beyond that share it
+        goes by tokens earned from finished downloads.
+        """
         with self._condition:
-            if not self._network_pressure:
+            if not self._network_pressure or self._prefetch_share_free_locked():
                 return True
             if self._tokens + 1e-9 < 1.0:
                 return False
@@ -1919,6 +1958,16 @@ def _sync_shared_flight_state() -> bool:
                         "sun_pitch",
                     ):
                         setattr(datareftracker, name, float(state[name]))
+                    track = state.get("track")
+                    datareftracker.track = None if track is None else float(track)
+                    for name in (
+                        "turn_rate", "vertical_speed", "window_width", "fov_deg",
+                    ):
+                        if state.get(name) is not None:
+                            setattr(datareftracker, name, float(state[name]))
+                    datareftracker.scenery_loading = bool(
+                        state.get("scenery_loading")
+                    )
             if (
                 connected
                 and data_valid
@@ -1928,7 +1977,7 @@ def _sync_shared_flight_state() -> bool:
                     lat=float(state["lat"]),
                     lon=float(state["lon"]),
                     alt_ft=float(state["alt"]) * 3.28084,
-                    hdg=float(state["hdg"]),
+                    hdg=datareftracker.path_track(),
                     spd=float(state["spd"]),
                 )
                 _shared_flight_state_timestamp = state_timestamp
@@ -2154,7 +2203,9 @@ class _native_build_context:
 
 # OpenMP worker threads that calling threads keep (see _settle_native_team).
 _native_team_lock = threading.Lock()
-_native_team_keepers = {}
+# ``workers``: what this thread keeps. Not a table by thread id: an id is used
+# again once its thread has exited, and the new thread passed for the keeper.
+_native_team_mine = threading.local()
 _native_team_kept = 0
 
 
@@ -2174,20 +2225,19 @@ def _settle_native_team(threads):
     """
     global _native_team_kept
     workers = max(0, int(threads or 1) - 1)
-    ident = threading.get_ident()
     budget = _native_cpu_budget()
+    kept = getattr(_native_team_mine, "workers", None)
+    if kept is not None and workers <= kept:
+        return
     with _native_team_lock:
-        kept = _native_team_keepers.get(ident)
-        if kept is not None and workers <= kept:
-            return
         grow = workers - (kept or 0)
         if workers <= max(1, budget // 4) and _native_team_kept + grow <= budget:
-            _native_team_keepers[ident] = workers
+            _native_team_mine.workers = workers
             _native_team_kept += grow
             return
         if kept is not None:
             # Freed below, so its share can go to another thread.
-            del _native_team_keepers[ident]
+            del _native_team_mine.workers
             _native_team_kept -= kept
     native = _get_native_dds()
     release = getattr(native, "release_thread_team", None)
@@ -3103,9 +3153,8 @@ class _BrokerDownloadStage(object):
 
     def _publish_live_pressure(self):
         with self._lock:
-            live_outstanding = max(
-                0, self._outstanding - self._background_outstanding
-            )
+            background = self._background_outstanding
+            live_outstanding = max(0, self._outstanding - background)
         live_deferred = any(
             not self._is_background(pending.obj)
             for pending in self._deferred.items()
@@ -3113,7 +3162,9 @@ class _BrokerDownloadStage(object):
         live_queue = getattr(self._getter, "live_queue", None)
         live_queued = bool(live_queue.qsize()) if live_queue is not None else False
         live_pressure_controller.update_download_pressure(
-            bool(live_outstanding or live_deferred or live_queued)
+            bool(live_outstanding or live_deferred or live_queued),
+            prefetch_in_flight=background,
+            slots=self._max_outstanding,
         )
 
     def outstanding(self):
@@ -5276,7 +5327,9 @@ class TerrainTileLookup:
         # Simple LRU cache for recent lookups to avoid repeated fs checks
         # Key: (row, col, maptype, zoom) → Value: bool (exists)
         self._cache: Dict[Tuple[int, int, str, int], bool] = {}
-        self._cache_max_size = 10000  # ~1MB max
+        # The prefetch corridor holds some thousands; a smaller cache would
+        # drop them between two looks at it.
+        self._cache_max_size = 40000  # ~4MB max
         self._cache_lock = threading.Lock()
         
         # Stats
@@ -5294,6 +5347,10 @@ class TerrainTileLookup:
         # Tiles known from streamed DSFs, which have no .ter files on disk.
         self._virtual: set = set()
         self._virtual_highzoom: Dict[Tuple[int, int], List[Tuple[int, int, str, int]]] = {}
+        # All of them by 1 degree cell of their centre: (tile, lat, lon).
+        self._virtual_cells: Dict[
+            Tuple[int, int], List[Tuple[Tuple[int, int, str, int], float, float]]
+        ] = {}
         self._index_ready = threading.Event()
         self._index_cancel = threading.Event()
         self._index_error = None
@@ -5419,12 +5476,14 @@ class TerrainTileLookup:
         nothing on disk to find; the DSF's terrain list stands in for them.
         """
         new_highzoom = []
+        new_tiles = []
         with self._cache_lock:
             for tile in tiles:
                 key = (int(tile[0]), int(tile[1]), str(tile[2]), int(tile[3]))
                 if key in self._virtual:
                     continue
                 self._virtual.add(key)
+                new_tiles.append(key)
                 row_val, col_val, maptype, zoom = key
                 if (
                     zoom in (18, 19)
@@ -5433,8 +5492,12 @@ class TerrainTileLookup:
                     and col_val % self.TILE_GRID_STEP == 0
                 ):
                     new_highzoom.append(key)
-        if new_highzoom:
+        if new_tiles:
             with self._index_lock:
+                for key in new_tiles:
+                    lat, lon = self._tile_to_latlon(key[0], key[1], key[3])
+                    cell = (int(math.floor(lat)), int(math.floor(lon)))
+                    self._virtual_cells.setdefault(cell, []).append((key, lat, lon))
                 for key in new_highzoom:
                     lat, lon = self._tile_to_latlon(key[0], key[1], key[3])
                     bucket = (int(math.floor(lat)), int(math.floor(lon)))
@@ -5478,6 +5541,73 @@ class TerrainTileLookup:
                             break
         return results
     
+    # Zooms found by asking for each file. High-zoom (airport) textures are
+    # few and come from the index.
+    CORRIDOR_ZOOMS = (14, 15, 16, 17)
+
+    def get_tiles_in_corridor(self, corridor_for) -> Dict[
+        Tuple[int, int, str, int], Tuple[float, float]
+    ]:
+        """Every texture whose centre lies in the prefetch corridor.
+
+        ``corridor_for(zoom)`` is the :class:`prefetch_corridor.Corridor` for
+        the textures of one zoom. Returns tile -> centre (lat, lon).
+        """
+        found = {}
+        if self._folder_exists:
+            maptypes = list(get_discovered_maptypes())
+            for zoom in self.CORRIDOR_ZOOMS:
+                for row, col, lat, lon in self.corridor_grid(corridor_for(zoom), zoom):
+                    for maptype in maptypes:
+                        if self._tile_exists(row, col, maptype, zoom):
+                            found[(row, col, maptype, zoom)] = (lat, lon)
+                            break
+            with self._index_lock:
+                index = self._highzoom_index if self._index_ready.is_set() else {}
+                entries = [
+                    (tile, *self._tile_to_latlon(tile[0], tile[1], tile[3]))
+                    for cell in self._corridor_cells(corridor_for(18))
+                    for tile in index.get(cell, ())
+                ]
+            for tile, lat, lon in entries:
+                if corridor_for(tile[3]).covers(lat, lon):
+                    found[tile] = (lat, lon)
+        if self._virtual_cells:
+            # The coarsest zoom has the widest corridor.
+            with self._index_lock:
+                entries = [
+                    entry
+                    for cell in self._corridor_cells(corridor_for(self.CORRIDOR_ZOOMS[0]))
+                    for entry in self._virtual_cells.get(cell, ())
+                ]
+            for tile, lat, lon in entries:
+                if corridor_for(tile[3]).covers(lat, lon):
+                    found[tile] = (lat, lon)
+        return found
+
+    @staticmethod
+    def _corridor_cells(corridor):
+        lat_min, lon_min, lat_max, lon_max = corridor.bounds()
+        for lat in range(math.floor(lat_min), math.floor(lat_max) + 1):
+            for lon in range(math.floor(lon_min), math.floor(lon_max) + 1):
+                yield lat, (lon + 180) % 360 - 180
+
+    @classmethod
+    def corridor_grid(cls, corridor, zoom):
+        """(row, col, lat, lon) of every grid place of ``zoom`` in a corridor."""
+        lat_min, lon_min, lat_max, lon_max = corridor.bounds()
+        north, west = cls._latlon_to_tile(lat_max, lon_min, zoom)
+        south, east = cls._latlon_to_tile(lat_min, lon_max, zoom)
+        n = 2 ** zoom
+        step = cls.TILE_GRID_STEP
+        for row in range(north, south + 1, step):
+            lat = cls._tile_to_latlon(row, 0, zoom)[0]
+            for col in range(west, east + 1, step):
+                col %= n  # beyond 180 degrees
+                lon = (col + step / 2) / n * 360.0 - 180.0
+                if corridor.covers(lat, lon):
+                    yield row, col, lat, lon
+
     # Tile grid alignment: .ter files are placed every 16 slippy coordinates
     # because each tile covers a 16×16 chunk grid
     TILE_GRID_STEP = 16
@@ -5780,26 +5910,6 @@ def register_terrain_index(
         return lookup
 
 
-def get_all_tiles_for_position(lat: float, lon: float,
-                               maptype_filter: Optional[str] = None) -> List[Tuple[int, int, str, int]]:
-    """
-    Query all terrain lookups for tiles at a position.
-    
-    Args:
-        lat: Latitude in degrees
-        lon: Longitude in degrees
-        maptype_filter: Optional maptype to filter by
-        
-    Returns:
-        List of (row, col, maptype, zoom) tuples from all sceneries
-    """
-    results = []
-    with _terrain_lookups_lock:
-        for lookup in _terrain_lookups:
-            results.extend(lookup.get_tiles_for_position(lat, lon, maptype_filter))
-    return results
-
-
 def get_highzoom_tiles_near(lat: float, lon: float,
                             radius_nm: float = 40.0,
                             maptype_filter: Optional[str] = None
@@ -5824,6 +5934,21 @@ def get_highzoom_tiles_near(lat: float, lon: float,
                 lat, lon, radius_nm, maptype_filter
             ))
     return results
+
+
+def get_tiles_in_corridor(corridor_for):
+    """The textures of every mounted scenery in the prefetch corridor.
+
+    tile -> centre (lat, lon), or None when no scenery is registered.
+    """
+    with _terrain_lookups_lock:
+        lookups = list(_terrain_lookups)
+    if not lookups:
+        return None
+    found = {}
+    for lookup in lookups:
+        found.update(lookup.get_tiles_in_corridor(corridor_for))
+    return found
 
 
 def get_tiles_for_dsf(
@@ -6070,7 +6195,9 @@ def get_paging_model():
     with _paging_model_lock:
         if _paging_model_instance is None:
             k = streaming_options.number("paging_k")
-            _paging_model_instance = paging_model.PagingModel(k if k > 0 else None)
+            _paging_model_instance = paging_model.PagingModel(
+                k if k > 0 else None, store=paging_model.RingStore()
+            )
         model = _paging_model_instance
     width = getattr(datareftracker, "window_width", 0) or 0
     fov = getattr(datareftracker, "fov_deg", 0) or 0
@@ -6080,7 +6207,10 @@ def get_paging_model():
 
 
 def current_camera():
-    """(lat, lon, height_agl_m, track_deg, speed_mps), or None without a fresh position."""
+    """(lat, lon, height_agl_m, track_deg, speed_mps), or None without a fresh position.
+
+    ``track_deg`` is the true track, the direction of the path.
+    """
     if not getattr(datareftracker, "data_valid", False) or not getattr(
         datareftracker, "connected", False
     ):
@@ -6089,9 +6219,14 @@ def current_camera():
         datareftracker.lat,
         datareftracker.lon,
         max(0.0, float(datareftracker.alt or 0.0)),
-        datareftracker.hdg,
+        _path_track(),
         datareftracker.spd,
     )
+
+
+def _path_track():
+    track = getattr(datareftracker, "track", None)
+    return getattr(datareftracker, "hdg", 0.0) if track is None else track
 
 
 _flight_start = wait_bands.StartTracker()
@@ -6113,6 +6248,40 @@ def _publish_graphics_memory():
             set_stat(f"load_ahead_waiting_max:{pid}", queue.max_waiting)
     except Exception as exc:  # statistics only
         log.debug(f"Home gauges failed: {exc}")
+
+
+def tile_buffer_bytes(tiles):
+    """(open, closed): texture bytes held in the buffers of these tiles'
+    levels (``allocated_bytes``), split by whether X-Plane has the tile open
+    (in-place texture plan, gate M)."""
+    held = [0, 0]
+    for tile in tiles:
+        dds = getattr(tile, "dds", None)
+        levels = getattr(dds, "mipmap_list", None) if dds is not None else None
+        if not levels:
+            continue
+        total = 0
+        for level in levels:
+            try:
+                total += int(level.allocated_bytes())
+            except Exception:
+                pass
+        held[0 if getattr(tile, "refs", 0) > 0 else 1] += total
+    return held[0], held[1]
+
+
+def _publish_tile_buffers(tiles):
+    """Gauges and STATS of the texture bytes in tile buffers, beside
+    ``process.memory_bytes`` (prediction plan, "P0 in detail")."""
+    try:
+        open_bytes, closed_bytes = tile_buffer_bytes(tiles)
+        profile_gauge("tile_buffers.open_bytes", open_bytes)
+        profile_gauge("tile_buffers.closed_bytes", closed_bytes)
+        pid = os.getpid()
+        set_stat(f"tile_buffer_bytes_open:{pid}", open_bytes)
+        set_stat(f"tile_buffer_bytes_closed:{pid}", closed_bytes)
+    except Exception as exc:
+        log.debug(f"Tile buffer gauge failed: {exc}")
 
 
 def _publish_dds_cache():
@@ -6158,22 +6327,15 @@ def flight_is_starting(near_read=False):
         )
 
 
-def dds_pixels(tilename_zoom, target_zoom):
-    """Width in pixels of the DDS of a tile named at ``tilename_zoom``."""
-    diff = int(tilename_zoom) - int(target_zoom)
-    chunks = Tile.width >> diff if diff >= 0 else Tile.width << -diff
-    return max(1, chunks) * 256
-
-
 def tile_distance_m(row, col, tilename_zoom, camera):
-    """(camera distance, tile centre lat, lon, ground size) of a tile."""
+    """(distance over the ground, tile centre lat, lon, ground size) of a tile."""
     lat, lon = paging_model.tile_centre(row, col, tilename_zoom, Tile.width)
     size_m = paging_model.tile_size_m(lat, tilename_zoom, Tile.width)
-    distance = paging_model.camera_distance_m(camera[0], camera[1], camera[2], lat, lon)
+    distance = paging_model.ground_distance_m(camera[0], camera[1], lat, lon)
     return distance, lat, lon, size_m
 
 
-def paging_target_mip(row, col, tilename_zoom, target_zoom, camera=None, lead_s=None):
+def paging_target_mip(row, col, tilename_zoom, camera=None, lead_s=None):
     """The mipmap X-Plane will want of a tile ``lead_s`` from now, or None.
 
     None when there is no fresh aircraft position.
@@ -6187,9 +6349,7 @@ def paging_target_mip(row, col, tilename_zoom, target_zoom, camera=None, lead_s=
     soon = paging_model.soon_distance_m(
         distance, camera[0], camera[1], lat, lon, camera[3], camera[4], lead_s
     )
-    return get_paging_model().mip_for(
-        soon, size_m, dds_pixels(tilename_zoom, target_zoom)
-    )
+    return get_paging_model().mip_for(soon, size_m)
 
 
 class SpatialPrefetcher:
@@ -6205,7 +6365,7 @@ class SpatialPrefetcher:
     PREFETCH_PRIORITY_OFFSET = 100
     
     # Minimum speed (m/s) to trigger prefetching - don't prefetch when taxiing
-    MIN_SPEED_MPS = 25  # ~50 knots
+    MIN_SPEED_MPS = prefetch_corridor.MIN_SPEED_MPS
     
     def __init__(self):
         """Initialize the prefetcher with configuration from aoconfig."""
@@ -6217,8 +6377,18 @@ class SpatialPrefetcher:
         self._coordinator = None
         self._velocity_generation = 0
         self._simbrief_generation = 0
-        self._last_velocity_evidence = None
-        self._last_velocity_signature = None
+        # The corridor's plan (_plan_corridor): when it was made and along
+        # which track, the path named to the coordinator, and the coarse
+        # levels still to queue as (due time, level, tile).
+        self._corridor_plan_at = None
+        self._corridor_track = 0.0
+        self._corridor_path = None
+        self._corridor_queue = deque()
+        # The finest level fetched of a texture, and the finest one the DDS
+        # cache holds (inf: none), each with the time until it counts.
+        self._fetched_levels = OrderedDict()
+        self._cached_levels = OrderedDict()
+        self._waste_settled_at = 0.0
         self._last_simbrief_signature = None
         self._shared_simbrief_generation = None
         self._last_skip_at = None   # last skipped cycle (prefetch ledger)
@@ -6317,14 +6487,14 @@ class SpatialPrefetcher:
         """
         Execute one prefetch cycle.
 
-        If SimBrief flight data is loaded and enabled, prefetches along the
-        flight plan waypoints. Otherwise, uses velocity-based prediction.
-
-        Falls back to velocity-based prefetching if aircraft deviates from route.
+        The corridor along the current path is what X-Plane asks for next.
+        With SimBrief flight data loaded and enabled, the route is prefetched
+        too: it knows the turns, and works while parked.
         """
         camera = current_camera()
         if camera is not None:
             tile_ledger.note_track(time.monotonic(), camera[3])
+        self._settle_waste()
 
         # Legacy submission has no admission coordinator and must fully yield.
         if is_live_building() and self._coordinator is None:
@@ -6341,7 +6511,7 @@ class SpatialPrefetcher:
         # refuses every queue this cycle; the cycle still runs, as before.
         if not is_flight_runtime_allowed():
             self._note_pause("gate")
-        elif not is_prefetch_runtime_allowed():
+        elif not is_prefetch_runtime_allowed(imminent=True):
             self._note_pause("live")
 
         # Check if tile_cacher is available
@@ -6361,6 +6531,8 @@ class SpatialPrefetcher:
 
         self._sync_shared_simbrief()
 
+        self._do_velocity_prefetch_cycle(lat, lon)
+
         # Check if SimBrief flight path prefetching should be used
         if self._should_use_simbrief_prefetch(lat, lon):
             chunks_submitted = self._prefetch_along_flight_plan(lat, lon)
@@ -6368,10 +6540,24 @@ class SpatialPrefetcher:
                 self._prefetch_count += chunks_submitted
                 log.debug(f"Prefetched {chunks_submitted} chunks along flight plan (total: {self._prefetch_count})")
                 bump('prefetch_chunk_count', chunks_submitted)
+
+    SETTLE_WASTE_EVERY_S = 10.0
+
+    def _settle_waste(self):
+        """Count the prefetched chunks X-Plane read and the ones it did not."""
+        now = time.monotonic()
+        if now - self._waste_settled_at < self.SETTLE_WASTE_EVERY_S:
             return
-        
-        # Fall back to velocity-based prefetching
-        self._do_velocity_prefetch_cycle(lat, lon)
+        self._waste_settled_at = now
+        try:
+            read, unread = tile_ledger.settle(now)
+        except Exception as exc:  # statistics only
+            log.debug(f"Prefetch waste count failed: {exc}")
+            return
+        if read:
+            bump("prefetch_ledger_read_chunks", read)
+        if unread:
+            bump("prefetch_ledger_unread_chunks", unread)
 
     def _note_pause(self, reason):
         """A cycle was skipped: blurry tiles never queued may be why."""
@@ -6801,41 +6987,34 @@ class SpatialPrefetcher:
         
         return tiles
 
+    def corridor_half_width_m(self, size_m):
+        """How far beside the path textures of this ground size are looked at."""
+        return prefetch_corridor.half_width_m(
+            get_paging_model().k * prefetch_corridor.RING_MARGIN,
+            size_m,
+            self.prefetch_radius_nm * 1852.0,
+        )
+
     def tile_in_projected_corridor(self, row, col, zoom):
         """Reject broad DSF discoveries outside the current flight corridor."""
-        if not (
-            getattr(datareftracker, "connected", False)
-            and getattr(datareftracker, "data_valid", False)
-        ):
+        camera = current_camera()
+        if camera is None:
             return True
         try:
-            player_lat = float(datareftracker.lat)
-            player_lon = float(datareftracker.lon)
-            heading = math.radians(float(datareftracker.hdg))
-            speed = max(self.MIN_SPEED_MPS, float(datareftracker.spd))
-            tile_lat, tile_lon = _chunk_to_latlon(
-                float(row) + 8.0,
-                float(col) + 8.0,
-                int(zoom),
-            )
-            north = (tile_lat - player_lat) * 111320.0
-            lon_delta = (
-                (tile_lon - player_lon + 180.0) % 360.0
-            ) - 180.0
-            east = (
-                lon_delta
-                * 111320.0
-                * max(0.01, math.cos(math.radians(player_lat)))
-            )
-            along = east * math.sin(heading) + north * math.cos(heading)
-            cross = abs(
-                east * math.cos(heading) - north * math.sin(heading)
-            )
+            lat, lon = paging_model.tile_centre(row, col, zoom, Tile.width)
             radius = self.prefetch_radius_nm * 1852.0
-            max_ahead = speed * self.lookahead_sec + radius
+            corridor = prefetch_corridor.Corridor(
+                lat=float(camera[0]),
+                lon=float(camera[1]),
+                track_deg=float(camera[3]),
+                speed_mps=max(self.MIN_SPEED_MPS, float(camera[4])),
+                radius_m=radius,
+                lookahead_s=self.lookahead_sec,
+            )
+            along, across = corridor.offsets(lat, lon)
             return (
-                -min(radius, 10.0 * 1852.0) <= along <= max_ahead
-                and cross <= radius
+                corridor.holds(along, across)
+                and along >= -min(radius, 10.0 * 1852.0)
             )
         except Exception:
             return True
@@ -6915,48 +7094,6 @@ class SpatialPrefetcher:
         # Fall back to fixed max_zoom
         return int(getattr(CFG.autoortho, 'max_zoom', 16))
     
-    def _get_predicted_altitude(self, lat: float, lon: float, 
-                                  hdg: float, spd: float, 
-                                  target_lat: float, target_lon: float) -> int:
-        """
-        Predict altitude at a target position based on current flight parameters.
-        
-        Uses vertical speed to estimate altitude change over the distance.
-        
-        Returns:
-            Predicted altitude in feet
-        """
-        # Get current altitude AGL and vertical speed
-        with datareftracker._lock:
-            if not datareftracker.data_valid:
-                return int(getattr(CFG.autoortho, 'max_zoom', 16))
-            current_alt = datareftracker.alt_agl_ft
-        
-        averages = datareftracker.get_flight_averages()
-        if averages is None:
-            return int(current_alt)
-        
-        vs_fpm = averages.get('vertical_speed_fpm', 0)
-        
-        # Calculate distance to target
-        delta_lat = target_lat - lat
-        delta_lon = target_lon - lon
-        cos_lat = math.cos(math.radians(lat))
-        distance_m = math.sqrt((delta_lat * 111320) ** 2 + (delta_lon * 111320 * cos_lat) ** 2)
-        
-        # Calculate time to reach target
-        if spd > 0:
-            time_sec = distance_m / spd
-        else:
-            time_sec = 0
-        
-        # Predict altitude change
-        alt_change = vs_fpm * (time_sec / 60)  # Convert seconds to minutes
-        predicted_alt = current_alt + alt_change
-        
-        # Clamp to reasonable values
-        return max(0, int(predicted_alt))
-    
     HORIZON_EVERY_S = 10.0
     HORIZON_MAX_TILES = 80
     _horizon_at = 0.0
@@ -7001,228 +7138,258 @@ class SpatialPrefetcher:
         except Exception as exc:  # statistics only
             log.debug(f"Prefetch horizon failed: {exc}")
 
+    # A plan is also made anew when the aircraft turned this much.
+    REPLAN_TURN_DEG = 10.0
+    # Chunks of coarse levels the corridor may queue per cycle, whatever
+    # prefetch_max_chunks says: they are ordered by deadline and the queue is
+    # bounded (512 at most), so a small limit would only hold back what is next.
+    MIN_CORRIDOR_CHUNKS = 512
+    # How long a texture counts as fetched before it is looked at again, and
+    # how long an answer of the DDS cache holds.
+    FETCHED_FOR_S = 900.0
+    CACHED_FOR_S = 60.0
+    # Textures the download queue may refuse before a batch ends.
+    MAX_REFUSED = 3
+    MAX_KNOWN_LEVELS = 20000
+
     def _do_velocity_prefetch_cycle(self, lat: float, lon: float):
+        """Fetch what X-Plane will ask for along the current path.
+
+        Every few seconds the corridor along the true track is planned: each
+        texture in it, the level it will need within the lead time and when
+        (see prefetch_corridor.py). Level 0 goes to the prefetch coordinator,
+        which downloads and builds it; the coarser levels are queued here, the
+        soonest needed first, a batch per cycle.
         """
-        Execute velocity-based prefetch cycle using radius-based sampling.
-        
-        Samples points along the predicted flight path at regular intervals,
-        then collects tiles within the prefetch radius at each sample point.
-        Tiles are prioritized by distance from the aircraft (nearest first).
-        
-        ZOOM LEVEL DETERMINATION:
-        1. PRIMARY: Query TerrainZoomIndex to find actual .ter files at each position
-           - This ensures we prefetch the exact tiles X-Plane will request
-           - Critical for airport tiles (ZL18) which would be missed by altitude guessing
-        2. FALLBACK: Use altitude-based zoom guessing if no terrain index available
-        """
-        # Try to get 60-second averaged flight data for stable prediction
-        averages = datareftracker.get_flight_averages()
+        speed = float(datareftracker.spd or 0.0)
+        if speed < self.MIN_SPEED_MPS:  # parked, taxiing
+            self._corridor_plan_at = None
+            self._corridor_queue.clear()
+            return 0
+        track = float(_path_track())
+        now = time.monotonic()
+        planned = 0
+        if (
+            self._corridor_plan_at is None
+            or now - self._corridor_plan_at >= prefetch_corridor.PLAN_EVERY_S
+            or abs((track - self._corridor_track + 180.0) % 360.0 - 180.0)
+            > self.REPLAN_TURN_DEG
+        ):
+            self._corridor_plan_at = now
+            self._corridor_track = track
+            planned = self._plan_corridor(lat, lon, track, speed, now)
+        return planned + self._submit_corridor(now)
 
-        if averages is not None:
-            hdg = averages['heading']
-            spd = averages['ground_speed_mps']
-        else:
-            hdg = datareftracker.hdg
-            spd = datareftracker.spd
+    def _corridor_tiles(self, corridor_for):
+        """The textures in the corridor: tile -> centre (lat, lon)."""
+        tiles = get_tiles_in_corridor(corridor_for)
+        override = self._get_maptype_filter()
+        if tiles is None:
+            # No scenery registered its terrain: guess the zoom from the
+            # height, and that every texture of it exists.
+            zoom = self._get_zoom_for_altitude(
+                int(getattr(datareftracker, "alt_agl_ft", 0) or 0)
+            )
+            maptype = override or "EOX"
+            return {
+                (row, col, maptype, zoom): (tile_lat, tile_lon)
+                for row, col, tile_lat, tile_lon in TerrainTileLookup.corridor_grid(
+                    corridor_for(zoom), zoom
+                )
+            }
+        if override is None:
+            return tiles
+        # The .ter files name the map the scenery was made with; the textures
+        # are served from the chosen one.
+        return {
+            (row, col, override, zoom): centre
+            for (row, col, _maptype, zoom), centre in tiles.items()
+        }
 
-        # Don't prefetch if moving slowly (taxiing, parked)
-        if spd < self.MIN_SPEED_MPS:
-            return
+    def _plan_corridor(self, lat, lon, track, speed, now):
+        """Plan the corridor; returns how many textures were handed over."""
+        lookahead = self.lookahead_sec
+        if self.lookahead_unlimited:
+            lookahead = 30 * 60
+        corridors = {}
 
+        def corridor_for(zoom):
+            if zoom not in corridors:
+                size_m = paging_model.tile_size_m(lat, zoom, Tile.width)
+                corridors[zoom] = prefetch_corridor.Corridor(
+                    lat=lat, lon=lon, track_deg=track, speed_mps=speed,
+                    radius_m=self.corridor_half_width_m(size_m),
+                    lookahead_s=lookahead,
+                )
+            return corridors[zoom]
+
+        tiles = self._corridor_tiles(corridor_for)
+        lead_s = max(1.0, streaming_options.number("paging_lead_seconds"))
+        k = get_paging_model().k * prefetch_corridor.RING_MARGIN
+        by_level = streaming_options.flag("paging_prefetch")
+        ahead = []
+        needs = []
+        for tile, (tile_lat, tile_lon) in tiles.items():
+            along, across = corridor_for(tile[3]).offsets(tile_lat, tile_lon)
+            size_m = paging_model.tile_size_m(tile_lat, tile[3], Tile.width)
+            if along >= 0.0 and abs(across) <= size_m:
+                ahead.append((tile, along))
+            wanted = prefetch_corridor.needs(along, across, size_m, speed, lead_s, k)
+            if not by_level:
+                wanted = (prefetch_corridor.Need(0, wanted[-1].when_s),)
+            for need in wanted:
+                if not self._level_at_hand(tile, need.level, now):
+                    needs.append((need.when_s, need.level, tile))
+        self._note_horizon(sorted(ahead, key=lambda item: item[1]))
+        needs.sort(key=lambda item: (item[0], item[1]))
+
+        sharp = []
         if self._coordinator is not None:
-            target_signature = (
-                int(getattr(CFG.autoortho, "max_zoom", 16)),
-                str(getattr(CFG.autoortho, "maptype_override", "")),
-            )
-            previous = self._last_velocity_evidence
-            if previous is not None:
-                old_lat, old_lon, old_hdg, old_spd = previous
-                dlat = (lat - old_lat) * 111320
-                dlon = (
-                    (lon - old_lon)
-                    * 111320
-                    * max(0.01, math.cos(math.radians(lat)))
-                )
-                moved = math.hypot(dlat, dlon)
-                heading_delta = abs((hdg - old_hdg + 180) % 360 - 180)
-                speed_delta = abs(spd - old_spd) / max(1.0, old_spd)
-                if (
-                    moved < self.prefetch_radius_nm * 1852 * 0.25
-                    and heading_delta < 10.0
-                    and speed_delta < 0.15
-                    and target_signature == self._last_velocity_signature
-                ):
-                    return
-            self._last_velocity_evidence = (lat, lon, hdg, spd)
-            self._last_velocity_signature = target_signature
-
-        # Calculate max distance based on lookahead time
-        discovery_lookahead = self.lookahead_sec
-        if self.lookahead_unlimited and self._coordinator is not None:
-            discovery_lookahead = 30 * 60
-        max_distance_m = spd * discovery_lookahead
-        
-        # Sample spacing: half the radius or 15nm max (like SimBrief approach)
-        spacing_nm = min(self.prefetch_radius_nm / 2, 15.0)
-        spacing_m = spacing_nm * 1852  # Convert nm to meters
-        
-        # Generate sample points along the flight path (nearest to farthest)
-        sample_points = []
-        distance_m = 0
-        hdg_rad = math.radians(hdg)
-        
-        while distance_m <= max_distance_m:
-            # Calculate position at this distance
-            delta_lat = (distance_m * math.cos(hdg_rad)) / 111320
-            cos_lat = math.cos(math.radians(lat))
-            if cos_lat > 0.01:
-                delta_lon = (distance_m * math.sin(hdg_rad)) / (111320 * cos_lat)
-            else:
-                delta_lon = 0
-            
-            sample_lat = lat + delta_lat
-            sample_lon = lon + delta_lon
-            
-            # Estimate altitude at this position
-            predicted_alt = self._get_predicted_altitude(
-                lat, lon, hdg, spd, sample_lat, sample_lon
-            )
-            
-            sample_points.append((sample_lat, sample_lon, distance_m, predicted_alt))
-            distance_m += spacing_m
-        
-        if not sample_points:
-            return
-        
-        # Collect tiles from all sample points, tracking distance for prioritization
-        # Key: (row, col, maptype, zoom), Value: distance_m (nearest wins)
-        tile_distances: Dict[Tuple[int, int, str, int], float] = {}
-        
-        maptype_filter = self._get_maptype_filter()
-        
-        for sample_lat, sample_lon, distance_m, predicted_alt in sample_points:
-            # PRIMARY: Query TerrainZoomIndex for actual tiles
-            tiles_from_index = get_all_tiles_for_position(
-                sample_lat, sample_lon, maptype_filter=maptype_filter
-            )
-            
-            if tiles_from_index:
-                # Use indexed tiles - get all within radius of this sample point
-                for row, col, maptype, zoom in tiles_from_index:
-                    tile_key = (row, col, maptype, zoom)
-                    # Keep the nearest distance for each tile
-                    if tile_key not in tile_distances or distance_m < tile_distances[tile_key]:
-                        tile_distances[tile_key] = distance_m
-            else:
-                # FALLBACK: Use altitude-based zoom guessing with radius
-                zoom_level = self._get_zoom_for_altitude(predicted_alt)
-                fallback_maptype = maptype_filter or "EOX"
-                
-                tiles_in_radius = self._get_tiles_in_radius(
-                    sample_lat, sample_lon, self.prefetch_radius_nm, zoom_level
-                )
-                
-                for row, col in tiles_in_radius:
-                    tile_key = (row, col, fallback_maptype, zoom_level)
-                    if tile_key not in tile_distances or distance_m < tile_distances[tile_key]:
-                        tile_distances[tile_key] = distance_m
-
-        # ADDITIONAL: Query sparse index for high-zoom airport tiles (ZL18/19)
-        # Point-sampling misses these because ZL18 tiles are ~1.4nm wide but
-        # sample points are ~15-20nm apart. The spatial index finds all ZL18/19
-        # tiles within the prefetch radius in O(1) — no filesystem calls.
-        highzoom_tiles = get_highzoom_tiles_near(
-            lat, lon,
-            radius_nm=self.prefetch_radius_nm,
-            maptype_filter=maptype_filter
+            sharp = [item for item in needs if item[1] <= 0]
+            needs = [item for item in needs if item[1] > 0]
+            self._publish_sharp(sharp, lat, lon, track, speed, lookahead)
+        self._corridor_queue = deque(
+            (now + when_s, level, tile) for when_s, level, tile in needs
         )
-        for row, col, maptype, zoom in highzoom_tiles:
-            tile_key = (row, col, maptype, zoom)
-            if tile_key not in tile_distances:
-                # Estimate distance from aircraft to this tile's center
-                tile_lat, tile_lon = TerrainTileLookup._tile_to_latlon(row, col, zoom)
-                dlat = (tile_lat - lat) * 111320
-                cos_lat = math.cos(math.radians(lat))
-                dlon = (tile_lon - lon) * 111320 * cos_lat
-                dist_m = math.sqrt(dlat * dlat + dlon * dlon)
-                tile_distances[tile_key] = dist_m
+        bump("prefetch_corridor_plans")
+        if needs:
+            bump("paging_prefetch_coarse_tiles", len(needs))
+        return len(sharp)
 
-        # Sort tiles by distance (nearest first - gradient from player outward)
-        sorted_tiles = sorted(tile_distances.items(), key=lambda x: x[1])
-        self._note_horizon(sorted_tiles)
-        sorted_tiles = self.paging_split(sorted_tiles)
-
-        if self._coordinator is not None:
-            evidence = []
-            for (row, col, maptype, zoom), distance in sorted_tiles[
-                : self._coordinator.max_candidates
-            ]:
-                target_zoom = self._tile_cacher._get_target_zoom_level(
-                    zoom, row=row, col=col
-                )
-                key = self._coordinator.make_key(
-                    row, col, zoom, target_zoom, maptype
-                )
-                evidence.append(
-                    {
-                        "key": key,
-                        "eta_seconds": distance / max(spd, 1.0),
-                        "distance_meters": distance,
-                        "quality_class": 2 if distance <= 20 * 1852 else 3,
-                        "source_confidence": 0.9,
-                        "path_start": (lat, lon),
-                        "path_end": (
-                            sample_points[-1][0],
-                            sample_points[-1][1],
-                        ),
-                    }
-                )
-            self._velocity_generation += 1
-            self._coordinator.replace_generation(
-                PrefetchSource.VELOCITY,
-                self._velocity_generation,
-                evidence,
+    def _publish_sharp(self, sharp, lat, lon, track, speed, lookahead):
+        """Hand the textures needed at full detail to the coordinator."""
+        # The order of a texture's chunks follows the path. The same path is
+        # named until it changes: another one starts every texture's order
+        # from the beginning.
+        path = self._corridor_path
+        if path is not None:
+            turned = abs((track - path[2] + 180.0) % 360.0 - 180.0)
+            flown = paging_model.ground_distance_m(*path[0], lat, lon)
+        if (
+            path is None
+            or turned > self.REPLAN_TURN_DEG
+            or flown > self.prefetch_radius_nm * 1852.0 * 0.25
+        ):
+            reach = min(speed * lookahead, 200_000.0)
+            end_lat = lat + reach * math.cos(math.radians(track)) / 111320.0
+            end_lon = lon + reach * math.sin(math.radians(track)) / (
+                111320.0 * max(0.01, math.cos(math.radians(lat)))
             )
-            return len(evidence)
-        
-        # Prefetch tiles in order of proximity
-        chunks_submitted = 0
-        tiles_prefetched = 0
-        
-        for (row, col, maptype, zoom), distance in sorted_tiles:
-            if chunks_submitted >= self.max_chunks:
-                break
-            
-            tile_key = (row, col, maptype, zoom)
-            
-            # Skip if recently prefetched
-            if tile_key in self._recently_prefetched:
-                continue
-            
-            # Skip if tile is already opened by X-Plane (on-demand logic handles it)
-            if self._tile_cacher and self._tile_cacher.is_tile_opened_by_xplane(row, col, maptype, zoom):
-                log.debug(f"Skipping prefetch for {row},{col}@ZL{zoom} - already opened by X-Plane")
-                continue
-            
-            submitted, complete = self._prefetch_tile(row, col, zoom, maptype)
-            chunks_submitted += submitted
-            if submitted > 0:
-                tiles_prefetched += 1
+            path = self._corridor_path = (
+                (lat, lon), (max(-85.0, min(85.0, end_lat)), end_lon), track
+            )
+        evidence = []
+        for when_s, _level, (row, col, maptype, zoom) in sharp[
+            : self._coordinator.max_candidates
+        ]:
+            target_zoom = self._tile_cacher._get_target_zoom_level(
+                zoom, row=row, col=col
+            )
+            evidence.append(
+                {
+                    "key": self._coordinator.make_key(
+                        row, col, zoom, target_zoom, maptype
+                    ),
+                    "eta_seconds": when_s,
+                    "distance_meters": when_s * speed,
+                    "quality_class": 2,
+                    "source_confidence": 0.9,
+                    "path_start": path[0],
+                    "path_end": path[1],
+                }
+            )
+        self._velocity_generation += 1
+        self._coordinator.replace_generation(
+            PrefetchSource.VELOCITY,
+            self._velocity_generation,
+            evidence,
+        )
 
-            # Only mark as recently prefetched if ALL chunks were submitted
+    def _submit_corridor(self, now):
+        """Queue the next batch of the plan's coarse levels."""
+        budget = max(self.max_chunks, self.MIN_CORRIDOR_CHUNKS)
+        submitted = refused = 0
+        while self._corridor_queue and submitted < budget:
+            due_at, level, tile = self._corridor_queue[0]
+            row, col, maptype, zoom = tile
+            if self._tile_cacher.is_tile_opened_by_xplane(row, col, maptype, zoom):
+                self._corridor_queue.popleft()  # the live path owns it
+                continue
+            count, complete = self._prefetch_tile(
+                row, col, zoom, maptype,
+                max_chunks=budget - submitted,
+                first_mip=level,
+                source="paging" if level > 0 else "velocity",
+                due_s=max(0.0, due_at - now),
+                imminent=True,
+            )
+            submitted += count
+            if not complete and submitted >= budget:
+                break  # the batch is full: the rest of it next cycle
+            self._corridor_queue.popleft()
             if complete:
-                self._recently_prefetched.add(tile_key)
-                if len(self._recently_prefetched) > self._max_recent:
-                    try:
-                        self._recently_prefetched.pop()
-                    except KeyError:
-                        pass
-        
-        if chunks_submitted > 0:
-            self._prefetch_count += chunks_submitted
-            log.debug(f"Velocity prefetch: {chunks_submitted} chunks from {tiles_prefetched} tiles "
-                     f"(radius={self.prefetch_radius_nm}nm, total: {self._prefetch_count})")
-            bump('prefetch_chunk_count', chunks_submitted)
+                self._know_level(
+                    self._fetched_levels, self._target_key(tile), level,
+                    now + self.FETCHED_FOR_S,
+                )
+                continue
+            # Refused (a full queue, live downloads): the next plan has it
+            # again. Going on keeps one bad texture from blocking the rest.
+            refused += 1
+            if refused >= self.MAX_REFUSED:
+                break
+        if submitted:
+            bump("paging_prefetch_coarse_chunks", submitted)
+            bump("prefetch_chunk_count", submitted)
+            self._prefetch_count += submitted
+        return submitted
+
+    def _target_key(self, tile):
+        """A texture at the zoom it is built to now: a level of another
+        target (altitude-based quality, the texture cap) is other imagery."""
+        row, col, _maptype, zoom = tile
+        return (*tile, self._tile_cacher._get_target_zoom_level(zoom, row=row, col=col))
+
+    @staticmethod
+    def _known_level(known, key, level, now):
+        finest, until = known.get(key, (math.inf, 0.0))
+        return now < until and finest <= level
+
+    def _know_level(self, known, key, level, until):
+        known.pop(key, None)
+        known[key] = (level, until)
+        while len(known) > self.MAX_KNOWN_LEVELS:
+            known.popitem(last=False)
+
+    def _level_at_hand(self, tile, level, now):
+        """X-Plane has this level already, or it was fetched or built."""
+        row, col, _maptype, zoom = tile
+        read = tile_ledger.read_level(
+            prefetch_ledger.ledger_key(row, col, zoom), now
+        )
+        if read is not None and read <= level:
+            return True
+        key = self._target_key(tile)
+        if self._known_level(self._fetched_levels, key, level, now):
+            return True
+        if now >= self._cached_levels.get(key, (0, 0.0))[1]:
+            cached = self._cached_level(*key)
+            self._know_level(
+                self._cached_levels, key,
+                math.inf if cached is None else cached, now + self.CACHED_FOR_S,
+            )
+        return self._known_level(self._cached_levels, key, level, now)
+
+    def _cached_level(self, row, col, maptype, zoom, target_zoom):
+        """The finest level the DDS cache can serve of a texture, or None."""
+        cache = dynamic_dds_cache
+        if cache is None:
+            return None
+        maptype = self._tile_cacher._resolve_maptype(row, col, maptype, zoom)
+        level = cache.finest_level(row, col, maptype, zoom, target_zoom)
+        if level and not _partial_direct_reads():
+            return None
+        return level
     
     def _get_maptype_filter(self) -> Optional[str]:
         """
@@ -7242,7 +7409,8 @@ class SpatialPrefetcher:
     def paging_split(self, tiles, budget=None):
         """Fetch far tiles only to the level X-Plane will want; return the near ones.
 
-        ``tiles`` is a list of ``((row, col, maptype, zoom), distance)``.
+        For the textures along a SimBrief route. ``tiles`` is a list of
+        ``((row, col, maptype, zoom), eta)``, the ETA in seconds.
         Tiles the paging model puts at full detail (mipmap 0) are returned
         for the normal full-quality prefetch. Every other tile gets only the
         chunks of its predicted level and coarser here: a far tile costs one
@@ -7253,32 +7421,20 @@ class SpatialPrefetcher:
         camera = current_camera()
         if camera is None:
             return list(tiles)
-        warmed = getattr(self, "_paging_warmed", None)
-        if warmed is None:
-            warmed = self._paging_warmed = OrderedDict()
         budget = self.max_chunks if budget is None else max(0, int(budget))
-        # Plans are renewed only after the aircraft moves a quarter of the
-        # prefetch radius: the lead must cover that gap, or a tile can reach
-        # full detail between two plans without being fetched for it.
-        speed = max(1.0, float(camera[4] or 0.0))
-        lead_s = max(
-            streaming_options.number("paging_lead_seconds"),
-            self.prefetch_radius_nm * 1852 * 0.25 / speed + 30.0,
-        )
+        now = time.monotonic()
         near = []
         submitted = 0
         coarse_tiles = 0
-        for (row, col, maptype, zoom), distance in tiles:
-            target_zoom = self._tile_cacher._get_target_zoom_level(
-                zoom, row=row, col=col
-            )
-            mip = paging_target_mip(row, col, zoom, target_zoom, camera, lead_s)
+        for tile, eta in tiles:
+            row, col, maptype, zoom = tile
+            mip = paging_target_mip(row, col, zoom, camera)
             if mip is None or mip <= 0:
-                near.append(((row, col, maptype, zoom), distance))
+                near.append((tile, eta))
                 continue
             coarse_tiles += 1
-            key = (row, col, maptype, zoom, min(mip, 5))
-            if key in warmed or submitted >= budget:
+            mip = min(mip, paging_model.BASE_LEVEL)
+            if submitted >= budget or self._level_at_hand(tile, mip, now):
                 continue
             if self._tile_cacher.is_tile_opened_by_xplane(row, col, maptype, zoom):
                 continue
@@ -7290,12 +7446,16 @@ class SpatialPrefetcher:
                 max_chunks=budget - submitted,
                 first_mip=mip,
                 source="paging",
+                # The route's ETA is to the texture itself: after the
+                # corridor's work, which knows when each level is read.
+                due_s=math.inf,
             )
             submitted += count
             if complete:
-                warmed[key] = True
-                while len(warmed) > 20000:
-                    warmed.popitem(last=False)
+                self._know_level(
+                    self._fetched_levels, self._target_key(tile), mip,
+                    now + self.FETCHED_FOR_S,
+                )
         if coarse_tiles:
             bump("paging_prefetch_coarse_tiles", coarse_tiles)
         if submitted:
@@ -7312,6 +7472,8 @@ class SpatialPrefetcher:
         max_chunks: Optional[int] = None,
         first_mip: int = 0,
         source: str = "velocity",
+        due_s: Optional[float] = None,
+        imminent: bool = False,
     ):
         """
         Submit prefetch requests for a tile's chunks at ALL mipmap levels.
@@ -7321,6 +7483,11 @@ class SpatialPrefetcher:
 
         ``source`` names the prefetch path for the prefetch ledger
         (velocity, simbrief, paging, ter or dsf).
+
+        ``due_s``: in how many seconds X-Plane will read it, which orders the
+        downloads; ``math.inf`` for work without a deadline, which goes last.
+        None: at once. ``imminent`` work keeps a share of the download slots
+        while X-Plane's own downloads run (``prefetch_live_share``).
 
         Args:
             row: Tile row coordinate
@@ -7342,7 +7509,7 @@ class SpatialPrefetcher:
         If X-Plane has also opened this tile (refs > 1 after our open), we drop
         it and let the on-demand tile build logic handle it instead.
         """
-        if not is_prefetch_runtime_allowed():
+        if not is_prefetch_runtime_allowed(imminent=imminent):
             return 0, False
 
         # Get maptype from parameter or config
@@ -7370,6 +7537,7 @@ class SpatialPrefetcher:
             total_submittable = 0
             truncated = False
             all_ready = True
+            queued_chunks = {}
             start_mip = min(max(0, int(first_mip)), tile.max_mipmap)
             # =========================================================================
             # Download chunks for ALL mipmap levels (not just mipmap 0)
@@ -7420,20 +7588,28 @@ class SpatialPrefetcher:
 
                     # Priority: mipmap 0 = most important, higher mipmaps = less important
                     # Lower priority number = more urgent
-                    chunk.priority = self.PREFETCH_PRIORITY_OFFSET + mipmap
+                    chunk.priority = (
+                        self.PREFETCH_PRIORITY_OFFSET + mipmap
+                        if due_s is None
+                        else prefetch_corridor.deadline_priority(due_s, mipmap)
+                    )
                     chunk.prefetch = True
+                    chunk.prefetch_imminent = imminent
 
                     # Submit to chunk getter with shorter prefetch timeouts
                     # Prefetch chunks should fail fast to keep the pipeline flowing;
                     # the healing system handles any permanently failed chunks later
                     if chunk_getter.submit(chunk, timeout=(5, 10), max_attempts=8):
                         submitted += 1
+                        queued_chunks[mipmap] = queued_chunks.get(mipmap, 0) + 1
 
             complete = not truncated and (
                 (total_submittable == 0) or (submitted == total_submittable)
             )
             if submitted > 0 or (not truncated and total_submittable == 0):
-                _ledger_queued(row, col, zoom, start_mip, source)
+                _ledger_queued(
+                    row, col, zoom, start_mip, source, queued_chunks, due_s
+                )
                 if all_ready and not truncated:
                     _ledger_done(row, col, zoom, start_mip)
             return submitted, complete
@@ -7534,6 +7710,7 @@ def start_prefetcher(tile_cacher, scenery_id="default"):
                 gauge=profile_gauge,
                 on_publish=_ledger_coordinator_published,
                 on_complete=_ledger_coordinator_complete,
+                on_chunks=_ledger_coordinator_chunks,
             )
             prefetch_coordinator.start()
         spatial_prefetcher.set_coordinator(prefetch_coordinator)
@@ -7583,13 +7760,14 @@ def prefetch_dsf(
             if camera is not None:
                 # Paging prefetch: a tile X-Plane will not want at full
                 # detail gets only its level and coarser, wherever it is.
-                mip = paging_target_mip(row, col, zoom, target_zoom, camera)
+                mip = paging_target_mip(row, col, zoom, camera)
                 if mip is not None and mip > 0:
                     if not spatial_prefetcher._tile_cacher.is_tile_opened_by_xplane(
                         row, col, maptype, zoom
                     ):
                         count, _complete = spatial_prefetcher._prefetch_tile(
-                            row, col, zoom, maptype, first_mip=mip, source="dsf"
+                            row, col, zoom, maptype, first_mip=mip, source="dsf",
+                            due_s=math.inf,
                         )
                         bump("dsf_paging_coarse_chunks", count)
                     next_cursor += 1
@@ -7643,19 +7821,18 @@ def load_ahead_warm(row, col, maptype, zoom):
     Its paging level with a known aircraft position, else its base level
     (one low-zoom chunk). Returns False when nothing could be queued now.
     """
-    if not is_prefetch_runtime_allowed():
+    if not is_prefetch_runtime_allowed(imminent=True):
         return False
     cacher = spatial_prefetcher._tile_cacher
     if cacher is None:
         return True
     if cacher.is_tile_opened_by_xplane(row, col, maptype, zoom):
         return True  # X-Plane is reading it: the live path owns it
-    target_zoom = cacher._get_target_zoom_level(zoom, row=row, col=col)
-    mip = paging_target_mip(row, col, zoom, target_zoom)
+    mip = paging_target_mip(row, col, zoom)
     if mip is None:
         mip = 4  # no position yet: the base level of every texture
     submitted, complete = spatial_prefetcher._prefetch_tile(
-        row, col, zoom, maptype, first_mip=mip, source="ter"
+        row, col, zoom, maptype, first_mip=mip, source="ter", imminent=True
     )
     bump("ter_load_ahead_chunks", submitted)
     return complete or submitted > 0
@@ -7685,16 +7862,22 @@ def note_texture_wanted(tile_id, row, col, tilename_zoom, width, mip):
     """
     try:
         held_textures.note(tile_id, max(1, int(width) >> int(mip)))
+        tile_ledger.note_read(
+            prefetch_ledger.ledger_key(row, col, tilename_zoom), mip, time.monotonic()
+        )
     except Exception:  # statistics only
         pass
     camera = current_camera()
-    if camera is None:
+    # A level asked for while parked was not asked for at its ring.
+    if camera is None or float(camera[4] or 0.0) < prefetch_corridor.MIN_SPEED_MPS:
         return
     try:
         distance, _lat, _lon, size_m = tile_distance_m(
             row, col, tilename_zoom, camera
         )
-        get_paging_model().note_read(mip, distance, size_m, int(width))
+        get_paging_model().note_read(
+            (row, col, tilename_zoom), mip, distance, size_m
+        )
     except Exception as exc:  # statistics only
         log.debug(f"Paging sample for {tile_id} failed: {exc}")
 
@@ -7744,13 +7927,10 @@ def open_disk_texture(tile_cacher, row, col, map_type, zoom):
                 return None
         max_zoom = tile_cacher._get_target_zoom_level(zoom, row=row, col=col)
         width, height = _tile_dimensions(zoom, max_zoom)
-        wanted = _partial_direct_level(row, col, zoom, max_zoom)
-        any_level = wanted is None and _partial_at_any_level()
         entry = cache.open_direct(
             row, col, maptype, zoom, max_zoom,
             _expected_dds_size(width, height),
-            min_level=wanted,
-            any_level=any_level,
+            any_level=_partial_direct_reads(),
         )
         if entry is None:
             return None
@@ -7758,8 +7938,9 @@ def open_disk_texture(tile_cacher, row, col, map_type, zoom):
             cache.unpin(entry["key"])
             return None
         partial = bool(entry.get("finest_level"))
-        # A partial entry opened without a level to ask for (loading screen).
-        loading = partial and any_level
+        # A partial entry opened on the loading screen (no aircraft position),
+        # counted apart: most textures are read there.
+        loading = partial and current_camera() is None
         no_imagery = bool(entry.get("no_imagery_chunks"))
 
         dxt_format = CFG.pydds.format
@@ -7779,14 +7960,8 @@ def open_disk_texture(tile_cacher, row, col, map_type, zoom):
             note_texture_wanted(tile_id, row, col, zoom, width, mip)
 
         def metric(name, *args, **kwargs):
-            if name == "dds_direct_partial_fallbacks":
-                if loading:
-                    # Not a guess of the paging model: it made none. Counted
-                    # apart and kept out of the margin its guesses are
-                    # judged by.
-                    bump("dds_direct_loading_fallbacks")
-                else:
-                    _partial_direct_stats.note_fallback()
+            if name == "dds_direct_partial_fallbacks" and loading:
+                bump("dds_direct_loading_fallbacks")
             bump(name, *args, **kwargs)
 
         texture = disk_texture.DiskTexture(
@@ -7817,80 +7992,25 @@ def open_disk_texture(tile_cacher, row, col, map_type, zoom):
         bump("dds_direct_partial_opens")
         if loading:
             bump("dds_direct_loading_opens")
-        else:
-            _partial_direct_stats.note_open()
     return texture
 
 
-class _PartialDirectStats:
-    """Partial direct opens against their fallbacks to a live tile.
+def _partial_direct_reads():
+    """Whether a partial entry is served from whatever levels it holds.
 
-    A fallback costs what an open costs without direct reads, so it is never
-    wrong, only wasted. When more than one partial open in ten falls back
-    (the paging model guesses too coarse for this flight), partial entries
-    must hold one level finer than the guess (performance plan, item 4).
+    On the loading screen and in flight alike. A read of a finer level than
+    the entry holds moves that open to a live tile, which then costs what
+    the open would have cost without direct reads (ready share plan, K3).
+
+    In flight the paging model used to name the level an entry must start
+    at, one finer while partial opens fell back often. On the warm replays
+    of the reference flight (2026-12-04) that refused 1,292 of the 1,339
+    opens in flight that went to a live tile, though the entry held the
+    level X-Plane then read; the live tile builds only that level, so the
+    entry never grew finer and the same opens were refused in every pass.
+    Partial opens fell back 4 times in 58,522 (ready share plan, K4).
     """
-
-    WINDOW = 200
-    MIN_SAMPLES = 50
-    WIDEN_ABOVE = 0.10
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self.opens = 0
-        self.fallbacks = 0
-
-    def note_open(self):
-        with self._lock:
-            self.opens += 1
-            if self.opens > self.WINDOW:
-                # Keep the recent behaviour: halve both counts.
-                self.opens //= 2
-                self.fallbacks //= 2
-
-    def note_fallback(self):
-        with self._lock:
-            self.fallbacks += 1
-
-    def margin(self) -> int:
-        with self._lock:
-            if self.opens < self.MIN_SAMPLES:
-                return 0
-            return 1 if self.fallbacks / self.opens > self.WIDEN_ABOVE else 0
-
-
-_partial_direct_stats = _PartialDirectStats()
-
-
-def _partial_direct_level(row, col, zoom, max_zoom):
-    """The coarsest level a partial entry may start at, or None (full only).
-
-    The level the paging model says X-Plane wants of this texture now, one
-    finer while partial opens fall back too often.
-    """
-    if not streaming_options.flag("partial_direct_reads"):
-        return None
-    try:
-        mip = paging_target_mip(row, col, zoom, max_zoom)
-    except Exception:
-        return None
-    if mip is None:
-        return None
-    level = int(mip) - _partial_direct_stats.margin()
-    return level if level >= 1 else None
-
-
-def _partial_at_any_level():
-    """Whether a partial entry may be served from whatever levels it holds.
-
-    With no aircraft position the paging model names no level, and partial
-    entries used to be refused: on the loading screen, where most textures
-    are read (2,142 of the 2,578 opens that read in one flight came before
-    the first position). They are served from their finest stored level
-    instead; a read of a finer one moves that open to a live tile, which
-    costs one extra open (ready share plan, K3).
-    """
-    return bool(streaming_options.flag("partial_direct_reads")) and current_camera() is None
+    return bool(streaming_options.flag("partial_direct_reads"))
 
 
 def _start_terrain_load_ahead():
@@ -10978,6 +11098,10 @@ class Chunk(object):
 
             if disk_budget_manager is not None and not self._is_base_chunk():
                 disk_budget_manager.account_jpeg(len(data))
+        # Bytes written by kind, beside the DDS cache's (in-place texture
+        # plan, gate W): the imagery chunks.
+        bump("cache_write_bytes_chunks", len(data))
+        bump("cache_writes_chunks")
         if self.lt_cache_dir:
             if not _submit_bounded_cache_write(
                 _lt_cache_write_executor,
@@ -14595,6 +14719,11 @@ class Tile(object):
         if length >= mm.length:
             self.get_mipmap(mipmap, time_budget=time_budget)
             return True
+
+        # Part of the base level waits for its chunks as all of it does.
+        time_budget, maxwait = self._with_base_level_wait(mipmap, time_budget)
+        if maxwait is None:
+            maxwait = self.get_maxwait()
         
         if TRACE_READS:
             log.debug(f"Retrieving {length} bytes from mipmap {mipmap} offset {offset}")
@@ -14665,7 +14794,7 @@ class Tile(object):
         wait_seconds = self._row_wait_seconds(
             mipmap,
             time_budget,
-            self.get_maxwait(),
+            maxwait,
         )
         coordinator = self._get_mipmap_build_coordinator(mipmap)
         action, revision = coordinator.begin_partial(
@@ -14688,7 +14817,7 @@ class Tile(object):
                 mipmap,
                 composition_startrow,
                 composition_endrow,
-                maxwait=self.get_maxwait(),
+                maxwait=maxwait,
                 time_budget=time_budget,
                 with_source_manifest=mipmap == 0,
                 missing_out=composed_missing,
@@ -14931,6 +15060,10 @@ class Tile(object):
                 self._ensure_base_mipmap()
             elif first_needed > 0 and first_needed < len(self.dds.mipmap_list):
                 bump("read_incidental_tails")
+        # Whether this read's bytes were all built when it arrived: such a
+        # read could have been answered from a file (in-place texture plan,
+        # gate R). Counted with its time at the end.
+        built_at_arrival = self._needed_range_built(offset, request_end, first_needed)
         if streaming_options.flag("wait_bands") and not header_chunk:
             # The finest level this read builds (the loop below builds every
             # level from here on that the read overlaps).
@@ -15041,7 +15174,34 @@ class Tile(object):
                 f"wait_policy_{policy}_read_ms_total",
                 int((time.monotonic() - read_started) * 1000),
             )
+        # Live reads by whether their bytes were already built, count and
+        # time in microseconds (prediction plan, "P0 in detail"). Header
+        # chunks apart: they need no level's bytes, only the base level.
+        if header_chunk:
+            kind = "header"
+        else:
+            kind = "built" if built_at_arrival else "waited"
+        bump(f"live_reads_{kind}")
+        bump(f"live_read_us_{kind}_total", int((time.monotonic() - read_started) * 1e6))
         return self._recolour(data, offset)
+
+    def _needed_range_built(self, offset, end, first_needed):
+        """Whether every byte a read needs (from level ``first_needed`` on)
+        is already in the tile's buffers. Bytes built as a stand-in count:
+        they are what the read gets."""
+        for mipmap in self.dds.mipmap_list:
+            if mipmap.idx < first_needed:
+                continue
+            start = max(offset, mipmap.startpos)
+            stop = min(end, mipmap.endpos)
+            if start >= stop:
+                continue
+            try:
+                if mipmap.gaps(start - mipmap.startpos, stop - mipmap.startpos):
+                    return False
+            except Exception:
+                return False
+        return True
 
     def _recolour(self, data, offset):
         """The season's colours applied to served bytes (see colour_table.py)."""
@@ -15104,7 +15264,7 @@ class Tile(object):
                     self.row, self.col, self.tilename_zoom, camera
                 )
                 by_distance = wait_bands.band_of(
-                    get_paging_model().mip_for(distance, size_m, int(self.dds.width)),
+                    get_paging_model().mip_for(distance, size_m),
                     self.max_mipmap,
                 )
                 band = wait_bands.nearer(band, by_distance)
@@ -15234,13 +15394,12 @@ class Tile(object):
             key = prefetch_ledger.ledger_key(self.row, self.col, self.tilename_zoom)
             kind = tile_ledger.classify_miss(key, wanted, now)
             if kind == "never":
-                _distance, lat, lon, _size = tile_distance_m(
+                ground, lat, lon, size_m = tile_distance_m(
                     self.row, self.col, self.tilename_zoom, camera
                 )
-                ground = paging_model.ground_distance_m(camera[0], camera[1], lat, lon)
                 bearing = paging_model.bearing_deg(camera[0], camera[1], lat, lon)
                 cross = prefetch_ledger.cross_track_m(ground, bearing, camera[3] or 0.0)
-                radius = float(spatial_prefetcher.prefetch_radius_nm) * 1852.0
+                radius = spatial_prefetcher.corridor_half_width_m(size_m)
                 kind = tile_ledger.never_kind(now, cross_track_m=cross, radius_m=radius)
                 if kind == "never_paused":
                     bump(f"near_miss_paused_{tile_ledger.paused_reason(now)}")
@@ -15360,12 +15519,48 @@ class Tile(object):
             green_sources = frozenset(self._green_mipmaps)
         return self.dds.read_served(offset, length, green_sources)
 
+    def _base_level_wait(self, mipmap):
+        """The least a build of ``mipmap`` waits for its chunks, or None.
+
+        Only the base level (one low-zoom chunk) has one, and only while it
+        is not built: wait_bands.base_wait_seconds(), whatever the read's
+        own budget. Under ``smooth`` that budget is 0 s in flight, and on
+        every header read it was 0 s on the loading screen too, so the base
+        and every coarser level were painted missing colour for the whole
+        open (ready-share plan, R18).
+        """
+        if not streaming_options.flag("wait_bands"):
+            return None
+        dds = self.dds
+        if dds is None or not dds.mipmap_list:
+            return None
+        base = min(self.max_mipmap, len(dds.mipmap_list) - 1)
+        if mipmap != base or dds.mipmap_list[base].retrieved:
+            return None
+        return wait_bands.base_wait_seconds()
+
+    def _with_base_level_wait(self, mipmap, time_budget):
+        """``(time_budget, maxwait)`` for a build of ``mipmap``.
+
+        Unchanged, with ``maxwait`` None, unless it builds the base level:
+        then both are raised to at least ``_base_level_wait``, so the build
+        waits that long for its chunks even when the read's own budget and
+        row wait are 0 s.
+        """
+        base_wait = self._base_level_wait(mipmap)
+        if not base_wait:
+            return time_budget, None
+        if time_budget is not None and time_budget.remaining < base_wait:
+            bump("base_level_wait_floor")
+            time_budget = TimeBudget(base_wait)
+        return time_budget, max(self.get_maxwait(), base_wait)
+
     def _ensure_base_mipmap(self):
         """Build the base level (one low-zoom chunk) if it is not there yet.
 
-        The base level is what every placeholder is stretched from. Waiting
-        for it is bounded by the far band's wait: it is one chunk, usually on
-        disk.
+        The base level is what every placeholder is stretched from. It waits
+        for its chunk up to the far band's configured wait under every wait
+        policy (``_base_level_wait``): it is one chunk, usually on disk.
         """
         dds = self.dds
         if dds is None or not dds.mipmap_list:
@@ -15375,7 +15570,7 @@ class Tile(object):
             return
         wait = self.get_maxwait()
         if streaming_options.flag("wait_bands"):
-            wait = wait_bands.wait_seconds(wait_bands.FAR, False)
+            wait = wait_bands.base_wait_seconds()
             if self._read_band is None:
                 self._read_band = wait_bands.FAR
         try:
@@ -17340,7 +17535,8 @@ class Tile(object):
             log.warning(f"Incremental DDS cache store failed for {self.id} mm{mipmap}: {e}")
 
     @profiled_stage("dds.native_mipmap_build")
-    def _try_native_mipmap_build(self, mipmap: int, time_budget=None) -> bool:
+    def _try_native_mipmap_build(self, mipmap: int, time_budget=None,
+                                 maxwait=None) -> bool:
         """
         Try to build a single mipmap level using native aopipeline.
         
@@ -17360,7 +17556,8 @@ class Tile(object):
         Args:
             mipmap: Mipmap level to build (1-4 typically, 0 uses full aopipeline)
             time_budget: Optional TimeBudget for chunk collection and downloads
-            
+            maxwait: Longest wait for the chunks (``get_maxwait()`` when None)
+
         Returns:
             True if native build succeeded
             False if should fall back to Python path
@@ -17493,7 +17690,7 @@ class Tile(object):
                     wait_time = self._row_wait_seconds(
                         mipmap,
                         time_budget,
-                        self.get_maxwait(),
+                        self.get_maxwait() if maxwait is None else maxwait,
                     )
                     if wait_time > 0:
                         # Leave as soon as every outstanding chunk has settled,
@@ -18528,7 +18725,11 @@ class Tile(object):
         if mipmap > self.max_mipmap:
             mipmap = self.max_mipmap
 
-        wait_seconds = self.get_maxwait()
+        # The base level waits for its chunk under every wait policy, even
+        # when this read's own budget is spent (wait_bands.base_wait_seconds).
+        time_budget, maxwait = self._with_base_level_wait(mipmap, time_budget)
+
+        wait_seconds = self.get_maxwait() if maxwait is None else maxwait
         if time_budget is not None:
             wait_seconds = max(0.0, time_budget.remaining)
         deadline = time.monotonic() + wait_seconds
@@ -18543,7 +18744,7 @@ class Tile(object):
 
         success = False
         try:
-            result = self._get_mipmap_inner(mipmap, time_budget)
+            result = self._get_mipmap_inner(mipmap, time_budget, maxwait)
             success = bool(
                 result
                 and self.dds is not None
@@ -18554,8 +18755,14 @@ class Tile(object):
             coordinator.finish_full(revision, success)
 
     @profiled_stage("tile.mipmap_build")
-    def _get_mipmap_inner(self, mipmap, time_budget):
-        """Inner mipmap build logic.  No per-mipmap lock is held here."""
+    def _get_mipmap_inner(self, mipmap, time_budget, maxwait=None):
+        """Inner mipmap build logic.  No per-mipmap lock is held here.
+
+        ``maxwait`` replaces ``get_maxwait()`` as the longest wait for the
+        level's chunks (the base level's floor, see ``get_mipmap``).
+        """
+        if maxwait is None:
+            maxwait = self.get_maxwait()
         # Start timing FULL tile creation (download + compose + compress)
         tile_creation_start = time.monotonic()
 
@@ -18579,7 +18786,7 @@ class Tile(object):
         # ═══════════════════════════════════════════════════════════════════════
         # NATIVE MIPMAP BUILD: Try fast native path for all mipmaps (0-4)
         # ═══════════════════════════════════════════════════════════════════════
-        if self._try_native_mipmap_build(mipmap, time_budget):
+        if self._try_native_mipmap_build(mipmap, time_budget, maxwait=maxwait):
             log.debug(f"GET_MIPMAP: Native build succeeded for mipmap {mipmap}")
 
             try:
@@ -18597,7 +18804,7 @@ class Tile(object):
         composed_missing = []
         composed = self.get_img(
             mipmap,
-            maxwait=self.get_maxwait(),
+            maxwait=maxwait,
             time_budget=time_budget,
             with_source_manifest=mipmap == 0,
             missing_out=composed_missing,
@@ -19363,6 +19570,7 @@ class TileCacher(object):
             "tile_cache.open_references",
             sum(max(0, getattr(tile, "refs", 0)) for tile in profiled_tiles),
         )
+        _publish_tile_buffers(profiled_tiles)
         if chunk_getter is not None:
             if chunk_getter.initialized:
                 depths = chunk_getter.queue_depths()
