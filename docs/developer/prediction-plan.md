@@ -855,8 +855,8 @@ for 95 % in flight cold and 99 % warm):
   stored (ready share plan, R18). This is the gap the prefetcher has to
   close. *Corrected 2026-12-05:* the 16,245 levels were not the
   prefetcher's gap but `smooth` giving the base-level build of each new
-  texture no wait on the loading screen (R18; fixed on branch
-  `fix/r18-coarse-missing-color`). The 208,303 exhausted budgets are
+  texture no wait on the loading screen (R18; fixed, merged
+  2026-12-07). The 208,303 exhausted budgets are
   `smooth` filling reads in flight from lower zooms, as designed.
 - **The paging model decides less.** Until R17's fix it also decided which
   partial cache entries an open could serve. Now it decides only what is
@@ -1065,7 +1065,7 @@ to about 5 m/s) and a lead of at most about 120 s.
 ### P1 and PF status (2026-12-06)
 
 Built, with tests; replayed (PF's exit, below), not flown. All 149 test files were run
-one by one: the 93 tests that fail on this PC are the same ones that fail on
+one by one: the 91 tests that fail on this PC are the same ones that fail on
 a clean checkout of `b189b34a`.
 
 **P1.**

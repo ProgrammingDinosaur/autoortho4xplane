@@ -24,6 +24,12 @@ bytes (built levels as they are, unbuilt ones upscaled from the nearest
 coarser level) while the downloads it started go on. X-Plane keeps what it
 read until it opens the texture again, so a coarse texture stays until then.
 
+One wait stays under every policy: building a texture's base level (one
+low-zoom chunk) waits up to ``far_wait_seconds`` for that chunk
+(``wait_bands.base_wait_seconds``). Every coarser level and every stand-in
+is made from it, so without it they are all ``missing_color``, and X-Plane
+keeps them (ready-share plan, R18).
+
 ``quality`` keeps a deadline: a provider that stops answering must not freeze
 X-Plane for good. After it the read is answered as a fallback is today.
 A chunk the provider has no imagery for (the sea at high zoom) never comes,

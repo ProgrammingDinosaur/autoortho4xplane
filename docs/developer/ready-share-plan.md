@@ -391,9 +391,79 @@ plan's. *Reopened 2026-12-05:* B0's replays of ref1's own windows, on the
 same line, built 9 such levels on `load` and 18 on `cruise-cold`, against
 16,128 and 2,076 to 3,194 on this branch (performance plan, "Baseline B0:
 rounds 1 and 2"), and a slow flight showed them as dark distant textures.
-So it is not bandwidth alone; to be found. *Found and fixed the same
-evening on branch `fix/r18-coarse-missing-color`, whose copy of this
-finding holds the rest; see "Implementation status", 2026-12-06.*
+So it is not bandwidth alone; to be found.
+
+*Found 2026-12-05: the base level waited for nothing under `smooth`.* A
+header read of a new texture builds its base level (one low-zoom chunk;
+`_ensure_base_mipmap`), which every coarser level and every stand-in is
+made from. That build got the far band's wait *in flight*
+(`wait_seconds(FAR, starting=False)`), on the loading screen too, and
+`smooth` makes it 0 s. In flight the row wait (`get_maxwait`, the near
+band's) is 0 s as well. On a cold cache the chunk is never on hand that
+fast: the native builder found none ("Only 0/1 chunks ready for mipmap
+5"), and the Python one painted the base and every coarser level, about
+8 per texture, in missing colour. X-Plane keeps them until it opens the
+texture again. B0 has no policy: its base waits `far_wait_seconds`,
+0.5 s. The logs (`Budget exhausted, will build mipmap N with
+missing_color` where N is the base level, and
+`native_mipmap_threshold_miss`):
+
+- `load`, B1 under `smooth`: all 1,984 new textures at their first read,
+  1,984 threshold misses, 16,128 to 16,218 levels (8.2 a texture). B0:
+  none, and 0 or 1 threshold miss.
+- ref1's cold flight (flown under `smooth`): the same 1,984 on the
+  loading screen (12:36 to 12:37) and 16,245 levels, which is all of
+  them. The 5,440 base builds in flight had no budget either, but the
+  chunk was always on hand. The 208,303 exhausted budgets are `smooth`'s
+  reads in flight filled from lower zooms, as designed
+  (`mm0_served_missing_bytes` 0).
+- `cruise-cold`, B1 under `smooth`: 2,390 base builds with no budget,
+  434 and 344 of them with no chunk on hand: 3,194 and 2,076 levels.
+- The user's flight of 2026-12-05: 1,984 at 22:19 to 22:20 while X-Plane
+  loaded the flight, 16,200 levels.
+
+So it was not bandwidth, and not the prefetcher's gap (the prediction
+plan's "The cold flight ran short" says otherwise). Under `balanced` the
+base already waited 0.5 s, as in B0, and B1's rerun at `balanced`
+(2026-12-07, without this fix) showed B0's counts on `load`: 0 and 9 levels.
+On `cruise-cold` it built 0 and 92.
+
+*Fixed 2026-12-05:* the base level waits for its chunk under every
+policy, up to `wait_bands.base_wait_seconds()`: the configured
+`far_wait_seconds` (0.5 s), never less, longer under `quality`. It holds
+for any build of the base level while it is not built (the header read, a
+far read of the coarse tail, a read of part of the base level), whatever
+the read's own budget, and only for it: a finer level in flight under
+`smooth` still waits for nothing. A chunk in memory or on disk costs no
+wait. `balanced` and `quality` do not change. What it costs: under
+`smooth`, the header read of a texture whose base chunk is not yet
+fetched waits up to 0.5 s in flight (none in ref1's flight; 344 to 434
+reads on `cruise-cold`). New counter `base_level_wait_floor`: base builds
+whose budget was raised. Tests in `test_base_level_wait.py`.
+
+*Confirmed 2026-12-05* on one `load` replay under `smooth` with the fix
+(B1's trace, line and config, run apart from the frozen bench in
+`D:\ao-bench\r18`):
+
+| | B0 (2 runs) | B1 (2 runs) | Fix |
+|---|---|---|---|
+| Levels in missing colour | 0, 9 | 16,218, 16,128 | **0** |
+| Base builds with no chunk on hand | 0, 1 | 1,984, 1,984 | 0 |
+| Time to the last read, s | 167.2, 139.0 | 140.8, 138.9 | 138.9 |
+| Header reads, mean | | 6 ms | 41 ms |
+| Reads p95, max | 204 / 153 ms, 39 / 0.5 s | 293 / 154 ms, 4.2 / 2.6 s | 77 ms, 0.4 s |
+| Reads that wanted a level, served real | 347, 347 | 189, 200 | 335 |
+| CPU, all; the worker | 130 / 129 s; 101 s | 110 / 103 s; 84 / 81 s | 131 s; 111 s |
+
+- The floor raised all 1,984 base builds, and every chunk came within
+  it. The header reads' wait (82 s in all against 12 s) runs on
+  X-Plane's loading threads side by side: the load took no longer.
+- The worker's extra CPU is mostly kernel time (59 s against 37 s): the
+  base levels are real now, so they are stored (5,948 level writes
+  against 4,047), as B0 did. B1's lower CPU on `load` in rounds 1 and 2
+  was partly this defect.
+- 17 near reads instead of 23: 8 reads fell in the middle band instead
+  (the replay's timing); every mipmap-0 byte was exact, as in every run.
 
 ## The plan
 
@@ -1444,14 +1514,14 @@ errors. Files in `D:\ao-traces\ref1\warm3` and `runs`.
 No code change on this branch.
 
 - **The cause and the fix are on branch `fix/r18-coarse-missing-color`**
-  (commit `893a2e26`, not merged, not pushed): under `smooth` the build
+  (commit `893a2e26`): under `smooth` the build
   of a new texture's base level got no wait, so on a cold cache it and
   every coarser level were painted in missing colour; the fix lets that
   one build wait up to `far_wait_seconds` under every policy. The
   branch's copy of R18 above holds the evidence, the fix and its
   confirming replay (a `load` replay under `smooth`: 0 painted levels
-  against 16,128 to 16,218, the load no longer). Take that copy when the
-  branch is merged.
+  against 16,128 to 16,218, the load no longer). *Merged 2026-12-07*,
+  with that copy.
 - **The slow flight heli1** (prediction plan, "Gate 0 on heli1") ran
   without the fix, under `smooth`: while X-Plane loaded the flight, 1,742
   textures had no base chunk in time and 15,678 levels were painted, 9 a
@@ -1469,8 +1539,8 @@ No code change on this branch.
   imagery. 44 % of the flight's textures have one. No
   stand-in mask was served, and the two decoded are over 99 % white: the
   browser seems to draw them black whatever they hold.
-- **The test that is left**, the user's: start AutoOrtho from the
-  branch's folder and load on ground at least 300 km from anything flown
+- **The test that is left**, the user's: start AutoOrtho from this
+  branch (the fix is merged) and load on ground at least 300 km from anything flown
   since the cache was emptied (X-Plane reads level 4 out to 290 km).
   With the fix `lower_mipmaps_built_with_missing_color` should stay near
   zero and `base_level_wait_floor` count about one per new texture. If
@@ -1482,8 +1552,8 @@ No code change on this branch.
 In the order of [roadmap.md](roadmap.md). Step 1b is done (2026-12-02);
 K4 closed 2026-12-05 (step 2a).
 
-R18's fix: the user's load test from its branch ("Implementation status",
-2026-12-06), then the merge, which is the user's call.
+R18's fix is merged (2026-12-07). Its load test ("Implementation status",
+2026-12-06) is the start of the flight that step 3a needs too.
 
 Step 1c:
 

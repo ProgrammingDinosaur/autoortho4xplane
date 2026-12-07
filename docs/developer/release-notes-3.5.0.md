@@ -14,11 +14,12 @@ text. This part above the line does not.
 - *Settled 2026-12-07:* memory on an empty cache. 2.2 GB for all processes
   against 2.0 GB at the default setting; the 4.5 GB came with "Never wait in
   flight", and is under "Known limits".
-- **The dark distant terrain fix (R18)** must be merged. It is not listed,
+- **The dark distant terrain fix (R18)** is merged, not flown. It is not listed,
   because the defect came with "Never wait in flight", which no release has
-  yet. Without the fix it belongs under "Known limits".
-- **The PYTHONPATH fix of 3.4.3** must be merged in from `main` first. It is
-  not listed, because 3.4.3 users already have it.
+  yet. If the flight still shows dark terrain, it belongs under "Known
+  limits".
+- *Settled 2026-12-07:* the PYTHONPATH fix of 3.4.3 is merged in from
+  `main`. It is not listed, because 3.4.3 users already have it.
 - **The upgrade section** describes what the code does. Read it again after
   the upgrade test on a copy of a 3.4.3 cache.
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and

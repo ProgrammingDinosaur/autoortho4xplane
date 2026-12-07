@@ -260,10 +260,10 @@ read on `load`; B1 with diagnostics off: 517 s CPU on `cruise-cold`.
   its one chunk never came in time and that level and every coarser one
   were painted in missing colour (1,984 textures on `load`, all of
   them). B0 and `balanced` wait `far_wait_seconds` (0.5 s) there. Fixed
-  on branch `fix/r18-coarse-missing-color`, not merged yet: that build
+  on branch `fix/r18-coarse-missing-color`, merged 2026-12-07: that build
   now waits at least `far_wait_seconds` under every policy. A `load`
-  replay under `smooth` with the fix painted no level (the branch's
-  ready share plan, R18). *2026-12-06:* the slow reference flight,
+  replay under `smooth` with the fix painted no level (ready share
+  plan, R18). *2026-12-06:* the slow reference flight,
   flown without the fix, painted 15,678 levels while loading, and the
   user sees them as black, not olive, which is not explained yet; the
   fix waits for a load on ground not flown (ready share plan,
