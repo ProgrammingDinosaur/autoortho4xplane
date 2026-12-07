@@ -11,6 +11,7 @@ import platform
 import argparse
 import concurrent.futures
 import threading
+import socket
 import socketserver
 import logging.handlers
 import pickle
@@ -226,6 +227,9 @@ class _ThreadedStatsServer(multiprocessing.managers.Server):
                     return
                 time.sleep(0.05)
                 continue
+            if self.stop_event.is_set():
+                connection.close()
+                return
             threading.Thread(
                 target=self.handle_request,
                 args=(connection,),
@@ -235,6 +239,12 @@ class _ThreadedStatsServer(multiprocessing.managers.Server):
 
     def stop(self, timeout: float = 2.0):
         self.stop_event.set()
+        try:
+            # Closing a socket does not end another thread's accept() on
+            # Linux: that thread stayed, and every stop waited out the timeout.
+            socket.create_connection(self.address, timeout=0.5).close()
+        except OSError:
+            pass
         try:
             self.listener.close()
         except Exception:

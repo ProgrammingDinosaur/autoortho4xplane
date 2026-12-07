@@ -2,6 +2,7 @@
 
 import multiprocessing
 import os
+import time
 import types
 
 import pytest
@@ -63,8 +64,10 @@ def test_stop_ends_the_server_and_a_new_session_starts_clean():
     ao.AOMount.start_stats_manager(obj)
     aostats.inc_stat("x", 5)
     server = obj.stats_manager
+    started = time.monotonic()
     ao.AOMount.stop_stats_manager(obj)
     assert not server._accept_thread.is_alive()
+    assert time.monotonic() - started < 1.5  # it did not wait out its 2 s
     ao.AOMount.start_stats_manager(obj)
     try:
         assert obj._shared_store.get("x", 0) == 0
