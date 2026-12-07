@@ -1481,14 +1481,14 @@ errors. Files in `D:\ao-traces\ref1\warm3` and `runs`.
 No code change on this branch.
 
 - **The cause and the fix are on branch `fix/r18-coarse-missing-color`**
-  (commit `893a2e26`, not merged, not pushed): under `smooth` the build
+  (commit `893a2e26`): under `smooth` the build
   of a new texture's base level got no wait, so on a cold cache it and
   every coarser level were painted in missing colour; the fix lets that
   one build wait up to `far_wait_seconds` under every policy. The
   branch's copy of R18 above holds the evidence, the fix and its
   confirming replay (a `load` replay under `smooth`: 0 painted levels
-  against 16,128 to 16,218, the load no longer). Take that copy when the
-  branch is merged.
+  against 16,128 to 16,218, the load no longer). *Merged 2026-12-07*,
+  with that copy.
 - **The slow flight heli1** (prediction plan, "Gate 0 on heli1") ran
   without the fix, under `smooth`: while X-Plane loaded the flight, 1,742
   textures had no base chunk in time and 15,678 levels were painted, 9 a
@@ -1506,8 +1506,8 @@ No code change on this branch.
   imagery. 44 % of the flight's textures have one. No
   stand-in mask was served, and the two decoded are over 99 % white: the
   browser seems to draw them black whatever they hold.
-- **The test that is left**, the user's: start AutoOrtho from the
-  branch's folder and load on ground at least 300 km from anything flown
+- **The test that is left**, the user's: start AutoOrtho from this
+  branch (the fix is merged) and load on ground at least 300 km from anything flown
   since the cache was emptied (X-Plane reads level 4 out to 290 km).
   With the fix `lower_mipmaps_built_with_missing_color` should stay near
   zero and `base_level_wait_floor` count about one per new texture. If
@@ -1519,8 +1519,8 @@ No code change on this branch.
 In the order of [roadmap.md](roadmap.md). Step 1b is done (2026-12-02);
 K4 closed 2026-12-05 (step 2a).
 
-R18's fix: the user's load test from its branch ("Implementation status",
-2026-12-06), then the merge, which is the user's call.
+R18's fix is merged (2026-12-07). Its load test ("Implementation status",
+2026-12-06) is the start of the flight that step 3a needs too.
 
 Step 1c:
 

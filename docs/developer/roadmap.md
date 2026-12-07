@@ -28,7 +28,7 @@ changes state, change it here and in its plan's status line.
 | [resource-usage-plan.md](resource-usage-plan.md) | Where RAM and CPU go by design | implemented |
 | [performance-gap-plan.md](performance-gap-plan.md) | The gap to OrthoStudio XP Live | implemented in code; its baseline and definition of done are not measured (steps 2 and 11 below); B0's rounds 1 and 2 ran 2026-12-05; this branch's runs are to be run again at the packaged wait policy before its figures count |
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
-| [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c), K2 closes on its flight; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, not flown, not merged |
+| [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c), K2 closes on its flight; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged 2026-12-07, not flown |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), not flown |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour) |
 
@@ -72,11 +72,11 @@ built. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.md).
 | What | Why | Who | State |
 |---|---|---|---|
 | Step 3a's cold replays of ref1 and heli1, then one flight | the new prefetcher has only been replayed | replays: idle PC; flight: the user | replays done 2026-12-06, exit met (step 3a); flight to do |
-| R18's fix tried on one load, then merged | dark distant terrain in new areas under `smooth` | the user | to do |
+| R18's fix merged, and tried on one load | dark distant terrain in new areas under `smooth` | the user, at the start of step 3a's flight | merged 2026-12-07; load to do |
 | B1's runs again at `balanced`, and its report | imagery quality (definition of done 10) was not compared fairly, and B1's worker held 4.5 GB on a cold cache against B0's 1.7 GB | idle PC, about 2 h 20 min | **done 2026-12-07**: quality not lower than B0; 1.9 GB at `balanced`, so the 4.5 GB came with `smooth`, up to the memory limit. The notes say so under "Known limits" |
 | An upgrade from a 3.4.3 cache folder (a copy), with the packaged build: the chunk files move, a stop in the middle resumes, nothing is downloaded again; then back to 3.4.3 | the packed chunk store moves every user's imagery, and is the change that is hardest to take back | idle PC | to do |
-| `main` merged in: `f6828223` (mount workers and `PYTHONPATH`, in 3.4.3) is on neither `develop` nor this branch | a 3.4.3 fix would be lost | | to do |
-| The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: a library without native reads, since rebuilt, and no FUSE driver on the test machine | idle PC; CI | to do |
+| `main` merged in: `f6828223` (mount workers and `PYTHONPATH`, in 3.4.3) was on neither `develop` nor this branch | a 3.4.3 fix would be lost | | **done 2026-12-07** |
+| The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: a library without native reads, since rebuilt, and no FUSE driver on the test machine | idle PC; CI | per file done 2026-12-07 on the merged code (`7490a5f9`): all 150 files, the same 91 tests that fail or cannot run on this PC as on `b189b34a` and no new one; CI to do |
 
 Definition of done 5 and 8 of the performance plan do not hold the rc back.
 8 misses its targets but is better than B0. 5 misses them too: on new
@@ -160,17 +160,15 @@ measured yet.
 
 Waiting on a test or on an idle PC:
 
-- **R18's fix** (branch `fix/r18-coarse-missing-color`, confirmed on a
-  `load` replay, not flown, not merged): one load from the branch's
-  folder on ground not flown since the cache was emptied. If the distant
-  terrain is still black, there is a second defect (ready share plan,
-  "Implementation status", 2026-12-06).
-- **Step 3a's flight.** Its exit is met (decided 2026-12-06, step 3a's row):
-  a cold replay of ref1 and of heli1, each into an empty cache of its own: miss causes other
-  than `late` under 5 % of the asks, and the waste counters beside the
-  simulator's waste. Before step 6, so that P3 starts from measured misses.
+- **One flight from this branch under `smooth`, on ground not flown since
+  the cache was emptied.** Its loading screen tests R18's fix (merged
+  2026-12-07, confirmed on a `load` replay only): if the distant terrain is
+  still black, there is a second defect (ready share plan, "Implementation
+  status", 2026-12-06). The rest tests step 3a's prefetcher, whose exit the
+  cold replays met (decided 2026-12-06). Before step 6, so that P3 starts
+  from measured misses.
 
-These two, with the checks under "Releases", are what 3.5.0-rc-1 waits
+That flight, with the checks under "Releases", is what 3.5.0-rc-1 waits
 for.
 
 Next code, proposed in this order:
