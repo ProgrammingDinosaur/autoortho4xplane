@@ -15,6 +15,11 @@ Typical use, in the mount (see autoortho_fuse.py):
 * ``release`` unregisters it, which waits for reads in flight.
 * Once a second :meth:`drain` hands over the wanted-level samples the C code
   gathered, for the paging model.
+
+The native open (ready share plan, step 1c; aofast 1.3.0) adds the mount's
+``getattr``, ``open`` and ``release`` (:meth:`NativeReads.install_opens`), the
+table of ready paths they answer from (:meth:`ready_put`) and the notes of what
+they answered (:meth:`notes`). The Python half is ``native_open.py``.
 """
 import ctypes
 import logging
@@ -25,6 +30,7 @@ from ctypes import (
     POINTER, Structure, c_char_p, c_int, c_int32, c_int64, c_size_t, c_uint16,
     c_uint32, c_uint64, c_void_p, c_wchar_p,
 )
+from typing import NamedTuple
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +66,51 @@ class Stats(Structure):
     ]
 
 
+class Note(Structure):
+    """Something the native open answered (``aofast_note``)."""
+
+    _fields_ = [
+        ("kind", c_int32),
+        ("mount", c_int32),
+        ("row_id", c_uint32),
+        ("flags", c_int32),
+        ("handle", c_uint64),
+        ("tid", c_int64),
+        ("end_ns", c_int64),
+        ("took_ns", c_int64),
+    ]
+
+
+NOTE_OPEN, NOTE_RELEASE, NOTE_UNREAD, NOTE_GETATTR = 1, 2, 3, 4
+ENTRY_GETATTR, ENTRY_FGETATTR, ENTRY_OPEN, ENTRY_RELEASE = 0, 1, 2, 3
+
+
+class OpenStats(Structure):
+    _fields_ = [
+        ("getattrs", c_int64),
+        ("opens", c_int64),
+        ("opens_unread", c_int64),
+        ("late_opens", c_int64),
+        ("releases_queued", c_int64),
+        ("notes_dropped", c_int64),
+        ("rows", c_int64),
+        ("puts_refused", c_int64),
+        ("misses_dds", c_int64),
+        ("no_slot", c_int64),
+    ]
+
+
+class StatTemplate(NamedTuple):
+    """A texture's ``struct stat`` with size and times left to native code."""
+
+    data: bytes
+    size_offset: int
+    time_offsets: tuple
+    time_width: int
+
+
+# int bind(const char *path, uint64_t handle)
+BIND_FN = ctypes.CFUNCTYPE(c_int, c_char_p, c_uint64)
 # int read(const char *path, char *buf, size_t size, int64_t offset, void *fi)
 READ_FN = ctypes.CFUNCTYPE(c_int, c_char_p, c_void_p, c_size_t, c_int64, c_void_p)
 
@@ -69,6 +120,11 @@ def is_tagged(fh) -> bool:
         return bool(int(fh) & TAG)
     except (TypeError, ValueError):
         return False
+
+
+def _path_bytes(path: str) -> bytes:
+    """A path as FUSE passes it (mfusepy decodes it the same way)."""
+    return path.encode("utf-8", "surrogateescape")
 
 
 def _library_path():
@@ -145,6 +201,10 @@ class NativeReads:
         lib.aofast_table_set.restype = c_int32
         lib.aofast_recolour.argtypes = [POINTER(c_uint16), c_void_p, c_int64, c_int64, c_int32]
         lib.aofast_recolour.restype = None
+        # aofast 1.3.0: the native open. Older libraries lack it.
+        self.opens_supported = hasattr(lib, "aofast_open_attach")
+        if self.opens_supported:
+            self._declare_opens(lib, register_args)
         # Season tables in the library's entries: id(table) -> [entry, opens
         # using it, the table (kept so its id stays its own)].
         self._tables = {}
@@ -155,6 +215,40 @@ class NativeReads:
         self._keep = {}
         self._lock = threading.Lock()
         self._levels_cache = {}
+
+    def _declare_opens(self, lib, register_args):
+        lib.aofast_open_attach.argtypes = [c_int32, c_int32] + [c_void_p] * 4 + [BIND_FN]
+        lib.aofast_open_attach.restype = c_int32
+        lib.aofast_open_entry.argtypes = [c_int32, c_int32]
+        lib.aofast_open_entry.restype = c_void_p
+        lib.aofast_open_template.argtypes = [
+            c_int32, c_char_p, c_int32, c_int32, POINTER(c_int32), c_int32, c_int32,
+        ]
+        lib.aofast_open_template.restype = c_int32
+        lib.aofast_open_enable.argtypes = [c_int32, c_int32]
+        lib.aofast_open_enable.restype = c_int32
+        lib.aofast_open_trace.argtypes = [c_int32]
+        lib.aofast_open_trace.restype = None
+        lib.aofast_ready_put.argtypes = [c_char_p, c_int64, c_uint32]
+        lib.aofast_ready_put.restype = c_int32
+        lib.aofast_ready_drop.argtypes = [c_char_p]
+        lib.aofast_ready_drop.restype = c_int32
+        lib.aofast_ready_clear.argtypes = []
+        lib.aofast_ready_clear.restype = None
+        lib.aofast_ready_find.argtypes = [c_char_p, POINTER(c_int64), POINTER(c_uint32)]
+        lib.aofast_ready_find.restype = c_int32
+        lib.aofast_slot_size.argtypes = [c_uint64]
+        lib.aofast_slot_size.restype = c_int64
+        lib.aofast_notes.argtypes = [POINTER(Note), c_int32]
+        lib.aofast_notes.restype = c_int32
+        lib.aofast_get_open_stats.argtypes = [POINTER(OpenStats)]
+        lib.aofast_get_open_stats.restype = None
+        lib.aofast_now_ns.argtypes = []
+        lib.aofast_now_ns.restype = c_int64
+        bind = lib.aofast_bind_w if sys.platform == "win32" else lib.aofast_bind
+        bind.argtypes = [c_uint64, c_wchar_p if sys.platform == "win32" else c_char_p] + register_args
+        bind.restype = c_int32
+        self._bind = bind
 
     # -- install ----------------------------------------------------------
 
@@ -186,9 +280,71 @@ class NativeReads:
         """After the mount's FUSE loop returned."""
         if mount is None or mount < 0:
             return
+        if self.opens_supported:
+            self._lib.aofast_open_enable(int(mount), 0)
         self._lib.aofast_detach(int(mount))
         with self._lock:
             self._keep.pop(mount, None)
+            # The struct still points at the native entries, which still
+            # point at these: kept for a late callback, one set per mount.
+            opens = self._keep.pop((mount, "opens"), None)
+            if opens is not None:
+                self._keep[(mount, "opens gone")] = opens
+
+    def install_opens(self, mount: int, ops, flags_offset: int, bind) -> bool:
+        """Swap ``getattr``, ``open`` and ``release`` of a mount's struct too.
+
+        ``bind(path, handle)`` opens the texture behind a handle the native
+        open gave out (:meth:`bind`, or :meth:`disable`). Nothing is answered
+        natively before :meth:`enable_opens`. False: nothing changed.
+        """
+        if not self.opens_supported or mount < 0:
+            return False
+
+        def address(field):
+            return ctypes.cast(field, c_void_p).value if field else None
+
+        # FUSE 2 has getattr(path, st) and fgetattr(path, st, fi); FUSE 3 has
+        # one getattr, with fi.
+        fuse2 = hasattr(ops, "fgetattr")
+        swaps = {"open": ENTRY_OPEN, "release": ENTRY_RELEASE}
+        if fuse2:
+            swaps["getattr"] = ENTRY_GETATTR
+            if address(ops.fgetattr):
+                swaps["fgetattr"] = ENTRY_FGETATTR
+        else:
+            swaps["getattr"] = ENTRY_FGETATTR
+        originals = {name: getattr(ops, name) for name in swaps}
+        if not all(address(field) for field in originals.values()):
+            return False
+        getattr2 = address(originals["getattr"]) if fuse2 else None
+        getattr3 = address(originals.get("fgetattr")) if fuse2 else address(originals["getattr"])
+        thunk = BIND_FN(bind)
+        keep = getattr(ops, "_objects", None)
+        if not self._lib.aofast_open_attach(
+            mount, int(flags_offset), getattr2, getattr3,
+            address(originals["open"]), address(originals["release"]), thunk,
+        ):
+            return False
+        with self._lock:
+            self._keep[(mount, "opens")] = (originals, thunk, keep and dict(keep))
+        for name, which in swaps.items():
+            entry = self._lib.aofast_open_entry(mount, which)
+            setattr(ops, name, ctypes.cast(c_void_p(entry), type(originals[name])))
+        return True
+
+    def set_open_template(self, mount: int, template: StatTemplate) -> bool:
+        offsets = (c_int32 * len(template.time_offsets))(*template.time_offsets)
+        return bool(self._lib.aofast_open_template(
+            mount, template.data, len(template.data), template.size_offset,
+            offsets, len(template.time_offsets), template.time_width,
+        ))
+
+    def enable_opens(self, mount: int, enabled: bool) -> bool:
+        return bool(self._lib.aofast_open_enable(mount, 1 if enabled else 0))
+
+    def trace_opens(self, enabled: bool) -> None:
+        self._lib.aofast_open_trace(1 if enabled else 0)
 
     def attach_callback(self, callback) -> int:
         """Attach a plain Python read callback (tests): returns the mount."""
@@ -279,6 +435,24 @@ class NativeReads:
         ``table`` is the season colour table to apply, or None. The entry
         must be given back with :meth:`release_table` after unregister.
         """
+        return self._with_file(
+            self._register, path, size, mtime_ns, levels, row_start, row_bytes,
+            rows, verified_rows, finest_level, block_size, table,
+        )
+
+    def bind(self, handle, path, size, mtime_ns, levels, row_start, row_bytes,
+             rows, verified_rows=(), finest_level=0, block_size=8, table=None):
+        """:meth:`register` for a handle the native open gave out:
+        ``(handle, table entry)``, or ``(0, -1)`` (then :meth:`disable` it)."""
+        bound, entry = self._with_file(
+            lambda *args: self._bind(int(handle), *args),
+            path, size, mtime_ns, levels, row_start, row_bytes, rows,
+            verified_rows, finest_level, block_size, table,
+        )
+        return (int(handle), entry) if bound else (0, -1)
+
+    def _with_file(self, call, path, size, mtime_ns, levels, row_start,
+                   row_bytes, rows, verified_rows, finest_level, block_size, table):
         if not levels or len(levels) > MAX_LEVELS or rows > MAX_ROWS:
             return 0, -1
         bits = 0
@@ -290,7 +464,7 @@ class NativeReads:
             entry = self.acquire_table(table)
             if entry < 0:
                 return 0, -1
-        handle = int(self._register(
+        handle = int(call(
             self._encode(path), int(size), int(mtime_ns), self._levels(levels),
             len(levels), int(row_start), int(row_bytes), int(rows), bits,
             int(finest_level), int(block_size), int(entry),
@@ -299,6 +473,45 @@ class NativeReads:
             self.release_table(entry)
             return 0, -1
         return handle, entry
+
+    def slot_size(self, handle) -> int:
+        """The size an open reported, or -1 when it is not open natively."""
+        return int(self._lib.aofast_slot_size(int(handle)))
+
+    # -- the ready table and the notes (native_open.py) --------------------
+
+    def ready_put(self, path: str, size: int, row_id: int) -> bool:
+        return bool(self._lib.aofast_ready_put(_path_bytes(path), int(size), int(row_id)))
+
+    def ready_drop(self, path: str) -> bool:
+        return bool(self._lib.aofast_ready_drop(_path_bytes(path)))
+
+    def ready_clear(self) -> None:
+        self._lib.aofast_ready_clear()
+
+    def ready_find(self, path: str):
+        """``(size, row id)`` of a path, or None."""
+        size, row_id = c_int64(), c_uint32()
+        if not self._lib.aofast_ready_find(
+            _path_bytes(path), ctypes.byref(size), ctypes.byref(row_id)
+        ):
+            return None
+        return size.value, row_id.value
+
+    def notes(self, cap=4096) -> list:
+        """The oldest notes, at most ``cap``."""
+        out = (Note * cap)()
+        n = self._lib.aofast_notes(out, cap)
+        return list(out[:max(0, n)])
+
+    def now_ns(self) -> int:
+        """The clock of the notes."""
+        return int(self._lib.aofast_now_ns())
+
+    def open_stats(self) -> dict:
+        out = OpenStats()
+        self._lib.aofast_get_open_stats(ctypes.byref(out))
+        return {name: int(getattr(out, name)) for name, _t in OpenStats._fields_}
 
     def mark_verified(self, handle, rows) -> bool:
         bits = 0
