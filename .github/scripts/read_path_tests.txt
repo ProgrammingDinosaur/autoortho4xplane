@@ -18,6 +18,7 @@ autoortho/tests/test_read_classifier.py
 autoortho/tests/test_read_wait_settled.py
 autoortho/tests/test_wait_policy.py
 autoortho/tests/test_wait_bands.py
+autoortho/tests/test_base_level_wait.py
 autoortho/tests/test_late_arrivals.py
 autoortho/tests/test_real_from_index.py
 autoortho/tests/test_fallback_imagery.py
@@ -53,6 +54,8 @@ autoortho/tests/test_prefetch_ledger_hooks.py
 autoortho/tests/test_prefetch_queue.py
 autoortho/tests/test_paging_prefetch.py
 autoortho/tests/test_spatial_prefetcher.py
+autoortho/tests/test_prefetch_corridor.py
+autoortho/tests/test_flight_path.py
 autoortho/tests/test_load_ahead.py
 
 # Downloads

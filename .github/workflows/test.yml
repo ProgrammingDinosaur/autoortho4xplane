@@ -90,7 +90,11 @@ jobs:
         python-version: '3.14'
 
     - name: Setup
-      run: python -m pip install -U -r requirements.txt
+      # WinFsp: mfusepy does not import without a FUSE library, and the mount
+      # code the tests drive imports mfusepy.
+      run: |
+        choco install winfsp -y --no-progress
+        python -m pip install -U -r requirements.txt
 
     - name: Check that a library without native reads fails, not skips
       shell: bash
