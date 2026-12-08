@@ -82,10 +82,9 @@ publication is the user's decision.
 1. One short flight at the packaged settings (`balanced`), with the packaged build
    of `4707e185` (`D:/ao-traces/start-balanced-flight.cmd`).
 2. One screenshot for the notes (Home while the imagery cache is being moved). The
-   chart and the other screenshot are in since 2026-12-08. Proposed, not needed for
-   the release: the chart's replays again with 3.4.3 itself and the final 3.5.0
-   (about 2 h 45 min of an idle PC), because its two sides are the code before this
-   work and a build of 2026-12-05.
+   chart and the other screenshot are in since 2026-12-08. The chart's two sides are the
+   code before this work and a build of 2026-12-05; they are not replayed again with
+   3.4.3 and the final 3.5.0 (decided 2026-12-08: the tests done are enough).
 3. Pull request 533 merged into this branch, this branch into `develop`, which also
    brings in 537 (below). 534 was only a demonstration for 533 and is to be closed.
 4. `release/3.5.0` to `main`, as under "How it is cut".

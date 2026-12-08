@@ -13,9 +13,8 @@ text. This part above the line does not.
   `balanced`"). Neither side is a released version, and the text says so: "before"
   is `f315eab8` (3.4.2 and two fixes 3.4.3 does not have), "3.5.0" is
   `b189b34a`, without the new prefetch, the native open and R19's fix.
-- **Proposed 2026-12-08: the same replays with 3.4.3 itself and the final 3.5.0**, so
-  that the chart compares the two releases. Two rounds, about 2 h 45 min of an
-  idle PC. Until then the chart stays as it is.
+- *Settled 2026-12-08:* the chart stays as it is. Replaying 3.4.3 itself against the
+  final 3.5.0 was proposed, and the user decided that the tests done are enough.
 - **Images.** They are in `docs/imgs/release-3.5.0` and linked by relative paths, which
   work in this file only. In the pull request each path becomes
   `https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/<commit>/docs/imgs/release-3.5.0/...`,
