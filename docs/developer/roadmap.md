@@ -82,8 +82,9 @@ publication is the user's decision.
 1. The native libraries in the repository rebuilt, and pull request 533's tests run again. The run
    of 2026-12-08 failed `test_classify_matches_python` on Windows and Linux: those jobs load the library
    in the repository, last built 2026-12-02, without R20's fix. Releases compile their own. The same run
-   failed 7 timing tests of `test_base_level_wait.py` on Windows, on a machine that was slower than usual;
-   they pass on the user's PC and on Linux, so a second run has to show whether that was all.
+   failed 7 tests of `test_base_level_wait.py` on Windows. Creating the chunk store's database probably took over
+   1 s on that machine and used up the wait they measure: a delay of 1.1 s there fails the same 7 of 12 here.
+   The tests now create it first (2026-12-08).
 2. One screenshot for the notes (Home while the imagery cache is being moved). The
    chart and the other screenshot are in since 2026-12-08. The chart's two sides are the
    code before this work and a build of 2026-12-05; they are not replayed again with
