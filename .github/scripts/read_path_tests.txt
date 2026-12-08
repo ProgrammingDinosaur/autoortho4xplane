@@ -32,6 +32,7 @@ autoortho/tests/test_dds_size_estimation.py
 autoortho/tests/test_tile_memory_lifecycle.py
 autoortho/tests/test_chunk_grid_close_race.py
 autoortho/tests/test_eviction_guard.py
+autoortho/tests/test_eviction_pause.py
 autoortho/tests/test_stats_server_thread.py
 
 # Caches

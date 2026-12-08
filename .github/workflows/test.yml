@@ -163,6 +163,39 @@ jobs:
         AO_TEST_AOFAST_LIB="$PWD/aofast-test.so" python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_open.py
         AO_TEST_AOFAST_LIB="$PWD/aofast-test.so" python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_reads.py
 
+  # The native reads and opens are on by default on macOS too. This builds the
+  # library the way a release does and drives it through mfusepy's callbacks;
+  # it mounts nothing (macFUSE's kernel extension cannot be approved here).
+  test-native-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      AO_REQUIRE_NATIVE: '1'
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.14'
+
+    - name: Setup
+      # macFUSE: mfusepy does not import without a FUSE library, and takes the
+      # layout of struct stat from the one it finds.
+      run: |
+        brew install libomp jpeg-turbo
+        brew install --cask macfuse
+        python -m pip install -U -r requirements.txt
+
+    - name: Build the native library from this source
+      run: make -B -C autoortho/aopipeline -f Makefile.macos release-bundle
+
+    - name: Test the native reads and opens
+      run: |
+        export AO_TEST_AOFAST_LIB="$PWD/autoortho/aopipeline/lib/macos/libaopipeline.dylib"
+        python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_open.py
+        python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_reads.py
 
   test-windows:
     runs-on: windows-latest
