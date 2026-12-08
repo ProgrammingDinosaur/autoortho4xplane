@@ -24,8 +24,9 @@ text. This part above the line does not.
 - *Settled 2026-12-07:* the upgrade section, tested on a copy of an old cache
   (roadmap, "The upgrade test"). What it said about going back was wrong and is
   corrected: 3.4.3 uses few of the built textures.
-- **The native open** is listed as an experiment, off by default. If the replay
-  and the flight say it ships on, it belongs under "Main changes".
+- **The native open** is listed as an experiment, off by default. Its replay
+  passed (2026-12-07). If a flight with it on is clean and it ships on, it
+  belongs under "Main changes".
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
   Home while the imagery cache is being moved.
 

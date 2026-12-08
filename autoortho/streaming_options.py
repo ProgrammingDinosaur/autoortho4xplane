@@ -36,7 +36,7 @@ DEFAULTS = {
     # Ready share plan, K5: on where it was flown (Windows); Linux and macOS
     # are beta for it.
     "native_direct_reads": system_type == "windows",
-    # Ready share plan, step 1c: off until its replay and flight.
+    # Ready share plan, step 1c: its replay passed; off until its flight.
     "native_open": False,
 }
 

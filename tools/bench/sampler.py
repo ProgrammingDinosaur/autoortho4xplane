@@ -152,16 +152,14 @@ class ProcessTreeSampler:
                 "write_bytes": int(last["write_bytes"] - base["write_bytes"]),
                 "alive_at_end": last["t"] >= end_t - self.interval / 2,
             })
-        # The tree over time: memory and processes alive at each second.
-        timeline: Dict[float, int] = {}
-        alive: Dict[float, set] = {}
+        # The tree at each pass: the samples of one pass share their time. (By
+        # the second, two passes in one second counted every process twice.)
+        timeline: Dict[float, Dict[int, int]] = {}
         for pid, samples in self.samples.items():
             for s in samples:
                 if s["t"] >= since:
-                    key = round(s["t"])
-                    timeline[key] = timeline.get(key, 0) + s["working_set"]
-                    alive.setdefault(key, set()).add(pid)
-        totals = list(timeline.values()) or [0]
+                    timeline.setdefault(s["t"], {})[pid] = s["working_set"]
+        totals = [sum(pids.values()) for pids in timeline.values()] or [0]
         return {
             "processes": sorted(processes, key=lambda p: -p["cpu_s"]),
             "total_cpu_s": round(sum(p["cpu_s"] for p in processes), 3),
@@ -170,7 +168,7 @@ class ProcessTreeSampler:
             "total_working_set_peak": int(max(totals)),
             # Most processes alive at once (was every process ever seen, so a
             # broker that restarted counted twice), and every one seen.
-            "process_count_peak": max((len(p) for p in alive.values()), default=0),
+            "process_count_peak": max((len(p) for p in timeline.values()), default=0),
             "processes_seen": len(processes),
             "threads_total_median": sum(p["threads_median"] for p in processes),
         }

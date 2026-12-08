@@ -749,8 +749,36 @@ On Linux (WSL, no mount): the library compiles without warnings,
 reports no race in either (a deliberate race in the same setup is reported).
 macOS is not built.
 
-Not done: the warm replay of ref1 with the switch on and off, and the
-flight. They decide whether it ships on.
+**K2's rule on the warm replay (2026-12-07): passed with the switch on, missed
+with it off.** ref1 at real speed (124 minutes) on an idle PC, one run each way
+from identical copies of a filled cache, `balanced`, the same aofast 1.3.0. Times
+are the client's, so they include the queue in front of each callback:
+
+| ref1, warm | Off | On | Rule |
+|---|---|---|---|
+| Opens that read nothing (55,632): open median | 0.79 ms | **0.31 ms** | under 0.5 ms |
+| The same, opens and closes per 25 minutes | 16.7 s | **10.8 s** | under 15 s |
+| The same, open p95 | 4.2 ms | 3.8 ms | |
+| Opens that read (11,500): open median, p95 | 0.70, 1.15 ms | 0.36, 0.57 ms | |
+| All opens and closes, whole flight | 93.8 s | 58.2 s | |
+| All reads (75,277), whole flight | 23.2 s | 26.2 s | |
+| Reads p50, p95, p99, max | 0.06, 1.42, 1.68, 191 ms | 0.12, 1.43, 1.69, 290 ms | |
+| Read errors | 0 | 0 | none |
+| AutoOrtho's CPU | 341 s | 328 s | |
+| Working set of all processes, median; worker's peak | 0.85 GB; 1.25 GB | 0.85 GB; 1.41 GB | |
+| Downloaded (prefetch) | 0.58 GB | 0.56 GB | |
+
+- C answered 59,843 of the 67,132 opens, and 48,343 of those never reached
+  Python. The other 7,289 are mostly a texture's first open, which always goes
+  to Python (7,260 textures).
+- **On an idle PC the gain is small:** 33 s less of X-Plane's waiting in 124
+  minutes, opens, closes and reads together. The CPU (4 % less) is one run each
+  way, and the prefetch did not download the same amount, so it shows no more
+  than that the switch does not cost CPU. Under load the gap was wider (above:
+  7.2 ms against 1.7 ms).
+- The replay does not cover X-Plane itself. No flight has been flown with it.
+
+Not done: the flight. It decides whether it ships on.
 
 The code differs from the design in five places:
 
@@ -1525,6 +1553,10 @@ errors. Files in `D:\ao-traces\ref1\warm3` and `runs`.
 | AutoOrtho's CPU; working set median, peak | 436 s; 3.4 GB, 7.0 GB | 312 s; 1.0 GB, 1.5 GB |
 | Texture written; tile buffers, median | 2.1 GB; 1.1 GB | 0.07 GB; 0 |
 
+*2026-12-07:* the two peaks may be up to twice too high. The sampler added two
+passes that fell in the same second (fixed in `tools/bench/sampler.py`). Medians
+and the peaks of single processes were right.
+
 - **K4 closed**: 0 % of the opens that read in flight were refused or
   fell back (target under 5 %). The levels the cold flight kept were
   enough for every level X-Plane read, so the live tiles of warm 2 were
@@ -1591,8 +1623,8 @@ Step 1c:
    right, the size `getattr` must match), then the code, then one flight.
    K2 closes on that flight.
    *Merged 2026-12-07*, off by default (under K6, "Step 1c"): it ran on a
-   real mount with the same bytes on and off. Left: the warm replay of ref1
-   on and off on an idle PC, then the flight.
+   real mount with the same bytes on and off, and the warm replay of ref1 met
+   K2's rule the same day. Left: the flight.
 
 Not blocking: a second route flown twice at max zoom 16, for the rule
 that numbers come from two routes.
