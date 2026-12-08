@@ -201,7 +201,7 @@ static void classify(const int64_t *starts, int32_t n, int64_t *last_end,
     } else if (data_start == *last_end) {
         *wanted_out = -1;
         *first_needed_out = first;
-    } else if (last > first) {
+    } else if (last > first && offset % XPLANE_CHUNK == 0) {
         *wanted_out = first + 1;
         *first_needed_out = first + 1;
     } else {

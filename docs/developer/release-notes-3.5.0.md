@@ -40,8 +40,10 @@ text. This part above the line does not.
   too, and listed under "Fixes". Shorter pauses by Python itself stay, as in 3.4.3,
   and are under "Known limits". The text does not say that the reads over 1 s of
   the test flight are gone: the replay had none, with or without the fix.
-- **The flight on Balanced**, the default, is still to be flown. If it shows
-  anything, "Known limits" changes.
+- **The flight on Balanced** is being flown (2026-12-08). It showed R20 (pale bands on
+  distant textures), which is fixed and listed under "Fixes"; a replay and a look in X-Plane
+  have to confirm it. Memory was 4.5 GB after 40 minutes, not the "about 2 GB" under
+  "Known limits": to be explained, or the text changes.
 - *Settled 2026-12-08:* pull request 537 (self-updates that fail on Windows, issue
   531) is in, tested with packaged builds (roadmap, "The self-update test"), and
   listed under "Fixes" and "Heads-up when upgrading".
@@ -143,6 +145,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - The texture cache counted partly filled textures at their full size, so it could remove scenery you had just flown over while using a fraction of its limit.
 - With a low memory limit, AutoOrtho could keep dropping and rebuilding textures without freeing any memory.
 - Each time AutoOrtho freed memory, all texture reads could stop for up to 0.8 seconds.
+- Distant textures could show a band of blurry, differently coloured imagery along their southern edge.
 - Saving a texture twice at the same time could leave a cached texture with missing parts.
 - When a texture read fails, X-Plane now gets the imagery AutoOrtho already has for it, if there is any, instead of a flat colour.
 - The scenery list no longer asks GitHub for release information at every refresh, which could also end in a crash report.

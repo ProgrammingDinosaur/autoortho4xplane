@@ -524,6 +524,26 @@ The flight's reads were slower than ref1's for other reasons too: X-Plane read
 times the wait. R18's fix is part of that, since a new texture's base level now
 waits for its image; how much is not measured.
 
+**R20. A pale band along the south edge of distant textures.** Seen by the user on
+the flight on Balanced (2026-12-08), as "yellower rectangles" that are gone closer by. From
+the screenshot, one is 9.6 km long and 1.5 km high: one texture wide, its last 16 %.
+
+When X-Plane reads a texture from level 2 or finer, the first read is followed by one of
+the file's last 16 pages, and then by everything between (665 times by 11:46, 422
+textures). In an 8192 px texture those pages start inside level 4 and hold its last
+15.7 %. `read_pattern.classify` took them for X-Plane's chunk for level 5, which starts with
+the tail of level 4, and so did not ask for level 4. If level 4 was not built yet, the bytes were
+stretched from the base level and never read again. The base level is ZL12, which Bing has
+from another season there (levels 0 to 4, ZL17 to ZL13, agree within 2 of 255), so the band is easy to
+see. Nothing counted it, and nothing wrong is stored in the texture cache. 3.4.3 has the
+same rule.
+
+*Fixed the same day:* only a read that starts on a 64 KB boundary can have such a tail. On the flight
+every other read that crossed into a coarser level did, with 128 bytes of the finer one. The rule
+is in `read_pattern.py` (twice) and in `aofast.c`, so a library built before the fix fails
+`test_classify_matches_python`. The new tests in `test_read_classifier.py` fail with the old
+rule. Left: the served bytes compared in a replay, and a look in X-Plane.
+
 ## The plan
 
 | # | Stage | What it buys | Size | Risk | Depends on |
@@ -1726,6 +1746,9 @@ missing colour, all while loading, against 16,245 on ref1.
 
 R19 is fixed (2026-12-07), and the cleanup's pauses were gone in the cold replay of
 2026-12-08 (under R19). Left for 3.6.0: Python's own full collections.
+
+R20 (a pale band along the south edge of distant textures) was found on the flight on Balanced and
+fixed 2026-12-08. Left: a replay that compares the served bytes, and a look in X-Plane.
 
 Step 1c:
 
