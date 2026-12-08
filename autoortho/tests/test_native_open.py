@@ -14,7 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from autoortho import native_open
+from autoortho import native_open, streaming_options
+from autoortho.aoconfig import AOConfig
 from autoortho.aopipeline import AoFast
 from autoortho.tests import test_disk_texture_open as disk
 from autoortho.tests.test_disk_texture_open import cache  # noqa: F401 (fixture)
@@ -110,6 +111,14 @@ def _ready(probe=lambda texture: (500, "direct"), **kwargs):
     ready = native_open.ReadyTable(native, probe, **kwargs)
     ready.use_settings("a")
     return native, ready
+
+
+def test_native_reads_and_opens_are_on_by_default():
+    """On every system (decided 2026-12-07); the native open needs the reads."""
+    lines = AOConfig._defaults.splitlines()
+    for name in ("native_direct_reads", "native_open"):
+        assert streaming_options.DEFAULTS[name] is True
+        assert f"{name} = True" in lines
 
 
 def test_a_served_open_makes_a_row_only_under_its_settings():

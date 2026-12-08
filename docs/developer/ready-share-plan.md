@@ -465,6 +465,36 @@ whose budget was raised. Tests in `test_base_level_wait.py`.
 - 17 near reads instead of 23: 8 reads fell in the middle band instead
   (the replay's timing); every mipmap-0 byte was exact, as in every run.
 
+### Added by the flight of 2026-12-07
+
+**R19. A memory cleanup pass stops all of Python for up to 0.8 s.** On the first
+flight 28 reads took over 1 s (39 an hour, against 3 an hour on ref1), and 25
+opens took over 0.7 s. 25 of the 28 reads and all 25 opens came within 10 s of an
+eviction pass (31 % of all reads did). The position sampler, a thread of the
+worker that has nothing to do with textures, was more than 0.4 s late 32 times,
+28 of them within 3 s of a pass (7 % of its samples were). The cause is the
+full `gc.collect()` in `_release_memory_to_os` after every pass, and a second
+one in `_evict_batch` after more than 50 tiles: it walks every object of every
+live tile and holds the interpreter lock. It also ran whenever 8 finished
+tiles were dropped. The slowest read, 4.2 s, is more than one such stop and is
+not explained. 3.4.3 has the same code. It shows under `smooth` in new
+areas, because the worker then runs at the memory limit (median 6.4 GB, peak
+7.8 GB, limit 8 GB).
+
+*Timed and fixed the same day.* In a process with the scenery index and tiles of
+256 images each, a full collection takes 0.19 s at 500 tiles, 0.53 s at 1,500 and
+1.1 to 1.3 s at 3,000 (the most the worker keeps). It had nothing to do: closing
+200 tiles freed 1,044,400 objects by itself, and the collection after it found
+none. The cleanup now collects only young objects (`gc.collect(1)`, under 0.1 ms
+there). `test_eviction_pause.py` checks that a closed tile is freed without a
+collection and that the cleanup asks for no full one. What a full collection finds
+in the running program is not measured yet; the replay under "What is left" is for that.
+
+The flight's reads were slower than ref1's for other reasons too: X-Plane read
+3.1 times as many new textures an hour (higher and faster), and each cost 1.6
+times the wait. R18's fix is part of that, since a new texture's base level now
+waits for its image; how much is not measured.
+
 ## The plan
 
 | # | Stage | What it buys | Size | Risk | Depends on |
@@ -749,8 +779,82 @@ On Linux (WSL, no mount): the library compiles without warnings,
 reports no race in either (a deliberate race in the same setup is reported).
 macOS is not built.
 
-Not done: the warm replay of ref1 with the switch on and off, and the
-flight. They decide whether it ships on.
+**K2's rule on the warm replay (2026-12-07): passed with the switch on, missed
+with it off.** ref1 at real speed (124 minutes) on an idle PC, one run each way
+from identical copies of a filled cache, `balanced`, the same aofast 1.3.0. Times
+are the client's, so they include the queue in front of each callback:
+
+| ref1, warm | Off | On | Rule |
+|---|---|---|---|
+| Opens that read nothing (55,632): open median | 0.79 ms | **0.31 ms** | under 0.5 ms |
+| The same, opens and closes per 25 minutes | 16.7 s | **10.8 s** | under 15 s |
+| The same, open p95 | 4.2 ms | 3.8 ms | |
+| Opens that read (11,500): open median, p95 | 0.70, 1.15 ms | 0.36, 0.57 ms | |
+| All opens and closes, whole flight | 93.8 s | 58.2 s | |
+| All reads (75,277), whole flight | 23.2 s | 26.2 s | |
+| Reads p50, p95, p99, max | 0.06, 1.42, 1.68, 191 ms | 0.12, 1.43, 1.69, 290 ms | |
+| Read errors | 0 | 0 | none |
+| AutoOrtho's CPU | 341 s | 328 s | |
+| Working set of all processes, median; worker's peak | 0.85 GB; 1.25 GB | 0.85 GB; 1.41 GB | |
+| Downloaded (prefetch) | 0.58 GB | 0.56 GB | |
+
+- C answered 59,843 of the 67,132 opens, and 48,343 of those never reached
+  Python. The other 7,289 are mostly a texture's first open, which always goes
+  to Python (7,260 textures).
+- **On an idle PC the gain is small:** 33 s less of X-Plane's waiting in 124
+  minutes, opens, closes and reads together. The CPU (4 % less) is one run each
+  way, and the prefetch did not download the same amount, so it shows no more
+  than that the switch does not cost CPU. Under load the gap was wider (above:
+  7.2 ms against 1.7 ms).
+- The replay does not cover X-Plane itself. No flight has been flown with it.
+
+**Flown 2026-12-07: K2's rule holds on cached ground.** The packaged build of
+this branch with the switch on, `smooth`, an emptied cache, from Columbus,
+Ohio: 43 minutes over new ground at up to 11,300 m with one turn of 70
+degrees, then a new flight from the same airport in the same session (12
+minutes). Trace `D:/ao-traces/new350-1.trace`, logs and report in
+`D:/ao-traces/new350`.
+
+| Texture opens | First load | First flight | Second load | Second flight |
+|---|---|---|---|---|
+| Opens, answered by C | 35,880, 6 % | 66,120, 17 % | 35,840, **99 %** | 9,562, **100 %** |
+| Opens that read nothing: opens and closes in all | 110.6 s | 123.7 s | 0.4 s | 0.0 s |
+| Slowest read in Python | 32.4 s | 4.2 s | 0.4 s | 0.65 s |
+
+- Over the second load and flight, opens that read nothing cost 0.7 s per 25
+  minutes (rule: 15 s), and the median is under a microsecond (rule: 0.5 ms).
+  These are times inside the callbacks. What X-Plane waits for includes the
+  file system's queue, which only the replay above could measure.
+- 58,776 opens answered by C, 8,237 of them bound at their first read (54 to a
+  live tile). No read error, no note dropped, no crash, a clean stop.
+- The rest of the time is opens of textures that are not in the cache (70 s
+  per 25 minutes on the first flight). That is the late open under "Left
+  open", not this step.
+
+**Decided 2026-12-07 by the user: on by default on every system**, with native
+reads (`native_direct_reads`), which were on by default only on Windows and which
+it needs. If someone has problems, they turn it off.
+
+*On a Linux mount (2026-12-07, WSL, libfuse 3, no X-Plane).* The library built as
+the release does, the default settings, 400 cached textures read by 16 threads,
+three passes with both settings on and three with both off:
+
+- No read errors, a clean stop. C answered 7,999 opens; 6,799 never reached Python.
+- Size, open and close of a texture that is not read: 0.23 to 0.36 ms at the
+  median on, 4.4 to 4.6 ms off.
+- The same bytes for the 364 textures served from the cache in every pass. One read
+  in each of the other 36 differs between passes, with both settings off too:
+  those were built live from imagery in at least one of them.
+
+The read path tests (54 files) passed on Linux the same day, with the new defaults
+and the library built from source.
+
+macOS is not run. Its GitHub job never touched the native code (it runs
+`test_getortho.py`, `test_pydds.py` and `test_downloader.py`), so a job
+`test-native-macos` is added (pull request 533): it builds the library as a release
+does and runs `test_native_open.py` and `test_native_reads.py` against it through
+mfusepy's own callbacks and macFUSE's library. It mounts nothing, so a real mount on
+a Mac stays unchecked.
 
 The code differs from the design in five places:
 
@@ -1525,6 +1629,10 @@ errors. Files in `D:\ao-traces\ref1\warm3` and `runs`.
 | AutoOrtho's CPU; working set median, peak | 436 s; 3.4 GB, 7.0 GB | 312 s; 1.0 GB, 1.5 GB |
 | Texture written; tile buffers, median | 2.1 GB; 1.1 GB | 0.07 GB; 0 |
 
+*2026-12-07:* the two peaks may be up to twice too high. The sampler added two
+passes that fell in the same second (fixed in `tools/bench/sampler.py`). Medians
+and the peaks of single processes were right.
+
 - **K4 closed**: 0 % of the opens that read in flight were refused or
   fell back (target under 5 %). The levels the cold flight kept were
   enough for every level X-Plane read, so the live tiles of warm 2 were
@@ -1581,8 +1689,12 @@ No code change on this branch.
 In the order of [roadmap.md](roadmap.md). Step 1b is done (2026-12-02);
 K4 closed 2026-12-05 (step 2a).
 
-R18's fix is merged (2026-12-07). Its load test ("Implementation status",
-2026-12-06) is the start of the flight that step 3a needs too.
+R18's fix is merged and flown (2026-12-07): the distant terrain looked right
+in a new area under `smooth` (seen by the user), and 243 levels were built with
+missing colour, all while loading, against 16,245 on ref1.
+
+R19 is fixed (2026-12-07). Left: the cold replay under `smooth` before and after
+(an idle PC, about 21 minutes each; `D:/ao-bench/r19/run_r19.py`).
 
 Step 1c:
 
@@ -1591,8 +1703,10 @@ Step 1c:
    right, the size `getattr` must match), then the code, then one flight.
    K2 closes on that flight.
    *Merged 2026-12-07*, off by default (under K6, "Step 1c"): it ran on a
-   real mount with the same bytes on and off. Left: the warm replay of ref1
-   on and off on an idle PC, then the flight.
+   real mount with the same bytes on and off, and the warm replay of ref1 and
+   the flight met K2's rule the same day. On by default on every system
+   (decided the same day). Left: the native tests on macOS
+   (`test-native-macos`), on GitHub.
 
 Not blocking: a second route flown twice at max zoom 16, for the rule
 that numbers come from two routes.

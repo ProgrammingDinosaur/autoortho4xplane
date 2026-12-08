@@ -537,6 +537,26 @@ def test_sampler_counts_an_attached_process_from_its_first_sample():
     assert alive == {1: True, 2: False, 3: True}
 
 
+def test_sampler_counts_a_process_once_when_two_passes_share_a_second():
+    """The peak of all processes was up to twice too high (2026-12-07)."""
+    sampler = ProcessTreeSampler(os.getpid(), interval=1.0)
+
+    def sample(t, ws):
+        return {"t": t, "user_s": 0.0, "kernel_s": 0.0, "working_set": ws, "private": ws,
+                "threads": 1, "read_bytes": 0, "write_bytes": 0}
+
+    sampler._preexisting = {1, 2}
+    sampler._roles = {1: "parent", 2: "broker"}
+    sampler.samples = {
+        1: [sample(0.6, 1000), sample(1.4, 1100), sample(2.6, 1000)],
+        2: [sample(0.6, 100), sample(1.4, 100), sample(2.6, 100)],
+    }
+    summary = sampler.summary()
+    assert summary["total_working_set_peak"] == 1200
+    assert summary["total_working_set_median"] == 1100
+    assert summary["process_count_peak"] == 2
+
+
 def test_compare_refuses_failed_runs(tmp_path, capsys):
     run = {
         "label": "x", "scenario": "cruise-cold", "wall_s": 1.0, "failed": None,
