@@ -1,9 +1,9 @@
 # Performance: closing the gap with OrthoStudio XP Live
 
-Date: 2026-11-22. Status: implemented in code on 2026-11-22 (items 0 to 5 and 7;
-item 6 waits on its gate). Measured so far: item 3's decision gate and a smoke
-test of a real mount worker. Not measured yet: the baseline B0, the other gates,
-and the definition of done. They need flights and replays on this PC; see
+Date: 2026-11-22. Status (2026-12-08): implemented in code on 2026-11-22 (items 0
+to 5 and 7), closed by its gate on 2026-12-05 (item 6), and measured on 2026-12-05 and
+2026-12-07. It goes into 3.5.0. Definition of done 5 and 8 fail; the
+comparison flights against OrthoStudio XP are left (roadmap, step 11). See
 "Implementation status" at the end. B0's protocol was decided and set up on
 2026-12-05 (section 0): the code before the plan against this branch, on
 scenarios cut from the reference flight. Rounds 1 and 2 ran the same day
@@ -265,9 +265,9 @@ read on `load`; B1 with diagnostics off: 517 s CPU on `cruise-cold`.
   replay under `smooth` with the fix painted no level (ready share
   plan, R18). *2026-12-06:* the slow reference flight,
   flown without the fix, painted 15,678 levels while loading, and the
-  user sees them as black, not olive, which is not explained yet; the
-  fix waits for a load on ground not flown (ready share plan,
-  "Implementation status").
+  user sees them as black, not olive, which is not explained yet. *2026-12-07:*
+  flown with the fix over new ground: the distant terrain looked right (ready
+  share plan, "What is left").
 - **Load times are noisy at their tail.** Read p95 on `load` ranged 154 to
   293 ms on B1 and 153 to 204 ms on B0 across the two rounds; the first
   B0 load run (167 s, a 39 s read) was the slowest of all.
@@ -766,8 +766,9 @@ this plan asks for.
   `--launch-worker` replays read in loading-screen mode. No scenario traces
   are checked in yet: they must be recorded on a flight (`README.md`, step 1),
   or made with `make_scenario.py` and labelled synthetic.
-- **Not done: B0.** Three runs of three scenarios and the Vágar flight are
-  still to do, on an idle PC.
+- **Not done on 2026-11-22: B0.** Three runs of three scenarios and the Vágar
+  flight were still to do. *Done since on scenarios cut from ref1 (2026-12-05 and
+  2026-12-07, section 0).*
 - *2026-12-05: B0 set up, not run* (protocol in section 0):
   `tools/bench/cut_trace.py` (a scenario cut by opens, so every file
   opened in the window is kept whole and none opened before it is half

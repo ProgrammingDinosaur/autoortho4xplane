@@ -8,7 +8,8 @@ install folder are gone once AutoOrtho and its workers have exited.
 
 Swap (folder builds, the macOS app, Linux):
 
-1. wait for AutoOrtho (and any process started from its folder) to exit
+1. wait for AutoOrtho (and any process started from its folder) to exit,
+   ending child processes an earlier AutoOrtho left behind
 2. rename the install folder to the backup name
 3. copy the staged build into the install folder's place
 4. start it, and wait for it to report that its window is up
@@ -49,6 +50,8 @@ log = logging.getLogger("autoortho.updater.helper")
 
 EXIT_WAIT_SECONDS = 600
 FOLDER_PROCESS_WAIT_SECONDS = 60
+# How long child processes get to notice that their AutoOrtho has quit.
+STRAY_GRACE_SECONDS = 5
 RENAME_ATTEMPTS = 40
 RENAME_DELAY = 0.5
 FREE_SPACE_MARGIN = 200 * 1024 * 1024
@@ -126,29 +129,77 @@ class Helper:
         except psutil.TimeoutExpired:
             return False
 
-    def _wait_for_folder_processes(self, folder, timeout):
-        """Wait for processes started from ``folder`` (mount workers, the
-        crash collector) to exit. True when none are left."""
+    def _folder_processes(self, folder):
+        """Running processes whose program is in ``folder``, except this one."""
         import psutil
 
         folder = os.path.normcase(os.path.abspath(str(folder)))
         own = os.getpid()
-        deadline = self.clock() + timeout
-        while True:
-            left = []
-            for process in psutil.process_iter(["pid", "exe"]):
-                exe = process.info.get("exe")
-                if not exe or process.info.get("pid") == own:
+        found = []
+        for process in psutil.process_iter(["pid", "exe"]):
+            exe = process.info.get("exe")
+            if not exe or process.info.get("pid") == own:
+                continue
+            path = os.path.normcase(os.path.abspath(exe))
+            if path == folder or path.startswith(folder + os.sep):
+                found.append(process)
+        return found
+
+    def _end_strays(self, processes):
+        """End child processes left behind by an AutoOrtho that is gone.
+
+        Up to 3.4.3 the stats process outlived an AutoOrtho that crashed or
+        was ended in Task Manager. It has no window, never exits by itself
+        and locks the install folder. Only ``multiprocessing`` children whose
+        parent is not among ``processes`` are ended, never an AutoOrtho that
+        is still open or the children it uses.
+        """
+        import psutil
+
+        running = {process.pid for process in processes}
+        for process in processes:
+            try:
+                # "--multiprocessing-fork", "from multiprocessing.forkserver ..."
+                if not any("multiprocessing" in arg for arg in process.cmdline()[1:]):
                     continue
-                path = os.path.normcase(os.path.abspath(exe))
-                if path == folder or path.startswith(folder + os.sep):
-                    left.append(process.info["pid"])
+                parent = process.parent()
+                if parent is not None and parent.pid in running:
+                    continue
+                log.info("Ending leftover AutoOrtho process %s", process.pid)
+                process.kill()
+            except psutil.Error as exc:
+                log.warning("Could not end process %s: %s", process.pid, exc)
+
+    def _wait_for_folder_processes(self, folder, timeout):
+        """Wait for processes started from ``folder`` (mount workers, the
+        crash collector) to exit. True when none are left."""
+        start = self.clock()
+        while True:
+            left = self._folder_processes(folder)
             if not left:
                 return True
-            if self.clock() >= deadline:
-                log.warning("Processes still running from %s: %s", folder, left)
+            waited = self.clock() - start
+            if waited >= timeout:
+                log.warning(
+                    "Processes still running from %s: %s",
+                    folder,
+                    ", ".join(self._describe(process) for process in left),
+                )
                 return False
+            if waited >= STRAY_GRACE_SECONDS:
+                self._end_strays(left)
             self.sleep(1.0)
+
+    @staticmethod
+    def _describe(process):
+        """One process for the log: PID, command line and parent PID."""
+        import psutil
+
+        try:
+            command = " ".join(process.cmdline())
+            return f"{process.pid} ({command}, parent {process.ppid()})"
+        except psutil.Error:
+            return str(process.pid)
 
     def _watch_start(self, process, version):
         """'started', 'exited' or 'timeout' for the app just started."""
@@ -222,7 +273,22 @@ class Helper:
                 self.root,
             )
             return 1
-        self.wait_for_folder(plan.target, FOLDER_PROCESS_WAIT_SECONDS)
+        cleared = self.wait_for_folder(plan.target, FOLDER_PROCESS_WAIT_SECONDS)
+        if not cleared and plan.platform == "windows":
+            # Windows cannot rename a folder that programs run from, and the
+            # installer cannot replace files that are in use.
+            what = "go back to" if plan.rollback else "install"
+            write_result(
+                STATUS_FAILED,
+                f"Could not {what} AutoOrtho {plan.to_version}: another "
+                f"AutoOrtho is still running from {plan.target}. Close all "
+                f"other AutoOrtho windows (or end them in Task Manager), then "
+                f"try again.",
+                plan,
+                self.root,
+            )
+            self._relaunch()
+            return 1
         if plan.action == ACTION_SWAP:
             return self.run_swap()
         if plan.action == ACTION_INSTALLER:

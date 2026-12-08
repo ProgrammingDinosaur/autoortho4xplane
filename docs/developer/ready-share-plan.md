@@ -11,7 +11,9 @@ the open refused partial entries in flight that held the level X-Plane
 read (R17). Fixed the same day. **2026-12-05: K4 closed** on a third
 warm replay: every open that read in flight came from the cache, and
 none was refused as too coarse. **2026-12-05: step 1c's design
-proposed** (under K6). On the second flight 85 % of the textures came from the cache
+proposed** (under K6). **2026-12-07: the native open flown: K2 closed.** It and
+native reads are on by default on every system, in 3.5.0. R18 and R19 are fixed
+(R19 replayed 2026-12-08). On the second flight 85 % of the textures came from the cache
 file (0.6 % in flight 3 of 2026-11-25) and nothing was evicted. What
 still costs is the open and release of a ready texture: 4 ms and 2 ms at
 the median. That is not a fixed wait but a queue for the interpreter
@@ -487,8 +489,35 @@ areas, because the worker then runs at the memory limit (median 6.4 GB, peak
 200 tiles freed 1,044,400 objects by itself, and the collection after it found
 none. The cleanup now collects only young objects (`gc.collect(1)`, under 0.1 ms
 there). `test_eviction_pause.py` checks that a closed tile is freed without a
-collection and that the cleanup asks for no full one. What a full collection finds
-in the running program is not measured yet; the replay under "What is left" is for that.
+collection and that the cleanup asks for no full one.
+
+*Replayed 2026-12-08*, the B0 cruise on an emptied cache, `smooth`, a 5 GB memory
+limit, idle PC, one run each, the fixed code first because the second cold run
+downloads faster (17,249 reads, no errors in either; `D:/ao-bench/r19`):
+
+| | fixed | before |
+|---|---|---|
+| cleanup passes | 21 | 22 |
+| collections by the cleanup | 30, at most 2 ms | 29, 0.23 to 0.37 s, 9.0 s in all |
+| Python's own full collections | 13, up to 0.38 s, 3.2 s in all | 9, up to 0.35 s, 1.8 s in all |
+| callbacks over 0.3 s / over 0.5 s | 7 / 0 | 8 / 1 |
+| X-Plane's reads, median / p95 / longest | 7.5 / 46 / 432 ms | 7.6 / 44 / 665 ms |
+| memory of all processes, median / peak | 4.5 / 5.8 GB | 4.15 / 5.7 GB |
+| CPU | 436 s | 418 s |
+
+- The cleanup's pauses are gone, and what they did was nothing: the full
+  collections after a pass freed at most 13 MB.
+- The reads are not faster over the whole replay, and it did not show the flight's
+  reads over 1 s, with or without the fix. So the fix removes one cause of long
+  reads; that the flight's are gone is not shown.
+- Python still runs full collections of its own. They grow with the loaded
+  tiles (0.06 s at the start, 0.38 s at the end), and 6 of the 7 callbacks over
+  0.3 s in the fixed run came during one. Together they found 1,055 objects.
+  Making them rare (`gc.set_threshold` in the worker) is proposed for 3.6.0, not
+  3.5.0: it needs a run of some hours that shows memory does not grow. Under
+  `balanced` the worker holds less than half the memory, so they should be shorter;
+  the flight on Balanced can tell.
+- The higher median memory is one run against one, and not explained.
 
 The flight's reads were slower than ref1's for other reasons too: X-Plane read
 3.1 times as many new textures an hour (higher and faster), and each cost 1.6
@@ -752,7 +781,7 @@ test list below through mfusepy's own callbacks, with no FUSE driver under
 them.
 
 **State (2026-12-07).** Run on a real mount and merged: it goes into 3.5.0,
-still off by default. The release builds compile the native library from
+still off by default (turned on the same evening, after the flight below). The release builds compile the native library from
 this source (`windows-native.yml`, `build_release.yml`), so a packaged app
 has aofast 1.3.0. The library files in the repository are still 1.2.0: when
 the app is started from source the setting does nothing until they are
@@ -806,7 +835,7 @@ are the client's, so they include the queue in front of each callback:
   way, and the prefetch did not download the same amount, so it shows no more
   than that the switch does not cost CPU. Under load the gap was wider (above:
   7.2 ms against 1.7 ms).
-- The replay does not cover X-Plane itself. No flight has been flown with it.
+- The replay does not cover X-Plane itself; the flight below does.
 
 **Flown 2026-12-07: K2's rule holds on cached ground.** The packaged build of
 this branch with the switch on, `smooth`, an emptied cache, from Columbus,
@@ -853,8 +882,9 @@ macOS is not run. Its GitHub job never touched the native code (it runs
 `test_getortho.py`, `test_pydds.py` and `test_downloader.py`), so a job
 `test-native-macos` is added (pull request 533): it builds the library as a release
 does and runs `test_native_open.py` and `test_native_reads.py` against it through
-mfusepy's own callbacks and macFUSE's library. It mounts nothing, so a real mount on
-a Mac stays unchecked.
+mfusepy's own callbacks and macFUSE's library. It passed the same day (26 and 25
+tests, none skipped, Apple silicon). It mounts nothing, so a real mount on a Mac
+stays unchecked.
 
 The code differs from the design in five places:
 
@@ -1013,6 +1043,7 @@ for), and K2 is read on both.
 
 **Starting.** A new setting, `[streaming] native_open`, is off by default
 until K2's run passes, then on wherever native reads are on (Windows).
+*Since 2026-12-07 both are on by default on every system.*
 Python turns it on in C only after the first DDS access has started the
 flight tracker and the runtime services, which today's `getattr` and
 `open` start. Until then every callback is Python's.
@@ -1693,8 +1724,8 @@ R18's fix is merged and flown (2026-12-07): the distant terrain looked right
 in a new area under `smooth` (seen by the user), and 243 levels were built with
 missing colour, all while loading, against 16,245 on ref1.
 
-R19 is fixed (2026-12-07). Left: the cold replay under `smooth` before and after
-(an idle PC, about 21 minutes each; `D:/ao-bench/r19/run_r19.py`).
+R19 is fixed (2026-12-07), and the cleanup's pauses were gone in the cold replay of
+2026-12-08 (under R19). Left for 3.6.0: Python's own full collections.
 
 Step 1c:
 
@@ -1702,11 +1733,11 @@ Step 1c:
    design first (what C answers, the table it reads, how Python keeps it
    right, the size `getattr` must match), then the code, then one flight.
    K2 closes on that flight.
-   *Merged 2026-12-07*, off by default (under K6, "Step 1c"): it ran on a
+   **Done 2026-12-07.** Merged, at first off by default (under K6, "Step 1c"): it ran on a
    real mount with the same bytes on and off, and the warm replay of ref1 and
    the flight met K2's rule the same day. On by default on every system
-   (decided the same day). Left: the native tests on macOS
-   (`test-native-macos`), on GitHub.
+   (decided the same day). The native tests passed on macOS
+   too (`test-native-macos`, on GitHub).
 
 Not blocking: a second route flown twice at max zoom 16, for the rule
 that numbers come from two routes.

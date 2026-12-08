@@ -11,8 +11,8 @@ the prefetcher is patched, and P2 and P4 are skipped. P1 and PF were built
 the same day (see "P1 and PF status"): the simulator with the code's own rule
 and constants keeps Gate 0's numbers. Replayed cold the same day: ref1
 passes PF's exit; heli1 was over the limit as written, and PF's exit is
-taken as met, its `done` misses going to P3's (decided 2026-12-06); not
-flown.
+taken as met, its `done` misses going to P3's (decided 2026-12-06).
+Flown 2026-12-07 over new ground with the same numbers ("PF flown").
 B0's rounds 1 and 2 ran 2026-12-05, and B1's runs again at the packaged
 wait policy 2026-12-07 (the performance plan, section 0).
 See "P0 status" under "P0 in detail".
@@ -669,7 +669,7 @@ Each stage ships alone. Sizes: S under 200 lines, M under 600, L more.
 |---|---|---|---|---|
 | P0 Measure | Trace fields, simulator, scorecard, three reference traces. Re-baseline the current branch. Settle F7 from the trace. Run the simulator on two candidates: the current prefetcher, and the current prefetcher with F1, F2, F4 and F8 patched. Both are scored with predicted levels counted as finished files, because the level builder (P3, which fixes F3) is needed whichever candidate wins. | `read_pattern.py`, `diagnostics.py`, new `tools/bench/predict_sim.py` | M | The baseline ready share and ring fit are recorded. **Gate 0:** if the patched prefetcher reaches the definition of done on the traces, ship the patches and P3, and skip P2 and P4. Otherwise its score is the bar the planner must beat at Gate A. |
 | P1 Inputs | True track, vertical speed, turn rate, scenery-loading flag. Save the ring model per screen. Waste accounting in the ledger. | `datareftrack.py`, `paging_model.py`, `prefetch_ledger.py`, `governor.py` (profiles) | S | Path error on the traces under 5 degrees. **Built 2026-12-06, exit passes** (0.1 to 0.2 degrees at the median over the next 30 s). |
-| PF Prefetcher patches (added 2026-12-06 by Gate 0; **built and replayed the same day**, a flight to do) | Today's prefetcher, patched. Every texture within the radius of the path, not only those under the centre line (F1). Looked at every cycle, so its level rises as the aircraft approaches (F2). Ordered by the moment it crosses the ring of the level it needs (F4). Along the true track (F8, from P1). Prefetch keeps a share while X-Plane's reads are built (F6). From about 5 m/s (F9). A lead of at most about 120 s. | new `prefetch_corridor.py`, `getortho.py` (`SpatialPrefetcher`), `prefetch.py`, `paging_model.py` | M | Proposed: the simulator, run again with the constants the code ends with, keeps Gate 0's numbers on the three traces (95 % ready, waste under 25 %); on a cold replay of ref1 and heli1 the session's miss causes other than `late` fall under 5 % of the asks. **Gate B** (80 % ready on a cold reference flight, CPU not above the baseline) is read on this stage and P3 together. |
+| PF Prefetcher patches (added 2026-12-06 by Gate 0; **built and replayed the same day, flown 2026-12-07**) | Today's prefetcher, patched. Every texture within the radius of the path, not only those under the centre line (F1). Looked at every cycle, so its level rises as the aircraft approaches (F2). Ordered by the moment it crosses the ring of the level it needs (F4). Along the true track (F8, from P1). Prefetch keeps a share while X-Plane's reads are built (F6). From about 5 m/s (F9). A lead of at most about 120 s. | new `prefetch_corridor.py`, `getortho.py` (`SpatialPrefetcher`), `prefetch.py`, `paging_model.py` | M | Proposed: the simulator, run again with the constants the code ends with, keeps Gate 0's numbers on the three traces (95 % ready, waste under 25 %); on a cold replay of ref1 and heli1 the session's miss causes other than `late` fall under 5 % of the asks. **Gate B** (80 % ready on a cold reference flight, CPU not above the baseline) is read on this stage and P3 together. |
 | P2 Planner in shadow. **Skipped** (Gate 0, 2026-12-06) | Texture table and a pure planner module (no `getortho` import, injected clock, like `prefetch_ledger`). It acts on nothing; it logs what it would have had ready. | new `texture_table.py`, new `level_plan.py`, hooks in `getortho.py` | L | **Gate A:** on the reference traces the shadow plan names at least 95 % of X-Plane's opens (texture and level) a full lead ahead, with waste under 30 %. If not, fix the model before going on. |
 | P3 Level builder | Background jobs that write levels 1 and coarser into cache files. (F11, keeping the levels live row builds complete, was built as K4 of the ready share plan.) | `getortho.py` (`BackgroundDDSBuilder`), `dynamic_dds_cache.py` | M | A level built in the background is served directly and returns the same bytes as a live build. |
 | P4 Planner on. **Skipped** (Gate 0, 2026-12-06) | Setting `[streaming] planner = off / shadow / on`. The plan feeds the level builder and the level-0 coordinator. The old producers stop when it is on. | `getortho.py`, `prefetch.py`, `aoconfig.py`, `settings_registry.py` | L | **Gate B:** ready share at least 80 % on a cold reference flight, CPU not above the baseline. The old path stays the default until this passes. |
@@ -1064,7 +1064,7 @@ to about 5 m/s) and a lead of at most about 120 s.
 
 ### P1 and PF status (2026-12-06)
 
-Built, with tests; replayed (PF's exit, below), not flown. All 149 test files were run
+Built, with tests; replayed (PF's exit, below) and flown 2026-12-07 ("PF flown"). All 149 test files were run
 one by one: the 91 tests that fail on this PC are the same ones that fail on
 a clean checkout of `b189b34a`.
 

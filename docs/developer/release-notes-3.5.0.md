@@ -1,8 +1,8 @@
 # Release notes for 3.5.0 (draft)
 
-Preliminary, written 2026-12-06. There is no beta (decided 2026-12-07): this is
-the text of the stable 3.5.0. What must happen before it is in
-[roadmap.md](roadmap.md), "Releases". The text under the line is
+Written 2026-12-06, last updated 2026-12-08. There is no beta (decided 2026-12-07):
+this is the text of the stable 3.5.0. What must happen before it is in
+[roadmap.md](roadmap.md), "What is left for 3.5.0". The text under the line is
 what goes into the release pull request; its text becomes the release's
 text. This part above the line does not.
 
@@ -24,11 +24,17 @@ text. This part above the line does not.
   (roadmap, "The upgrade test"). What it said about going back was wrong and is
   corrected: 3.4.3 uses few of the built textures.
 - *Settled 2026-12-07:* the native open ships on, with native reads, on every
-  system (the user's decision). Flown on Windows, mounted on Linux, not run on
-  macOS. The native tests on a Mac at GitHub (`test-native-macos`) have to pass
-  before publishing.
-- **Pauses at the memory limit (R19)** are fixed and listed under "Fixes". The
-  replay that confirms it in the running program is still to run.
+  system (the user's decision). Flown on Windows, mounted on Linux, never
+  mounted on a Mac: only its native tests ran on one, at GitHub, and passed.
+- *Settled 2026-12-08:* the pauses when memory is freed (R19) are gone in a replay
+  too, and listed under "Fixes". Shorter pauses by Python itself stay, as in 3.4.3,
+  and are under "Known limits". The text does not say that the reads over 1 s of
+  the test flight are gone: the replay had none, with or without the fix.
+- **The flight on Balanced**, the default, is still to be flown. If it shows
+  anything, "Known limits" changes.
+- *Settled 2026-12-08:* pull request 537 (self-updates that fail on Windows, issue
+  531) is in, tested with packaged builds (roadmap, "The self-update test"), and
+  listed under "Fixes" and "Heads-up when upgrading".
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
   Home while the imagery cache is being moved.
 
@@ -85,12 +91,14 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - **Your imagery cache is moved to the new format.** This runs in the background while AutoOrtho isn't streaming, and Home shows the progress. You can fly at any time: the move pauses for the flight and continues afterwards, and imagery that hasn't moved yet still works. On my PC it took about a minute for 176,000 images (3 GB) on an SSD.
 - **Going back to 3.4.3 means downloading imagery again.** Older versions can't read the new files, and that includes imagery you downloaded on the map. They can't use most of the textures 3.5.0 has built either. If you want to be able to go back, copy your cache folder before updating. Or keep the old format: close AutoOrtho 3.4.3, add `chunk_store = False` under `[cache]` in its config file (`.autoortho` in your user folder), and then install 3.5.0 by hand.
 - The long-term cache folder keeps its old format.
+- **If the update from 3.4.3 fails on Windows because a file is in use**, close AutoOrtho, end every remaining `autoortho.exe` in Task Manager, and update again. 3.4.3 could leave a process behind after a crash. If you used the zip, 3.5.0 takes care of it by itself; if you used the installer, it will from the next update on.
 - **Cached textures are now answered outside Python on every system.** I could only fly with this on Windows. If you get missing or broken textures, set `native_open = False` under `[streaming]` in the config file and restart AutoOrtho. If that doesn't help, set `native_direct_reads = False` too. Either way, please open an issue.
 
 ### Known limits
 
 - **New areas are still mostly built when X-Plane asks for them.** Prefetch now downloads the right imagery ahead of you, but it isn't turned into finished textures ahead of time yet. That is the next step, planned for 3.6.0. Flying over a new area also costs about as much CPU and memory as before.
 - **"Never wait in flight" uses more memory in new areas.** Textures that were shown with lower detail stay in memory until your memory limit is reached. On a flight over a new area it went up to 7.8 GB with the limit at 8 GB; Balanced used about 2 GB in my tests. If that's too much for your PC, lower the memory limit or use Balanced.
+- **Building new textures can still pause briefly when a lot of scenery is loaded.** Python's own memory cleanup stops it for a moment. In a 20 minute replay over a new area with "Never wait in flight" that happened 13 times, for up to 0.4 seconds.
 
 ## Full Changelog
 
@@ -118,11 +126,12 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - Mount workers could lose their connection to the main program for the rest of the flight, and with it the aircraft position and prefetch.
 - The texture cache counted partly filled textures at their full size, so it could remove scenery you had just flown over while using a fraction of its limit.
 - With a low memory limit, AutoOrtho could keep dropping and rebuilding textures without freeing any memory.
-- When AutoOrtho freed memory, all texture reads could stop for half a second to a second.
+- Each time AutoOrtho freed memory, all texture reads could stop for up to 0.8 seconds.
 - Saving a texture twice at the same time could leave a cached texture with missing parts.
 - When a texture read fails, X-Plane now gets the imagery AutoOrtho already has for it, if there is any, instead of a flat colour.
 - The scenery list no longer asks GitHub for release information at every refresh, which could also end in a crash report.
 - The config file is only written when something in it changed.
+- Updating on Windows could fail because a process of an AutoOrtho that had crashed, or was ended in Task Manager, was still running. The updater now ends it. If another AutoOrtho is still open, it says so and leaves it alone.
 
 **Developers**
 
