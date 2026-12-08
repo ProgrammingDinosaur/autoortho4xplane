@@ -102,6 +102,11 @@ def in_flight(policy, monkeypatch, tmp_path):
         lambda name, *a, **k: (bumps.append(name), real_bump(name, *a, **k)),
     )
     tile = getortho.Tile(0, 0, "BI", 16, cache_dir=str(tmp_path), max_zoom=16)
+    # Create the chunk store's database now: on a slow disk (a GitHub runner)
+    # that took over 1 s and used up the wait these tests measure.
+    store = getortho.chunk_store.store_for(str(tmp_path))
+    if store is not None:
+        store.get_many("BI", tile.min_zoom, [(0, 0)])
     try:
         yield tile, submitted, bumps
     finally:

@@ -42,9 +42,9 @@ text. This part above the line does not.
   the test flight are gone: the replay had none, with or without the fix.
 - *Settled 2026-12-08:* the flight on Balanced (roadmap, "The flight on Balanced"). Memory
   reached 5.9 GB in 46 minutes, so "about 2 GB" under "Known limits" is corrected.
-- **R20** (pale bands on distant textures) and **R22** (the flight report's wrong verdict) were
-  found on that flight. They are fixed, listed under "Fixes" and confirmed in a replay. A look
-  in X-Plane is left. R21 (finished textures not saved while the old file is open) is fixed too
+- *Settled 2026-12-08:* R20 (pale bands on distant textures) and R22 (the flight report's wrong verdict)
+  were found on that flight. They are fixed, listed under "Fixes" and confirmed on a second flight
+  the same day (roadmap, "The second flight on Balanced"). R21 (finished textures not saved while the old file is open) is fixed too
   but not listed: partly filled files are only opened for X-Plane since 3.5.0.
 - *Settled 2026-12-08:* pull request 537 (self-updates that fail on Windows, issue
   531) is in, tested with packaged builds (roadmap, "The self-update test"), and

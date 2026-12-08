@@ -557,7 +557,8 @@ was served compared with the right one. Where the flight had stored level 4, the
 | The flight's packaged build, through its mount | 24 | 24 | | |
 | The packaged build of `8580d005`, through its mount | 24 | 0 | | |
 
-Left: a look in X-Plane.
+*Flown the same day* with the packaged build of `9ff65310` (roadmap, "The second flight on Balanced"): the
+user saw no pale rectangles. X-Plane read the last 16 pages 641 times.
 
 **R21. A finished texture is not saved while X-Plane has the older file open.** On the
 flight on Balanced 17 saves failed with `WinError 5`. 12 of them were finished textures, of 169 (7 %).
@@ -573,6 +574,7 @@ Counters: `dds_cache_replace_retried` (saved at a later try) and `dds_cache_repl
 hold the older file open as X-Plane does, and fail without the fix on Windows.
 In the packaged builds (`D:/ao-bench/tailfix/packaged2.py`), with six textures finished while the older file
 was held open, the flight's build saved none of them and the build of `9ff65310` all six.
+On the second flight of 2026-12-08, 12 saves went through at a later try and none was given up.
 
 **R22. The flight report calls a good flight "Often blurry".** It counts a nearby read as
 sharp only if every coarser level is built too (`real_from()`). X-Plane reads the fine level first, so the read
@@ -589,6 +591,9 @@ imagery at hand and no stretched piece, the old rule counted 0 of 168 reads as s
 
 Shares of sharp reads from before and after the fix cannot be compared. The automatic tuning sees less
 blur than before and should act less often; that is not measured.
+
+On the second flight of 2026-12-08 the report said "Smooth flight", with 233 of 233 nearby reads and 4,109 of 4,109
+reads in all counted as sharp. Other counters agree: no byte of level 0 came from a lower zoom, and no image was missing.
 
 **R23. A level stretched from a coarser one is saved like a real one.** Found in the code while fixing
 R22, and confirmed in a test. When the images of a level above 0 are late, it is filled from a coarser one, and
@@ -1802,10 +1807,10 @@ R19 is fixed (2026-12-07), and the cleanup's pauses were gone in the cold replay
 2026-12-08 (under R19). Left for 3.6.0: Python's own full collections.
 
 R20 (a pale band along the south edge of distant textures) was found on the flight on Balanced and
-fixed 2026-12-08. A replay of the flight's reads confirmed it the same day. Left: a look in X-Plane.
+fixed 2026-12-08. A replay of the flight's reads and a second flight confirmed it the same day.
 
 R21 (finished textures not saved while the old file is open) and R22 (the flight report's verdict) come
-from the same flight and were fixed the same day. R23 (stretched levels are saved) is proposed for 3.6.0.
+from the same flight, were fixed the same day and confirmed on the second flight. R23 (stretched levels are saved) is proposed for 3.6.0.
 
 Step 1c:
 
