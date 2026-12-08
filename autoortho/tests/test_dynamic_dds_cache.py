@@ -3292,3 +3292,136 @@ def test_rows_are_timed_from_built_to_servable(dds_cache, mock_tile, monkeypatch
     assert counted["row_servable_count"] == 1
     assert counted["row_servable_ms_total"] >= 0
     assert counted["cache_write_bytes_rows"] > 0
+
+
+# ---------------------------------------------------------------------------
+# A finished texture whose older file is open (ready share plan, R21)
+# ---------------------------------------------------------------------------
+
+def _refuse_replace(monkeypatch, suffix, times):
+    """``os.replace`` onto ``*suffix`` fails ``times`` times, as on Windows
+    while the file is open. Returns the attempts made."""
+    real, attempts = os.replace, []
+
+    def replace(src, dst):
+        if str(dst).endswith(suffix):
+            attempts.append(dst)
+            if len(attempts) <= times:
+                raise PermissionError(13, "Access is denied", str(src), None, str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    return attempts
+
+
+def _temp_files(cache_dir):
+    return [name for _root, _dirs, names in os.walk(cache_dir)
+            for name in names if ".tmp." in name]
+
+
+def _whole_store(cache, cache_dir, tile, data, kind):
+    if kind == "store":
+        return cache.store(tile.id, tile.max_zoom, data, tile)
+    staging = cache.get_staging_path(tile.id, tile.max_zoom, tile)
+    with open(staging, "wb") as f:
+        f.write(data)
+    return cache.store_from_file(tile.id, tile.max_zoom, staging, tile)
+
+
+@pytest.mark.parametrize("kind", ["store", "store_from_file"])
+def test_whole_store_lands_once_the_older_file_is_closed(
+    dds_cache, cache_dir, mock_tile, monkeypatch, kind
+):
+    """With a real open file: Windows refuses the move until it is closed
+    (elsewhere the store just succeeds)."""
+    counted = _counting(monkeypatch)
+    assert _store_levels(dds_cache, mock_tile, range(3, mock_tile.dds.mipMapCount))
+    dds_path, _ = dds_cache._paths_for(
+        mock_tile.row, mock_tile.col, mock_tile.maptype,
+        mock_tile.tilename_zoom, mock_tile.max_zoom)
+    reader = open(dds_path, "rb")
+    closer = threading.Timer(0.3, reader.close)
+    closer.start()
+    try:
+        data = _pattern_dds(mock_tile)
+        assert _whole_store(dds_cache, cache_dir, mock_tile, data, kind)
+    finally:
+        closer.join()
+
+    meta, raw = _entry(dds_cache, mock_tile)
+    assert raw == data
+    assert 0 in meta["populated_mipmaps"]
+    assert _temp_files(cache_dir) == []
+    if os.name == "nt":
+        assert counted["dds_cache_replace_retried"] == 1
+
+
+@pytest.mark.parametrize("kind", ["store", "store_from_file"])
+def test_whole_store_gives_up_and_leaves_the_older_texture(
+    dds_cache, cache_dir, mock_tile, monkeypatch, kind
+):
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    counted = _counting(monkeypatch)
+    levels = range(3, mock_tile.dds.mipMapCount)
+    assert _store_levels(dds_cache, mock_tile, levels)
+    before = _entry(dds_cache, mock_tile)
+    monkeypatch.setattr(ddc, "REPLACE_WAIT_S", 0.12)
+    attempts = _refuse_replace(monkeypatch, ".dds", times=10 ** 6)
+
+    assert not _whole_store(
+        dds_cache, cache_dir, mock_tile, _pattern_dds(mock_tile), kind)
+
+    assert len(attempts) >= 2
+    assert counted["dds_cache_replace_refused"] == 1
+    assert _entry(dds_cache, mock_tile) == before
+    assert _temp_files(cache_dir) == []
+
+
+def test_waiting_store_leaves_the_texture_lock_free(dds_cache, mock_tile, monkeypatch):
+    """Rows and levels of the same texture are stored while a whole store
+    waits for the older file."""
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    monkeypatch.setattr(ddc, "REPLACE_WAIT_S", 30.0)
+    _, ddm_path = dds_cache._paths_for(
+        mock_tile.row, mock_tile.col, mock_tile.maptype,
+        mock_tile.tilename_zoom, mock_tile.max_zoom)
+    waiting, go_on = threading.Event(), threading.Event()
+    real_sleep = time.sleep
+
+    def sleep(seconds):
+        if seconds == ddc.REPLACE_RETRY_S:
+            waiting.set()
+            assert go_on.wait(10)
+        else:
+            real_sleep(seconds)
+
+    _refuse_replace(monkeypatch, ".dds", times=1)
+    monkeypatch.setattr(ddc.time, "sleep", sleep)
+    result = []
+    store = threading.Thread(target=lambda: result.append(dds_cache.store(
+        mock_tile.id, mock_tile.max_zoom, _pattern_dds(mock_tile), mock_tile)))
+    store.start()
+    try:
+        assert waiting.wait(10)
+        entered = threading.Event()
+
+        def take_lock():
+            with dds_cache._tile_file_lock(ddm_path):
+                entered.set()
+
+        other = threading.Thread(target=take_lock, daemon=True)
+        other.start()
+        assert entered.wait(5)
+    finally:
+        go_on.set()
+        store.join()
+    assert result == [True]
+
+
+def test_metadata_is_written_when_a_reader_closes_it(dds_cache, mock_tile, monkeypatch):
+    attempts = _refuse_replace(monkeypatch, ".ddm", times=2)
+    assert dds_cache.store(
+        mock_tile.id, mock_tile.max_zoom, _pattern_dds(mock_tile), mock_tile)
+    assert len(attempts) == 3
+    meta, _raw = _entry(dds_cache, mock_tile)
+    assert 0 in meta["populated_mipmaps"]
