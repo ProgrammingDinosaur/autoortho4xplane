@@ -110,8 +110,8 @@ jobs:
       run: python .github/scripts/run_test_files.py .github/scripts/read_path_tests.txt
 
     - name: Test the native open with aofast.c built from this source
-      # The library in the repository is older than the native open; release
-      # builds compile it from this source.
+      # The library in the repository is only rebuilt now and then, so it can
+      # be older than aofast.c; release builds compile it from this source.
       shell: bash
       run: |
         gcc -O2 -Wall -Wextra -shared -static -o aofast-test.dll autoortho/aopipeline/aofast.c
@@ -155,8 +155,8 @@ jobs:
       run: python .github/scripts/run_test_files.py .github/scripts/read_path_tests.txt
 
     - name: Test the native open with aofast.c built from this source
-      # The library in the repository is older than the native open; release
-      # builds compile it from this source.
+      # The library in the repository is only rebuilt now and then, so it can
+      # be older than aofast.c; release builds compile it from this source.
       shell: bash
       run: |
         gcc -O2 -Wall -Wextra -shared -fPIC -pthread -o aofast-test.so autoortho/aopipeline/aofast.c
