@@ -2283,7 +2283,7 @@ class AutoOrtho(Operations):
         if not streaming_options.flag("native_open"):
             return
         if not getattr(native, "opens_supported", False):
-            log.warning(f"Native texture opens need a newer library ({native.version})")
+            log.info(f"Native texture opens need a newer library ({native.version})")
             return
         if _DDS_FAULTS.active:
             return  # injected read faults are Python's

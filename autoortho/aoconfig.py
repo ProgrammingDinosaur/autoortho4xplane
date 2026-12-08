@@ -564,13 +564,12 @@ texture_wait_policy = balanced
 # Answer reads of complete textures served from their cache file in native
 # code, without Python (aopipeline/aofast.c): faster when X-Plane reads many
 # textures at once. Off, or a library without it: reads go through Python.
-# On by default on Windows; off on Linux and macOS, where it is not measured.
-native_direct_reads = {system_type == "windows"}
+native_direct_reads = True
 # Answer X-Plane's opens of ready textures in native code too. X-Plane opens a
 # texture about seven times for each time it reads it; with this on only an
-# open that reads calls Python. Experimental. Needs native_direct_reads and
+# open that reads calls Python. Needs native_direct_reads and
 # max_zoom_mode = fixed. Takes effect at the next start.
-native_open = False
+native_open = True
 
 [pydds]
 # ISPC or STB for dds file compression

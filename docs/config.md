@@ -749,7 +749,7 @@ reads.
 
 ### Native direct reads (`native_direct_reads`)
 - **Type:** Boolean
-- **Default:** True on Windows; False on Linux and macOS
+- **Default:** True
 - **Config file:** `[streaming]` `native_direct_reads = True`
 
 With this on, reads of a texture served from its cache file are answered by
@@ -763,22 +763,21 @@ lacks, a row not yet checked, and any read it has a doubt about go through
 Python as before. Off, or with a library built before this feature, the mount reads
 through Python only. Takes effect at the next start.
 
-It is on by default on Windows, where it has been flown. On Linux and macOS it
-stays off by default: it works there, but it has not been measured. Set it to
-False to turn it off; set it to True to try it on Linux or macOS.
+It has been flown on Windows only. If textures misbehave on Linux or macOS, set
+it to False: that also turns the native open off.
 
 ### Native open (`native_open`)
 - **Type:** Boolean
-- **Default:** False
-- **Config file:** `[streaming]` `native_open = False`
+- **Default:** True
+- **Config file:** `[streaming]` `native_open = True`
 
-Experimental. X-Plane opens a texture about seven times for each time it reads
+X-Plane opens a texture about seven times for each time it reads
 it. With this on, native code also answers those opens for textures that are
 ready in the cache, and AutoOrtho's Python side hears only of an open that
 reads. Needs `native_direct_reads` and the fixed maximum zoom
 (`max_zoom_mode = fixed`); with dynamic zoom it stays inactive. If a texture is
-no longer in the cache when X-Plane reads it, it is built as usual. Takes effect
-at the next start.
+no longer in the cache when X-Plane reads it, it is built as usual. Set it to
+False if you have problems with textures. Takes effect at the next start.
 
 ### Apple Maps Caveat
 

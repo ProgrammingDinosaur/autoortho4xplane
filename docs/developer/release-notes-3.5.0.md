@@ -23,10 +23,12 @@ text. This part above the line does not.
 - *Settled 2026-12-07:* the upgrade section, tested on a copy of an old cache
   (roadmap, "The upgrade test"). What it said about going back was wrong and is
   corrected: 3.4.3 uses few of the built textures.
-- **The native open** is listed as an experiment, off by default. Its replay and
-  its flight passed (2026-12-07). If it ships on, it belongs under "Main changes".
-- **Slow reads at the memory limit (R19)** came up on the same flight. If that is
-  not fixed for 3.5.0, it belongs under "Known limits".
+- *Settled 2026-12-07:* the native open ships on, with native reads, on every
+  system (the user's decision). Flown on Windows, mounted on Linux, not run on
+  macOS. The native tests on a Mac at GitHub (`test-native-macos`) have to pass
+  before publishing.
+- **Pauses at the memory limit (R19)** are fixed and listed under "Fixes". The
+  replay that confirms it in the running program is still to run.
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
   Home while the imagery cache is being moved.
 
@@ -42,7 +44,7 @@ This update is about performance. AutoOrtho now does much less work for scenery 
 
 ### Scenery you already have is much cheaper
 
-When a texture is already in the cache, AutoOrtho now hands it to X-Plane straight from the file instead of building it in memory again. This includes distant textures, where only the lower detail levels were ever downloaded. On Windows most of those reads no longer go through Python at all.
+When a texture is already in the cache, AutoOrtho now hands it to X-Plane straight from the file instead of building it in memory again. This includes distant textures, where only the lower detail levels were ever downloaded. Most of those reads no longer go through Python at all, and neither do the many times X-Plane only opens a texture without reading it.
 
 On a 20 minute cruise over an area that was already cached, compared with the code before this work:
 
@@ -83,7 +85,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - **Your imagery cache is moved to the new format.** This runs in the background while AutoOrtho isn't streaming, and Home shows the progress. You can fly at any time: the move pauses for the flight and continues afterwards, and imagery that hasn't moved yet still works. On my PC it took about a minute for 176,000 images (3 GB) on an SSD.
 - **Going back to 3.4.3 means downloading imagery again.** Older versions can't read the new files, and that includes imagery you downloaded on the map. They can't use most of the textures 3.5.0 has built either. If you want to be able to go back, copy your cache folder before updating. Or keep the old format: close AutoOrtho 3.4.3, add `chunk_store = False` under `[cache]` in its config file (`.autoortho` in your user folder), and then install 3.5.0 by hand.
 - The long-term cache folder keeps its old format.
-- On Linux and macOS, the faster reads outside Python are off by default because I haven't measured them there. To try them, set `native_direct_reads = True` under `[streaming]`.
+- **Cached textures are now answered outside Python on every system.** I could only fly with this on Windows. If you get missing or broken textures, set `native_open = False` under `[streaming]` in the config file and restart AutoOrtho. If that doesn't help, set `native_direct_reads = False` too. Either way, please open an issue.
 
 ### Known limits
 
@@ -95,8 +97,8 @@ The loading screen always waits for nearby scenery, whatever you choose.
 **Performance**
 
 - Cached textures are served directly from their file, including textures that only have their lower detail levels, in flight and on the loading screen.
-- Windows: reads of cached textures are answered in native code (`native_direct_reads`).
-- Experimental, off by default: native code can also answer when X-Plane only opens a cached texture without reading it, which it does most of the time. To try it, set `native_open = True` under `[streaming]`. It needs the fixed maximum zoom level.
+- Reads of cached textures are answered in native code (`native_direct_reads`).
+- Native code also answers when X-Plane only opens a cached texture without reading it, which it does most of the time (`native_open`). This needs the fixed maximum zoom level, which is the default.
 - Downloaded imagery is kept in a packed store instead of one file per image (`chunk_store`). It also remembers for 30 days where the provider has no imagery, so open sea isn't requested again every session.
 - AutoOrtho starts with one download process and adds more only under load (`provider_broker_autoscale`), and the separate statistics process is gone.
 - Diagnostics and statistics cost much less, and the window refreshes less often when it's hidden or minimized.
@@ -116,6 +118,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - Mount workers could lose their connection to the main program for the rest of the flight, and with it the aircraft position and prefetch.
 - The texture cache counted partly filled textures at their full size, so it could remove scenery you had just flown over while using a fraction of its limit.
 - With a low memory limit, AutoOrtho could keep dropping and rebuilding textures without freeing any memory.
+- When AutoOrtho freed memory, all texture reads could stop for half a second to a second.
 - Saving a texture twice at the same time could leave a cached texture with missing parts.
 - When a texture read fails, X-Plane now gets the imagery AutoOrtho already has for it, if there is any, instead of a flat colour.
 - The scenery list no longer asks GitHub for release information at every refresh, which could also end in a crash report.
