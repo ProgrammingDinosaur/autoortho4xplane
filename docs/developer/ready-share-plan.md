@@ -11,7 +11,9 @@ the open refused partial entries in flight that held the level X-Plane
 read (R17). Fixed the same day. **2026-12-05: K4 closed** on a third
 warm replay: every open that read in flight came from the cache, and
 none was refused as too coarse. **2026-12-05: step 1c's design
-proposed** (under K6). On the second flight 85 % of the textures came from the cache
+proposed** (under K6). **2026-12-07: the native open flown: K2 closed.** It and
+native reads are on by default on every system, in 3.5.0. R18 and R19 are fixed
+(R19 replayed 2026-12-08). On the second flight 85 % of the textures came from the cache
 file (0.6 % in flight 3 of 2026-11-25) and nothing was evicted. What
 still costs is the open and release of a ready texture: 4 ms and 2 ms at
 the median. That is not a fixed wait but a queue for the interpreter
@@ -779,7 +781,7 @@ test list below through mfusepy's own callbacks, with no FUSE driver under
 them.
 
 **State (2026-12-07).** Run on a real mount and merged: it goes into 3.5.0,
-still off by default. The release builds compile the native library from
+still off by default (turned on the same evening, after the flight below). The release builds compile the native library from
 this source (`windows-native.yml`, `build_release.yml`), so a packaged app
 has aofast 1.3.0. The library files in the repository are still 1.2.0: when
 the app is started from source the setting does nothing until they are
@@ -833,7 +835,7 @@ are the client's, so they include the queue in front of each callback:
   way, and the prefetch did not download the same amount, so it shows no more
   than that the switch does not cost CPU. Under load the gap was wider (above:
   7.2 ms against 1.7 ms).
-- The replay does not cover X-Plane itself. No flight has been flown with it.
+- The replay does not cover X-Plane itself; the flight below does.
 
 **Flown 2026-12-07: K2's rule holds on cached ground.** The packaged build of
 this branch with the switch on, `smooth`, an emptied cache, from Columbus,
@@ -1041,6 +1043,7 @@ for), and K2 is read on both.
 
 **Starting.** A new setting, `[streaming] native_open`, is off by default
 until K2's run passes, then on wherever native reads are on (Windows).
+*Since 2026-12-07 both are on by default on every system.*
 Python turns it on in C only after the first DDS access has started the
 flight tracker and the runtime services, which today's `getattr` and
 `open` start. Until then every callback is Python's.
@@ -1730,7 +1733,7 @@ Step 1c:
    design first (what C answers, the table it reads, how Python keeps it
    right, the size `getattr` must match), then the code, then one flight.
    K2 closes on that flight.
-   *Merged 2026-12-07*, off by default (under K6, "Step 1c"): it ran on a
+   **Done 2026-12-07.** Merged, at first off by default (under K6, "Step 1c"): it ran on a
    real mount with the same bytes on and off, and the warm replay of ref1 and
    the flight met K2's rule the same day. On by default on every system
    (decided the same day). The native tests passed on macOS

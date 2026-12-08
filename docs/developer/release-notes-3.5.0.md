@@ -1,8 +1,8 @@
 # Release notes for 3.5.0 (draft)
 
-Preliminary, written 2026-12-06. There is no beta (decided 2026-12-07): this is
-the text of the stable 3.5.0. What must happen before it is in
-[roadmap.md](roadmap.md), "Releases". The text under the line is
+Written 2026-12-06, last updated 2026-12-08. There is no beta (decided 2026-12-07):
+this is the text of the stable 3.5.0. What must happen before it is in
+[roadmap.md](roadmap.md), "What is left for 3.5.0". The text under the line is
 what goes into the release pull request; its text becomes the release's
 text. This part above the line does not.
 
@@ -27,7 +27,13 @@ text. This part above the line does not.
   system (the user's decision). Flown on Windows, mounted on Linux, never
   mounted on a Mac: only its native tests ran on one, at GitHub, and passed.
 - *Settled 2026-12-08:* the pauses when memory is freed (R19) are gone in a replay
-  too, and listed under "Fixes". Shorter pauses by Python itself stay, as in 3.4.3.
+  too, and listed under "Fixes". Shorter pauses by Python itself stay, as in 3.4.3,
+  and are under "Known limits". The text does not say that the reads over 1 s of
+  the test flight are gone: the replay had none, with or without the fix.
+- **The flight on Balanced**, the default, is still to be flown. If it shows
+  anything, "Known limits" changes.
+- **Pull request 537** (self-updates that fail on Windows, issue 531) gets a line
+  under "Fixes" if it goes into 3.5.0. To decide.
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
   Home while the imagery cache is being moved.
 
@@ -90,6 +96,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 
 - **New areas are still mostly built when X-Plane asks for them.** Prefetch now downloads the right imagery ahead of you, but it isn't turned into finished textures ahead of time yet. That is the next step, planned for 3.6.0. Flying over a new area also costs about as much CPU and memory as before.
 - **"Never wait in flight" uses more memory in new areas.** Textures that were shown with lower detail stay in memory until your memory limit is reached. On a flight over a new area it went up to 7.8 GB with the limit at 8 GB; Balanced used about 2 GB in my tests. If that's too much for your PC, lower the memory limit or use Balanced.
+- **Building new textures can still pause briefly when a lot of scenery is loaded.** Python's own memory cleanup stops it for a moment. In a 20 minute replay over a new area with "Never wait in flight" that happened 13 times, for up to 0.4 seconds.
 
 ## Full Changelog
 
