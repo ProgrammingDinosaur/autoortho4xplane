@@ -19081,8 +19081,15 @@ def _release_memory_to_os():
     the kernel's memory compressor already reclaims pages aggressively, and
     calling it triggers page decompression/recompression churn that inflates
     ``phys_footprint`` rather than reducing it.
+
+    Never a full garbage collection: it walks every object of every live tile
+    while all Python threads wait, about 0.5 s with 1,500 tiles and over 1 s
+    with 3,000, and X-Plane's reads wait with them (ready share plan, R19).
+    ``Tile.close`` drops a tile's buffers and chunks itself, so there is
+    nothing in cycles for it to find; what else there is, Python's own
+    collections get.
     """
-    gc.collect()
+    gc.collect(1)
     if sys.platform == 'linux':
         try:
             _libc = ctypes.CDLL("libc.so.6")
@@ -19785,13 +19792,10 @@ class TileCacher(object):
             # This is safe because tiles are already removed from self.tiles
             evicted += self._close_evicted(batch)
 
-        # Prompt garbage collection after large eviction batches.
-        # DDS buffers are multi-MB objects; Python's generational GC may
-        # not collect them promptly without a hint after bulk deletion.
-        if evicted > 50:
-            gc.collect()
-        elif evicted > 10:
-            gc.collect(generation=1)  # Partial collection — fast
+        # Young objects only: a full collection stops every read (see
+        # _release_memory_to_os).
+        if evicted > 10:
+            gc.collect(1)
 
         return evicted
 
