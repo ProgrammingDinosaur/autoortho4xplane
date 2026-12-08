@@ -40,10 +40,10 @@ text. This part above the line does not.
   too, and listed under "Fixes". Shorter pauses by Python itself stay, as in 3.4.3,
   and are under "Known limits". The text does not say that the reads over 1 s of
   the test flight are gone: the replay had none, with or without the fix.
-- **The flight on Balanced** is being flown (2026-12-08). It showed R20 (pale bands on
-  distant textures), which is fixed and listed under "Fixes"; a replay and a look in X-Plane
-  have to confirm it. Memory was 4.5 GB after 40 minutes, not the "about 2 GB" under
-  "Known limits": to be explained, or the text changes.
+- *Settled 2026-12-08:* the flight on Balanced (roadmap, "The flight on Balanced"). Memory
+  reached 5.9 GB in 46 minutes, so "about 2 GB" under "Known limits" is corrected.
+- **R20** (pale bands on distant textures) was found on that flight. It is fixed, listed under
+  "Fixes" and confirmed in a replay. A look in X-Plane is left.
 - *Settled 2026-12-08:* pull request 537 (self-updates that fail on Windows, issue
   531) is in, tested with packaged builds (roadmap, "The self-update test"), and
   listed under "Fixes" and "Heads-up when upgrading".
@@ -115,7 +115,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 ### Known limits
 
 - **New areas are still mostly built when X-Plane asks for them.** Prefetch now downloads the right imagery ahead of you, but it isn't turned into finished textures ahead of time yet. That is the next step, planned for 3.6.0. Flying over a new area also costs about as much CPU and memory as before.
-- **"Never wait in flight" uses more memory in new areas.** Textures that were shown with lower detail stay in memory until your memory limit is reached. On a flight over a new area it went up to 7.8 GB with the limit at 8 GB; Balanced used about 2 GB in my tests. If that's too much for your PC, lower the memory limit or use Balanced.
+- **Memory use grows on long flights over new areas.** AutoOrtho keeps textures in memory after X-Plane closes them, and only clears them out near your memory limit. With the limit at 8 GB, Balanced used about 2 GB after 15 minutes and 5.9 GB at most on a 46 minute flight. "Never wait in flight" went up to 7.8 GB, because textures that were shown with lower detail stay in memory too. If that's too much for your PC, lower the memory limit.
 - **Building new textures can still pause briefly when a lot of scenery is loaded.** Python's own memory cleanup stops it for a moment. In a 20 minute replay over a new area with "Never wait in flight" that happened 13 times, for up to 0.4 seconds.
 
 ## Full Changelog
