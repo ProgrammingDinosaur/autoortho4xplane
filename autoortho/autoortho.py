@@ -10,6 +10,7 @@ import tempfile
 import platform
 import argparse
 import concurrent.futures
+import multiprocessing
 import threading
 import socketserver
 import logging.handlers
@@ -182,6 +183,24 @@ def _get_or_create_stats_store():
     if _SERVER_STATS_STORE is None:
         _SERVER_STATS_STORE = aostats.StatsStore()
     return _SERVER_STATS_STORE
+
+
+def _exit_with_parent():
+    """Runs in the StatsManager server process: end it when AutoOrtho is gone.
+
+    The server only stops when told to. After a crash or an "End task" nobody
+    does, and the leftover process kept the install folder locked on Windows,
+    so updates could not replace it.
+    """
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+
+    def watch():
+        parent.join()
+        os._exit(0)
+
+    threading.Thread(target=watch, name="AO-StatsParentWatch", daemon=True).start()
 
 
 # Share one mount setup implementation with subprocess workers.
@@ -382,7 +401,7 @@ class AOMount:
         )
 
         mgr = StatsManager(address=('127.0.0.1', 0), authkey=authkey)
-        mgr.start()
+        mgr.start(initializer=_exit_with_parent)
 
         # Obtain a proxy to the server-owned store and bind helpers to it so
         # that all stats updates/readouts go through the shared store.
