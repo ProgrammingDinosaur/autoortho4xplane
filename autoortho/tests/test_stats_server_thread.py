@@ -48,6 +48,20 @@ def test_workers_counters_reach_the_parent_store(mount):
     assert snapshot["proc_alive_ts:1"] == 123
 
 
+def test_the_server_is_no_process_that_could_be_left_behind():
+    # Issue 531: the old stats process outlived a killed AutoOrtho and kept the
+    # install folder locked, so updates failed.
+    from autoortho import autoortho as ao
+
+    before = {p.pid for p in multiprocessing.active_children()}
+    obj = types.SimpleNamespace()
+    ao.AOMount.start_stats_manager(obj)
+    try:
+        assert {p.pid for p in multiprocessing.active_children()} <= before
+    finally:
+        ao.AOMount.stop_stats_manager(obj)
+
+
 def test_parent_counters_skip_the_socket(mount):
     from autoortho import aostats
 
