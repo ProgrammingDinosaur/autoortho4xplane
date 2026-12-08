@@ -21,9 +21,9 @@ flight the same evening, so it is on by default on every system (decided the
 same day); the upgrade test passed. R19 found on that flight and fixed.
 No beta: what is built is released as 3.5.0, and step 6 goes into 3.6.0
 (decided 2026-12-07). Updated 2026-12-08: the native tests passed on a Mac at
-GitHub, R19's fix is replayed, pull request 537 is merged in and tested, and every
-check for 3.5.0 is done but one short flight at the packaged settings
-("Releases", "What is left").
+GitHub, R19's fix is replayed, pull request 537 is merged in and tested. The flight at
+the packaged settings is flown ("The flight on Balanced"). It showed R20, which is fixed
+and confirmed in a replay; a look at it in X-Plane is left ("Releases", "What is left").
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -73,15 +73,20 @@ and step 6 is 3.6.0. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.m
 | Release | Comes after | What it carries |
 |---|---|---|
 | **3.5.0** | the checks below | the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix, step 1c (the native open, on by default on every system; decided 2026-12-07), R19's fix, the update helper's fix of pull request 537 (decided 2026-12-08) |
-| **3.6.0** | step 6 flown (Gate B) | step 6: background jobs that build coarse levels as files, the gain in new areas. Proposed with it: Python's own full collections made rare (R19). Problems reported from 3.5.0 come first |
+| **3.6.0** | step 6 flown (Gate B) | step 6: background jobs that build coarse levels as files, the gain in new areas. Proposed with it: Python's own full collections made rare (R19), stretched levels not saved as real ones (R23). Problems reported from 3.5.0 come first |
 | later, after 3.6.0 | gate W read on step 6's writes | the in-place texture stages (T1 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet |
 
 **What is left for 3.5.0** (2026-12-08), in this order. Each push, merge and
 publication is the user's decision.
 
-1. One short flight at the packaged settings (`balanced`), with the packaged build
-   of `4707e185` (`D:/ao-traces/start-balanced-flight.cmd`).
-2. Two screenshots for the notes (listed there).
+1. A flight with the packaged build of `9ff65310` (`D:/ao-traces/start-band-check.cmd`): a look
+   at R20's fix, no refused saves in the log (R21), and a fair verdict in the flight report (R22).
+   Finished textures are right with either build, so the folder `dds_cache` has to be moved
+   away first, or the flight has to be over a new area.
+2. One screenshot for the notes (Home while the imagery cache is being moved). The
+   chart and the other screenshot are in since 2026-12-08. The chart's two sides are the
+   code before this work and a build of 2026-12-05; they are not replayed again with
+   3.4.3 and the final 3.5.0 (decided 2026-12-08: the tests done are enough).
 3. Pull request 533 merged into this branch, this branch into `develop`, which also
    brings in 537 (below). 534 was only a demonstration for 533 and is to be closed.
 4. `release/3.5.0` to `main`, as under "How it is cut".
@@ -95,8 +100,10 @@ publication is the user's decision.
 | B1's runs again at `balanced`, and its report | imagery quality (definition of done 10) was not compared fairly, and B1's worker held 4.5 GB on a cold cache against B0's 1.7 GB | idle PC, about 2 h 20 min | **done 2026-12-07**: quality not lower than B0; 1.9 GB at `balanced`, so the 4.5 GB came with `smooth`, up to the memory limit. The notes say so under "Known limits" |
 | An upgrade from a 3.4.3 cache folder (a copy), with the packaged build: the chunk files move, a stop in the middle resumes, nothing is downloaded again; then back to 3.4.3 | the packed chunk store moves every user's imagery, and is the change that is hardest to take back | idle PC | **done 2026-12-07** ("The upgrade test" below): no image lost, and the notes' part about going back corrected |
 | R19's fix in a cold replay under `smooth`, before and after | the fix is timed in a test process only | idle PC, about 45 min | **done 2026-12-08**: the cleanup's pauses (29 of about 0.3 s) are gone. Reads are no faster over the whole replay, and Python's own full collections stay (13, up to 0.38 s), proposed for 3.6.0 (ready share plan, R19) |
+| R20's fix: a replay that compares the bytes served with the right ones, then a look in X-Plane at the same place | found on the flight on Balanced (2026-12-08): distant textures show a pale band along their south edge | replay: idle PC; look: the user, with a new packaged build | fixed 2026-12-08 with tests; **replayed the same day**: the band is wrong in all of 642 recorded opens without the fix and in none with it, and the same in the packaged builds (24 of 24, 0 of 24). **The look is open** (ready share plan, R20) |
+| R21's and R22's fixes: saves that Windows refuses are tried again, and the flight report counts a read by the level X-Plane asked for | found in the logs of the flight on Balanced (2026-12-08) | the user, on the same flight as R20's look | fixed 2026-12-08 with tests; R21 tried in the packaged builds (0 of 6 textures saved before, 6 of 6 after), R22 replayed (ready share plan); **the flight is open** |
 | The native tests on macOS (`test-native-macos`, new in pull request 533), with a library built as the release does | native reads and the native open are on by default there and have never run; the old macOS job does not touch the native code. No mount, so a real Mac stays unchecked | CI, after a push | **passed 2026-12-07**: 51 tests, none skipped |
-| One short flight at the packaged settings (`balanced`); proposed 2026-12-07 | without an rc, 3.5.0 goes to everyone at once at these settings; ref1 and heli1 were flown under `smooth` | the user | planned for 2026-12-08, with a packaged build of `4707e185` |
+| One short flight at the packaged settings (`balanced`); proposed 2026-12-07 | without an rc, 3.5.0 goes to everyone at once at these settings; ref1 and heli1 were flown under `smooth` | the user | **flown 2026-12-08** ("The flight on Balanced" below): no crash, no failed read; found R20, and that the memory figure in the notes was too low |
 | Pull request 537 merged in (issue 531: a leftover AutoOrtho process blocks a self-update on Windows), and tried with packaged builds | it had only run on Linux, and the bug is on Windows. Its change to the stats process is left out: that process is gone here | | **done 2026-12-08** ("The self-update test" below) |
 | `main` merged in: `f6828223` (mount workers and `PYTHONPATH`, in 3.4.3) was on neither `develop` nor this branch | a 3.4.3 fix would be lost | | **done 2026-12-07** |
 | The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: one Windows test needs a FUSE library, which the test machine had not, and four Linux tests failed. (The "library without native reads" errors in its log are its own check that a broken library fails the tests.) | idle PC; CI | per file done 2026-12-07 with step 1c merged (`90c93b4d`): all 151 files, the same 91 tests that fail or cannot run on this PC as on `b189b34a` and no new one. Again the same day with both native settings on and R19's fix: 152 files, the same 91. CI: the causes are fixed, and the run of 2026-12-07 passed every Windows and Linux job. GitHub had no Mac for the macOS job then. Run again the same day with the new defaults: all seven jobs passed. `test-macos` needed a second try, because `test_get_best_chunk` downloads from Bing and once got nothing in 5 s. 533 is to be merged |
@@ -145,6 +152,31 @@ made with the installer.
 
 An install made with the installer runs a copy of its own version's helper, so it
 gets the fix one update later, after 3.5.0.
+
+**The flight on Balanced (2026-12-08).** The packaged build of `4707e185` at the packaged
+settings, 46 minutes over new ground with a new cache, max zoom 17 and a memory limit
+of 8 GB. The recording and the logs are in `D:/ao-traces/bal350-1.trace` and
+`D:/ao-traces/bal350/`. A disk search I started by mistake ran for a minute or two while X-Plane
+was loading, so the loading times do not count.
+
+| What | Result |
+|---|---|
+| Crashes, failed reads | none |
+| Reads in flight (24,153) | median 9 ms, 95 % within 102 ms, 99 % within 200 ms; 3 over 1 s, two of them 5.1 s |
+| The two reads of 5.1 s | level 4 reads whose image came late; they waited the full 5 s that Balanced allows |
+| Pauses | none seen: the position came every second, the longest gap was 1.3 s |
+| Sharpest level | every byte served was the real imagery |
+| Prefetched images that were not read | 12 to 14 % |
+| Memory, all processes | 2.0 GB after 13 minutes, 4.5 GB after 40, 5.9 GB at the peak |
+| How it looked | "very good" (the user), but for the pale bands on distant textures: R20 |
+
+- **Memory:** 2.6 GB of it were buffers of textures X-Plane had already closed. They are
+  kept for the next open and dropped near the memory limit, which this flight did not
+  reach. The replays were 20 minutes long and showed about 2 GB before and after this
+  work, so it is the design and not new. The notes now give this flight's figure.
+- **Finished textures not saved (R21)** and **a wrong verdict in the flight report (R22)**
+  were found in the logs. Neither shows in X-Plane. Both were fixed the same day
+  (ready share plan).
 
 **How it is cut.** This branch goes to `develop`, then `release/3.5.0` is
 opened as a pull request to `main` with the notes as its text, as a draft
@@ -231,6 +263,9 @@ The last tests:
   memory cleanup passes that stop Python for up to 0.8 s (ready share plan).
 - *Replayed 2026-12-08:* R19's fix. The cleanup's pauses are gone; the reads are no
   faster over the whole replay, and Python's own full collections stay.
+
+- *Flown 2026-12-08:* the flight at the packaged settings ("Releases"). R20 was found on it,
+  fixed, and confirmed in a replay.
 
 What 3.5.0 still waits for is under "Releases", "What is left for 3.5.0".
 

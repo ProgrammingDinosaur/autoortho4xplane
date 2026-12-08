@@ -188,6 +188,17 @@ ORPHAN_MIN_AGE_S = 60.0
 # Level stores waiting on the maintenance pool hold their levels' bytes; past
 # this many, a level store runs on the caller's thread instead.
 INCREMENTAL_PENDING_LIMIT = 256 * 1024 * 1024
+
+# Windows refuses to replace a file that anything has open, and X-Plane often
+# has the older one open when a texture is finished (ready share plan, R21).
+# A store tries again this often, for this long.
+REPLACE_RETRY_S = 0.05
+REPLACE_WAIT_S = 2.0
+
+# Metadata is open only while someone reads it, and is written under the
+# texture's lock: fewer, shorter tries.
+DDM_REPLACE_RETRY_S = 0.01
+DDM_REPLACE_TRIES = 5
 _SUPPORTED_DDM_VERSIONS = frozenset((DDM_VERSION,))
 
 # A row record is deliberately endian-explicit and contains no native-sized
@@ -771,6 +782,33 @@ class DynamicDDSCache:
                     except OSError:
                         pass
 
+    @contextmanager
+    def _put_in_place(self, tmp_dds: str, dds_path: str, ddm_path: str):
+        """Move a finished file over the texture's older one.
+
+        The body runs under the texture's lock, with the file in place, to
+        write its metadata. While Windows refuses the move (the older file is
+        open) it is tried again for ``REPLACE_WAIT_S``, with the lock free in
+        between. Not for a thread X-Plane waits on.
+        """
+        give_up = time.monotonic() + REPLACE_WAIT_S
+        refused = False
+        while True:
+            with self._tile_file_lock(ddm_path):
+                try:
+                    os.replace(tmp_dds, dds_path)
+                except PermissionError:
+                    if time.monotonic() >= give_up:
+                        self._bump("dds_cache_replace_refused")
+                        raise
+                    refused = True
+                else:
+                    if refused:
+                        self._bump("dds_cache_replace_retried")
+                    yield
+                    return
+            time.sleep(REPLACE_RETRY_S)
+
     # ------------------------------------------------------------------
     # DDM metadata helpers
     # ------------------------------------------------------------------
@@ -1055,7 +1093,14 @@ class DynamicDDSCache:
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, ddm_path)
+            for left in reversed(range(DDM_REPLACE_TRIES)):
+                try:
+                    os.replace(tmp, ddm_path)
+                    break
+                except PermissionError:
+                    if not left:
+                        raise
+                    time.sleep(DDM_REPLACE_RETRY_S)
             DynamicDDSCache._count_write("sidecar", len(text), fsyncs=1)
         except Exception:
             # Clean up temp file on failure
@@ -2389,12 +2434,11 @@ class DynamicDDSCache:
             # The temp name is per thread: two threads storing one texture
             # wrote the same temp file.
             tmp_dds = dds_path + f".tmp.{os.getpid()}.{threading.get_ident()}"
-            with self._tile_file_lock(ddm_path):
-                with open(tmp_dds, "wb") as f:
-                    f.write(disk_bytes)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_dds, dds_path)
+            with open(tmp_dds, "wb") as f:
+                f.write(disk_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            with self._put_in_place(tmp_dds, dds_path, ddm_path):
                 tmp_dds = None
                 self._count_write("complete", len(disk_bytes), fsyncs=1)
                 if disk_compression == "none":
@@ -2947,8 +2991,7 @@ class DynamicDDSCache:
                                    dds_format, compressor,
                                    mm0_manifest=mm0_manifest,
                                    disk_compression=disk_compression)
-            with self._tile_file_lock(ddm_path):
-                os.replace(tmp_dds, dds_path)
+            with self._put_in_place(tmp_dds, dds_path, ddm_path):
                 if disk_compression == "none" and (staged_in_place or linked):
                     # The same file whose bytes were checked above (a copy is
                     # checked again at its first read).

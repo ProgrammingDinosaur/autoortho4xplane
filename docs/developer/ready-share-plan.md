@@ -515,14 +515,88 @@ downloads faster (17,249 reads, no errors in either; `D:/ao-bench/r19`):
   0.3 s in the fixed run came during one. Together they found 1,055 objects.
   Making them rare (`gc.set_threshold` in the worker) is proposed for 3.6.0, not
   3.5.0: it needs a run of some hours that shows memory does not grow. Under
-  `balanced` the worker holds less than half the memory, so they should be shorter;
-  the flight on Balanced can tell.
+  `balanced` the worker holds less than half the memory, so they should be shorter.
+  On the flight on Balanced (2026-12-08) none was noticed: the position came every second, with
+  1.3 s as the longest gap. Pauses much under a second would not show there.
 - The higher median memory is one run against one, and not explained.
 
 The flight's reads were slower than ref1's for other reasons too: X-Plane read
 3.1 times as many new textures an hour (higher and faster), and each cost 1.6
 times the wait. R18's fix is part of that, since a new texture's base level now
 waits for its image; how much is not measured.
+
+**R20. A pale band along the south edge of distant textures.** Seen by the user on
+the flight on Balanced (2026-12-08), as "yellower rectangles" that are gone closer by. From
+the screenshot, one is 9.6 km long and 1.5 km high: one texture wide, its last 16 %.
+
+When X-Plane reads a texture from level 2 or finer, the first read is followed by one of
+the file's last 16 pages, and then by everything between (665 times by 11:46, 422
+textures). In an 8192 px texture those pages start inside level 4 and hold its last
+15.7 %. `read_pattern.classify` took them for X-Plane's chunk for level 5, which starts with
+the tail of level 4, and so did not ask for level 4. If level 4 was not built yet, the bytes were
+stretched from the base level and never read again. The base level is ZL12, which Bing has
+from another season there (levels 0 to 4, ZL17 to ZL13, agree within 2 of 255), so the band is easy to
+see. Nothing counted it, and nothing wrong is stored in the texture cache. 3.4.3 has the
+same rule.
+
+*Fixed the same day:* only a read that starts on a 64 KB boundary can have such a tail. On the flight
+every other read that crossed into a coarser level did, with 128 bytes of the finer one. The rule
+is in `read_pattern.py` (twice) and in `aofast.c`, so a library built before the fix fails
+`test_classify_matches_python`. The new tests in `test_read_classifier.py` fail with the old
+rule.
+
+*Replayed the same day* (`D:/ao-bench/tailfix/bytes.py` and `packaged.py`): the reads of the
+flight on a copy of its downloaded imagery without the texture cache, and level 4 as it
+was served compared with the right one. Where the flight had stored level 4, the right one was the same
+(589 times) or differed by less than 3 of 255 on average (53 times, textures built whole from level 0).
+
+| | Opens | Band wrong | by more than 10 of 255 | by more than 25 |
+|---|---|---|---|---|
+| Old rule | 642 | 642 | 588 | 387 |
+| New rule | 642 | 0 | 0 | 0 |
+| The flight's packaged build, through its mount | 24 | 24 | | |
+| The packaged build of `8580d005`, through its mount | 24 | 0 | | |
+
+Left: a look in X-Plane.
+
+**R21. A finished texture is not saved while X-Plane has the older file open.** On the
+flight on Balanced 17 saves failed with `WinError 5`. 12 of them were finished textures, of 169 (7 %).
+Windows does not replace a file that is open, even when it was opened with delete sharing (tried).
+The older file, with the coarse levels only, had been opened about 1.2 s before for X-Plane, and was
+released 0.02 to 0.05 s after the attempt. Nothing is wrong on the screen and no file is left
+behind, but the save is not tried again, so the texture is built again on the next flight.
+
+*Fixed the same day* (the user's decision, for 3.5.0): a whole texture's save is tried again every 0.05 s for up to
+2 s (`_put_in_place` in `dynamic_dds_cache.py`), with the texture's lock free in between. It runs
+on the background threads that save and build, not on a read. Metadata is tried five times within 0.05 s.
+Counters: `dds_cache_replace_retried` (saved at a later try) and `dds_cache_replace_refused` (given up). The tests
+hold the older file open as X-Plane does, and fail without the fix on Windows.
+In the packaged builds (`D:/ao-bench/tailfix/packaged2.py`), with six textures finished while the older file
+was held open, the flight's build saved none of them and the build of `9ff65310` all six.
+
+**R22. The flight report calls a good flight "Often blurry".** It counts a nearby read as
+sharp only if every coarser level is built too (`real_from()`). X-Plane reads the fine level first, so the read
+counts as blurry although its own bytes are right. The flight on Balanced got "sharp at
+target: 26 % of nearby reads", and every byte of level 0 was real. The same count (`near_reads_standin`)
+is on Home and feeds the automatic tuning, which changed nothing on this flight. 3.4.3 has
+it too.
+
+*Fixed the same day* (the user's decision, for 3.5.0): the level X-Plane asked for decides alone
+(`_served_level_is_real`). The rule for level 0 is the same as before. A level above 0 that was filled with pixels
+stretched from a coarser one was not marked anywhere, and would now have counted as sharp, so it
+is marked when it is built (`_standin_mipmaps`). In a replay of 172 of the flight's opens, with all
+imagery at hand and no stretched piece, the old rule counted 0 of 168 reads as sharp and the new one 168.
+
+Shares of sharp reads from before and after the fix cannot be compared. The automatic tuning sees less
+blur than before and should act less often; that is not measured.
+
+**R23. A level stretched from a coarser one is saved like a real one.** Found in the code while fixing
+R22, and confirmed in a test. When the images of a level above 0 are late, it is filled from a coarser one, and
+`_try_incremental_dds_store` saves it, because it leaves out only levels with missing colour. The
+texture then stays blurry at that level on later flights. 3.4.3 has the same code. It is rare at
+`balanced`: the flight of 2026-12-08 had one stretched piece in 46 minutes. It should happen more often under `smooth`,
+which is not measured. The mark from R22 makes it easy to leave such levels out, but where the provider
+has no imagery at that zoom the stretched level is the best there is and has to be kept. Proposed for 3.6.0.
 
 ## The plan
 
@@ -1726,6 +1800,12 @@ missing colour, all while loading, against 16,245 on ref1.
 
 R19 is fixed (2026-12-07), and the cleanup's pauses were gone in the cold replay of
 2026-12-08 (under R19). Left for 3.6.0: Python's own full collections.
+
+R20 (a pale band along the south edge of distant textures) was found on the flight on Balanced and
+fixed 2026-12-08. A replay of the flight's reads confirmed it the same day. Left: a look in X-Plane.
+
+R21 (finished textures not saved while the old file is open) and R22 (the flight report's verdict) come
+from the same flight and were fixed the same day. R23 (stretched levels are saved) is proposed for 3.6.0.
 
 Step 1c:
 

@@ -125,6 +125,8 @@ def test_classify_matches_python(native, px, fmt):
         [(rng.randrange(0, size), rng.choice((1, 128, 32768, 65536))) for _ in range(40)]
         for _ in range(30)
     ] + [
+        # Windows reads the file's last 16 pages ahead of the rest.
+        [(0, 65536), (65536, 65536), ((size - 1) // 4096 * 4096 - 15 * 4096, 65536)],
         # macFUSE splits each 64 KB read in two.
         [(o + h, 32768) for o, _ in _xplane_reads(levels, size, 0) for h in (0, 32768)],
     ]

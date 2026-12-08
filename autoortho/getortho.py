@@ -11939,6 +11939,10 @@ class Tile(object):
         # Mipmaps above 0 whose pixels include missing color. They are never
         # persisted and are rebuilt when the texture is opened again.
         self._green_mipmaps = set()
+        # Mipmaps above 0 with pixels stretched from a coarser level, and the
+        # same for the images in ``imgs``. For the statistics only.
+        self._standin_mipmaps = set()
+        self._standin_images = set()
         self._live_transition_event = None              # Event to signal transition
         self._active_streaming_builder = None           # Reference for transition coordination
         
@@ -12451,9 +12455,10 @@ class Tile(object):
         bump("future_cache_exact_rows_built")
         return True
 
-    def _note_mipmaps_built(self, levels, green_levels):
+    def _note_mipmaps_built(self, levels, green_levels, standin=False):
         """Record which freshly installed mipmaps above 0 hold missing color
-        (mipmap 0 is tracked per row by its manifests)."""
+        (mipmap 0 is tracked per row by its manifests), and whether they hold
+        pixels stretched from a coarser level."""
         with self._lock:
             for level in levels:
                 if level <= 0:
@@ -12462,6 +12467,10 @@ class Tile(object):
                     self._green_mipmaps.add(level)
                 else:
                     self._green_mipmaps.discard(level)
+                if standin:
+                    self._standin_mipmaps.add(level)
+                else:
+                    self._standin_mipmaps.discard(level)
         if green_levels:
             bump("lower_mipmaps_built_with_missing_color", len(green_levels))
 
@@ -14813,6 +14822,7 @@ class Tile(object):
         start_time = time.monotonic()
         try:
             composed_missing = []
+            composed_standin = []
             composed = self.get_img(
                 mipmap,
                 composition_startrow,
@@ -14821,6 +14831,7 @@ class Tile(object):
                 time_budget=time_budget,
                 with_source_manifest=mipmap == 0,
                 missing_out=composed_missing,
+                standin_out=composed_standin,
             )
             source_manifest = None
             if isinstance(composed, ComposedImageResult):
@@ -14912,10 +14923,15 @@ class Tile(object):
             else:
                 with self._dds_write_lock:
                     install_partial()
+                # Rows other than these may be clean, so a partial build
+                # only ever adds a mark.
+                if composed_standin and composed_standin[-1]:
+                    with self._lock:
+                        self._standin_mipmaps.add(mipmap)
                 if composed_missing and composed_missing[-1]:
-                    # Rows other than these may be clean, so a partial build
-                    # only ever adds the mark.
-                    self._note_mipmaps_built((mipmap,), {mipmap})
+                    with self._lock:
+                        self._green_mipmaps.add(mipmap)
+                    bump("lower_mipmaps_built_with_missing_color")
 
             build_succeeded = True
             self._dds_coverage_revision += 1
@@ -15129,11 +15145,14 @@ class Tile(object):
             # OrthoStreamXP's quality measure: the share of X-Plane's reads
             # answered with real imagery at the level it wanted.
             real_from_level = self.real_from()
-            real = real_from_level <= wanted
-            if not real and wanted == 0 and mm0_served_exact:
+            if wanted > 0:
+                real = self._served_level_is_real(
+                    wanted, offset, offset + len(data)
+                )
+            else:
                 # Mipmap 0 streams row by row, so real_from() counts it only
-                # once every row is exact; this read's own rows were.
-                real = True
+                # once every row is exact; this read's own rows may be.
+                real = real_from_level == 0 or bool(mm0_served_exact)
             bump("reads_wanted_real" if real else "reads_wanted_standin")
             if not real and wanted <= 1:
                 # Near reads answered with coarser imagery, by wait policy.
@@ -15309,6 +15328,25 @@ class Tile(object):
                 break
             k = mm.idx
         return k
+
+    def _served_level_is_real(self, level, start, end):
+        """Whether the bytes of ``level`` (above 0) in this range are real.
+
+        Only the level X-Plane asked for decides, not the coarser ones as in
+        ``real_from()``: X-Plane reads them after it, so they are often not
+        built yet when the read is counted (ready share plan, R22).
+        """
+        dds = self.dds
+        if dds is None or not 0 < level < len(dds.mipmap_list):
+            return False
+        with self._lock:
+            if level in self._green_mipmaps or level in self._standin_mipmaps:
+                return False
+        mm = dds.mipmap_list[level]
+        if mm.retrieved:
+            return True
+        start, end = max(start, mm.startpos), min(end, mm.endpos)
+        return start < end and not mm.gaps(start - mm.startpos, end - mm.startpos)
 
     def _derive_levels_from_mm0(self, mipmap, native_dds):
         """Build ``mipmap`` and coarser from mipmap 0's chunks, without downloads.
@@ -15830,13 +15868,14 @@ class Tile(object):
     @profiled_stage("image.compose")
     def get_img(self, mipmap, startrow=0, endrow=None, maxwait=5, min_zoom=None, time_budget=None,
                 fallback_level_override=None, with_source_manifest=False,
-                missing_out=None):
+                missing_out=None, standin_out=None):
         #
         # Get an image for a particular mipmap
         #
         # Args:
         #   missing_out: Optional list; True is appended when the composed
         #       image has missing-color chunks (False otherwise).
+        #   standin_out: The same for chunks stretched from a coarser level.
         #   fallback_level_override: If provided, overrides the config fallback_level.
         #       Used by BackgroundDDSBuilder when predictive_dds_use_fallbacks=False
         #       to force fallback_level=0 (missing color only, no extra I/O).
@@ -15911,6 +15950,9 @@ class Tile(object):
                 with_source_manifest,
             )
             if cached is not None:
+                if standin_out is not None:
+                    with self._lock:
+                        standin_out.append(mipmap in self._standin_images)
                 return cached
 
         if TRACE_READS:
@@ -16201,6 +16243,7 @@ class Tile(object):
 
         total_chunks = len(chunks)
         chunks_with_images = set()  # Track which chunks have images for fallback sweep
+        has_standin = False  # A chunk was stretched from a coarser level
 
         # === PASS 1: QUICK COLLECT (non-blocking) ===
         # Process all already-ready chunks in one fast sweep (~0ms wait)
@@ -16372,6 +16415,8 @@ class Tile(object):
                     time_budget=local_budget,
                 )
 
+                stretched = chunk_img is not None
+
                 # Track lazy build need
                 if not chunk_img and mipmap == 0:
                     with self._lock:
@@ -16393,6 +16438,7 @@ class Tile(object):
 
                 # Fallback 3: network (only if budget allows and fallback_level >= 2)
                 if not chunk_img and (not is_permanent_failure or True) and fallback_level >= 2:
+                    stretched = True
                     if time_budget.exhausted and not fallback_extends_budget:
                         pass  # Skip network fallback
                     elif time_budget.exhausted and fallback_extends_budget:
@@ -16427,6 +16473,7 @@ class Tile(object):
                             with _decode_sem:
                                 chunk_img = AoImage.load_from_memory(chunk_data)
                             if chunk_img:
+                                stretched = False
                                 chunk_source = (
                                     pydds.MipmapProvenance.EXACT_TARGET
                                 )
@@ -16436,6 +16483,7 @@ class Tile(object):
                 if chunk_img:
                     _safe_paste(new_im, chunk_img, sx, sy)
                     chunks_with_images.add(id(chunk))
+                    has_standin = has_standin or stretched
                     if mipmap == 0:
                         set_composed_source(
                             chunk,
@@ -16522,6 +16570,8 @@ class Tile(object):
         )
         if missing_out is not None:
             missing_out.append(has_missing)
+        if standin_out is not None:
+            standin_out.append(has_standin)
         # Cached images become fallback sources (upscaled into mipmap 0,
         # served to later reads), so never keep one with missing-color holes.
         should_cache = (
@@ -16543,6 +16593,11 @@ class Tile(object):
                 )
                 if should_cache and mipmap == 0 and composed_sources is not None:
                     self._cached_mm0_sources = bytes(composed_sources)
+                if should_cache:
+                    if has_standin:
+                        self._standin_images.add(mipmap)
+                    else:
+                        self._standin_images.discard(mipmap)
 
         # Log budget summary including fallback budget if used
         if fallback_budget is not None:
@@ -18802,12 +18857,14 @@ class Tile(object):
         # Python path: get_img runs WITHOUT tile lock held
         log.debug(f"GET_MIPMAP: Next call is get_img which may block!.............")
         composed_missing = []
+        composed_standin = []
         composed = self.get_img(
             mipmap,
             maxwait=maxwait,
             time_budget=time_budget,
             with_source_manifest=mipmap == 0,
             missing_out=composed_missing,
+            standin_out=composed_standin,
         )
         source_manifest = None
         if isinstance(composed, ComposedImageResult):
@@ -18866,7 +18923,9 @@ class Tile(object):
             # Lower levels downscaled from this image share its holes.
             green = bool(composed_missing and composed_missing[-1])
             self._note_mipmaps_built(
-                written, set(written) if green else set()
+                written,
+                set(written) if green else set(),
+                standin=bool(composed_standin and composed_standin[-1]),
             )
 
         compress_end_time = time.monotonic()
@@ -19053,6 +19112,8 @@ class Tile(object):
         self._lazy_build_attempted = False
         self._fallback_warm_requested = False
         self._green_mipmaps.clear()
+        self._standin_mipmaps.clear()
+        self._standin_images.clear()
         self._aopipeline_attempted = False
         self._tile_time_budget = None
         self._fallback_time_budget = None
