@@ -487,8 +487,35 @@ areas, because the worker then runs at the memory limit (median 6.4 GB, peak
 200 tiles freed 1,044,400 objects by itself, and the collection after it found
 none. The cleanup now collects only young objects (`gc.collect(1)`, under 0.1 ms
 there). `test_eviction_pause.py` checks that a closed tile is freed without a
-collection and that the cleanup asks for no full one. What a full collection finds
-in the running program is not measured yet; the replay under "What is left" is for that.
+collection and that the cleanup asks for no full one.
+
+*Replayed 2026-12-08*, the B0 cruise on an emptied cache, `smooth`, a 5 GB memory
+limit, idle PC, one run each, the fixed code first because the second cold run
+downloads faster (17,249 reads, no errors in either; `D:/ao-bench/r19`):
+
+| | fixed | before |
+|---|---|---|
+| cleanup passes | 21 | 22 |
+| collections by the cleanup | 30, at most 2 ms | 29, 0.23 to 0.37 s, 9.0 s in all |
+| Python's own full collections | 13, up to 0.38 s, 3.2 s in all | 9, up to 0.35 s, 1.8 s in all |
+| callbacks over 0.3 s / over 0.5 s | 7 / 0 | 8 / 1 |
+| X-Plane's reads, median / p95 / longest | 7.5 / 46 / 432 ms | 7.6 / 44 / 665 ms |
+| memory of all processes, median / peak | 4.5 / 5.8 GB | 4.15 / 5.7 GB |
+| CPU | 436 s | 418 s |
+
+- The cleanup's pauses are gone, and what they did was nothing: the full
+  collections after a pass freed at most 13 MB.
+- The reads are not faster over the whole replay, and it did not show the flight's
+  reads over 1 s, with or without the fix. So the fix removes one cause of long
+  reads; that the flight's are gone is not shown.
+- Python still runs full collections of its own. They grow with the loaded
+  tiles (0.06 s at the start, 0.38 s at the end), and 6 of the 7 callbacks over
+  0.3 s in the fixed run came during one. Together they found 1,055 objects.
+  Making them rare (`gc.set_threshold` in the worker) is proposed for 3.6.0, not
+  3.5.0: it needs a run of some hours that shows memory does not grow. Under
+  `balanced` the worker holds less than half the memory, so they should be shorter;
+  the flight on Balanced can tell.
+- The higher median memory is one run against one, and not explained.
 
 The flight's reads were slower than ref1's for other reasons too: X-Plane read
 3.1 times as many new textures an hour (higher and faster), and each cost 1.6
@@ -1694,8 +1721,8 @@ R18's fix is merged and flown (2026-12-07): the distant terrain looked right
 in a new area under `smooth` (seen by the user), and 243 levels were built with
 missing colour, all while loading, against 16,245 on ref1.
 
-R19 is fixed (2026-12-07). Left: the cold replay under `smooth` before and after
-(an idle PC, about 21 minutes each; `D:/ao-bench/r19/run_r19.py`).
+R19 is fixed (2026-12-07), and the cleanup's pauses were gone in the cold replay of
+2026-12-08 (under R19). Left for 3.6.0: Python's own full collections.
 
 Step 1c:
 

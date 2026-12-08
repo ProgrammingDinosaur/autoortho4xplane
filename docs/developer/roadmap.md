@@ -81,7 +81,7 @@ and step 6 is 3.6.0. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.m
 | R18's fix merged, and tried on one load | dark distant terrain in new areas under `smooth` | the user, at the start of step 3a's flight | merged and **flown 2026-12-07**: the distant terrain looked right |
 | B1's runs again at `balanced`, and its report | imagery quality (definition of done 10) was not compared fairly, and B1's worker held 4.5 GB on a cold cache against B0's 1.7 GB | idle PC, about 2 h 20 min | **done 2026-12-07**: quality not lower than B0; 1.9 GB at `balanced`, so the 4.5 GB came with `smooth`, up to the memory limit. The notes say so under "Known limits" |
 | An upgrade from a 3.4.3 cache folder (a copy), with the packaged build: the chunk files move, a stop in the middle resumes, nothing is downloaded again; then back to 3.4.3 | the packed chunk store moves every user's imagery, and is the change that is hardest to take back | idle PC | **done 2026-12-07** ("The upgrade test" below): no image lost, and the notes' part about going back corrected |
-| R19's fix in a cold replay under `smooth`, before and after | the fix is timed in a test process only | idle PC, about 45 min | planned for 2026-12-08, the fixed version first: the second of two cold runs downloads faster |
+| R19's fix in a cold replay under `smooth`, before and after | the fix is timed in a test process only | idle PC, about 45 min | **done 2026-12-08**: the cleanup's pauses (29 of about 0.3 s) are gone. Reads are no faster over the whole replay, and Python's own full collections stay (13, up to 0.38 s), proposed for 3.6.0 (ready share plan, R19) |
 | The native tests on macOS (`test-native-macos`, new in pull request 533), with a library built as the release does | native reads and the native open are on by default there and have never run; the old macOS job does not touch the native code. No mount, so a real Mac stays unchecked | CI, after a push | **passed 2026-12-07**: 51 tests, none skipped |
 | One short flight at the packaged settings (`balanced`); proposed 2026-12-07 | without an rc, 3.5.0 goes to everyone at once at these settings; ref1 and heli1 were flown under `smooth` | the user | planned for 2026-12-08, with a packaged build of `4707e185` |
 | `main` merged in: `f6828223` (mount workers and `PYTHONPATH`, in 3.4.3) was on neither `develop` nor this branch | a 3.4.3 fix would be lost | | **done 2026-12-07** |
@@ -207,8 +207,9 @@ Next code, proposed in this order:
    a builder going while X-Plane reads. It is what step 3a's gain waits
    for: without it a predicted coarse level is still built by X-Plane's
    read.
-2. *Done 2026-12-07:* R19's fix (ready share plan). Its cold replay under
-   `smooth`, before and after, needs an idle PC for about 45 minutes.
+2. Python's own full collections made rare in the mount worker, for 3.6.0: what is
+   left of R19 after its fix (2026-12-07) and its replay (2026-12-08). Small, but
+   it needs a run of some hours that shows memory does not grow.
 
 *Decided 2026-12-06:* step 6 comes before steps 4 and 5, on today's
 storage, and counts its own writes. Gate W opened on ref1 and stayed closed

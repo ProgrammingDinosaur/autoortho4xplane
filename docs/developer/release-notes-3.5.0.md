@@ -26,8 +26,8 @@ text. This part above the line does not.
 - *Settled 2026-12-07:* the native open ships on, with native reads, on every
   system (the user's decision). Flown on Windows, mounted on Linux, never
   mounted on a Mac: only its native tests ran on one, at GitHub, and passed.
-- **Pauses at the memory limit (R19)** are fixed and listed under "Fixes". The
-  replay that confirms it in the running program is still to run.
+- *Settled 2026-12-08:* the pauses when memory is freed (R19) are gone in a replay
+  too, and listed under "Fixes". Shorter pauses by Python itself stay, as in 3.4.3.
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
   Home while the imagery cache is being moved.
 
@@ -117,7 +117,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - Mount workers could lose their connection to the main program for the rest of the flight, and with it the aircraft position and prefetch.
 - The texture cache counted partly filled textures at their full size, so it could remove scenery you had just flown over while using a fraction of its limit.
 - With a low memory limit, AutoOrtho could keep dropping and rebuilding textures without freeing any memory.
-- When AutoOrtho freed memory, all texture reads could stop for half a second to a second.
+- Each time AutoOrtho freed memory, all texture reads could stop for up to 0.8 seconds.
 - Saving a texture twice at the same time could leave a cached texture with missing parts.
 - When a texture read fails, X-Plane now gets the imagery AutoOrtho already has for it, if there is any, instead of a flat colour.
 - The scenery list no longer asks GitHub for release information at every refresh, which could also end in a crash report.
