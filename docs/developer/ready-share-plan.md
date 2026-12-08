@@ -564,15 +564,39 @@ flight on Balanced 17 saves failed with `WinError 5`. 12 of them were finished t
 Windows does not replace a file that is open, even when it was opened with delete sharing (tried).
 The older file, with the coarse levels only, had been opened about 1.2 s before for X-Plane, and was
 released 0.02 to 0.05 s after the attempt. Nothing is wrong on the screen and no file is left
-behind, but the save is not tried again, so the texture is built again on the next flight. Proposed for
-3.6.0: try again when the file is released.
+behind, but the save is not tried again, so the texture is built again on the next flight.
+
+*Fixed the same day* (the user's decision, for 3.5.0): a whole texture's save is tried again every 0.05 s for up to
+2 s (`_put_in_place` in `dynamic_dds_cache.py`), with the texture's lock free in between. It runs
+on the background threads that save and build, not on a read. Metadata is tried five times within 0.05 s.
+Counters: `dds_cache_replace_retried` (saved at a later try) and `dds_cache_replace_refused` (given up). The tests
+hold the older file open as X-Plane does, and fail without the fix on Windows.
+In the packaged builds (`D:/ao-bench/tailfix/packaged2.py`), with six textures finished while the older file
+was held open, the flight's build saved none of them and the build of `9ff65310` all six.
 
 **R22. The flight report calls a good flight "Often blurry".** It counts a nearby read as
 sharp only if every coarser level is built too (`real_from()`). X-Plane reads the fine level first, so the read
 counts as blurry although its own bytes are right. The flight on Balanced got "sharp at
 target: 26 % of nearby reads", and every byte of level 0 was real. The same count (`near_reads_standin`)
 is on Home and feeds the automatic tuning, which changed nothing on this flight. 3.4.3 has
-it too. Proposed for 3.6.0: ask only whether the wanted level is real.
+it too.
+
+*Fixed the same day* (the user's decision, for 3.5.0): the level X-Plane asked for decides alone
+(`_served_level_is_real`). The rule for level 0 is the same as before. A level above 0 that was filled with pixels
+stretched from a coarser one was not marked anywhere, and would now have counted as sharp, so it
+is marked when it is built (`_standin_mipmaps`). In a replay of 172 of the flight's opens, with all
+imagery at hand and no stretched piece, the old rule counted 0 of 168 reads as sharp and the new one 168.
+
+Shares of sharp reads from before and after the fix cannot be compared. The automatic tuning sees less
+blur than before and should act less often; that is not measured.
+
+**R23. A level stretched from a coarser one is saved like a real one.** Found in the code while fixing
+R22, and confirmed in a test. When the images of a level above 0 are late, it is filled from a coarser one, and
+`_try_incremental_dds_store` saves it, because it leaves out only levels with missing colour. The
+texture then stays blurry at that level on later flights. 3.4.3 has the same code. It is rare at
+`balanced`: the flight of 2026-12-08 had one stretched piece in 46 minutes. It should happen more often under `smooth`,
+which is not measured. The mark from R22 makes it easy to leave such levels out, but where the provider
+has no imagery at that zoom the stretched level is the best there is and has to be kept. Proposed for 3.6.0.
 
 ## The plan
 
@@ -1781,7 +1805,7 @@ R20 (a pale band along the south edge of distant textures) was found on the flig
 fixed 2026-12-08. A replay of the flight's reads confirmed it the same day. Left: a look in X-Plane.
 
 R21 (finished textures not saved while the old file is open) and R22 (the flight report's verdict) come
-from the same flight and are proposed for 3.6.0.
+from the same flight and were fixed the same day. R23 (stretched levels are saved) is proposed for 3.6.0.
 
 Step 1c:
 

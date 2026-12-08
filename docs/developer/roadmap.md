@@ -73,15 +73,16 @@ and step 6 is 3.6.0. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.m
 | Release | Comes after | What it carries |
 |---|---|---|
 | **3.5.0** | the checks below | the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix, step 1c (the native open, on by default on every system; decided 2026-12-07), R19's fix, the update helper's fix of pull request 537 (decided 2026-12-08) |
-| **3.6.0** | step 6 flown (Gate B) | step 6: background jobs that build coarse levels as files, the gain in new areas. Proposed with it: Python's own full collections made rare (R19), finished textures saved when the old file is still open (R21), the flight report's verdict (R22). Problems reported from 3.5.0 come first |
+| **3.6.0** | step 6 flown (Gate B) | step 6: background jobs that build coarse levels as files, the gain in new areas. Proposed with it: Python's own full collections made rare (R19), stretched levels not saved as real ones (R23). Problems reported from 3.5.0 come first |
 | later, after 3.6.0 | gate W read on step 6's writes | the in-place texture stages (T1 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet |
 
 **What is left for 3.5.0** (2026-12-08), in this order. Each push, merge and
 publication is the user's decision.
 
-1. A look in X-Plane at R20's fix, with the packaged build of `8580d005`
-   (`D:/ao-traces/start-band-check.cmd`). Finished textures are right with either build, so
-   the folder `dds_cache` has to be moved away first, or the look has to be at a new area.
+1. A flight with the packaged build of `9ff65310` (`D:/ao-traces/start-band-check.cmd`): a look
+   at R20's fix, no refused saves in the log (R21), and a fair verdict in the flight report (R22).
+   Finished textures are right with either build, so the folder `dds_cache` has to be moved
+   away first, or the flight has to be over a new area.
 2. One screenshot for the notes (Home while the imagery cache is being moved). The
    chart and the other screenshot are in since 2026-12-08. The chart's two sides are the
    code before this work and a build of 2026-12-05; they are not replayed again with
@@ -100,6 +101,7 @@ publication is the user's decision.
 | An upgrade from a 3.4.3 cache folder (a copy), with the packaged build: the chunk files move, a stop in the middle resumes, nothing is downloaded again; then back to 3.4.3 | the packed chunk store moves every user's imagery, and is the change that is hardest to take back | idle PC | **done 2026-12-07** ("The upgrade test" below): no image lost, and the notes' part about going back corrected |
 | R19's fix in a cold replay under `smooth`, before and after | the fix is timed in a test process only | idle PC, about 45 min | **done 2026-12-08**: the cleanup's pauses (29 of about 0.3 s) are gone. Reads are no faster over the whole replay, and Python's own full collections stay (13, up to 0.38 s), proposed for 3.6.0 (ready share plan, R19) |
 | R20's fix: a replay that compares the bytes served with the right ones, then a look in X-Plane at the same place | found on the flight on Balanced (2026-12-08): distant textures show a pale band along their south edge | replay: idle PC; look: the user, with a new packaged build | fixed 2026-12-08 with tests; **replayed the same day**: the band is wrong in all of 642 recorded opens without the fix and in none with it, and the same in the packaged builds (24 of 24, 0 of 24). **The look is open** (ready share plan, R20) |
+| R21's and R22's fixes: saves that Windows refuses are tried again, and the flight report counts a read by the level X-Plane asked for | found in the logs of the flight on Balanced (2026-12-08) | the user, on the same flight as R20's look | fixed 2026-12-08 with tests; R21 tried in the packaged builds (0 of 6 textures saved before, 6 of 6 after), R22 replayed (ready share plan); **the flight is open** |
 | The native tests on macOS (`test-native-macos`, new in pull request 533), with a library built as the release does | native reads and the native open are on by default there and have never run; the old macOS job does not touch the native code. No mount, so a real Mac stays unchecked | CI, after a push | **passed 2026-12-07**: 51 tests, none skipped |
 | One short flight at the packaged settings (`balanced`); proposed 2026-12-07 | without an rc, 3.5.0 goes to everyone at once at these settings; ref1 and heli1 were flown under `smooth` | the user | **flown 2026-12-08** ("The flight on Balanced" below): no crash, no failed read; found R20, and that the memory figure in the notes was too low |
 | Pull request 537 merged in (issue 531: a leftover AutoOrtho process blocks a self-update on Windows), and tried with packaged builds | it had only run on Linux, and the bug is on Windows. Its change to the stats process is left out: that process is gone here | | **done 2026-12-08** ("The self-update test" below) |
@@ -173,7 +175,7 @@ was loading, so the loading times do not count.
   reach. The replays were 20 minutes long and showed about 2 GB before and after this
   work, so it is the design and not new. The notes now give this flight's figure.
 - **Finished textures not saved (R21)** and **a wrong verdict in the flight report (R22)**
-  were found in the logs. Neither shows in X-Plane. Both are proposed for 3.6.0
+  were found in the logs. Neither shows in X-Plane. Both were fixed the same day
   (ready share plan).
 
 **How it is cut.** This branch goes to `develop`, then `release/3.5.0` is

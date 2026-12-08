@@ -42,8 +42,10 @@ text. This part above the line does not.
   the test flight are gone: the replay had none, with or without the fix.
 - *Settled 2026-12-08:* the flight on Balanced (roadmap, "The flight on Balanced"). Memory
   reached 5.9 GB in 46 minutes, so "about 2 GB" under "Known limits" is corrected.
-- **R20** (pale bands on distant textures) was found on that flight. It is fixed, listed under
-  "Fixes" and confirmed in a replay. A look in X-Plane is left.
+- **R20** (pale bands on distant textures) and **R22** (the flight report's wrong verdict) were
+  found on that flight. They are fixed, listed under "Fixes" and confirmed in a replay. A look
+  in X-Plane is left. R21 (finished textures not saved while the old file is open) is fixed too
+  but not listed: partly filled files are only opened for X-Plane since 3.5.0.
 - *Settled 2026-12-08:* pull request 537 (self-updates that fail on Windows, issue
   531) is in, tested with packaged builds (roadmap, "The self-update test"), and
   listed under "Fixes" and "Heads-up when upgrading".
@@ -146,6 +148,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - With a low memory limit, AutoOrtho could keep dropping and rebuilding textures without freeing any memory.
 - Each time AutoOrtho freed memory, all texture reads could stop for up to 0.8 seconds.
 - Distant textures could show a band of blurry, differently coloured imagery along their southern edge.
+- Home and the flight report could count sharp textures as blurry, and call a good flight "Often blurry".
 - Saving a texture twice at the same time could leave a cached texture with missing parts.
 - When a texture read fails, X-Plane now gets the imagery AutoOrtho already has for it, if there is any, instead of a flat colour.
 - The scenery list no longer asks GitHub for release information at every refresh, which could also end in a crash report.
