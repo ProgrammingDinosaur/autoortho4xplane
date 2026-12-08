@@ -853,8 +853,9 @@ macOS is not run. Its GitHub job never touched the native code (it runs
 `test_getortho.py`, `test_pydds.py` and `test_downloader.py`), so a job
 `test-native-macos` is added (pull request 533): it builds the library as a release
 does and runs `test_native_open.py` and `test_native_reads.py` against it through
-mfusepy's own callbacks and macFUSE's library. It mounts nothing, so a real mount on
-a Mac stays unchecked.
+mfusepy's own callbacks and macFUSE's library. It passed the same day (26 and 25
+tests, none skipped, Apple silicon). It mounts nothing, so a real mount on a Mac
+stays unchecked.
 
 The code differs from the design in five places:
 
@@ -1705,8 +1706,8 @@ Step 1c:
    *Merged 2026-12-07*, off by default (under K6, "Step 1c"): it ran on a
    real mount with the same bytes on and off, and the warm replay of ref1 and
    the flight met K2's rule the same day. On by default on every system
-   (decided the same day). Left: the native tests on macOS
-   (`test-native-macos`), on GitHub.
+   (decided the same day). The native tests passed on macOS
+   too (`test-native-macos`, on GitHub).
 
 Not blocking: a second route flown twice at max zoom 16, for the rule
 that numbers come from two routes.

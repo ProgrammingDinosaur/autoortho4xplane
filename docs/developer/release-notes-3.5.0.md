@@ -24,9 +24,8 @@ text. This part above the line does not.
   (roadmap, "The upgrade test"). What it said about going back was wrong and is
   corrected: 3.4.3 uses few of the built textures.
 - *Settled 2026-12-07:* the native open ships on, with native reads, on every
-  system (the user's decision). Flown on Windows, mounted on Linux, not run on
-  macOS. The native tests on a Mac at GitHub (`test-native-macos`) have to pass
-  before publishing.
+  system (the user's decision). Flown on Windows, mounted on Linux, never
+  mounted on a Mac: only its native tests ran on one, at GitHub, and passed.
 - **Pauses at the memory limit (R19)** are fixed and listed under "Fixes". The
   replay that confirms it in the running program is still to run.
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
