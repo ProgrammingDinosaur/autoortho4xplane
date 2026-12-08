@@ -1246,6 +1246,18 @@ no read errors. The flight column ran on `b189b34a` with X-Plane beside it.
   had taken its cache gauge back before the last STATS line. It now reads
   the last line that has the gauge.
 
+**PF flown 2026-12-07** (43 minutes over new ground under `smooth`, one turn of
+70 degrees, then 12 minutes over the same ground; ready share plan, "Step 1c").
+It holds in X-Plane what the replays showed:
+
+- Causes other than `late`: 14 of 354 blurry near reads (4.0 %; limit 5 %), all
+  of them `done`.
+- Waste: 12.0 % of the prefetched chunks were never read.
+- The turn cost nothing visible: 24 % of the near reads were sharp before it, 26 %
+  in the turn and the 4 minutes after, 30 % from then on.
+- Most near reads on new ground are still `late` (340 of 509 in the session).
+  That is what P3 is for.
+
 **P0 is done (2026-12-07).** B0 and its gates are in the performance plan,
 section 0 (two rounds, B1 at `balanced`). The warm baseline is the third replay
 (2026-12-05). Gates W,

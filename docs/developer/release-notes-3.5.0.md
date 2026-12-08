@@ -15,18 +15,18 @@ text. This part above the line does not.
 - *Settled 2026-12-07:* memory on an empty cache. 2.2 GB for all processes
   against 2.0 GB at the default setting; the 4.5 GB came with "Never wait in
   flight", and is under "Known limits".
-- **The dark distant terrain fix (R18)** is merged, not flown. It is not listed,
-  because the defect came with "Never wait in flight", which no release has
-  yet. If the flight still shows dark terrain, it belongs under "Known
-  limits".
+- *Settled 2026-12-07:* the dark distant terrain fix (R18) is merged and flown. It
+  is not listed, because the defect came with "Never wait in flight", which no
+  release has yet.
 - *Settled 2026-12-07:* the PYTHONPATH fix of 3.4.3 is merged in from
   `main`. It is not listed, because 3.4.3 users already have it.
 - *Settled 2026-12-07:* the upgrade section, tested on a copy of an old cache
   (roadmap, "The upgrade test"). What it said about going back was wrong and is
   corrected: 3.4.3 uses few of the built textures.
-- **The native open** is listed as an experiment, off by default. Its replay
-  passed (2026-12-07). If a flight with it on is clean and it ships on, it
-  belongs under "Main changes".
+- **The native open** is listed as an experiment, off by default. Its replay and
+  its flight passed (2026-12-07). If it ships on, it belongs under "Main changes".
+- **Slow reads at the memory limit (R19)** came up on the same flight. If that is
+  not fixed for 3.5.0, it belongs under "Known limits".
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
   Home while the imagery cache is being moved.
 
@@ -88,7 +88,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 ### Known limits
 
 - **New areas are still mostly built when X-Plane asks for them.** Prefetch now downloads the right imagery ahead of you, but it isn't turned into finished textures ahead of time yet. That is the next step, planned for 3.6.0. Flying over a new area also costs about as much CPU and memory as before.
-- **"Never wait in flight" uses more memory in new areas.** Textures that were shown with lower detail stay in memory until your memory limit is reached. On my test it was 4.5 GB instead of 2 GB. If that's too much for your PC, lower the memory limit or use Balanced.
+- **"Never wait in flight" uses more memory in new areas.** Textures that were shown with lower detail stay in memory until your memory limit is reached. On a flight over a new area it went up to 7.8 GB with the limit at 8 GB; Balanced used about 2 GB in my tests. If that's too much for your PC, lower the memory limit or use Balanced.
 
 ## Full Changelog
 
