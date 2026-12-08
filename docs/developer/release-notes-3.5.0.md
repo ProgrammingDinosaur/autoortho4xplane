@@ -8,10 +8,21 @@ text. This part above the line does not.
 
 **To settle before publishing:**
 
-- *Settled 2026-12-07:* the figures in the table. Medians of two runs at
-  the default settings (performance plan, "B1 at `balanced`"). The code
-  before this work is close to 3.4.3 but not the same, so the text says
-  "the code before this work".
+- *Settled 2026-12-07, chart added 2026-12-08:* the figures in the table and the
+  chart. Medians of two runs at the default settings (performance plan, "B1 at
+  `balanced`"). Neither side is a released version, and the text says so: "before"
+  is `f315eab8` (3.4.2 and two fixes 3.4.3 does not have), "3.5.0" is
+  `b189b34a`, without the new prefetch, the native open and R19's fix.
+- **Proposed 2026-12-08: the same replays with 3.4.3 itself and the final 3.5.0**, so
+  that the chart compares the two releases. Two rounds, about 2 h 45 min of an
+  idle PC. Until then the chart stays as it is.
+- **Images.** They are in `docs/imgs/release-3.5.0` and linked by relative paths, which
+  work in this file only. In the pull request each path becomes
+  `https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/<commit>/docs/imgs/release-3.5.0/...`,
+  with a pushed commit. Keep the `/>` at the end of the tags, and give them no
+  `width`: AutoOrtho's own "Release Notes" window drops all the text after an image tag
+  without the `/`, and shows a large grey block for one with a width (tried
+  2026-12-08). It never loads the images, so the table has every figure of the chart.
 - *Settled 2026-12-07:* memory on an empty cache. 2.2 GB for all processes
   against 2.0 GB at the default setting; the 4.5 GB came with "Never wait in
   flight", and is under "Known limits".
@@ -35,8 +46,8 @@ text. This part above the line does not.
 - *Settled 2026-12-08:* pull request 537 (self-updates that fail on Windows, issue
   531) is in, tested with packaged builds (roadmap, "The self-update test"), and
   listed under "Fixes" and "Heads-up when upgrading".
-- **Screenshots** to add: "When scenery is not ready" on Essentials, and
-  Home while the imagery cache is being moved.
+- **Screenshots:** "When scenery is not ready" on Essentials is in (2026-12-08). Still
+  to add: Home while the imagery cache is being moved.
 
 ---
 
@@ -52,13 +63,17 @@ This update is about performance. AutoOrtho now does much less work for scenery 
 
 When a texture is already in the cache, AutoOrtho now hands it to X-Plane straight from the file instead of building it in memory again. This includes distant textures, where only the lower detail levels were ever downloaded. Most of those reads no longer go through Python at all, and neither do the many times X-Plane only opens a texture without reading it.
 
-On a 20 minute cruise over an area that was already cached, compared with the code before this work:
+I replayed the same 20 minute cruise on the code before this work and on 3.5.0, once over an area that was already in the cache and once over a new area with an empty cache:
 
-| | Before | 3.5.0 |
-|---|---|---|
-| CPU time used by AutoOrtho | 346 s | 120 s |
-| Memory used by AutoOrtho (median) | 2.1 GB | 0.9 GB |
-| Slowest texture reads (95th percentile) | 44 ms | 1.4 ms |
+<picture><source media="(prefers-color-scheme: dark)" srcset="../imgs/release-3.5.0/versions-dark.png" /><img alt="Bar charts of CPU time, memory and texture read times before this work and with 3.5.0. Over a cached area all three are much lower with 3.5.0. Over a new area CPU time and memory are about the same, and the read times vary too much between runs to compare. The figures are in the table below." src="../imgs/release-3.5.0/versions-light.png" /></picture>
+
+| | Cached area, before | Cached area, 3.5.0 | New area, before | New area, 3.5.0 |
+|---|---|---|---|---|
+| CPU time used by AutoOrtho | 346 s | **120 s** | 583 s | 598 s |
+| Memory used by AutoOrtho (median) | 2.1 GB | **0.9 GB** | 2.0 GB | 2.2 GB |
+| Texture reads (95% answered within) | 44 ms | **1.4 ms** | 95 ms | 127 ms |
+
+These are medians of two runs on my Windows PC, at the default settings and with live Bing imagery. "Before" is 3.4.2 with two of the fixes listed below, which is close to 3.4.3 but not the same. "3.5.0" is a test build from 5 December, so the new prefetch and a few later changes aren't in it yet. Read times in a new area depend on how fast the imagery downloads. They were 49 and 141 ms before and 54 and 200 ms with 3.5.0, so I wouldn't read a difference into them.
 
 In a replay of my test flight over a cache that already had the route, every texture X-Plane read in flight came from the cache.
 
@@ -79,6 +94,8 @@ Your current cache moves over by itself, and nothing is downloaded again.
 ### Choose what happens when scenery isn't ready
 
 There is a new setting, **When scenery is not ready**, on Essentials and in Settings > Streaming:
+
+<img alt="The setting When Scenery Is Not Ready, set to Balanced" src="../imgs/release-3.5.0/when-scenery-is-not-ready.png" />
 
 - **Wait for full quality:** X-Plane waits for the sharp texture. It may pause on a slow connection.
 - **Balanced** (default): waits a few seconds for nearby scenery and half a second for far scenery, like before.
