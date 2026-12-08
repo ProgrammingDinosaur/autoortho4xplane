@@ -21,8 +21,9 @@ flight the same evening, so it is on by default on every system (decided the
 same day); the upgrade test passed. R19 found on that flight and fixed.
 No beta: what is built is released as 3.5.0, and step 6 goes into 3.6.0
 (decided 2026-12-07). Updated 2026-12-08: the native tests passed on a Mac at
-GitHub, R19's fix is replayed, and every check for 3.5.0 is done but one short
-flight at the packaged settings ("Releases", "What is left").
+GitHub, R19's fix is replayed, pull request 537 is merged in and tested, and every
+check for 3.5.0 is done but one short flight at the packaged settings
+("Releases", "What is left").
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -71,7 +72,7 @@ and step 6 is 3.6.0. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.m
 
 | Release | Comes after | What it carries |
 |---|---|---|
-| **3.5.0** | the checks below | the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix, step 1c (the native open, on by default on every system; decided 2026-12-07), R19's fix |
+| **3.5.0** | the checks below | the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix, step 1c (the native open, on by default on every system; decided 2026-12-07), R19's fix, the update helper's fix of pull request 537 (decided 2026-12-08) |
 | **3.6.0** | step 6 flown (Gate B) | step 6: background jobs that build coarse levels as files, the gain in new areas. Proposed with it: Python's own full collections made rare (R19). Problems reported from 3.5.0 come first |
 | later, after 3.6.0 | gate W read on step 6's writes | the in-place texture stages (T1 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet |
 
@@ -80,16 +81,10 @@ publication is the user's decision.
 
 1. One short flight at the packaged settings (`balanced`), with the packaged build
    of `4707e185` (`D:/ao-traces/start-balanced-flight.cmd`).
-2. *To decide:* pull request 537, which stops leftover AutoOrtho processes from
-   blocking a self-update (issue 531). It is open against `develop` and conflicts
-   with this branch in `autoortho.py`: its part for the statistics process is not
-   needed here, because that process is gone; its part in `updater/helper.py` is. A zip
-   install runs the new version's helper, so it helps with the update to 3.5.0
-   only if it is in 3.5.0. It is not tested on Windows yet.
-3. Two screenshots for the notes (listed there).
-4. Pull request 533 merged into this branch, this branch into `develop`. 534 was only
-   a demonstration for 533 and is to be closed.
-5. `release/3.5.0` to `main`, as under "How it is cut".
+2. Two screenshots for the notes (listed there).
+3. Pull request 533 merged into this branch, this branch into `develop`, which also
+   brings in 537 (below). 534 was only a demonstration for 533 and is to be closed.
+4. `release/3.5.0` to `main`, as under "How it is cut".
 
 **The checks for 3.5.0:**
 
@@ -102,6 +97,7 @@ publication is the user's decision.
 | R19's fix in a cold replay under `smooth`, before and after | the fix is timed in a test process only | idle PC, about 45 min | **done 2026-12-08**: the cleanup's pauses (29 of about 0.3 s) are gone. Reads are no faster over the whole replay, and Python's own full collections stay (13, up to 0.38 s), proposed for 3.6.0 (ready share plan, R19) |
 | The native tests on macOS (`test-native-macos`, new in pull request 533), with a library built as the release does | native reads and the native open are on by default there and have never run; the old macOS job does not touch the native code. No mount, so a real Mac stays unchecked | CI, after a push | **passed 2026-12-07**: 51 tests, none skipped |
 | One short flight at the packaged settings (`balanced`); proposed 2026-12-07 | without an rc, 3.5.0 goes to everyone at once at these settings; ref1 and heli1 were flown under `smooth` | the user | planned for 2026-12-08, with a packaged build of `4707e185` |
+| Pull request 537 merged in (issue 531: a leftover AutoOrtho process blocks a self-update on Windows), and tried with packaged builds | it had only run on Linux, and the bug is on Windows. Its change to the stats process is left out: that process is gone here | | **done 2026-12-08** ("The self-update test" below) |
 | `main` merged in: `f6828223` (mount workers and `PYTHONPATH`, in 3.4.3) was on neither `develop` nor this branch | a 3.4.3 fix would be lost | | **done 2026-12-07** |
 | The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: one Windows test needs a FUSE library, which the test machine had not, and four Linux tests failed. (The "library without native reads" errors in its log are its own check that a broken library fails the tests.) | idle PC; CI | per file done 2026-12-07 with step 1c merged (`90c93b4d`): all 151 files, the same 91 tests that fail or cannot run on this PC as on `b189b34a` and no new one. Again the same day with both native settings on and R19's fix: 152 files, the same 91. CI: the causes are fixed, and the run of 2026-12-07 passed every Windows and Linux job. GitHub had no Mac for the macOS job then. Run again the same day with the new defaults: all seven jobs passed. `test-macos` needed a second try, because `test_get_best_chunk` downloads from Bing and once got nothing in 5 s. 533 is to be merged |
 
@@ -132,6 +128,23 @@ are like that in both versions (1,040 and 1,054).
 
 The test found one defect: mounting a single folder from the command line did not
 pause the conversion. "Start streaming" in the window did. Fixed (`38ac7e3d`).
+
+**The self-update test (2026-12-08).** Packaged builds on Windows, a 3.4.3 folder
+install (as from the zip), its main process ended as in Task Manager, then the
+update helper of the new build, started with a plan as the app writes it
+(`D:/ao-bench/selfupdate/selfupdate.py`). Not covered: the download, and installs
+made with the installer.
+
+| Case | Result |
+|---|---|
+| 3.4.3 is ended | its stats process stays, which is the cause 537 suspected |
+| 3.5.0 without the fix | fails after 81 s with `WinError 32`, as in the issue; 3.4.3 stays installed and starts again |
+| 3.5.0 with the fix | ends the leftover process after 5 s and is installed and running after 11 s |
+| the same with a second 3.4.3 open | stops after 61 s and says that another AutoOrtho is running; that one keeps running, and only the leftover process is ended |
+| 3.5.0 is ended the same way | nothing stays |
+
+An install made with the installer runs a copy of its own version's helper, so it
+gets the fix one update later, after 3.5.0.
 
 **How it is cut.** This branch goes to `develop`, then `release/3.5.0` is
 opened as a pull request to `main` with the notes as its text, as a draft

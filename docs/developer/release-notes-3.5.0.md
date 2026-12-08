@@ -32,8 +32,9 @@ text. This part above the line does not.
   the test flight are gone: the replay had none, with or without the fix.
 - **The flight on Balanced**, the default, is still to be flown. If it shows
   anything, "Known limits" changes.
-- **Pull request 537** (self-updates that fail on Windows, issue 531) gets a line
-  under "Fixes" if it goes into 3.5.0. To decide.
+- *Settled 2026-12-08:* pull request 537 (self-updates that fail on Windows, issue
+  531) is in, tested with packaged builds (roadmap, "The self-update test"), and
+  listed under "Fixes" and "Heads-up when upgrading".
 - **Screenshots** to add: "When scenery is not ready" on Essentials, and
   Home while the imagery cache is being moved.
 
@@ -90,6 +91,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - **Your imagery cache is moved to the new format.** This runs in the background while AutoOrtho isn't streaming, and Home shows the progress. You can fly at any time: the move pauses for the flight and continues afterwards, and imagery that hasn't moved yet still works. On my PC it took about a minute for 176,000 images (3 GB) on an SSD.
 - **Going back to 3.4.3 means downloading imagery again.** Older versions can't read the new files, and that includes imagery you downloaded on the map. They can't use most of the textures 3.5.0 has built either. If you want to be able to go back, copy your cache folder before updating. Or keep the old format: close AutoOrtho 3.4.3, add `chunk_store = False` under `[cache]` in its config file (`.autoortho` in your user folder), and then install 3.5.0 by hand.
 - The long-term cache folder keeps its old format.
+- **If the update from 3.4.3 fails on Windows because a file is in use**, close AutoOrtho, end every remaining `autoortho.exe` in Task Manager, and update again. 3.4.3 could leave a process behind after a crash. If you used the zip, 3.5.0 takes care of it by itself; if you used the installer, it will from the next update on.
 - **Cached textures are now answered outside Python on every system.** I could only fly with this on Windows. If you get missing or broken textures, set `native_open = False` under `[streaming]` in the config file and restart AutoOrtho. If that doesn't help, set `native_direct_reads = False` too. Either way, please open an issue.
 
 ### Known limits
@@ -129,6 +131,7 @@ The loading screen always waits for nearby scenery, whatever you choose.
 - When a texture read fails, X-Plane now gets the imagery AutoOrtho already has for it, if there is any, instead of a flat colour.
 - The scenery list no longer asks GitHub for release information at every refresh, which could also end in a crash report.
 - The config file is only written when something in it changed.
+- Updating on Windows could fail because a process of an AutoOrtho that had crashed, or was ended in Task Manager, was still running. The updater now ends it. If another AutoOrtho is still open, it says so and leaves it alone.
 
 **Developers**
 
