@@ -398,6 +398,33 @@ def test_imminent_background_share_is_bounded_and_refilled(monkeypatch):
         controller.live_read_end()
 
 
+def test_imminent_prefetch_keeps_a_share_of_the_slots_under_live_downloads(monkeypatch):
+    original = getortho.streaming_options.number
+    share = {"value": 0.25}
+    monkeypatch.setattr(
+        getortho.streaming_options, "number",
+        lambda name: share["value"] if name == "prefetch_live_share" else original(name),
+    )
+    controller = getortho.LivePressureController(token_capacity=1)
+    controller.update_download_pressure(True, prefetch_in_flight=0, slots=64)
+    assert controller.is_under_pressure("network")
+    # Below 16 of 64 slots: allowed, and no token is spent on it.
+    for used in (0, 10, 15):
+        controller.update_download_pressure(True, prefetch_in_flight=used)
+        assert controller.allow_imminent(consume=True)
+    assert controller.imminent_tokens() == 1
+    # The share is used up: by tokens, as before.
+    controller.update_download_pressure(True, prefetch_in_flight=16)
+    assert controller.allow_imminent(consume=True)
+    assert not controller.allow_imminent(consume=True)
+    # The setting is bounded: half the slots at most.
+    share["value"] = 5.0
+    controller.update_download_pressure(True, prefetch_in_flight=31)
+    assert controller.allow_imminent()
+    controller.update_download_pressure(True, prefetch_in_flight=32)
+    assert not controller.allow_imminent()
+
+
 def test_build_pressure_hysteresis_clears_while_network_remains_live(monkeypatch):
     _live_reads_pause_prefetch(monkeypatch)
     controller = getortho.LivePressureController(
@@ -505,3 +532,56 @@ def test_mark_live_checks_coordinator_even_when_tile_is_already_live(
     tile.mark_live()
 
     assert promoted == [tile]
+
+
+def _parent_state(**overrides):
+    state = {
+        "connected": True, "data_valid": True, "has_ever_connected": True,
+        "lat": 20.5, "lon": -99.5, "alt": 1000.0, "hdg": 90.0, "spd": 80.0,
+        "local_time_sec": 36000.0, "pressure_alt": 5000.0, "sun_pitch": 20.0,
+        "timestamp": getortho.time.time(),
+    }
+    state.update(overrides)
+    return state
+
+
+def test_worker_says_why_it_has_no_flight_position(monkeypatch, caplog):
+    """Each reason the parent's flight state cannot be used is counted
+    (flight_state_<reason>) and logged, once a minute while it lasts."""
+    bumps = []
+    monkeypatch.setattr(getortho, "bump", lambda name, n=1: bumps.append(name))
+    monkeypatch.setattr(getortho.datareftracker, "running", False)
+    monkeypatch.setattr(getortho, "_flight_state_reason", None)
+    monkeypatch.setattr(getortho, "_flight_state_reason_logged_at", 0.0)
+    current = {"state": None}
+    monkeypatch.setattr(
+        getortho, "get_stat",
+        lambda key: current["state"] if key == "flight_state" else 0,
+    )
+
+    def sync(state):
+        current["state"] = state
+        monkeypatch.setattr(getortho, "_shared_flight_state_last_poll", 0.0)
+        return getortho._sync_shared_flight_state()
+
+    caplog.set_level("INFO", logger=getortho.log.name)
+    assert sync(None) is False
+    assert sync(_parent_state(timestamp=getortho.time.time() - 30)) is False
+    assert sync(_parent_state(connected=False)) is False
+    assert sync(_parent_state(data_valid=False)) is False
+    assert sync(_parent_state()) is True
+    assert bumps == [
+        "flight_state_missing", "flight_state_stale",
+        "flight_state_not_connected", "flight_state_invalid",
+    ]
+    text = caplog.text
+    assert "No flight position from the parent: missing" in text
+    assert "No flight position from the parent: stale (age 30" in text
+    assert "available again" in text
+
+    # The same reason again within a minute: counted, not logged again.
+    caplog.clear()
+    getortho._note_flight_state("stale", None, now=getortho._flight_state_reason_logged_at)
+    getortho._note_flight_state("stale", None, now=getortho._flight_state_reason_logged_at + 1)
+    assert caplog.text.count("No flight position") == 1
+    assert bumps[-2:] == ["flight_state_stale", "flight_state_stale"]

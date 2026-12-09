@@ -74,6 +74,7 @@ if __package__ and __package__.startswith("autoortho."):
     from autoortho.ui.pages.tuning_page import TuningPage
     from autoortho import governor as governor_module
     from autoortho import home_snapshot as home_snapshot_module
+    from autoortho import wait_policy
     from autoortho.ui.widgets.limits_editor import LimitsEditor
     from autoortho.ui.widgets.connection_test_panel import ConnectionTestPanel
     from autoortho import guards, hardware
@@ -166,6 +167,7 @@ else:
     from ui.pages.tuning_page import TuningPage
     import governor as governor_module
     import home_snapshot as home_snapshot_module
+    import wait_policy
     from ui.widgets.limits_editor import LimitsEditor
     from ui.widgets.connection_test_panel import ConnectionTestPanel
     import guards
@@ -315,10 +317,16 @@ class ConfigUI(QMainWindow):
         "mem_cache_slider",
         "file_cache_slider",
         "auto_clean_cache_check",
+        "chunk_store_check",
+        "native_direct_reads_check",
+        "native_open_check",
+        "partial_direct_reads_check",
+        "provider_broker_autoscale_check",
         "min_zoom_slider",
         "max_zoom_mode_combo",
         "max_zoom_slider",
         "max_zoom_near_airports_slider",
+        "texture_wait_policy_combo",
         "band_wait_slider",
         "near_wait_slider",
         "fallback_level_combo",
@@ -402,6 +410,11 @@ class ConfigUI(QMainWindow):
         "fallback_extends_budget_check",
         "fallback_timeout_slider",
         "native_partial_allow_incomplete_check",
+        "chunk_store_check",
+        "native_direct_reads_check",
+        "native_open_check",
+        "partial_direct_reads_check",
+        "provider_broker_autoscale_check",
         "persist_partial_dds_cache_check",
         "prefetch_enabled_check",
         "prefetch_quality_mode_combo",
@@ -500,6 +513,11 @@ class ConfigUI(QMainWindow):
         "autoortho.tile_image_cache_mb",
         "autoortho.using_custom_tiles",
         "cache.auto_clean_cache",
+        "cache.chunk_store",
+        "streaming.native_direct_reads",
+        "streaming.native_open",
+        "streaming.partial_direct_reads",
+        "autoortho.provider_broker_autoscale",
         "cache.cache_mem_limit",
         "cache.file_cache_size",
         "diagnostics.checkpoint_interval_seconds",
@@ -545,6 +563,7 @@ class ConfigUI(QMainWindow):
         "governor.allow_texture_cap",
         "streaming.band_max_wait_seconds",
         "streaming.near_wait_seconds",
+        "streaming.texture_wait_policy",
         "simbrief.userid",
         "time_exclusion.default_to_exclusion",
         "time_exclusion.enabled",
@@ -974,6 +993,15 @@ class ConfigUI(QMainWindow):
             "maptype_combo": "Imagery source",
             "simbrief_userid_edit": "SimBrief pilot ID",
             "max_zoom_mode_combo": "Maximum detail mode",
+            "chunk_store_check": "Pack downloaded imagery into a few files",
+            "native_direct_reads_check": "Read cached textures in native code",
+            "native_open_check": "Also answer texture opens in native code",
+            "partial_direct_reads_check": (
+                "Serve distant textures from partly filled cache files"
+            ),
+            "provider_broker_autoscale_check": (
+                "Start extra download processes only when needed"
+            ),
             "webui_port_edit": "Web interface port",
             "xplane_udp_port_edit": "X-Plane UDP port",
         }
@@ -1354,6 +1382,7 @@ class ConfigUI(QMainWindow):
         self.categorized_settings_page.add_category(
             "Advanced",
             [
+                self.cached_textures_group,
                 self.dds_settings_group,
                 self.partial_dds_settings_group,
                 self.pipeline_settings_group,
@@ -1922,8 +1951,10 @@ class ConfigUI(QMainWindow):
             mirror(self.simbrief_userid_edit, page.simbrief_edit),
             mirror(self.simbrief_use_flight_data_check, page.simbrief_check),
             mirror(self.hide_check, page.hide_check),
+            mirror(self.texture_wait_policy_combo, page.wait_policy_combo),
         ]
         page.update_mode_rows()
+        self._update_wait_policy_text()
 
         sliders = (
             self.spr_sat_slider,
@@ -1971,6 +2002,7 @@ class ConfigUI(QMainWindow):
             return
         for sync in getattr(self, "_essentials_syncs", ()):
             sync()
+        self._update_wait_policy_text()
         page.update_mode_rows()
         self._refresh_essentials_profile()
         self._refresh_essentials_limits()
@@ -2185,6 +2217,10 @@ class ConfigUI(QMainWindow):
                 (governor_snapshot or {}).get("mode", ""), ""
             ),
             now=time.monotonic(),
+            maintenance=(
+                self.chunk_conversion_text()
+                if hasattr(self, "chunk_conversion_text") else ""
+            ),
         )
         self.home_snapshot_ready.emit(snapshot)
         self._update_tray_summary(snapshot)
@@ -2688,6 +2724,7 @@ class ConfigUI(QMainWindow):
                 "sun_day_threshold_spin": -10.0,
             },
             "Streaming": {
+                "texture_wait_policy_combo": wait_policy.LABELS[wait_policy.DEFAULT],
                 "band_wait_slider": 6,
                 "near_wait_slider": 60,
                 "fallback_level_combo": "Cache Only (Balanced)",
@@ -2750,6 +2787,10 @@ class ConfigUI(QMainWindow):
                 "fetch_threads_spinbox": 32,
                 "threading_check": True,
                 "winfsp_check": True,
+                "native_direct_reads_check": True,
+                "native_open_check": True,
+                "partial_direct_reads_check": True,
+                "provider_broker_autoscale_check": True,
             },
         }
         if category == "Imagery":
@@ -3149,6 +3190,7 @@ class ConfigUI(QMainWindow):
                 "_update_prefetch_controls",
                 "_update_predictive_dds_controls",
                 "_update_fallback_extends_control",
+                "_update_cached_texture_controls",
                 "_update_pipeline_controls",
                 "_update_builder_concurrency_labels",
                 "_update_buffer_pool_label",
@@ -3251,6 +3293,41 @@ class ConfigUI(QMainWindow):
         super().showEvent(event)
         if not self._setup_wizard_checked:
             QTimer.singleShot(0, self._maybe_show_setup_wizard)
+        self._apply_window_quiet()
+
+    # Hidden or minimized, nothing on screen needs a refresh every second;
+    # the tray summary still updates (performance plan, item 5: the parent
+    # used 4 % of a core while doing nothing the flight needs).
+    _QUIET_REFRESH_MS = 5000
+    _QUIET_TIMERS = (("shell_status_timer", 1000), ("_tuning_timer", 1000))
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._apply_window_quiet()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._apply_window_quiet()
+
+    def _apply_window_quiet(self):
+        quiet = (not self.isVisible()) or self.isMinimized()
+        if quiet == getattr(self, "_window_quiet", False):
+            return
+        self._window_quiet = quiet
+        for name, normal_ms in self._QUIET_TIMERS:
+            timer = getattr(self, name, None)
+            if timer is not None:
+                timer.setInterval(self._QUIET_REFRESH_MS if quiet else normal_ms)
+        if not quiet:
+            # Shown again: bring the pages up to date at once.
+            for refresh in ("_refresh_tuning", "_update_shell_status"):
+                method = getattr(self, refresh, None)
+                if method is not None:
+                    try:
+                        method()
+                    except Exception as exc:
+                        log.debug("Refresh after showing failed: %s", exc)
 
     def _readiness_values(self):
         values = self._current_configuration_input().__dict__.copy()
@@ -4743,6 +4820,30 @@ class ConfigUI(QMainWindow):
         file_cache_layout.addWidget(self.file_cache_label)
         cache_layout.addLayout(file_cache_layout)
 
+        # Packed imagery ([cache] chunk_store)
+        self.chunk_store_check = QCheckBox(
+            "Pack downloaded imagery into a few files (recommended)"
+        )
+        self.chunk_store_check.setChecked(
+            self._config_flag(self.cfg.cache, "chunk_store", True)
+        )
+        self.chunk_store_check.setObjectName("chunk_store")
+        self.chunk_store_check.setToolTip(
+            "Keeps downloaded imagery in one database file per 10 degree\n"
+            "square of the map instead of one file per image: far less CPU,\n"
+            "antivirus work and disk space. An older cache is moved over in\n"
+            "the background while you are not flying."
+        )
+        cache_layout.addWidget(self.chunk_store_check)
+        chunk_store_note = QLabel(
+            "Off: one file per image, as in AutoOrtho 3.4 and older. Imagery "
+            "that is already packed is not used while this is off, so it is "
+            "downloaded again."
+        )
+        chunk_store_note.setWordWrap(True)
+        chunk_store_note.setProperty("textRole", "secondary")
+        cache_layout.addWidget(chunk_store_note)
+
         # Auto clean checkbox row
         auto_clean_layout = QHBoxLayout()
         self.auto_clean_cache_check = QCheckBox("Auto clean file cache on AutoOrtho exit")
@@ -4990,6 +5091,38 @@ class ConfigUI(QMainWindow):
         perf_header.setStyleSheet("font-weight: bold; font-size: 14px; color: #6da4e3; margin-bottom: 5px;")
         autoortho_layout.addWidget(perf_header)
 
+        # When scenery is not ready ([streaming] texture_wait_policy): one
+        # choice that sets the waits below for the pilot (wait_policy.py).
+        policy_layout = QHBoxLayout()
+        policy_title = QLabel("When scenery is not ready:")
+        policy_title.setToolTip(
+            "What X-Plane gets when it reads scenery that is not built yet,\n"
+            "in flight. The loading screen always waits for nearby scenery.\n"
+            "Wait settings you set by hand keep their own value."
+        )
+        policy_layout.addWidget(policy_title)
+        self.texture_wait_policy_combo = QComboBox()
+        for value in wait_policy.POLICIES:
+            self.texture_wait_policy_combo.addItem(wait_policy.LABELS[value], value)
+        self.texture_wait_policy_combo.setObjectName("texture_wait_policy")
+        self.texture_wait_policy_combo.setAccessibleName("When scenery is not ready")
+        policy_index = self.texture_wait_policy_combo.findData(
+            wait_policy.normalize(
+                getattr(self.cfg.streaming, "texture_wait_policy", wait_policy.DEFAULT)
+            )
+        )
+        self.texture_wait_policy_combo.setCurrentIndex(max(0, policy_index))
+        policy_layout.addWidget(self.texture_wait_policy_combo)
+        policy_layout.addStretch()
+        autoortho_layout.addLayout(policy_layout)
+        self.texture_wait_policy_label = QLabel()
+        self.texture_wait_policy_label.setWordWrap(True)
+        self.texture_wait_policy_label.setProperty("textRole", "secondary")
+        autoortho_layout.addWidget(self.texture_wait_policy_label)
+        self.texture_wait_policy_combo.currentIndexChanged.connect(
+            self._update_wait_policy_text
+        )
+
         # Waits: the [streaming] wait bands are the only wait policy (they
         # replaced the tile time budget, per-chunk wait and startup
         # extension). Auto-tuning may move both; a value set here is pinned.
@@ -5018,6 +5151,7 @@ class ConfigUI(QMainWindow):
         band_wait_layout.addWidget(self.band_wait_slider)
         band_wait_layout.addWidget(self.band_wait_value_label)
         autoortho_layout.addLayout(band_wait_layout)
+        self._update_wait_policy_text()
 
         near_wait_layout = QHBoxLayout()
         self.near_wait_label_title = QLabel("Wait while a flight loads (seconds):")
@@ -5212,6 +5346,75 @@ class ConfigUI(QMainWindow):
         partial_dds_layout.addLayout(partial_cache_layout)
 
         self.settings_layout.addWidget(partial_dds_group)
+
+        # Cached Textures: native reads and opens, and serving distant
+        # textures from partly filled files ([streaming]).
+        cached_group = QGroupBox("Cached Textures")
+        self.cached_textures_group = cached_group
+        cached_layout = QVBoxLayout(cached_group)
+        cached_intro = QLabel(
+            "Textures that are ready in the cache are handed to X-Plane "
+            "straight from their file. If cached textures look missing or "
+            "broken, turn off the second option first, then the first, and "
+            "please open an issue. Changes apply when streaming starts."
+        )
+        cached_intro.setWordWrap(True)
+        cached_intro.setProperty("textRole", "secondary")
+        cached_layout.addWidget(cached_intro)
+
+        self.native_direct_reads_check = QCheckBox(
+            "Read cached textures in native code (faster)"
+        )
+        self.native_direct_reads_check.setChecked(
+            self._config_flag(self.cfg.streaming, "native_direct_reads", True)
+        )
+        self.native_direct_reads_check.setObjectName("native_direct_reads")
+        self.native_direct_reads_check.setToolTip(
+            "X-Plane's reads of textures that are complete in the cache are\n"
+            "answered without Python. Faster when X-Plane loads many\n"
+            "textures at once.\n\n"
+            "Recommended: On."
+        )
+        cached_layout.addWidget(self.native_direct_reads_check)
+
+        native_open_row = QHBoxLayout()
+        native_open_row.addSpacing(24)
+        self.native_open_check = QCheckBox(
+            "Also answer texture opens in native code"
+        )
+        self.native_open_check.setChecked(
+            self._config_flag(self.cfg.streaming, "native_open", True)
+        )
+        self.native_open_check.setObjectName("native_open")
+        self.native_open_check.setToolTip(
+            "X-Plane opens a texture about seven times for each time it reads\n"
+            "it. With this on, only the opens that read reach Python.\n"
+            "Needs the option above and the Fixed maximum zoom mode.\n\n"
+            "Recommended: On."
+        )
+        native_open_row.addWidget(self.native_open_check)
+        native_open_row.addStretch()
+        cached_layout.addLayout(native_open_row)
+        self.native_direct_reads_check.toggled.connect(
+            self._update_cached_texture_controls
+        )
+        self._update_cached_texture_controls()
+
+        self.partial_direct_reads_check = QCheckBox(
+            "Serve distant textures from partly filled cache files"
+        )
+        self.partial_direct_reads_check.setChecked(
+            self._config_flag(self.cfg.streaming, "partial_direct_reads", True)
+        )
+        self.partial_direct_reads_check.setObjectName("partial_direct_reads")
+        self.partial_direct_reads_check.setToolTip(
+            "A distant texture is served straight from its cache file when\n"
+            "the file holds the detail X-Plane asks for, even though its full\n"
+            "resolution was never downloaded.\n\n"
+            "Recommended: On."
+        )
+        cached_layout.addWidget(self.partial_direct_reads_check)
+        self.settings_layout.addWidget(cached_group)
 
         # Prefetch Settings Sub-section
         prefetch_header = QLabel("Prefetching")
@@ -5859,6 +6062,25 @@ class ConfigUI(QMainWindow):
         queue_timeout_layout.addWidget(self.provider_queue_timeout_spinbox)
         queue_timeout_layout.addStretch()
         autoortho_layout.addLayout(queue_timeout_layout)
+
+        self.provider_broker_autoscale_check = QCheckBox(
+            "Start extra download processes only when needed"
+        )
+        self.provider_broker_autoscale_check.setChecked(
+            self._config_flag(
+                self.cfg.autoortho, "provider_broker_autoscale", True
+            )
+        )
+        self.provider_broker_autoscale_check.setObjectName(
+            "provider_broker_autoscale"
+        )
+        self.provider_broker_autoscale_check.setToolTip(
+            "One download process runs in cruise. More start while X-Plane\n"
+            "loads a lot of scenery, and stop again after five calm minutes.\n"
+            "Off: every download process runs all the time.\n\n"
+            "Recommended: On. Applies when streaming starts."
+        )
+        autoortho_layout.addWidget(self.provider_broker_autoscale_check)
 
         self.provider_adaptive_check = QCheckBox(
             "Adapt concurrency to each imagery provider"
@@ -6910,8 +7132,10 @@ class ConfigUI(QMainWindow):
                 child.widget().deleteLater()
 
         for r in self.dl.regions.values():
+            # Parsed by the catalog worker (it reads from GitHub); not here,
+            # on the window's thread. If that failed the release shows what
+            # the release list says: its name and version.
             latest = r.get_latest_release()
-            latest.parse()
 
             # Create scenery item frame
             item_frame = QFrame()
@@ -6952,6 +7176,7 @@ class ConfigUI(QMainWindow):
                     f"Available: v{latest.ver} | "
                     f"Size: {latest.totalsize/1048576:.2f} MB | "
                     f"Downloads: {latest.download_count}"
+                    if latest.parsed else f"Available: v{latest.ver}"
                 )
                 info_label.setStyleSheet("color: #BBB;")
                 item_layout.addWidget(info_label)
@@ -8476,6 +8701,42 @@ class ConfigUI(QMainWindow):
         self.predictive_dds_enabled_check.setEnabled(enabled)
         self._update_predictive_dds_controls()
 
+    def _update_wait_policy_text(self, *_args):
+        """The sentence under "When scenery is not ready", and which waits
+        apply under the chosen policy."""
+        combo = getattr(self, "texture_wait_policy_combo", None)
+        if combo is None:
+            return
+        policy = wait_policy.normalize(combo.currentData())
+        text = wait_policy.DESCRIPTIONS[policy]
+        keys = ["band_max_wait_seconds", "far_wait_seconds"]
+        if policy == wait_policy.QUALITY:
+            keys.append("prefetch_quality_mode")
+        hand = [
+            key for key in keys
+            if wait_policy.hand_set(
+                "autoortho" if key == "prefetch_quality_mode" else "streaming", key
+            )
+        ] if policy != wait_policy.BALANCED else []
+        if hand:
+            text += (
+                " Set by hand, so kept as they are: "
+                + ", ".join(hand) + "."
+            )
+        for label in (
+            getattr(self, "texture_wait_policy_label", None),
+            getattr(getattr(self, "essentials_page", None), "wait_policy_label", None),
+        ):
+            if label is not None:
+                label.setText(text)
+        # The in-flight wait slider only applies under Balanced (or when it
+        # was set by hand).
+        slider = getattr(self, "band_wait_slider", None)
+        if slider is not None:
+            slider.setEnabled(
+                policy == wait_policy.BALANCED or "band_max_wait_seconds" in hand
+            )
+
     def _update_quality_controls(self, *_args):
         enabled = self.prefetch_enabled_check.isChecked()
         mode = self.prefetch_quality_mode_combo.currentData()
@@ -8794,6 +9055,13 @@ class ConfigUI(QMainWindow):
                 "'Max zoom near airports' setting is not used in dynamic mode."
             )
             self.dynamic_zoom_summary.setText(text)
+
+    def _update_cached_texture_controls(self, *_):
+        """Native opens need native reads: grey the option out without them."""
+        if hasattr(self, "native_open_check"):
+            self.native_open_check.setEnabled(
+                self.native_direct_reads_check.isChecked()
+            )
 
     def _update_fallback_extends_control(self):
         """Update enabled state of fallback_extends_budget and timeout based on fallback level.
@@ -10668,6 +10936,33 @@ class ConfigUI(QMainWindow):
         self.show_error.emit(f"Failed to install {region_id}:\n{error_msg}")
         self.on_download_finished(region_id, False)
 
+    @staticmethod
+    def _config_flag(section, key, default):
+        """A boolean setting, whether the config holds it as text or bool."""
+        value = getattr(section, key, default)
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes", "on")
+        return bool(value)
+
+    def _chunk_store_setting_changed(self):
+        """Packed imagery turned on or off: stop or start the conversion.
+
+        While a flight runs the conversion is paused anyway, and it is
+        configured again after the flight. Otherwise a conversion must not
+        go on moving files into a store that is no longer used.
+        """
+        if getattr(self, "running", False):
+            return
+        stop = getattr(self, "_stop_chunk_converter", None)
+        start = getattr(self, "_start_chunk_converter", None)
+        if stop is None or start is None:
+            return
+        try:
+            stop()
+            start()
+        except Exception as exc:
+            log.warning("Could not apply the packed imagery setting: %s", exc)
+
     def save_config(self, persist=True, refresh_scenery=True):
         """Copy UI values to config, optionally persisting them to disk."""
         self.ready.clear()
@@ -10688,6 +10983,11 @@ class ConfigUI(QMainWindow):
             self.simheaven_config_changed_session = True
 
         self.cfg.cache.auto_clean_cache = self.auto_clean_cache_check.isChecked()
+        if hasattr(self, "chunk_store_check"):
+            chunk_store_was = self._config_flag(self.cfg.cache, "chunk_store", True)
+            self.cfg.cache.chunk_store = self.chunk_store_check.isChecked()
+            if chunk_store_was != self.cfg.cache.chunk_store:
+                self._chunk_store_setting_changed()
         self.cfg.autoortho.using_custom_tiles = self.using_custom_tiles_check.isChecked()
 
         # Windows specific
@@ -10739,6 +11039,15 @@ class ConfigUI(QMainWindow):
             except ImportError:
                 pass  # Module not loaded yet, pool will be created correctly on first use
             
+            policy_combo = getattr(self, "texture_wait_policy_combo", None)
+            if policy_combo is not None:
+                policy = wait_policy.normalize(policy_combo.currentData())
+                before = wait_policy.normalize(
+                    getattr(self.cfg.streaming, "texture_wait_policy", None)
+                )
+                self.cfg.streaming.texture_wait_policy = policy
+                if policy != before:
+                    self._changed_live_waits.append("streaming.texture_wait_policy")
             # Waits (the [streaming] bands): published live when changed.
             for key, slider in (
                 ("band_max_wait_seconds", self.band_wait_slider),
@@ -10765,6 +11074,16 @@ class ConfigUI(QMainWindow):
             )
             self.cfg.autoortho.persist_partial_dds_cache = (
                 self.persist_partial_dds_cache_check.isChecked()
+            )
+            self.cfg.streaming.native_direct_reads = (
+                self.native_direct_reads_check.isChecked()
+            )
+            self.cfg.streaming.native_open = self.native_open_check.isChecked()
+            self.cfg.streaming.partial_direct_reads = (
+                self.partial_direct_reads_check.isChecked()
+            )
+            self.cfg.autoortho.provider_broker_autoscale = (
+                self.provider_broker_autoscale_check.isChecked()
             )
             
             # Prefetch settings
@@ -11827,6 +12146,7 @@ class ConfigUI(QMainWindow):
                         jpeg_count += 1
                     except OSError:
                         pass
+            jpeg_count += self._clear_chunk_store(cache_dir)
             emit_progress(f"Phase 1: Deleted {jpeg_count} JPEG files.")
 
             # --- Phase 2: DDS cache (LRU, only if still over target) ---
@@ -11882,6 +12202,32 @@ class ConfigUI(QMainWindow):
             emit_progress(f"Cache cleanup error: {str(e)}")
             return False, str(e), False
 
+    def _clear_chunk_store(self, cache_dir):
+        """Empty the packed chunk store (cache cleanup). Returns rows removed.
+
+        Runs after the chunk files were deleted, so no old-layout file is
+        left to convert either.
+        """
+        stop = getattr(self, "_stop_chunk_converter", None)
+        if stop is not None:
+            stop()
+        try:
+            from autoortho import chunk_store
+        except ImportError:
+            import chunk_store
+        try:
+            store = chunk_store.store_for(cache_dir)
+            if store is None:
+                return 0
+            count = sum(1 for _ in store.iter_chunks())
+            store.clear()
+            store.set_legacy_pending(False)
+            chunk_store.close_all()
+            return count
+        except Exception as exc:
+            log.warning("Could not clear the chunk store: %s", exc)
+            return 0
+
     def clean_jpegs_only(
         self,
         cache_dir,
@@ -11903,7 +12249,8 @@ class ConfigUI(QMainWindow):
                 if entry.is_file() and entry.name.lower().endswith(('.jpg', '.jpeg')):
                     os.remove(entry.path)
                     jpeg_count += 1
-            
+            jpeg_count += self._clear_chunk_store(cache_dir)
+
             if jpeg_count > 0:
                 emit_progress(f"Deleted {jpeg_count} JPEG files.")
             else:

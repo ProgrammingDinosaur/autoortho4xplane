@@ -59,6 +59,7 @@ jobs:
           autoortho/tests/test_home_page.py \
           autoortho/tests/test_flight_plan_page.py \
           autoortho/tests/test_settings_page.py \
+          autoortho/tests/test_settings_new_options.py \
           autoortho/tests/test_setup_wizard.py \
           autoortho/tests/test_quality_steps_dialog.py \
           autoortho/tests/test_accessibility.py \
@@ -66,6 +67,136 @@ jobs:
           autoortho/tests/test_readiness.py \
           autoortho/tests/test_qt_runtime_state.py
 
+
+  # Read path, cache, prefetch and download tests: the files listed in
+  # .github/scripts/read_path_tests.txt, each in its own pytest process
+  # (one process for all of them has caused cross-file interference).
+  # Windows is where users run AutoOrtho, and several of these need NTFS
+  # (sparse files, compressed sizes, junctions); Linux runs the files not
+  # tagged windows-only there.
+  test-read-path-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      # The repository ships the native library: test_native_reads.py fails
+      # instead of skipping when it will not load.
+      AO_REQUIRE_NATIVE: '1'
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.14'
+
+    - name: Setup
+      # WinFsp: mfusepy does not import without a FUSE library, and the mount
+      # code the tests drive imports mfusepy.
+      run: |
+        choco install winfsp -y --no-progress
+        python -m pip install -U -r requirements.txt
+
+    - name: Check that a library without native reads fails, not skips
+      shell: bash
+      run: |
+        out=$(AO_TEST_AOFAST_LIB="$PWD/requirements.txt" python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_reads.py 2>&1) && status=0 || status=$?
+        echo "$out" | tail -5
+        if [ "$status" = 0 ] || ! grep -q "AO_REQUIRE_NATIVE=1 requires them" <<<"$out"; then
+          echo "::error::test_native_reads.py did not fail with a broken native library; AO_REQUIRE_NATIVE has no effect"
+          exit 1
+        fi
+
+    - name: Test read path (one pytest process per file)
+      run: python .github/scripts/run_test_files.py .github/scripts/read_path_tests.txt
+
+    - name: Test the native open with aofast.c built from this source
+      # The library in the repository is only rebuilt now and then, so it can
+      # be older than aofast.c; release builds compile it from this source.
+      shell: bash
+      run: |
+        gcc -O2 -Wall -Wextra -shared -static -o aofast-test.dll autoortho/aopipeline/aofast.c
+        AO_TEST_AOFAST_LIB="$PWD/aofast-test.dll" python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_open.py
+        AO_TEST_AOFAST_LIB="$PWD/aofast-test.dll" python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_reads.py
+
+  test-read-path-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      # The repository ships the native library: test_native_reads.py fails
+      # instead of skipping when it will not load.
+      AO_REQUIRE_NATIVE: '1'
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.14'
+
+    - name: Setup
+      # libegl1/libgl1: autoortho/tests/conftest.py imports PySide6 widgets.
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libegl1 libgl1
+        python -m pip install -U -r requirements.txt
+
+    - name: Check that a library without native reads fails, not skips
+      shell: bash
+      run: |
+        out=$(AO_TEST_AOFAST_LIB="$PWD/requirements.txt" python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_reads.py 2>&1) && status=0 || status=$?
+        echo "$out" | tail -5
+        if [ "$status" = 0 ] || ! grep -q "AO_REQUIRE_NATIVE=1 requires them" <<<"$out"; then
+          echo "::error::test_native_reads.py did not fail with a broken native library; AO_REQUIRE_NATIVE has no effect"
+          exit 1
+        fi
+
+    - name: Test read path (one pytest process per file)
+      run: python .github/scripts/run_test_files.py .github/scripts/read_path_tests.txt
+
+    - name: Test the native open with aofast.c built from this source
+      # The library in the repository is only rebuilt now and then, so it can
+      # be older than aofast.c; release builds compile it from this source.
+      shell: bash
+      run: |
+        gcc -O2 -Wall -Wextra -shared -fPIC -pthread -o aofast-test.so autoortho/aopipeline/aofast.c
+        AO_TEST_AOFAST_LIB="$PWD/aofast-test.so" python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_open.py
+        AO_TEST_AOFAST_LIB="$PWD/aofast-test.so" python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_reads.py
+
+  # The native reads and opens are on by default on macOS too. This builds the
+  # library the way a release does and drives it through mfusepy's callbacks;
+  # it mounts nothing (macFUSE's kernel extension cannot be approved here).
+  test-native-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      AO_REQUIRE_NATIVE: '1'
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.14'
+
+    - name: Setup
+      # macFUSE: mfusepy does not import without a FUSE library, and takes the
+      # layout of struct stat from the one it finds.
+      run: |
+        brew install libomp jpeg-turbo
+        brew install --cask macfuse
+        python -m pip install -U -r requirements.txt
+
+    - name: Build the native library from this source
+      run: make -B -C autoortho/aopipeline -f Makefile.macos release-bundle
+
+    - name: Test the native reads and opens
+      run: |
+        export AO_TEST_AOFAST_LIB="$PWD/autoortho/aopipeline/lib/macos/libaopipeline.dylib"
+        python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_open.py
+        python -m pytest -q -p no:cacheprovider autoortho/tests/test_native_reads.py
 
   test-windows:
     runs-on: windows-latest

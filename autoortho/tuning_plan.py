@@ -57,7 +57,7 @@ DEFAULT_CHUNKS = 64
 MAX_CHUNKS = 2048
 DEFAULT_RADIUS_NM = 30
 DEFAULT_LOOKAHEAD_MIN = 10
-DEFAULT_LEAD_S = 60
+DEFAULT_LEAD_S = 90
 DEFAULT_BAND_WAIT_S = 6.0
 DEFAULT_NEAR_WAIT_S = 60.0
 DEFAULT_CHUNK_SECONDS = 0.13
@@ -190,7 +190,7 @@ def plan(
         stretch = _clamp(ROOMY / ratio, 1.0, 2.0)
         lookahead = int(round(DEFAULT_LOOKAHEAD_MIN * stretch))
         lead = int(_clamp(_round_to(DEFAULT_LEAD_S * _clamp(ROOMY / ratio, 1.0, 2.5), 15),
-                          30, 180))
+                          30, 120))
         values["autoortho.prefetch_lookahead"] = str(lookahead)
         values["streaming.paging_lead_seconds"] = str(lead)
         reasons["autoortho.prefetch_lookahead"] = f"start prefetch earlier: {line_text}"

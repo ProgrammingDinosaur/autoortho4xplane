@@ -820,6 +820,85 @@ def test_rollback_drops_the_newer_version(tmp_path):
     assert not Path(plan.backup).exists()
 
 
+class FolderProcess:
+    """A running process as psutil shows it."""
+
+    def __init__(self, table, pid, exe, arguments=(), parent=None):
+        self.table = table
+        self.pid = pid
+        self.info = {"pid": pid, "exe": str(exe)}
+        self.arguments = list(arguments)
+        self.parent_pid = parent
+        table[pid] = self
+
+    def cmdline(self):
+        return [self.info["exe"], *self.arguments]
+
+    def ppid(self):
+        return self.parent_pid
+
+    def parent(self):
+        return self.table.get(self.parent_pid)
+
+    def kill(self):
+        del self.table[self.pid]
+
+
+MP_CHILD = ("--multiprocessing-fork", "parent_pid=1", "pipe_handle=2")
+
+
+def _processes(monkeypatch):
+    import psutil
+
+    table = {}
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None: list(table.values()))
+    return table
+
+
+def _folder_helper(plan, starts):
+    return Helper(
+        plan,
+        start_app=lambda command: starts.append(command) or FakeProcess(),
+        run_elevated=lambda *a: pytest.fail("the installer must not run"),
+        sleep=lambda seconds: None,
+        clock=Clock(),
+        wait_for_exit=lambda *a: True,
+    )
+
+
+def test_leftover_child_processes_are_ended(tmp_path, monkeypatch):
+    # Issue 531: the stats process of an AutoOrtho that was killed earlier.
+    plan = _swap_plan(tmp_path)
+    table = _processes(monkeypatch)
+    exe = Path(plan.target) / "autoortho"
+    FolderProcess(table, 10, exe, MP_CHILD, parent=9)  # its parent is gone
+    FolderProcess(table, 1, "/sbin/init")
+    FolderProcess(table, 11, exe, MP_CHILD, parent=1)  # adopted by init
+    FolderProcess(table, 20, tmp_path / "other" / "autoortho", MP_CHILD, parent=9)
+
+    assert _folder_helper(plan, [])._wait_for_folder_processes(plan.target, 60)
+    assert sorted(table) == [1, 20]
+
+
+def test_open_autoortho_is_left_alone_and_reported(tmp_path, monkeypatch, caplog):
+    plan = _installer_plan(tmp_path)
+    table = _processes(monkeypatch)
+    exe = Path(plan.target) / "autoortho.exe"
+    FolderProcess(table, 10, exe, MP_CHILD, parent=9)
+    FolderProcess(table, 30, exe, parent=5)  # a second window, and its child
+    FolderProcess(table, 31, exe, MP_CHILD, parent=30)
+
+    starts = []
+    with caplog.at_level("INFO"):
+        assert _folder_helper(plan, starts).run() == 1
+    assert sorted(table) == [30, 31]
+    assert "31 (" in caplog.text and "parent 30" in caplog.text
+    result = take_result(Path(plan.updates_root))
+    assert result["status"] == "failed"
+    assert "still running" in result["message"]
+    assert starts == [plan.relaunch]
+
+
 def _installer_plan(tmp_path):
     target = _windows_build(tmp_path / "AutoOrtho", nsis=True).parent
     return UpdatePlan(

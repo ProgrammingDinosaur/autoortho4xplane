@@ -32,7 +32,11 @@ banner in `autoortho/ui/shell.py`, and the workers in `autoortho/ui/workers.py`.
    update it is the *new* build, run from its staging folder, so it never
    holds files in the install folder. It:
    * waits for the old process and anything started from the install folder
-     (mount workers, the crash collector) to exit;
+     (mount workers, the crash collector) to exit. After a few seconds it ends
+     `multiprocessing` children whose AutoOrtho is gone (up to 3.4.3 a crashed
+     or killed AutoOrtho left its stats process running, which locks the
+     folder on Windows). If another AutoOrtho is still open from that folder
+     after a minute, the update stops on Windows and the result says so;
    * renames the install folder to `<name>.previous-<old version>` and copies
      the staged build into its place;
    * starts the new version and waits up to two minutes for it to write
@@ -122,7 +126,9 @@ workflow, install the older one, and update from it.
 
 Checklist per platform: zip, installer for the current user, installer for
 all users, macOS app, both Linux tarballs; update while streaming; update with
-a file in the install folder held open; decline the administrator prompt;
+a file in the install folder held open; update after ending AutoOrtho in Task
+Manager and starting it again; update with a second AutoOrtho open; decline the
+administrator prompt;
 make the new version exit at startup (rollback); Go Back.
 
 ## Code signing

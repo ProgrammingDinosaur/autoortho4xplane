@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import Signal, Qt
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QCheckBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -183,6 +184,10 @@ class SettingsPage(QWidget):
                 search_parts.append(widget.toolTip())
             search_parts.extend(
                 child.text() for child in widget.findChildren(QLabel)
+            )
+            # Check boxes and buttons carry their own text, not a QLabel.
+            search_parts.extend(
+                child.text() for child in widget.findChildren(QAbstractButton)
             )
             search_parts.extend(
                 child.toolTip()

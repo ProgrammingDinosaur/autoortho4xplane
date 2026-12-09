@@ -64,6 +64,32 @@ def test_read_for_coarser_level_skips_tail_of_finer_one():
     assert first_needed == 2
 
 
+def _last_pages_read(mipmaps):
+    """The read of the file's last 16 pages that Windows does first."""
+    size = mipmaps[-1].endpos
+    offset = (size - 1) // 4096 * 4096 - 15 * 4096
+    return offset, size - offset
+
+
+@pytest.mark.parametrize("size", [4096, 8192])
+@pytest.mark.parametrize("wanted_level", [0, 1, 2])
+def test_read_of_the_last_pages_needs_the_level_it_starts_in(size, wanted_level):
+    # Recorded 2026-12-08: X-Plane reads the first chunk of the level it wants,
+    # then the last pages, then everything between. The last pages start
+    # inside a level, and nothing reads those bytes again.
+    mm = _layout(size)
+    cursor = read_pattern.ReadCursor()
+    read_pattern.classify(mm, cursor, 0, CHUNK)
+    read_pattern.classify(mm, cursor, *_aligned_read_for(mm, wanted_level))
+    offset, length = _last_pages_read(mm)
+    level = read_pattern.mip_at(mm, offset)
+    assert mm[level].startpos < offset < mm[level].endpos < offset + length
+    header, wanted, first_needed = read_pattern.classify(mm, cursor, offset, length)
+    assert (header, wanted, first_needed) == (False, None, level)
+    # It builds that level, so it passes admission like any other such read.
+    assert read_pattern.needs_build_slot(mm, offset, length, level + 1)
+
+
 def test_continuation_of_level_zero_into_level_one_is_needed():
     mm = _layout(256)  # mipmap 0 is 32 KB: one read covers it and mipmap 1
     cursor = read_pattern.ReadCursor()
@@ -166,6 +192,15 @@ def test_tail_of_finer_level_is_not_built(tile):
     tile._read_dds_bytes_budgeted(offset, length, getortho.TimeBudget(5))
     built = {level for level, _o, _l in tile.calls.bytes}
     assert 1 not in built
+
+
+def test_last_pages_of_the_file_build_the_level_they_start_in(tile):
+    mm = tile.dds.mipmap_list
+    tile._read_dds_bytes_budgeted(*_aligned_read_for(mm, 1), getortho.TimeBudget(5))
+    tile.calls.bytes.clear()
+    offset, length = _last_pages_read(mm)
+    tile._read_dds_bytes_budgeted(offset, length, getortho.TimeBudget(5))
+    assert tile.find_mipmap_pos(offset) in {level for level, _o, _l in tile.calls.bytes}
 
 
 def _record_budgets(tile, monkeypatch):

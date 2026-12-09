@@ -81,6 +81,17 @@ def test_single_mount_uses_single_worker_cpu_share(parent):
     assert aom.mount_single("/root", "/mount", blocking=False) == 1
 
 
+def test_a_single_mount_pauses_the_cache_conversion_first(parent):
+    aom, calls = parent
+    aom.mount_workers = []
+    aom._active_mountpoints = []
+    aom._ensure_parent_services = lambda: None
+    aom._chunk_converter = SimpleNamespace(running=True, stop=lambda: calls.append("pause"))
+    aom._launch_scenery_worker = lambda *args: calls.append("worker")
+    aom.mount_single("/root", "/mount", blocking=False)
+    assert calls == ["pause", "worker"]
+
+
 def test_macos_unmount_never_probes_poison(parent, monkeypatch):
     aom, _ = parent
     received = []

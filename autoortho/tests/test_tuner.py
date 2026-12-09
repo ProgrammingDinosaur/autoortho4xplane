@@ -309,7 +309,7 @@ def test_plan_on_a_fast_line_widens_the_corridor_and_keeps_waits():
     assert plan.ratio > 10
     assert plan.values["autoortho.prefetch_radius_nm"] == "60"
     assert plan.values["autoortho.prefetch_lookahead"] == "10"
-    assert plan.values["streaming.paging_lead_seconds"] == "60"
+    assert plan.values["streaming.paging_lead_seconds"] == "90"
     assert "streaming.band_max_wait_seconds" not in plan.values
     assert "streaming.near_wait_seconds" not in plan.values
 
@@ -319,7 +319,7 @@ def test_plan_on_a_tight_line_starts_prefetch_earlier_and_waits_longer():
     assert 1.0 <= plan.ratio < 2.0
     assert int(plan.values["autoortho.prefetch_radius_nm"]) < 30
     assert int(plan.values["autoortho.prefetch_lookahead"]) > 10
-    assert int(plan.values["streaming.paging_lead_seconds"]) > 60
+    assert 90 < int(plan.values["streaming.paging_lead_seconds"]) <= 120
     assert float(plan.values["streaming.band_max_wait_seconds"]) > 6
     assert float(plan.values["streaming.near_wait_seconds"]) > 60
     # Prefetch never asks for more than the line carries.

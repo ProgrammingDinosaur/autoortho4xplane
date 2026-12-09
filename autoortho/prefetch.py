@@ -21,7 +21,30 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Hashable, Iterable, Optional
 
+try:
+    from autoortho.prefetch_corridor import deadline_priority
+except ImportError:
+    from prefetch_corridor import deadline_priority
+
 log = logging.getLogger(__name__)
+
+# The coordinator's gauges are published at most this often (performance plan,
+# item 2): every chunk event used to publish nine of them, two summed over
+# every candidate.
+_REPORT_INTERVAL_SECONDS = 0.25
+# A deferred pass keeps its lease at most this long for the exact row builds
+# it queued (performance plan, item 7).
+_ROW_BUILD_HOLD_SECONDS = 10.0
+
+
+def _rows_in_flight(tile: Any) -> int:
+    probe = getattr(tile, "exact_rows_in_flight", None)
+    if probe is None:
+        return 0
+    try:
+        return int(probe() or 0)
+    except Exception:
+        return 0
 
 
 class PrefetchSource(str, Enum):
@@ -330,6 +353,15 @@ class PrefetchCandidate:
     lease: Optional["PrefetchLease"] = None
     admitting: bool = False
     build_pending: bool = False
+    # A tile larger than the coordinator's chunk budget is finished over
+    # several passes, each keeping only the rows saved to the DDS cache.
+    # These track whether a pass saved anything (see _ensure_lease).
+    durable_rows_seen: int = 0
+    unsaved_coverage_dropped: bool = False
+    fruitless_passes: int = 0
+    # When a deferred pass began keeping its lease for row builds still in
+    # flight (_defer_candidate); 0.0 while it holds none.
+    rows_hold_started_at: float = 0.0
 
     @property
     def terminal(self) -> bool:
@@ -883,12 +915,15 @@ class PrefetchCoordinator:
         gauge: Optional[Callable[[str, int], None]] = None,
         on_publish: Optional[Callable[[PrefetchKey, str], None]] = None,
         on_complete: Optional[Callable[[PrefetchKey], None]] = None,
+        on_chunks: Optional[Callable[[PrefetchKey, int, float], None]] = None,
     ):
         self.tile_cacher = tile_cacher
         # Prefetch ledger hooks (prefetch_ledger.py): a speculative source
-        # published the key, and a candidate completed. Best effort.
+        # published the key, a candidate completed, and chunks of it were
+        # queued (how many, and its ETA). Best effort.
         self.on_publish = on_publish
         self.on_complete = on_complete
+        self.on_chunks = on_chunks
         self.chunk_getter = chunk_getter
         self.scenery_id = str(scenery_id)
         self.admission_burst = max(1, int(admission_burst))
@@ -930,6 +965,10 @@ class PrefetchCoordinator:
         self._materialized_chunks = 0
         self._resident_jpeg_bytes = 0
         self._peak_candidates = 0
+        # Gauge publication is throttled (_report_locked).
+        self._report_dirty = False
+        self._report_flush_scheduled = False
+        self._last_report_at = 0.0
         add_pressure_listener = getattr(
             self.chunk_getter, "add_pressure_listener", None
         )
@@ -1434,7 +1473,7 @@ class PrefetchCoordinator:
             self._live_owned.clear()
             self._live_tile_keys.clear()
             self._rediscovery.clear()
-            self._report_locked()
+            self._report_locked(force=True)
         remove_pressure_listener = getattr(
             self.chunk_getter, "remove_pressure_listener", None
         )
@@ -1446,6 +1485,7 @@ class PrefetchCoordinator:
         while not self._stop.is_set():
             self._wake.wait(self._next_wake_delay())
             self._wake.clear()
+            self._flush_report_if_due()
             self._resume_pressure_waiters()
             while not self._stop.is_set():
                 candidate = None
@@ -1513,6 +1553,9 @@ class PrefetchCoordinator:
                     self._pressure.clear_since
                     + self._pressure.minimum_pause
                 )
+            report_due = self._report_due_at()
+            if report_due is not None:
+                deadlines.append(report_due)
         if not deadlines:
             return None
         return max(0.0, min(deadlines) - time.monotonic())
@@ -1617,6 +1660,41 @@ class PrefetchCoordinator:
                 self._candidates.get(candidate.key) is candidate
                 and not candidate.terminal
             )
+
+    def _target_already_cached(self, key: PrefetchKey) -> bool:
+        """The DDS cache holds the finished texture this key asks for."""
+        check = getattr(self.tile_cacher, "prefetch_target_cached", None)
+        if check is None:
+            return False
+        try:
+            return bool(
+                check(
+                    key.tile_row,
+                    key.tile_col,
+                    key.resolved_maptype,
+                    key.terrain_zoom,
+                    key.target_zoom,
+                )
+            )
+        except Exception:
+            log.debug(
+                "Could not check the DDS cache for %s", key, exc_info=True
+            )
+            return False
+
+    @staticmethod
+    def _fruitless_delay(passes: int) -> float:
+        """Seconds to hold back a candidate whose passes save no rows.
+
+        Each such pass reads every chunk again from disk and rebuilds its
+        rows for nothing. One is forgiven (the rows may still be on their
+        way to the cache when the next pass starts); from the second on the
+        candidate waits 15 s, 60 s, 4 min, then 10 min between passes, so a
+        transient cause (cache writes paused, its queue full) still recovers.
+        """
+        if passes < 2:
+            return 0.0
+        return min(600.0, 15.0 * 4.0 ** min(passes - 2, 4))
 
     @staticmethod
     def _retry_delay(attempts: int, terminal: bool = False) -> float:
@@ -1906,6 +1984,10 @@ class PrefetchCoordinator:
 
         lease = self._ensure_lease(candidate)
         if lease is None:
+            if candidate.state == CandidateState.COMPLETE:
+                return PrefetchBatchResult(
+                    0, 0, 0, True, cursor, PrefetchBatchReason.TARGET_COMPLETE
+                )
             return PrefetchBatchResult(
                 0, 0, 0, False, cursor, PrefetchBatchReason.NO_CAPACITY
             )
@@ -2034,7 +2116,10 @@ class PrefetchCoordinator:
                 chunk.priority = 0
                 chunk.prefetch = False
             else:
-                chunk.priority = max(100, 100 + candidate.quality_class)
+                # The soonest needed first, then work without a deadline.
+                chunk.priority = deadline_priority(
+                    candidate.eta_seconds, candidate.quality_class
+                )
                 chunk.prefetch = True
                 chunk.prefetch_imminent = candidate.imminent
             status = self.chunk_getter.submit_prefetch(
@@ -2121,6 +2206,10 @@ class PrefetchCoordinator:
         self._metric("prefetch_chunks_scanned", scanned)
         self._metric("prefetch_chunks_cache_hits", cache_hits)
         self._metric("prefetch_chunks_admitted", submitted)
+        if submitted and PrefetchSource.LIVE not in candidate.sources:
+            self._notify(
+                self.on_chunks, candidate.key, submitted, candidate.eta_seconds
+            )
         self._report()
         if capacity_blocked:
             return PrefetchBatchResult(
@@ -2164,6 +2253,16 @@ class PrefetchCoordinator:
             if leases >= self.max_tile_leases:
                 return None
         key = candidate.key
+        if self._target_already_cached(key):
+            # The finished texture is in the DDS cache: there is nothing to
+            # fetch or build. Without this check a texture too large for one
+            # pass (8192 px: 1024 chunks against a budget of 512) never
+            # reached the builder's own "already cached" check, and the
+            # cache refused every row built for it, so the candidate read
+            # and rebuilt the same chunks every few seconds for good.
+            self._metric("prefetch_candidates_already_cached")
+            self._finish_candidate(candidate, CandidateState.COMPLETE)
+            return None
         tile = self.tile_cacher._open_tile(
             key.tile_row,
             key.tile_col,
@@ -2211,6 +2310,18 @@ class PrefetchCoordinator:
                 getattr(tile, "_persisted_exact_rows", ()) or ()
             )
             candidate.persisted_exact_rows.update(persisted_rows)
+            durable_rows = len(candidate.persisted_exact_rows)
+            if candidate.unsaved_coverage_dropped:
+                # The pass before this one covered chunks that were dropped
+                # with its lease. It was worth it only if rows reached the
+                # DDS cache since.
+                candidate.unsaved_coverage_dropped = False
+                if durable_rows > candidate.durable_rows_seen:
+                    candidate.fruitless_passes = 0
+                else:
+                    candidate.fruitless_passes += 1
+                    self._metric("prefetch_passes_without_saved_rows")
+            candidate.durable_rows_seen = durable_rows
             grid = tile._get_chunk_grid(tile.max_zoom)
             for row_index in persisted_rows:
                 row_start = row_index * grid.width
@@ -2576,8 +2687,9 @@ class PrefetchCoordinator:
                 candidate.next_attempt_at = 0.0
             else:
                 candidate.retry_count += 1
-                base = min(
-                    5.0, 0.05 * (2 ** min(candidate.retry_count, 7))
+                base = max(
+                    min(5.0, 0.05 * (2 ** min(candidate.retry_count, 7))),
+                    self._fruitless_delay(candidate.fruitless_passes),
                 )
                 candidate.next_attempt_at = (
                     time.monotonic() + base * random.uniform(0.8, 1.2)
@@ -2600,6 +2712,25 @@ class PrefetchCoordinator:
                 and not candidate.build_pending
                 and not target_complete
             )
+            # Dropping the lease closes the tile, which kills the row builds
+            # this pass just queued. Keep it while they run, up to a deadline,
+            # so a row stuck in a state cannot hold the chunk budget for good.
+            if should_drop and tile is not None:
+                rows_in_flight = _rows_in_flight(tile)
+                now = time.monotonic()
+                if rows_in_flight > 0:
+                    if candidate.rows_hold_started_at <= 0.0:
+                        candidate.rows_hold_started_at = now
+                    if (
+                        now - candidate.rows_hold_started_at
+                        < _ROW_BUILD_HOLD_SECONDS
+                    ):
+                        should_drop = False
+                        self._metric("prefetch_lease_held_for_rows")
+                    else:
+                        self._metric("prefetch_lease_row_hold_expired")
+            if should_drop or tile is None:
+                candidate.rows_hold_started_at = 0.0
         self._metric(f"prefetch_admission_{reason.value}")
         if should_drop:
             self._drop_lease(candidate)
@@ -2680,6 +2811,8 @@ class PrefetchCoordinator:
             self._notify(self.on_complete, candidate.key)
         if should_release:
             self._release_candidate(candidate)
+        # A final state is worth publishing at once, throttle or not.
+        self._report(force=True)
 
     def _release_candidate(self, candidate: PrefetchCandidate) -> None:
         lease = self._drop_lease(candidate)
@@ -2706,6 +2839,7 @@ class PrefetchCoordinator:
     ) -> Optional[PrefetchLease]:
         with self._lock:
             lease, candidate.lease = candidate.lease, None
+            candidate.rows_hold_started_at = 0.0
             if lease is None:
                 return None
             tile_id = getattr(lease.tile, "id", "")
@@ -2739,7 +2873,10 @@ class PrefetchCoordinator:
                     for row in candidate.persisted_exact_rows
                     for column in range(width)
                 }
+                covered = len(candidate.exact_coverage)
                 candidate.exact_coverage.intersection_update(durable)
+                if len(candidate.exact_coverage) < covered:
+                    candidate.unsaved_coverage_dropped = True
                 candidate.cursor = PrefetchCursor(
                     candidate.cursor.ordering_revision,
                     0,
@@ -2817,11 +2954,45 @@ class PrefetchCoordinator:
         except Exception:
             pass
 
-    def _report(self) -> None:
+    def _report(self, force: bool = False) -> None:
         with self._lock:
-            self._report_locked()
+            self._report_locked(force=force)
 
-    def _report_locked(self) -> None:
+    def _report_locked(self, force: bool = False) -> None:
+        """Mark the gauges stale and publish them at most four times a second.
+
+        Chunk events arrive by the thousand; two of the gauges sum over every
+        candidate. A throttled report is published by the coordinator thread
+        when its interval has passed (``_flush_report_if_due``). ``force``
+        publishes now: a candidate reaching a final state, or shutdown.
+        """
+        self._report_dirty = True
+        now = time.monotonic()
+        if force or now - self._last_report_at >= _REPORT_INTERVAL_SECONDS:
+            self._publish_report_locked(now)
+            return
+        if not self._report_flush_scheduled:
+            self._report_flush_scheduled = True
+            self._wake.set()
+
+    def _flush_report_if_due(self) -> None:
+        with self._lock:
+            if not self._report_dirty:
+                self._report_flush_scheduled = False
+                return
+            now = time.monotonic()
+            if now - self._last_report_at >= _REPORT_INTERVAL_SECONDS:
+                self._publish_report_locked(now)
+
+    def _report_due_at(self) -> Optional[float]:
+        if not self._report_dirty:
+            return None
+        return self._last_report_at + _REPORT_INTERVAL_SECONDS
+
+    def _publish_report_locked(self, now: float) -> None:
+        self._report_dirty = False
+        self._report_flush_scheduled = False
+        self._last_report_at = now
         total_candidates = len(self._candidates) + len(self._retired)
         self._gauge("prefetch_candidates_current", total_candidates)
         self._gauge("prefetch_candidates_peak", self._peak_candidates)

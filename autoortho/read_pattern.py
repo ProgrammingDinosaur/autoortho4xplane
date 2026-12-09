@@ -13,6 +13,12 @@ Only the level X-Plane wants should trigger downloads or waits. The header
 chunk's piece of mipmap 0 and the tail of the finer level in front of the
 wanted one are *incidental*: they are answered with whatever is at hand.
 
+Only a read that starts on a 64 KB boundary can have such a tail. Windows also
+reads the last 16 pages of the file ahead of the rest (seen 2026-12-08, for every
+texture read from mipmap 2 or finer). That read starts inside a level too, but
+those bytes are not read again, so the level is needed: answered from the base
+level they showed as a pale band along the south edge of distant textures.
+
 The functions here are pure (the cursor holds the only state) so the tile,
 the tests and any diagnostics apply the same rules.
 """
@@ -109,7 +115,7 @@ def needs_build_slot(
     last = mip_at(mipmaps, end - 1)
     if data_start == mipmaps[first].startpos:
         level = first
-    elif last > first:
+    elif last > first and offset % XPLANE_CHUNK == 0:
         # Starts in the tail of a finer level: the coarser one is wanted.
         level = first + 1
     else:
@@ -170,7 +176,7 @@ def classify(
     elif data_start == cursor.last_end:
         # The next piece of a read already in progress.
         wanted, first_needed = None, first
-    elif last > first:
+    elif last > first and offset % XPLANE_CHUNK == 0:
         # Starts in the tail of a finer level and runs into the next one:
         # the coarser level is the one X-Plane wants.
         wanted, first_needed = first + 1, first + 1

@@ -16,7 +16,54 @@ import threading
 import time
 from typing import Optional
 
+from .disk_usage import allocated_size
+
 log = logging.getLogger(__name__)
+
+
+def _iter_file_entries(root: str, skip_dirs_containing: Optional[str] = None):
+    """Yield an ``os.DirEntry`` for every file under ``root``.
+
+    Used in place of ``os.walk`` plus a stat per file: on Windows a
+    ``DirEntry`` already carries the size and time from the directory
+    listing, so reading them costs no further system call.
+
+    Linked directories are not entered, junctions included. ``os.walk``
+    follows a junction, so a scan counted, and an eviction deleted, files
+    outside the cache folder through one. A directory whose path contains
+    ``skip_dirs_containing`` is skipped with everything below it.
+    Directories that cannot be read are skipped.
+    """
+    stack = [root]
+    while stack:
+        dirpath = stack.pop()
+        if skip_dirs_containing is not None and skip_dirs_containing in dirpath:
+            continue
+        try:
+            listing = os.scandir(dirpath)
+        except OSError:
+            continue
+        with listing:
+            while True:
+                try:
+                    entry = next(listing)
+                except StopIteration:
+                    break
+                except OSError:
+                    break
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+                if not is_dir:
+                    yield entry
+                    continue
+                try:
+                    linked = entry.is_symlink() or entry.is_junction()
+                except OSError:
+                    linked = True  # cannot tell: stay out of it
+                if not linked:
+                    stack.append(entry.path)
 
 
 class DiskUsageReport:
@@ -267,60 +314,104 @@ class DiskBudgetManager:
 
     @staticmethod
     def _scan_dir_size(root: str, extensions) -> int:
-        """Sum file sizes under ``root`` matching one or more extensions."""
+        """Disk space used by the files under ``root`` with these extensions.
+
+        What is allocated, not the files' sizes, so a sparse partial texture
+        counts as what was written to it (see disk_usage.py). The same
+        measure as ``DynamicDDSCache._entry_disk_size``: the two counts of
+        the DDS cache must agree.
+        """
         if isinstance(extensions, str):
             extensions = (extensions,)
         else:
             extensions = tuple(extensions)
         total = 0
         try:
-            for dirpath, _dirnames, filenames in os.walk(root):
-                for fname in filenames:
-                    if fname.endswith(extensions):
-                        try:
-                            total += os.path.getsize(os.path.join(dirpath, fname))
-                        except OSError:
-                            pass
+            for entry in _iter_file_entries(root):
+                if entry.name.endswith(extensions):
+                    try:
+                        total += allocated_size(entry.path, entry.stat())
+                    except OSError:
+                        pass
         except OSError:
             pass
         return total
 
+    def _chunk_store(self):
+        try:
+            try:
+                from autoortho import chunk_store
+            except ImportError:
+                import chunk_store
+        except ImportError:
+            return None
+        return chunk_store.store_for(self._cache_dir)
+
+    def _protect_chunk(self, col: int, row: int, zoom: int, maptype: str) -> bool:
+        if self.protect_jpeg is None:
+            return False
+        return bool(self.protect_jpeg(f"{col}_{row}_{zoom}_{maptype}.jpg"))
+
     def _scan_jpegs_size(self) -> int:
+        """Size of the imagery chunks the JPEG budget counts.
+
+        With the packed chunk store, its exact total of rows not kept (an
+        O(1) read), plus files of the old layout while they remain.
+        """
+        store = self._chunk_store()
+        if store is not None:
+            total = store.evictable_bytes()
+            if store.legacy_pending():
+                total += self._scan_jpeg_files_size()
+            return total
+        return self._scan_jpeg_files_size()
+
+    def _scan_jpeg_files_size(self) -> int:
         """Estimate total size of JPEG files in the cache."""
         total = 0
         try:
-            for dirpath, _dirnames, filenames in os.walk(self._cache_dir):
-                if "dds_cache" in dirpath:
-                    continue
-                for fname in filenames:
-                    if fname.endswith((".jpg", ".jpeg")):
-                        if self.protect_jpeg is not None and self.protect_jpeg(fname):
-                            continue
-                        try:
-                            total += os.path.getsize(os.path.join(dirpath, fname))
-                        except OSError:
-                            pass
+            for entry in _iter_file_entries(self._cache_dir, "dds_cache"):
+                fname = entry.name
+                if fname.endswith((".jpg", ".jpeg")):
+                    if self.protect_jpeg is not None and self.protect_jpeg(fname):
+                        continue
+                    try:
+                        total += entry.stat().st_size
+                    except OSError:
+                        pass
         except OSError:
             pass
         return total
 
     def _evict_oldest_jpegs(self, bytes_to_free: int) -> int:
+        store = self._chunk_store()
+        if store is None:
+            return self._evict_oldest_jpeg_files(bytes_to_free)
+        freed = 0
+        if store.legacy_pending():
+            # Old files first: they are the oldest imagery there is.
+            freed += self._evict_oldest_jpeg_files(bytes_to_free)
+        if freed < bytes_to_free:
+            freed += store.evict_oldest(
+                bytes_to_free - freed,
+                protect=self._protect_chunk if self.protect_jpeg is not None else None,
+            )
+        return freed
+
+    def _evict_oldest_jpeg_files(self, bytes_to_free: int) -> int:
         candidates = []
         try:
-            for dirpath, _dirnames, filenames in os.walk(self._cache_dir):
-                if "dds_cache" in dirpath:
+            for entry in _iter_file_entries(self._cache_dir, "dds_cache"):
+                filename = entry.name
+                if not filename.lower().endswith((".jpg", ".jpeg")):
                     continue
-                for filename in filenames:
-                    if not filename.lower().endswith((".jpg", ".jpeg")):
-                        continue
-                    if self.protect_jpeg is not None and self.protect_jpeg(filename):
-                        continue
-                    path = os.path.join(dirpath, filename)
-                    try:
-                        stat = os.stat(path)
-                    except OSError:
-                        continue
-                    candidates.append((stat.st_mtime, path, stat.st_size))
+                if self.protect_jpeg is not None and self.protect_jpeg(filename):
+                    continue
+                try:
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                candidates.append((stat.st_mtime, entry.path, stat.st_size))
         except OSError as exc:
             log.warning("JPEG cache eviction scan failed: %s", exc)
             return 0
