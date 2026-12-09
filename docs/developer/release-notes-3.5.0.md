@@ -1,10 +1,9 @@
-# Release notes for 3.5.0 (draft)
+# Release notes for 3.5.0
 
-Written 2026-12-06, last updated 2026-12-08. There is no beta (decided 2026-12-07):
-this is the text of the stable 3.5.0. What must happen before it is in
-[roadmap.md](roadmap.md), "What is left for 3.5.0". The text under the line is
-what goes into the release pull request; its text becomes the release's
-text. This part above the line does not.
+Written 2026-12-06, last updated 2026-12-08, released 2026-12-09 (see
+[roadmap.md](roadmap.md), "Releases"). The text under the line went into the release
+pull request (539), and from there into the release's text. This part above the line
+did not.
 
 **To settle before publishing:**
 
