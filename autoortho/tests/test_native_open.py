@@ -2,8 +2,9 @@
 
 Like test_native_reads.py these need the aofast code in the aopipeline
 library, 1.3.0 or newer; set AO_TEST_AOFAST_LIB to a build of
-``aopipeline/aofast.c`` to run them against it. The tests of ``ReadyTable``
-need no library.
+``aopipeline/aofast.c`` to run them against it. With AO_REQUIRE_NATIVE=1 (set
+in CI, which builds the file first) a library without it fails them instead of
+skipping them. The tests of ``ReadyTable`` need no library.
 """
 import ctypes
 import os
@@ -27,7 +28,10 @@ PATH = f"/textures/{ROW}_{COL}_BI{ZOOM}.dds"
 def native():
     lib = AoFast.load(os.environ.get(AoFast.ENV_LIB) or None)
     if lib is None or not lib.opens_supported:
-        pytest.skip("aopipeline library without the native open (aofast 1.3.0)")
+        reason = "aopipeline library without the native open (aofast 1.3.0)"
+        if os.environ.get("AO_REQUIRE_NATIVE") == "1":
+            pytest.fail(f"{reason}, and AO_REQUIRE_NATIVE=1 requires it", pytrace=False)
+        pytest.skip(reason)
     return lib
 
 
