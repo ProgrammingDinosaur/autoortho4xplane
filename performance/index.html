@@ -1964,6 +1964,202 @@
   
   
     <li class="md-nav__item">
+      <a href="../developer/hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0 (draft)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../developer/resource-usage-plan/" class="md-nav__link">
         
   
@@ -1972,6 +2168,34 @@
     
   
     Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
   
 
     
@@ -3808,6 +4032,10 @@ config files may still contain and which are now ignored.</p>
 </tr>
 </tbody>
 </table>
+<p><code>[streaming] texture_wait_policy</code> ("When scenery is not ready") sets these in
+flight: <code>balanced</code> uses them as they are, <code>smooth</code> waits for nothing and
+<code>quality</code> waits up to <code>strict_target_deadline_sec</code>. Values set by hand keep
+their own value. See <a href="../config/#when-scenery-is-not-ready-texture_wait_policy">When scenery is not ready</a>.</p>
 <h4 id="wait-for-nearby-imagery-in-flight-band_max_wait_seconds">Wait for Nearby Imagery in Flight (<code>band_max_wait_seconds</code>)</h4>
 <ul>
 <li><strong>Type:</strong> Float (seconds)</li>

@@ -1,0 +1,3060 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../in-place-texture-plan/">
+      
+      
+        <link rel="next" href="../prediction-plan/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Performance: closing the gap with OrthoStudio XP Live - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#performance-closing-the-gap-with-orthostudio-xp-live" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Performance: closing the gap with OrthoStudio XP Live
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../governor-behind-detection-plan/" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#where-we-stand" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where we stand
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#order-of-work" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Order of work
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#0-a-benchmark-in-the-repo-and-a-fresh-baseline" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0. A benchmark in the repo, and a fresh baseline
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="0. A benchmark in the repo, and a fresh baseline">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#baseline-b0-rounds-1-and-2-2026-12-05" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Baseline B0: rounds 1 and 2 (2026-12-05)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#b1-at-balanced-2026-12-07" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        B1 at balanced (2026-12-07)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#1-reads-stop-waiting-for-chunks-that-have-settled" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Reads stop waiting for chunks that have settled
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-diagnostics-and-statistics-that-cost-little" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Diagnostics and statistics that cost little
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-a-packed-chunk-store-instead-of-one-file-per-chunk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. A packed chunk store instead of one file per chunk
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-direct-reads-for-textures-finished-at-the-level-x-plane-wants" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Direct reads for textures finished at the level X-Plane wants
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-fewer-leaner-processes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Fewer, leaner processes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-stable-native-build-threads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Stable native build threads
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-prefetch-passes-that-let-their-own-row-builds-finish" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Prefetch passes that let their own row builds finish
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#not-planned" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Not planned
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#definition-of-done" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-status-2026-11-22" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation status (2026-11-22)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation status (2026-11-22)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#0-benchmark" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0. Benchmark
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#1-reads-stop-waiting-for-settled-chunks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Reads stop waiting for settled chunks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-diagnostics-and-statistics" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Diagnostics and statistics
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-packed-chunk-store" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Packed chunk store
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-partial-direct-reads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Partial direct reads
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#5-processes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Processes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#6-stable-native-build-threads_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Stable native build threads
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#7-prefetch-passes-keep-their-row-builds" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Prefetch passes keep their row builds
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#definition-of-done_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0 (draft)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#where-we-stand" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where we stand
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#order-of-work" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Order of work
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#0-a-benchmark-in-the-repo-and-a-fresh-baseline" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0. A benchmark in the repo, and a fresh baseline
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="0. A benchmark in the repo, and a fresh baseline">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#baseline-b0-rounds-1-and-2-2026-12-05" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Baseline B0: rounds 1 and 2 (2026-12-05)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#b1-at-balanced-2026-12-07" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        B1 at balanced (2026-12-07)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#1-reads-stop-waiting-for-chunks-that-have-settled" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Reads stop waiting for chunks that have settled
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-diagnostics-and-statistics-that-cost-little" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Diagnostics and statistics that cost little
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-a-packed-chunk-store-instead-of-one-file-per-chunk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. A packed chunk store instead of one file per chunk
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-direct-reads-for-textures-finished-at-the-level-x-plane-wants" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Direct reads for textures finished at the level X-Plane wants
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-fewer-leaner-processes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Fewer, leaner processes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-stable-native-build-threads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Stable native build threads
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-prefetch-passes-that-let-their-own-row-builds-finish" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Prefetch passes that let their own row builds finish
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#not-planned" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Not planned
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#definition-of-done" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-status-2026-11-22" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation status (2026-11-22)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation status (2026-11-22)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#0-benchmark" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0. Benchmark
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#1-reads-stop-waiting-for-settled-chunks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Reads stop waiting for settled chunks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-diagnostics-and-statistics" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Diagnostics and statistics
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-packed-chunk-store" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Packed chunk store
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-partial-direct-reads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Partial direct reads
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#5-processes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Processes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#6-stable-native-build-threads_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Stable native build threads
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#7-prefetch-passes-keep-their-row-builds" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Prefetch passes keep their row builds
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#definition-of-done_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="performance-closing-the-gap-with-orthostudio-xp-live">Performance: closing the gap with OrthoStudio XP Live</h1>
+<p>Date: 2026-11-22. Status (2026-12-08): implemented in code on 2026-11-22 (items 0
+to 5 and 7), closed by its gate on 2026-12-05 (item 6), and measured on 2026-12-05 and
+2026-12-07. It goes into 3.5.0. Definition of done 5 and 8 fail; the
+comparison flights against OrthoStudio XP are left (roadmap, step 11). See
+"Implementation status" at the end. B0's protocol was decided and set up on
+2026-12-05 (section 0): the code before the plan against this branch, on
+scenarios cut from the reference flight. Rounds 1 and 2 ran the same day
+("Baseline B0: rounds 1 and 2"), and this branch's runs again on 2026-12-07
+at the packaged wait policy ("B1 at <code>balanced</code>"), which are the figures that
+count: much cheaper on ground already cached, no cheaper on new ground.</p>
+<p>The goal is for AutoOrtho to use less CPU and RAM than OrthoStudio XP Live on the
+same flight, and to make X-Plane wait less. This plan covers what was left out
+when the two bugs found on the flight of 2026-11-22 were fixed (commits
+<code>4cbe69ea</code>, background builds not saved, and <code>f315eab8</code>, the prefetch loop). It
+follows on from <a href="../resource-usage-plan/">resource-usage-plan.md</a>.</p>
+<h2 id="where-we-stand">Where we stand</h2>
+<p>One flight, 73 minutes, Vágar eastbound, EOX imagery, maximum zoom 17, Windows,
+streaming scenery, before the two fixes. Source: the session report
+(<code>performance-20261122-131415-ac2f625b</code>), the <code>STATS</code> lines and process counters.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Measured</th>
+<th>Note</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CPU, all AutoOrtho processes</td>
+<td>0.37 core average</td>
+<td>worker 1,204 s, four brokers 196 s, parent 176 s, stats manager 15 s</td>
+</tr>
+<tr>
+<td>of which the prefetch loop</td>
+<td>about 0.25 core</td>
+<td>parked with nothing downloading, the worker used 24 to 30 % of a core</td>
+</tr>
+<tr>
+<td>Worker CPU spent in the kernel</td>
+<td>44 %</td>
+<td>file I/O above all</td>
+</tr>
+<tr>
+<td>Worker disk reads / writes</td>
+<td>41.5 GB / 8.2 GB</td>
+<td>the reads are the loop rereading chunks</td>
+</tr>
+<tr>
+<td>Memory (working set)</td>
+<td>2.2 GB</td>
+<td>worker 1.35 GB, parent 0.26 GB, brokers 4 x 0.115 GB, stats manager 0.09 GB</td>
+</tr>
+<tr>
+<td>Processes / threads</td>
+<td>7 / 264</td>
+<td>worker 124 threads, parent 92</td>
+</tr>
+<tr>
+<td>Chunk downloads</td>
+<td>100,000 in 71 min</td>
+<td>24 a second on average, 260 MB</td>
+</tr>
+<tr>
+<td>Time X-Plane spent in texture reads</td>
+<td>325 s over 3,257 reads</td>
+<td>240 s of it are four reads that waited 60 s each while the flight loaded</td>
+</tr>
+<tr>
+<td>Texture opens served straight from disk</td>
+<td>476 of 4,330 (11 %)</td>
+<td>the rest built a <code>Tile</code> in memory</td>
+</tr>
+<tr>
+<td>Chunk cache on this PC</td>
+<td>969,934 JPEG files in one folder</td>
+<td>about 6.3 KB each (sampled)</td>
+</tr>
+</tbody>
+</table>
+<p>OrthoStudio publishes 0.32 core and 2.9 GB median for its own flight (a Mac,
+another route, an older AutoOrtho as the comparison). Without the loop AutoOrtho
+would already be near 0.12 to 0.15 core on this flight. That is an estimate from
+the parked minutes, not a measurement: step 0 replaces it with one.</p>
+<p>Two things said in the first analysis need correcting, and the plan below uses the
+corrected versions:</p>
+<ul>
+<li><strong>"40 % of the worker's CPU was in threads that have exited".</strong> Those are OpenMP
+  worker threads that did real decode and compress work before their team was
+  freed. The waste is only the cost of making a new team (0.3 to 1 ms a build),
+  so the item is much smaller than it looked (section 6).</li>
+<li><strong>"Seven processes sample at 1 Hz".</strong> The expensive fields (USS, thread count)
+  are already read every 10 s, and the broker watchdog no longer lists every
+  process on Windows. What is left is how the reports are written (section 2).</li>
+</ul>
+<h2 id="order-of-work">Order of work</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Item</th>
+<th>What it buys</th>
+<th>Size</th>
+<th>Risk</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>A benchmark in the repo, and a fresh baseline</td>
+<td>every later decision</td>
+<td>M</td>
+<td>low</td>
+</tr>
+<tr>
+<td>1</td>
+<td>Reads stop waiting for chunks that have settled</td>
+<td>up to 60 s off a flight's loading screen, 2 s off in-flight reads</td>
+<td>S</td>
+<td>low</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Diagnostics and statistics that cost little</td>
+<td>CPU and disk writes in all seven processes</td>
+<td>S</td>
+<td>low</td>
+</tr>
+<tr>
+<td>3</td>
+<td>A packed chunk store instead of one file per chunk</td>
+<td>kernel time, antivirus load, disk space, cache maintenance</td>
+<td>L</td>
+<td>medium</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Direct reads for textures finished at the level X-Plane wants</td>
+<td>worker RAM and CPU, shorter reads</td>
+<td>M</td>
+<td>medium</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Fewer, leaner processes</td>
+<td>about 0.4 GB of RAM, idle CPU</td>
+<td>M</td>
+<td>medium</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Stable native build threads</td>
+<td>a few percent of worker CPU, if step 0 confirms it</td>
+<td>S</td>
+<td>low</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Prefetch passes that let their own row builds finish</td>
+<td>wasted builds on textures cached chunk by chunk</td>
+<td>S</td>
+<td>medium</td>
+</tr>
+</tbody>
+</table>
+<p>Do 0 first, then 1 and 2 (small, safe, and they clean up the numbers the larger
+items are judged by), then 3 and 4, then 5 to 7 as step 0's fresh numbers justify.
+Each item is its own branch and pull request.</p>
+<h2 id="0-a-benchmark-in-the-repo-and-a-fresh-baseline">0. A benchmark in the repo, and a fresh baseline</h2>
+<p><strong>Why.</strong> Every figure above comes from one flight with two bugs in it. The loop
+inflated the kernel time, the disk reads, the cache probes (2.39 million), the
+thread-team churn (49,858 teams freed) and the gauge updates (2.3 million per
+gauge). The replay harness used for earlier measurements lives outside the
+repository, so nobody else can rerun it and its traps are known only from notes.</p>
+<p><strong>Changes.</strong></p>
+<ul>
+<li>Add <code>tools/bench/</code> with the read replay: a recorded list of X-Plane's opens and
+  reads with their times (one flight's <code>fuse.dds_open</code> / <code>fuse.dds_read</code>
+  sequence), a driver that mounts a scenery through the real mount worker and
+  replays them, and a sampler that records per process CPU seconds (user and
+  kernel), working set, private bytes, threads, read and write bytes.</li>
+<li>Three scenarios, each with its recorded reads checked in: <code>load</code> (the first
+  five minutes of a flight, cold cache), <code>cruise-cold</code> (20 minutes, cold cache),
+  <code>cruise-cached</code> (the same 20 minutes again, warm cache).</li>
+<li>The driver connects a fake simulator position feed so <code>flight_is_starting()</code>
+  goes false after the load, as in a real flight. Without it every read runs in
+  loading mode (60 s near waits, ten times the tile budget) and the results
+  describe a loading screen.</li>
+<li>Before timing, the driver kills orphaned broker processes of earlier runs,
+  refuses to start when other processes use more than one core, and prints the
+  log level it runs at (the shipped default, DEBUG).</li>
+<li>Output: one JSON per run, and a <code>compare.py</code> that prints two runs side by side
+  with the counters this plan names.</li>
+<li>For the head-to-head with OrthoStudio, use its own flight tooling
+  (<code>tools/live/flights/fly.py</code> with its test-pilot plugin and
+  <code>sampler_windows.py</code> in the OrthoStudio checkout): it flies X-Plane along a
+  route with either program. A replay cannot compare the two, since OrthoStudio
+  has no virtual disk to replay reads against.</li>
+</ul>
+<p><strong>Then measure</strong>, on develop with the two fixes: the three scenarios three times
+each, and one real flight of the Vágar route. Record the results in this file
+under "Baseline B0". Run <code>py-spy record --gil</code> on the worker, one broker and the
+parent during <code>cruise-cold</code> and keep the three flame graphs with the baseline.</p>
+<p><strong>Done when</strong> two runs of the same scenario on an idle PC differ by less than 5 %
+in total CPU seconds, and B0 is written down.</p>
+<p><strong>The protocol, decided 2026-12-05.</strong> Items 1 to 5 and 7 were built on
+2026-11-22, before B0 was measured, so B0 is now the code before them, run
+beside this branch. Set up 2026-12-05, rounds 1 and 2 run the same day
+(below); <code>tools/bench/b0.py</code>
+runs it and its docstring holds the details.</p>
+<ul>
+<li><strong>Two sides.</strong> <em>B0</em> is commit <code>f315eab8</code> (develop with the two fixes)
+  with <code>ea45f412</code> on top, the startup fix that lets <code>python -m autoortho</code>
+  start it, and nothing else, from a checkout of its own (local branch
+  <code>bench/b0-f315eab8</code>). <em>B1</em> is this branch, since 2026-12-05 from a
+  checkout of its own frozen at the commit rounds 1 and 2 ran (local
+  branch <code>bench/b1-b189b34a</code>), so work on the branch can go on between
+  sections. The difference covers all the
+  work since 2026-11-22, the hybrid read path and the ready share plan
+  included, not each item; the definition of done does not ask per item.</li>
+<li><strong>Scenarios cut from ref1</strong>, the prediction plan's reference flight of
+  2026-12-04, with <code>tools/bench/cut_trace.py</code>: <code>load</code> is its first five
+  minutes (the loading screen and the ground; 16,834 texture opens),
+  <code>cruise-cold</code> and <code>cruise-cached</code> its busiest 20 minutes of cruise,
+  t 2,687 to 3,887 s at FL310 with the turn (17,852 texture opens). In the
+  flight those windows downloaded 0.5 and 2.6 GB. The cuts are 15 to
+  16 MB each and stay beside the bench, not in the repository.</li>
+<li><strong>Order.</strong> Three rounds. Each runs <code>load</code> on both sides, <code>load</code> on B1
+  with four brokers and no autoscale (item 5's gate), <code>cruise-cold</code> on
+  both, <code>cruise-cold</code> on B1 with diagnostics off (item 2, definition of
+  done 9), and <code>cruise-cached</code> on both, each on the cache its own cold run
+  filled. The side that goes first alternates by round, so the provider's
+  speed over the day falls on both. Then one <code>cruise-cold</code> on B1 under
+  <code>py-spy record --gil</code> (worker, one broker, parent): its times are not
+  used, its flame graphs are of the code the next steps change.</li>
+<li><strong>Isolation.</strong> Every run starts the app afresh with a home of its own: a
+  copy of the user's config with only <code>cache_dir</code> and the run's settings
+  changed. B1 runs at the packaged <code>[streaming] texture_wait_policy</code>,
+  <code>balanced</code>, whatever the user's config says: B0 has no such setting and
+  waits (decided 2026-12-05 after rounds 1 and 2, which ran B1 under the
+  user's <code>smooth</code>). A run finished with other settings than the
+  protocol's is run again; <code>state.json</code> keeps it under <code>superseded</code>. Cold runs get an empty cache folder with the terrain index
+  copied in. The user's home and cache are not touched. The app is
+  stopped through <code>.poison</code>.</li>
+<li><strong>Judged on the medians</strong> of the three runs (<code>b0.py --report</code>): definition
+  of done 5, 6 (working set), 7 and 10 (imagery quality, per scenario: the
+  share of mipmap-0 bytes served exact and of near reads served real, B1 no
+  lower than B0) against B0; 6 (direct share), 8 and 9 on B1; the gates of
+  items 5 and 6; step 0's repeatability on each side. The first half of 7
+  (no read waits longer than the slowest download it depended on) is not in
+  a replay's output and stays open.</li>
+<li><strong>If B0 cannot run.</strong> A two-minute replay on B0 (<code>--smoke</code>) comes first.
+  If it fails, only B1 is measured: 5, 6 (working set) and 7 are marked
+  not measurable against B0, and the plan is judged on the rest and on the
+  comparison with OrthoStudio XP (1 to 4).</li>
+<li><strong>Cost.</strong> 25 runs, about 6 hours of an idle PC: about two hours a round
+  (measured: a <code>load</code> run takes 3 minutes, not the 7 first estimated, a
+  cruise run 21) and 21 minutes for the profiled run. About 30 GB downloaded from Bing, and up to 80 GB
+  of bench caches on D: until they are deleted. The runs are not shortened:
+  a faster replay or a shorter cruise would change the load the plan's
+  figures are about, and 20 minutes of cruise is what the definition of
+  done names.</li>
+<li><strong>Sections and stopping points</strong> (decided 2026-12-05). Each round is a
+  section of about two hours, self-contained (both sides of every scenario
+  run in it), so sections can run on different days: <code>--run --sections 1</code>
+  runs the next one and stops. Finished runs are kept and skipped. Between
+  any two runs (at most 21 minutes apart) the sequence stops when the bench
+  folder holds a file named <code>STOP</code>; the run under way finishes first. A run
+  the replay refuses at its start (a busy PC), or during which the PC's load
+  outside AutoOrtho averaged more than one core, is not counted and stops
+  the sequence, so a user coming back mid-run spoils no figure.</li>
+<li><strong>Two rounds may be enough.</strong> A median of three lies between any two of
+  its values, so after two rounds <code>--report</code> knows the range each median
+  will end in and marks a check decided when every value in those ranges
+  gives the same verdict. If every check is decided, round 3 cannot change
+  one and is skipped (the figures recorded are the middles of two runs);
+  if some are open, round 3 runs. The profiled run is last and only gives
+  flame graphs, so it can wait until the next steps need them.</li>
+<li><strong>The real flight</strong> of this section is not repeated on B0: the replays
+  carry the comparison, and ref1 is the flight on B1.</li>
+</ul>
+<h3 id="baseline-b0-rounds-1-and-2-2026-12-05">Baseline B0: rounds 1 and 2 (2026-12-05)</h3>
+<p>Rounds 1 and 2 ran on 2026-12-05, 17:03 to 21:09, with a pause at 19:21
+(run 12 refused: the PC got busy, 1.27 cores outside AutoOrtho; run again
+at 19:27). All 16 runs finished with no read error. <strong>B1 ran under the
+user's <code>texture_wait_policy = smooth</code></strong>, so its figures below are
+provisional: its runs are to be run again at <code>balanced</code> (B0's stand), and
+the verdicts are read again then.</p>
+<p>Medians of two runs (<code>b0.py --report</code>); CPU and memory are the app's
+processes, the read time is X-Plane's side of the replay:</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>load B0</th>
+<th>load B1</th>
+<th>cruise-cold B0</th>
+<th>cruise-cold B1</th>
+<th>cruise-cached B0</th>
+<th>cruise-cached B1</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Total CPU, s</td>
+<td>129</td>
+<td>106</td>
+<td>583</td>
+<td>504</td>
+<td>346</td>
+<td>160</td>
+</tr>
+<tr>
+<td>Worker kernel CPU, s</td>
+<td>54</td>
+<td>37</td>
+<td>203</td>
+<td>138</td>
+<td>120</td>
+<td>47</td>
+</tr>
+<tr>
+<td>Worker working set, median MB</td>
+<td>950</td>
+<td>935</td>
+<td>1,653</td>
+<td>4,493</td>
+<td>1,837</td>
+<td>1,508</td>
+</tr>
+<tr>
+<td>Time to the last read, s</td>
+<td>153</td>
+<td>140</td>
+<td>1,200</td>
+<td>1,199</td>
+<td>1,199</td>
+<td>1,199</td>
+</tr>
+<tr>
+<td>Read p95, ms</td>
+<td>179</td>
+<td>223</td>
+<td>95</td>
+<td>28</td>
+<td>44</td>
+<td>9</td>
+</tr>
+<tr>
+<td>Opens served direct</td>
+<td>0 %</td>
+<td>0 %</td>
+<td>0 %</td>
+<td>9 %</td>
+<td>0 %</td>
+<td>95 %</td>
+</tr>
+<tr>
+<td>Mipmap-0 bytes served exact</td>
+<td>100 %</td>
+<td>100 %</td>
+<td>100 %</td>
+<td>96 %</td>
+<td>100 %</td>
+<td>100 %</td>
+</tr>
+<tr>
+<td>Near reads served real (as counted)</td>
+<td>6 of 22</td>
+<td>6 of 23</td>
+<td>237 of 351</td>
+<td>49 of 288</td>
+<td>235 of 347</td>
+<td>15 of 33</td>
+</tr>
+</tbody>
+</table>
+<p>B1 with four brokers and no autoscale: 109 s CPU and 139 s to the last
+read on <code>load</code>; B1 with diagnostics off: 517 s CPU on <code>cruise-cold</code>.</p>
+<p><strong>Verdicts as run</strong> (under <code>smooth</code>):</p>
+<ul>
+<li><em>Decided, pass:</em> definition of done 6 (direct share, 95 %), 8 (helper
+  processes, 179 MB), 9 (diagnostics cost: within noise, -2.6 %); item 5's
+  gate (on-demand brokers 0.7 % slower to load than four); item 6's gate
+  (team rebuilds 0.7 % of worker CPU, under the 1 % that closes item 6).</li>
+<li><em>Decided, fail:</em> 5 (cruise-cold total CPU down 14 %, needs 30 %; worker
+  kernel down 32 %, needs 50 %); 6 (cruise-cached worker working set down
+  18 %, needs 25 %); 8 (8.5 processes at the peak, needs at most 4; 207
+  threads, needs under 150, and B0 has about 210); 10 on <code>cruise-cold</code>
+  (mipmap-0 exact 4 points lower, near reads real 51 points lower).</li>
+<li><em>Open:</em> 7 (load: 0.91 of B0's time to the last read, B0's two runs 167
+  and 139 s) and 10's near reads on <code>load</code>.</li>
+<li><em>Step 0's repeatability:</em> B0 within 2 % on every scenario; B1 11 % on
+  <code>cruise-cached</code> and 7 % on <code>load</code>.</li>
+</ul>
+<p><strong>What the runs showed besides the verdicts.</strong></p>
+<ul>
+<li><strong>Definition of done 10 was not a fair comparison.</strong> The bench copies
+  the user's config, which sets <code>texture_wait_policy = smooth</code> (never wait,
+  show the imagery at hand); B0 has no such setting and waits. B1's
+  <code>smooth</code> served 141 near stand-ins by policy on <code>cruise-cold</code>, and 4 %
+  of mipmap-0 bytes from a lower zoom. The protocol now runs B1 at
+  <code>balanced</code> (section 0, "Isolation").</li>
+<li><strong>Native reads are not in the quality counters.</strong> Reads <code>aofast.c</code>
+  answers skip the counters behind both shares. On <code>cruise-cached</code> they are
+  12,884 of 17,249 reads, which leaves B1's near share of 33 near reads
+  against B0's 349; the report no longer judges near reads there.
+  Mipmap 0 is still compared on the reads Python served.</li>
+<li><strong>B1's worker holds 2.7 times B0's memory on a cold cache</strong> (4.5 GB at
+  the median, 7.7 GB at the peak, against 1.7 and 2.6 GB); no check covers
+  it. This PC's <code>cache_mem_limit</code> is 8 GB, and <code>smooth</code> lets builds go on
+  after their reads are answered: the run at <code>balanced</code> tells which.</li>
+<li><strong>B1 builds far more coarse levels with missing colour.</strong> From each
+  run's own log (<code>lower_mipmaps_built_with_missing_color</code>,
+  <code>chunk_budget_exhausted_local_fallback</code>): <code>load</code> 9 levels and 1
+  exhausted budget on B0 against 16,128 and 1,984 on B1; <code>cruise-cold</code>
+  18 and 3 on B0 against 2,076 to 3,194 and 64,031 to 69,347 on B1. Same
+  trace, same line, so not bandwidth alone, against what the ready share
+  plan's R18 concluded from ref1 (16,245 such levels). The user saw it on
+  a slow flight of 2026-12-05: distant textures newly loaded showed dark
+  (missing colour is RGB 66, 77, 55) until X-Plane read their finer levels
+  close by. <em>Found the same evening</em> (ready share plan, R18): the build
+  of a new texture's base level at its first header read was given no
+  wait under <code>smooth</code>, the loading screen included, so on a cold cache
+  its one chunk never came in time and that level and every coarser one
+  were painted in missing colour (1,984 textures on <code>load</code>, all of
+  them). B0 and <code>balanced</code> wait <code>far_wait_seconds</code> (0.5 s) there. Fixed
+  on branch <code>fix/r18-coarse-missing-color</code>, merged 2026-12-07: that build
+  now waits at least <code>far_wait_seconds</code> under every policy. A <code>load</code>
+  replay under <code>smooth</code> with the fix painted no level (ready share
+  plan, R18). <em>2026-12-06:</em> the slow reference flight,
+  flown without the fix, painted 15,678 levels while loading, and the
+  user sees them as black, not olive, which is not explained yet. <em>2026-12-07:</em>
+  flown with the fix over new ground: the distant terrain looked right (ready
+  share plan, "What is left").</li>
+<li><strong>Load times are noisy at their tail.</strong> Read p95 on <code>load</code> ranged 154 to
+  293 ms on B1 and 153 to 204 ms on B0 across the two rounds; the first
+  B0 load run (167 s, a 39 s read) was the slowest of all.</li>
+</ul>
+<h3 id="b1-at-balanced-2026-12-07">B1 at <code>balanced</code> (2026-12-07)</h3>
+<p>B1's ten runs again, 09:04 to 11:16, at the packaged
+<code>texture_wait_policy = balanced</code>, from the checkout frozen at <code>b189b34a</code>
+(so without steps 3 and 3a). No read error in any run. B0's runs are those
+of 2026-12-05. These replace B1's figures above.</p>
+<p>Medians of two runs (<code>b0.py --report</code>); memory is the median over the run:</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>load B0</th>
+<th>load B1</th>
+<th>cruise-cold B0</th>
+<th>cruise-cold B1</th>
+<th>cruise-cached B0</th>
+<th>cruise-cached B1</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Total CPU, s</td>
+<td>129</td>
+<td>135</td>
+<td>583</td>
+<td>598</td>
+<td>346</td>
+<td>120 (139 and 101)</td>
+</tr>
+<tr>
+<td>Worker kernel CPU, s</td>
+<td>54</td>
+<td>53</td>
+<td>203</td>
+<td>169</td>
+<td>120</td>
+<td>40</td>
+</tr>
+<tr>
+<td>Worker working set, MB</td>
+<td>950</td>
+<td>985</td>
+<td>1,653</td>
+<td>1,906</td>
+<td>1,837</td>
+<td>630</td>
+</tr>
+<tr>
+<td>All processes, MB</td>
+<td></td>
+<td></td>
+<td>2,029</td>
+<td>2,243</td>
+<td>2,141</td>
+<td>872</td>
+</tr>
+<tr>
+<td>Time to the last read, s</td>
+<td>153</td>
+<td>139</td>
+<td>1,200</td>
+<td>1,200</td>
+<td>1,199</td>
+<td>1,199</td>
+</tr>
+<tr>
+<td>Read p95, ms</td>
+<td>179</td>
+<td>147</td>
+<td>95</td>
+<td>127</td>
+<td>44</td>
+<td>1.4</td>
+</tr>
+<tr>
+<td>Opens served direct</td>
+<td>0 %</td>
+<td>9 %</td>
+<td>0 %</td>
+<td>11 %</td>
+<td>0 %</td>
+<td>99 %</td>
+</tr>
+<tr>
+<td>Mipmap-0 bytes served exact</td>
+<td>100 %</td>
+<td>100 %</td>
+<td>100 %</td>
+<td>100 %</td>
+<td>100 %</td>
+<td>100 %</td>
+</tr>
+<tr>
+<td>Near reads served a stand-in, per run</td>
+<td>17, 16</td>
+<td>17, 16</td>
+<td>114, 114</td>
+<td>116, 111</td>
+<td>112, 113</td>
+<td>0, 0</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Verdicts:</strong></p>
+<ul>
+<li><em>Pass:</em> definition of done 6, both parts (99 % direct; worker working set
+  down 66 %, needs 25 %); 8's helper processes (237 MB); item 5's gate
+  (0.1 % slower to load than four brokers); item 6's gate (0.5 %); 10 on
+  <code>cruise-cached</code>.</li>
+<li><em>Fail:</em> 5 (<code>cruise-cold</code> total CPU 2.6 % <strong>up</strong>, needs 30 % down; worker
+  kernel down 17 %, needs 50 %); 8's processes (8, needs 4) and threads
+  (194, needs under 150).</li>
+<li><em>Open, and not worth a third round</em> (proposed): 7 (0.91 of B0's time, but
+  B0's faster run equals B1's two: 139 s); 9 (diagnostics cost 1.9 %, the
+  two runs without them are 4 % apart); 10 on <code>load</code> and <code>cruise-cold</code>,
+  where the two sides are equal within what B0's own runs differ by.</li>
+<li><em>Step 0's repeatability</em> fails on <code>cruise-cached</code> B1: 139 and 101 s. The
+  first run downloaded 129 MB and the second 72 MB, so they did not have
+  the same work left; probably because round 1's cold run, which filled the
+  first one's cache, had the slower downloads. Both are far under B0's
+  345 and 347 s.</li>
+</ul>
+<p><strong>What it answers.</strong></p>
+<ul>
+<li><strong>Imagery quality is not lower</strong> (definition of done 10). The check as
+  first written failed (near reads served real: 49 % against 68 % on
+  <code>cruise-cold</code>, 0 against 27 % on <code>load</code>), because reads native code
+  answers are not in <code>near_reads_real</code>: B1's real near reads fell from 237
+  to about 110, and its stand-ins stayed the same. Native code cannot serve
+  a stand-in by that counter's own rule: a level with missing colour is
+  never stored in an entry (<code>_try_incremental_dds_store</code>,
+  <code>_store_coarser_levels</code>), and a read of a level the entry does not hold
+  goes to Python. The report now compares the number of stand-ins, which
+  the same trace makes comparable, on every scenario. All reads with a
+  wanted level agree: 2,564 stand-ins on B0, 2,563 and 2,561 on B1.</li>
+<li><strong>The 4.5 GB on a cold cache came with <code>smooth</code>.</strong> At <code>balanced</code> the
+  worker holds 1.9 GB at the median and 3.1 to 3.3 GB at the peak, against
+  1.7 and 2.6 GB on B0. Under <code>smooth</code> no downloaded data was released after a
+  build (<code>jpeg_bytes_released_after_build</code> 0, against 1.37 GB at
+  <code>balanced</code>) and no closed tile was dropped as being on disk
+  (<code>tiles_dropped_disk_backed</code> 0 against 60): both need a texture that is
+  complete, and one answered with a stand-in is not. Closed tiles then pile
+  up (3.5 GB of buffers against 1.4 GB) until the memory limit evicts them
+  (<code>cache_mem_limit</code>, 8 GB here). Read from the counters and the code, not
+  tested with a change.</li>
+<li><strong>Coarse levels painted in missing colour</strong> (R18) are as rare as on B0:
+  0 and 9 on <code>load</code>, 0 and 92 on <code>cruise-cold</code>, against 16,128 and 2,076 to
+  3,194 under <code>smooth</code>.</li>
+<li><strong>New ground is no cheaper than before this plan.</strong> The 14 % less CPU
+  that <code>smooth</code> showed on <code>cruise-cold</code> goes with work it did not do (a
+  third of the bytes written as complete textures).</li>
+</ul>
+<h2 id="1-reads-stop-waiting-for-chunks-that-have-settled">1. Reads stop waiting for chunks that have settled</h2>
+<p><strong>Why.</strong> At 13:18:24 four textures near Vágar each needed sixteen ZL14 chunks for
+their 1024 px level. Bing has no imagery for some of those chunks (open sea) and
+said so within 30 ms. The read still waited the full near-band wait, 60 s while a
+flight starts, then built the level in 2 ms from the fallback. X-Plane's loading
+screen stood still for a minute for nothing. In flight the same case costs the
+normal wait (2 s) on every such read. It hits any coast with a provider that has
+gaps.</p>
+<p>The cause is the wait loop in <code>Tile._try_native_mipmap_build</code>
+(<a href="../../autoortho/getortho.py">getortho.py</a>, "Wait for downloads capped at
+maxwait"). It leaves early only when the count of chunks <em>with data</em> reaches the
+threshold (100 %). A chunk that is ready without data, because the provider has
+none or the download failed for good, never counts, so the loop always runs to
+its deadline. It also polls with <code>time.sleep(0.01)</code>, a hundred wake-ups a second
+per waiting read.</p>
+<p><strong>Changes.</strong></p>
+<ul>
+<li>Leave the loop as soon as no chunk in <code>missing_chunks_indices</code> is still
+  outstanding (<code>chunk.ready.is_set()</code> for all of them), whether or not they have
+  data. The threshold check that follows already sends the build to the fallback
+  path when chunks are missing.</li>
+<li>Replace the poll with a wait on the chunks' ready events: one
+  <code>threading.Event</code> set by a settled callback on each outstanding chunk
+  (<code>add_settled_callback</code>, as the prefetch coordinator uses), waited on with the
+  remaining time. This is the only such poll loop in the read path.</li>
+<li>Count the case: <code>read_wait_ended_all_settled</code>, so a flight shows how often it
+  helps.</li>
+</ul>
+<p><strong>Tests.</strong> A tile whose level needs four chunks, one settled without data and
+marked permanent: the build returns in under 100 ms with a wait budget of 60 s,
+and reports the threshold miss. A second test where the last chunk settles with
+data after 50 ms: the build uses it.</p>
+<p><strong>Done when</strong> the <code>load</code> replay over the Vágar area shows no read longer than the
+slowest download, and <code>native_mipmap_threshold_miss</code> reads no longer take the
+whole wait.</p>
+<h2 id="2-diagnostics-and-statistics-that-cost-little">2. Diagnostics and statistics that cost little</h2>
+<p><strong>Why.</strong> Reports are worth keeping on by default: this analysis depended on them.
+But their cost grows with the length of the flight and is paid in every process.</p>
+<ul>
+<li>Each process rewrites its whole report every 10 s
+  (<code>PerformanceProfiler._write_checkpoint_if_due</code>,
+  <a href="../../autoortho/diagnostics.py">diagnostics.py</a>): every memory sample since the
+  start, through <code>json.dump(indent=2, sort_keys=True)</code>. After 73 minutes each
+  file was 1.4 MB. The parent had written 600 MB of reports and each broker
+  312 MB. The sample list is capped at 36,000 entries, so a ten-hour flight
+  rewrites about 12 MB every 10 s in seven processes.</li>
+<li>The prefetch coordinator publishes nine gauges, two of them sums over every
+  candidate, on every chunk event (<code>PrefetchCoordinator._report_locked</code>,
+  <a href="../../autoortho/prefetch.py">prefetch.py</a>): 2.3 million updates per gauge on
+  this flight.</li>
+<li>Counters go to a separate stats-manager process through <code>StatsBatcher</code>
+  (<a href="../../autoortho/aostats.py">aostats.py</a>), which wakes twenty times a second
+  in every process to send them.</li>
+</ul>
+<p><strong>Changes.</strong></p>
+<ul>
+<li>Samples become append-only: each checkpoint appends the new samples to
+  <code>process-&lt;pid&gt;-&lt;role&gt;.samples.jsonl</code> and writes a checkpoint JSON that holds
+  only the stages, gauges and slow operations (bounded, tens of kilobytes,
+  compact separators). <code>finalize_session_report</code> merges the two when the
+  scenery unmounts, so the final report keeps its layout. The report reader used
+  by the Diagnostics page accepts both layouts while a session runs.</li>
+<li>Sample the brokers, the stats manager and the parent every 5 s. The worker
+  keeps 1 s: its timeline is the one that explains stutters.</li>
+<li><code>_report_locked</code> sets a dirty flag. The gauges are published at most four times
+  a second and once when a candidate reaches a final state.</li>
+<li><code>StatsBatcher</code> flushes once a second (<code>flush_interval=1.0</code>), and still at once
+  when its buffer reaches <code>max_items</code>. First check the readers that want fresh
+  counters (the governor's <code>near_miss_*</code> signals, the Home page): if one needs
+  less than a second, give it a <code>flush()</code> call instead of a faster timer.</li>
+</ul>
+<p><strong>Tests.</strong> A profiler run with 5,000 samples: the checkpoint file stays under
+200 KB, the samples file has 5,000 lines, the finalized report equals the one the
+old code produced for the same input. A coordinator fed 10,000 chunk events
+calls the gauge callback fewer than 100 times.</p>
+<p><strong>Done when</strong> a <code>cruise-cold</code> replay with <code>performance_profiling</code> on uses at most
+1 % more CPU seconds than with it off, and the bytes each helper process writes
+stay flat over time.</p>
+<h2 id="3-a-packed-chunk-store-instead-of-one-file-per-chunk">3. A packed chunk store instead of one file per chunk</h2>
+<p><strong>Why.</strong> Every downloaded chunk is its own file,
+<code>{col}_{row}_{zoom}_{maptype}.jpg</code>, all in one folder: 969,934 of them here.</p>
+<ul>
+<li>Writing one costs about 0.59 ms of CPU (<code>_atomic_write</code>: an existence check, a
+  temp file, a rename), mostly in the kernel. At 100,000 chunks a flight that is
+  about a minute of CPU, before the antivirus looks at each new file. Microsoft
+  Defender used about 118 CPU seconds during one 15-minute replay.</li>
+<li>Reading a texture's imagery is 16 to 1,024 opens. <code>_chunk_cache_index</code> exists
+  only to avoid asking the file system about files that are not there.</li>
+<li>On NTFS each file takes whole 4 KB clusters and a file record: an estimated
+  8.7 GB on disk for 6.1 GB of imagery.</li>
+<li>Cache maintenance (the size scan, eviction, <code>cache_inventory</code>, kept imagery)
+  walks a folder of a million entries.</li>
+</ul>
+<p>OrthoStudio keeps every chunk in one SQLite file for these reasons.</p>
+<p><strong>Design.</strong></p>
+<ul>
+<li>A <code>ChunkStore</code> class (new module <code>autoortho/chunk_store.py</code>) with
+  <code>get_many(maptype, zoom, keys)</code>, <code>put_many(rows)</code>, <code>mark_no_imagery(...)</code>,
+  <code>delete_many(...)</code>, <code>size_bytes()</code> and <code>evict_oldest(nbytes)</code>.</li>
+<li>Storage is SQLite, one database per 10 degree band, in
+  <code>&lt;cache_dir&gt;/chunks/&lt;band&gt;.sqlite</code>, the same bands the DDS cache folders use.
+  A band keeps each file to a few gigabytes, lets eviction and a damaged file
+  affect one region, and a flight touches one to four of them.</li>
+<li>Table <code>chunks(maptype TEXT, z INTEGER, m INTEGER, status INTEGER, data BLOB,
+  fetched INTEGER, PRIMARY KEY (maptype, z, m)) WITHOUT ROWID</code>, where <code>m</code> is the
+  Morton code of the chunk's column and row. A texture's chunks are an aligned
+  square, so they are one contiguous key range and <code>get_many</code> is one range scan.</li>
+<li>A provider's "no imagery here" is stored as a row with no data, as OrthoStudio
+  does, so the sea is not asked for again in the next session. Today it is kept
+  on the chunk in memory (<code>failure_reason = "no_imagery"</code>); I found nothing that
+  writes it to disk, which is worth confirming when this is built.</li>
+<li>Page size 16 KB (most chunks fit a page without overflow), WAL journal,
+  <code>synchronous=NORMAL</code>. WAL is needed because macOS runs one worker per mount, so
+  several processes write the same store. Windows and Linux have one worker.</li>
+<li>Writes go through the existing bounded cache-writer executor, which now
+  collects completed chunks and commits them in batches (up to 64 chunks or
+  100 ms, whichever comes first). A chunk is readable from memory until its batch
+  commits, as <code>WRITE_PENDING</code> is today.</li>
+<li><code>Chunk.get_cache</code> / <code>Chunk.save_cache</code>, <code>_batch_read_cache_files</code> and
+  <code>_chunk_cache_index</code> are rewritten on top of the store. The index shrinks to
+  the pending-write map.</li>
+<li>Native code stops reading chunk files. The builders that take imagery as bytes
+  (<code>build_from_jpegs_to_file</code>, <code>build_partial_mipmap</code>, <code>build_all_mipmaps_native</code>)
+  already exist and are the default ("hybrid") path. The path-based entry points
+  (<code>build_tile_to_file</code>, <code>build_tile_to_buffer</code>, <code>aocache_batch_read</code>) are kept
+  only for reading the old folder during migration, then removed.</li>
+<li>Everything else that knows chunk file names moves to the store's API:
+  <code>disk_budget_manager</code> (JPEG accounting and eviction), <code>_cleanup_jpegs_async</code>
+  (dropping imagery once its texture is complete), <code>cache_inventory</code>,
+  <code>kept_imagery</code>, <code>low_zoom_base</code> (base chunks become rows the eviction skips),
+  <code>fallback_resolver</code>, <code>utils/cache_cleanup</code>, and the long-term cache copy.</li>
+</ul>
+<p><strong>Migration.</strong></p>
+<ul>
+<li>On a store miss, the old file is still tried by its exact name while a marker
+  file says the old folder is not drained. A hit is imported into the store and
+  the file deleted.</li>
+<li>A background converter moves the remaining files when no flight is mounted,
+  with progress on the Scenery or Home page, and removes the marker at the end.
+  Nothing blocks the first start on a million files.</li>
+<li>A user who goes back to an older version finds an empty chunk cache and the
+  DDS cache intact. Say so in the release notes.</li>
+</ul>
+<p><strong>Decision gate, before any of the above is merged.</strong> A microbenchmark with
+100,000 real chunks from this cache: CPU per chunk written, time and CPU to read
+256 and 1,024 chunks cold and warm, against today's files, with Defender on.
+Go ahead only if writes cost at least five times less CPU and reads are no
+slower. If SQLite misses the gate, test one pack file per texture and zoom before
+dropping the item.</p>
+<p><strong>Tests.</strong> Store unit tests (range reads, no-imagery rows, eviction order, two
+processes writing, a database truncated mid-file is recreated, not fatal).
+Migration tests (read-through, converter resumes after a stop). The existing
+chunk and tile tests run against the store.</p>
+<p><strong>Done when</strong> the gate numbers hold in the <code>cruise-cold</code> replay (worker kernel
+CPU down by the share file I/O had in B0), a second session over open sea
+downloads nothing it was already told does not exist, and a cache of a million
+files converts in the background without a flight noticing.</p>
+<h2 id="4-direct-reads-for-textures-finished-at-the-level-x-plane-wants">4. Direct reads for textures finished at the level X-Plane wants</h2>
+<p><strong>Why.</strong> A texture served straight from its cache file costs no <code>Tile</code>, no
+decode and no RAM in the worker (resource-usage-plan, section 1). Only 11 % of
+opens were direct on this flight, for two reasons.</p>
+<ul>
+<li>Background builds never reached the cache. Fixed in <code>4cbe69ea</code>, so this share
+  rises by itself. Step 0 says by how much.</li>
+<li>A direct read needs a complete, exact mipmap 0. But X-Plane mostly does not
+  want mipmap 0: of the reads that asked for a level, 433 wanted level 0 and
+  2,273 wanted level 1 to 5. A texture 30 km away is read at 512 px, its
+  mipmap 0 is never downloaded, and so it can never be direct, however often it
+  is opened. Its coarse levels are already on disk: <code>store_incremental</code> writes
+  them into a sparse file of the full size.</li>
+</ul>
+<p><strong>Changes.</strong></p>
+<ul>
+<li><code>DynamicDDSCache.open_direct</code> gains a second way to qualify: the entry is at
+  the target zoom, not stale, uncompressed, of the expected size, and levels
+  <code>k</code> to the last are populated, where <code>k</code> is the level the paging model says
+  X-Plane wants now (<code>paging_target_mip</code>). The returned entry carries
+  <code>finest_level</code>.</li>
+<li><code>DiskTexture.read</code> (<a href="../../autoortho/disk_texture.py">disk_texture.py</a>) serves
+  a read from the file when it lies within the populated levels. The header
+  chunk (the DDS header and the first bytes of mipmap 0, which X-Plane reads for
+  every texture and does not use for a far one) is answered as the live path
+  answers an incidental read: the real header and stand-in bytes, built once per
+  texture.</li>
+<li>A read that reaches a level the file does not hold switches that handle to a
+  live <code>Tile</code>, through the fallback direct reads already have for I/O errors.
+  A wrong guess of <code>k</code> therefore costs what an open costs today, never an error
+  or a wrong texture.</li>
+<li>Each read is still classified (<code>read_pattern.classify</code>), so the paging model
+  and the held-texture estimate keep their samples.</li>
+<li>Counters: <code>dds_direct_partial_opens</code>, <code>dds_direct_partial_fallbacks</code>.</li>
+</ul>
+<p><strong>Risks.</strong> A fallback rate that eats the gain: if more than one partial open in
+ten falls back, widen the rule to "populated from <code>k - 1</code>". The season colour
+table must be applied as the live path applies it. Levels below mipmap 0 have no
+row manifest and are trusted, as they are in direct reads today.</p>
+<p><strong>Tests.</strong> A partial entry (levels 3 to 13) opened for a far texture is served
+from the file and never builds a tile. A read into level 2 falls back and
+returns the same bytes the live path gives. The header chunk matches the live
+path's answer for the same texture.</p>
+<p><strong>Done when</strong> at least 70 % of opens are direct on <code>cruise-cached</code>, the worker's
+median working set on that scenario drops by at least 25 % against B0, and no
+read returns bytes that differ from the live path's.</p>
+<h2 id="5-fewer-leaner-processes">5. Fewer, leaner processes</h2>
+<p><strong>Why.</strong> Six helper processes held about 0.8 GB and a quarter of the CPU on this
+flight, for work that is mostly small.</p>
+<ul>
+<li><strong>Stats manager.</strong> A <code>multiprocessing</code> manager process (94 MB, 15 CPU seconds)
+  that exists to hold a dictionary of counters.</li>
+<li><strong>Brokers.</strong> Four of them, 115 MB each. The count is one per four CPU threads,
+  up to four, sized for the burst while a flight loads. In flight they handled
+  24 requests a second together. One broker is good for about 200.</li>
+<li><strong>Parent.</strong> 263 MB of working set, 1.1 GB committed, 92 threads, and 176 CPU
+  seconds (4 % of a core) while it does nothing the flight needs.</li>
+<li><strong>Worker.</strong> 124 threads, several pools sized from 32 logical CPUs.</li>
+</ul>
+<p><strong>Changes.</strong></p>
+<ul>
+<li><em>Counters without a manager process.</em> The store is a <code>BaseManager</code> that
+  <code>autoortho.py</code> starts as a process of its own, reached over a local socket.
+  Serve the same store from a thread of the parent instead
+  (<code>manager.get_server().serve_forever()</code> on a daemon thread): the workers and
+  brokers keep their client code and the socket protocol, and the process goes
+  away. With section 2's one-second flush the parent handles a few calls a
+  second. On macOS, with one worker per mount, the parent is still the one
+  place that sums. If the parent's flame graph later shows the server thread,
+  the next step is sending increments once a second on a channel the parent
+  reads in one batch.</li>
+<li><em>Brokers on demand.</em> Start one broker. Start another when requests wait at the
+  client side (<code>broker.client_pending</code> above 64 for two seconds, or a broker
+  event loop running late), up to the configured maximum. Stop the extra ones
+  after five minutes without that pressure. Requests are spread by URL, so a new
+  broker only takes new requests. <code>provider_broker_processes</code> keeps its meaning
+  as the maximum; 0 stays automatic.</li>
+<li><em>Lighter brokers.</em> Measure a broker's imports (<code>python -X importtime</code>) and load
+  lazily what it does not need to serve requests. Target 60 MB.</li>
+<li><em>A quiet parent.</em> Profile it (step 0's flame graph), then stop what a flight
+  does not need while the window is hidden or minimized: page refresh timers,
+  per-second sampling of other processes. Cap its thread pools: nothing in the
+  parent needs a pool sized by CPU count.</li>
+<li><em>Worker pools.</em> List every executor and thread started in the worker with its
+  size and what bounds it, and cap those sized by logical CPUs where the work is
+  I/O or coordination.</li>
+</ul>
+<p><strong>Decision gates.</strong> Brokers on demand goes ahead only if the <code>load</code> replay with
+one broker plus on-demand start is within 5 % of four brokers on time to finish.
+If not, the default becomes two, which costs nothing to implement.</p>
+<p><strong>Tests.</strong> Counter totals with and without the manager match on a replay. A
+broker burst test: pending requests above the threshold start a second broker
+within three seconds and no request is lost when a broker is retired.</p>
+<p><strong>Done when</strong> a flight in cruise runs four processes (parent, worker, one broker,
+and no stats manager), helper processes hold under 0.4 GB together, and the
+parent uses under 1 % of a core with its window hidden.</p>
+<h2 id="6-stable-native-build-threads">6. Stable native build threads</h2>
+<p><strong>Why.</strong> Native builds run OpenMP parallel regions on whichever Python thread
+asked: read threads, the exact-row executor, the background builder, prefetch.
+libgomp keeps a team of worker threads per calling thread, which once grew the
+worker to 634 threads, so <code>_settle_native_team</code> frees a thread's team after its
+build unless it is one of the few "keepers". On this flight 49,858 teams were
+freed, each rebuilt at the next build for 0.3 to 1 ms: 15 to 50 CPU seconds.</p>
+<p>Most of those builds came from the loop (it ran 437 partial builds a minute
+while the aircraft was parked, out of 25,932 in the whole flight), so this may
+already be small.</p>
+<p><strong>Decision gate.</strong> In B0, <code>native_teams_released</code> times 0.65 ms. Below 1 % of the
+worker's CPU seconds, close this item.</p>
+<p><strong>Changes, if it stays.</strong> Run native builds on a small fixed set of build
+threads, each keeping its team for good: <code>_native_build_context</code> hands the build
+to a lane instead of running it on the caller's thread, and the caller waits for
+the result. Lanes: one wide (half the CPU budget) for whole-texture builds, the
+rest narrow (the eight-chunks-a-thread rule of <code>_partial_build_threads</code>) for row
+builds. Priority order stays as <code>_native_build_context</code> has it, live before
+speculative. <code>_settle_native_team</code> and the keeper table are deleted.</p>
+<p><strong>Done when</strong> <code>native_teams_released</code> stays at zero through a flight, the
+worker's thread count is flat after the load, and build latency (the
+<code>dds.native_partial_build</code> and <code>dds.native_mipmap_build</code> stages) is no worse than
+B0 at p50 and p95.</p>
+<h2 id="7-prefetch-passes-that-let-their-own-row-builds-finish">7. Prefetch passes that let their own row builds finish</h2>
+<p><strong>Why.</strong> A texture with more chunks than one pass may hold (an 8192 px texture)
+is finished over several passes. When its chunks are all on disk a pass covers
+512 of them in milliseconds, runs out of budget and drops its lease at once.
+Dropping the lease closes the tile, which kills the row builds the pass had just
+queued ("DDS cleared during build", 4,797 times on this flight). After
+<code>f315eab8</code> this no longer loops, but each such texture still throws away a few
+builds per pass and needs more passes than necessary.</p>
+<p><strong>Changes.</strong></p>
+<ul>
+<li><code>Tile.exact_rows_in_flight()</code>: the count of rows in the states <code>build_queued</code>
+  and <code>building</code> (built or building, not yet saved).</li>
+<li><code>PrefetchCoordinator._defer_candidate</code> keeps the lease while that count is
+  above zero, up to a deadline of ten seconds from the pass's last scan. Past the
+  deadline it drops the lease as today, so a row stuck in a state cannot hold the
+  chunk budget and starve other candidates.</li>
+<li><code>Tile._run_exact_prefetch_row</code> resets a row's state when it returns early on a
+  closed tile. Today it leaves the row in <code>build_queued</code>.</li>
+</ul>
+<p><strong>Risk.</strong> The lease holds up to 512 chunks of the shared budget for longer.
+The ten-second cap bounds it. Watch <code>prefetch_admission_no_capacity</code> in the
+replay: it must not rise.</p>
+<p><strong>Tests.</strong> A pass whose rows are in flight keeps its lease, then drops it when
+they are saved. A row that never leaves <code>building</code> loses the lease at the
+deadline.</p>
+<p><strong>Done when</strong> <code>native_partial_dds_cleared</code> is under 1 % of
+<code>native_partial_strict_build</code> on <code>cruise-cached</code>, and an 8192 px texture with all
+chunks on disk completes in at most three passes.</p>
+<h2 id="not-planned">Not planned</h2>
+<ul>
+<li><strong>Building textures to plain files with no virtual disk</strong> (OrthoStudio's
+  model). Still out of scope, as resource-usage-plan decided: sections 3 and 4
+  get most of its CPU and RAM benefit while keeping one code path for reads.</li>
+<li><strong>Turning diagnostics off by default.</strong> Section 2 makes them cheap instead.</li>
+<li><strong>Lowering the default log level.</strong> About 56,000 lines in 80 minutes: too
+  little to matter. Worth a separate look only if a flame graph shows log
+  formatting.</li>
+<li><strong>A different imagery provider default or fewer downloads.</strong> EOX answered in
+  300 ms at the median and up to 1 s at p95. That is the provider, and the
+  paging prefetch already limits what is fetched.</li>
+</ul>
+<h2 id="definition-of-done">Definition of done</h2>
+<p>The whole plan is done when all of the following hold. "B0" is the baseline of
+step 0. Every figure is the median of three runs on an idle PC.</p>
+<p><strong>Against OrthoStudio XP Live</strong> (the current release, the same route flown by
+its <code>fly.py</code> tooling with each program in turn on the same day, empty caches,
+the same imagery source and zoom):</p>
+<ol>
+<li>AutoOrtho's total CPU seconds in flight, all processes, are lower.</li>
+<li>AutoOrtho's memory, all processes, is lower at the median and at the peak.</li>
+<li>X-Plane's frame rate is not lower, and its scenery loads in flight are not
+   longer.</li>
+<li>The time from starting the flight to flying is not longer.</li>
+</ol>
+<p><strong>Against B0</strong>, on the replay scenarios:</p>
+<ol>
+<li><code>cruise-cold</code>: total CPU seconds down by at least 30 %, worker kernel CPU
+   seconds down by at least 50 %.</li>
+<li><code>cruise-cached</code>: at least 70 % of texture opens direct, worker median working
+   set down by at least 25 %.</li>
+<li><code>load</code>: no read waits longer than the slowest download it depended on; time
+   to the last read no longer than B0.</li>
+<li>In cruise: four processes or fewer, under 150 threads in total, helper
+   processes under 0.4 GB together.</li>
+<li>Diagnostics on costs at most 1 % more CPU seconds than off.</li>
+</ol>
+<p><strong>Quality and safety:</strong></p>
+<ol>
+<li>Imagery quality is not lower: the share of mipmap-0 bytes served exact
+    (<code>mm0_served_exact_bytes</code> against the lower-zoom and missing counters) is at
+    least B0's, and <code>near_reads_real</code> against stand-ins is no worse.</li>
+<li>Every test file passes on its own, with no failure that clean develop does
+    not have, and each item ships the tests its section lists.</li>
+<li>A real flight of at least an hour on Windows with each merged item, and one
+    on macOS and Linux before release, with no crash, no stuck read and a clean
+    unmount.</li>
+<li>An existing chunk cache of a million files is taken over without blocking a
+    start, and going back to the previous version loses nothing but the chunk
+    cache.</li>
+</ol>
+<p><strong>Housekeeping:</strong></p>
+<ol>
+<li>New settings are in <code>aoconfig.py</code>, the settings registry and
+    <code>docs/config.md</code>; removed ones are migrated or ignored with a log line.</li>
+<li>This file's status line says "implemented", each section says what was
+    measured after it, and items closed by a decision gate say so with the
+    number that closed them.</li>
+</ol>
+<h2 id="implementation-status-2026-11-22">Implementation status (2026-11-22)</h2>
+<p>All changes are in the working tree of <code>fix/prefetch-loop-and-dds-staging</code>,
+uncommitted, one item per area so they can still be split into the branches
+this plan asks for.</p>
+<h3 id="0-benchmark">0. Benchmark</h3>
+<ul>
+<li><code>tools/bench/</code>: <code>replay.py</code> (attach to a running AutoOrtho or start a lone
+  mount worker, replay a trace on its timeline, sample every process, write
+  one JSON), <code>sampler.py</code>, <code>fake_xplane.py</code> (answers AutoOrtho's RREF
+  subscriptions with the trace's positions), <code>compare.py</code> (side by side, the
+  gates of items 0, 2 and 6, definition of done 5 to 8), <code>make_scenario.py</code>
+  (synthetic trace along a route), <code>chunk_store_gate.py</code> (item 3's gate),
+  <code>README.md</code>.</li>
+<li>Recording: <code>autoortho/read_trace.py</code>, switched on by <code>AO_READ_TRACE=&lt;file&gt;</code>.
+  The FUSE layer appends every DDS open, read (with its latency) and release,
+  and the position once a second. Checked on a real mount worker: 833 events
+  for nine textures.</li>
+<li>Prechecks as specified: orphaned brokers killed, a busy PC refused (the
+  Windows idle process is not counted), the log level printed.</li>
+<li>Differences from the plan: the position feed needs the parent (it owns the
+  dataref tracker and shares the position through the stats store), so
+  <code>--launch-worker</code> replays read in loading-screen mode. No scenario traces
+  are checked in yet: they must be recorded on a flight (<code>README.md</code>, step 1),
+  or made with <code>make_scenario.py</code> and labelled synthetic.</li>
+<li><strong>Not done on 2026-11-22: B0.</strong> Three runs of three scenarios and the Vágar
+  flight were still to do. <em>Done since on scenarios cut from ref1 (2026-12-05 and
+  2026-12-07, section 0).</em></li>
+<li><em>2026-12-05: B0 set up, not run</em> (protocol in section 0):
+  <code>tools/bench/cut_trace.py</code> (a scenario cut by opens, so every file
+  opened in the window is kept whole and none opened before it is half
+  read) and <code>tools/bench/b0.py</code> (the 25 runs in order, resumable, with
+  <code>--list</code>, <code>--smoke</code>, <code>--run</code> and <code>--report</code>), tests in
+  <code>test_bench_b0.py</code>. B0's checkout is <code>D:\ao-bench\autoortho-b0</code> (its
+  imports and native libraries load); the bench folder is
+  <code>D:\ao-bench\b0</code> with <code>b0.json</code> and the three scenarios cut from ref1.</li>
+<li><em>2026-12-05, later: sections, stopping points, imagery quality.</em> <code>b0.py</code>
+  runs by section (<code>--sections N</code>, <code>--sides B1</code>), stops at the next run
+  when the bench folder holds <code>STOP</code>, refuses a run during which the PC's
+  other load averaged over one core (<code>replay.py</code> now writes its own CPU
+  time, <code>harness_cpu_s</code>, so it can be left out), judges definition of done
+  10 per scenario, and marks each check pass, fail or open from the range
+  its median of three must end in. The mount check now tells the stopped
+  app's placeholder (which also has <code>Earth nav data</code>) from the mount.</li>
+<li><em>2026-12-05, after rounds 1 and 2: B1 at the packaged wait policy.</em>
+  Rounds 1 and 2 ran (section 0, "Baseline B0: rounds 1 and 2"). B1 ran
+  under the user's <code>smooth</code>, so every B1 run now sets
+  <code>texture_wait_policy = balanced</code>; <code>state.json</code> records each run's
+  settings, a run finished with others is run again (the old entry kept
+  under <code>superseded</code>) and the report leaves it out until then. B1 runs
+  from a checkout frozen at <code>b189b34a</code> (<code>D:/ao-bench/autoortho-b1</code>, local
+  branch <code>bench/b1-b189b34a</code>). The report no longer judges near reads on
+  <code>cruise-cached</code> (native reads skip the counters), prints definition of
+  done 8 as counts, and names the groups with no finished runs. Run
+  estimates corrected: 3 minutes a <code>load</code> run, 21 a cruise run.</li>
+<li><em>2026-12-07: B1 run again at <code>balanced</code></em> (section 0, "B1 at
+  <code>balanced</code>"). The report judges near reads by the number of stand-ins
+  instead of the share served real, on every scenario (<code>b0.py</code>, test in
+  <code>test_bench_b0.py</code>).</li>
+</ul>
+<h3 id="1-reads-stop-waiting-for-settled-chunks">1. Reads stop waiting for settled chunks</h3>
+<ul>
+<li><code>getortho.wait_for_chunks_settled</code>: leaves when every outstanding chunk is
+  ready, with or without data, and wakes on the chunks' ready callbacks
+  instead of polling every 10 ms (a 250 ms backstop only for test doubles
+  without callbacks). New counter <code>read_wait_ended_all_settled</code>.</li>
+<li>Tests: <code>test_read_wait_settled.py</code>. A chunk with no imagery ends a 60 s wait
+  in well under 0.5 s and the build reports the threshold miss; a chunk that
+  settles with data 30 ms later is used.</li>
+<li>Not measured: the <code>load</code> replay over Vágar.</li>
+</ul>
+<h3 id="2-diagnostics-and-statistics">2. Diagnostics and statistics</h3>
+<ul>
+<li>Checkpoints append new samples to <code>process-&lt;pid&gt;-&lt;role&gt;.samples.jsonl</code> and
+  rewrite only a light JSON (compact separators, host info built once); the
+  complete profile at stop holds the samples inline and the samples file is
+  removed. <code>diagnostics.load_process_profile</code> reads both layouts;
+  <code>finalize_session_report</code> uses it (the Diagnostics page reads only
+  finalized reports).</li>
+<li>The parent and the brokers sample every 5 s; the worker keeps the configured
+  interval (<code>child_sample_interval</code> passes it on).</li>
+<li>The prefetch coordinator publishes its gauges at most four times a second,
+  and at once when a candidate reaches a final state or the coordinator stops.</li>
+<li><code>StatsBatcher</code> flushes once a second (the governor reads every 2 s, the
+  STATS log every 10 s).</li>
+<li>Tests: <code>test_cheap_diagnostics.py</code>. 5,000 samples: checkpoint well under
+  200 KB, 5,000 lines in the samples file, finalized report equal to the inline
+  layout's; 10,000 coordinator reports cause fewer than 100 gauge calls.</li>
+<li>Not measured: diagnostics on against off on <code>cruise-cold</code>.</li>
+</ul>
+<h3 id="3-packed-chunk-store">3. Packed chunk store</h3>
+<ul>
+<li><code>autoortho/chunk_store.py</code>, on by default (<code>[cache] chunk_store = True</code>).
+  Per-band SQLite files in <code>&lt;cache_dir&gt;/chunks/</code>, WAL, <code>synchronous=NORMAL</code>,
+  incremental auto-vacuum, batched writes (64 rows or 100 ms) from one writer
+  thread with a pending map that reads see, bounded by
+  <code>cache_write_buffer_mb</code>. "No imagery" is stored (trusted 30 days), kept rows
+  (<code>FLAG_KEEP</code>: the low-zoom base, kept imagery) are skipped by eviction, exact
+  byte totals are kept by triggers, and a damaged band is set aside and
+  recreated without an error reaching the caller.</li>
+<li><strong>Layout changed from the plan, by measurement.</strong> <code>WITHOUT ROWID</code> with
+  16 KB pages put every chunk above about 4 KB into a mostly empty overflow
+  page: 1.46 GB on disk for 0.9 GB of imagery. The table is now a rowid table
+  whose integer key packs (map type number, zoom, Morton code), so a texture is
+  still one range scan; with 4 KB pages the files take 1.09 times the imagery
+  (8 KB: 1.16, 16 KB: 1.45, 64 KB: 1.21; one file per chunk on NTFS about 1.4).</li>
+<li><strong>Decision gate: passed.</strong> 100,000 real chunks from this PC's cache
+  (895 MB), Defender on, scratch folder on C:. Writes: 459 µs CPU a chunk as
+  files against 44 µs in the store (10.4 times less; 24 times less counting
+  Defender, which used 89 CPU seconds on the files and under 1 on the store).
+  Reads of 20 textures each, files against store: 256 chunks 698 against 3 ms
+  cold and 42 against 4 ms warm; 1,024 chunks 2,467 against 7 ms cold and 42
+  against 6 ms warm. ("Cold" is a fresh store and files not opened since they
+  were written; the OS file cache was not dropped.)</li>
+<li>Wired in: <code>getortho</code> (batch and single reads, writes straight from the
+  download path, the background builder's hybrid mode reads the store and the
+  file-reading native modes are skipped, corrupt-chunk removal, provenance
+  checks, remembered "no imagery" settles a chunk without a download),
+  <code>dynamic_dds_cache</code> (cleanup after a texture is complete, healing reads),
+  <code>fallback_resolver</code>, <code>disk_budget_manager</code> (O(1) size, eviction with the
+  keep predicate), <code>kept_imagery</code> (downloads write kept rows, un-keeping
+  releases them), <code>cache_inventory</code>, <code>diagnostics</code> (comparison export),
+  <code>utils/cache_cleanup</code> and the cache cleanup in Settings.</li>
+<li>Migration: a new store over a folder with chunk files gets the marker
+  <code>chunks/legacy-files-pending</code>; misses read the old file by exact name and
+  move it in (deleted after its batch commits). <code>chunk_migration.py</code> moves
+  the rest in the background while no flight is mounted (paused at mount,
+  resumed after unmount, progress in Home's status strip) and removes the
+  marker when no chunk file is left.</li>
+<li>Kept as files, against the plan: the long-term cache. It is meant for slow
+  disks and network shares, where SQLite's WAL is unsafe.</li>
+<li>Native path-based entry points (<code>build_tile_to_file</code>, <code>build_tile_to_buffer</code>,
+  <code>aocache_batch_read</code>) stay for the store-off setting and for reading old
+  files during migration.</li>
+<li>Smoke test on a real mount worker (isolated home, Bing): nine textures
+  near Vágar read through WinFsp, one band file <code>+60-010.sqlite</code> with 1,533
+  chunks (17.2 MB, trigger totals exact, 163 KB of base chunks kept), no
+  <code>.jpg</code> written, clean unmount.</li>
+<li>Tests: <code>test_chunk_store.py</code>, <code>test_chunk_store_integration.py</code>,
+  <code>test_chunk_store_getortho.py</code> (range reads, no-imagery rows, eviction order
+  and keep, two processes writing, a truncated database recreated,
+  read-through, the converter resuming after a stop, the budget, cleanup,
+  kept imagery, inventory).</li>
+<li>Not measured: <code>cruise-cold</code> kernel CPU, a second session over open sea, a
+  million-file conversion during a flight.</li>
+</ul>
+<h3 id="4-partial-direct-reads">4. Partial direct reads</h3>
+<ul>
+<li><code>DynamicDDSCache.open_direct(..., min_level=k)</code> also qualifies an entry
+  populated from some level <code>&lt;= k</code> to the last (never level 0 without its
+  exact row manifest); the entry carries <code>finest_level</code>. <code>DiskTexture</code> serves
+  levels from <code>finest_level</code> from the file, the header from the file, and the
+  incidental bytes of finer levels as stand-in bytes (the texture's coarsest
+  block repeated, built once). A read that needs a finer level raises
+  <code>DiskTextureLevelMissing</code>: the open switches to a live tile, the file is not
+  marked bad. <code>getortho.open_disk_texture</code> passes <code>paging_target_mip</code>; with
+  more than one partial open in ten falling back (after 50), entries must start
+  one level finer. Setting <code>[streaming] partial_direct_reads</code>. Counters
+  <code>dds_direct_partial_opens</code>, <code>dds_direct_partial_fallbacks</code>.</li>
+<li>Difference: the stand-in bytes are not the live path's (which stretches the
+  base level into them). X-Plane does not use those bytes for a texture it
+  wants coarser; the bytes it wants are the file's, as in the live path.</li>
+<li>Tests: <code>test_partial_direct_reads.py</code>.</li>
+<li>Not measured: the share of direct opens and the worker's working set on
+  <code>cruise-cached</code>.</li>
+</ul>
+<h3 id="5-processes">5. Processes</h3>
+<ul>
+<li>The stats store is served from threads of the parent
+  (<code>autoortho._ThreadedStatsServer</code>): same protocol for workers and brokers,
+  no manager process, the parent uses the store directly. Test with two client
+  processes: <code>test_stats_server_thread.py</code>.</li>
+<li>Brokers on demand (<code>[autoortho] provider_broker_autoscale = True</code>): one
+  broker starts; <code>http2_broker.BrokerAutoscaler</code> asks each broker for its
+  counters every second and starts another (up to <code>provider_broker_processes</code>)
+  after 2 s of more than 64 held requests or an answer slower than 250 ms, and
+  retires the newest extra one after five calm minutes (draining first: the
+  routing table marks it, workers stop sending to it, it is stopped once
+  empty). Workers follow the table the parent publishes in the stats store
+  (<code>MultiBrokerClient.watch_routing</code>). Difference: the pressure signal is the
+  brokers' own counters, not the workers' <code>broker.client_pending</code> (a profiler
+  gauge the parent cannot read). Tests: <code>test_broker_autoscale.py</code>.
+  <strong>Gate not run</strong> (the <code>load</code> replay with on-demand brokers against four).</li>
+<li>Lighter brokers: <code>httpx</code> is imported only by a broker that uses it (curl is
+  used when installed); and a "spawn" child no longer imports the app, its
+  config and Qt through <code>__main__</code> (guarded by <code>__name__ == "__mp_main__"</code>).
+  Measured imports: the child starts at about 40 MB instead of about 115 MB.
+  This applies when running from source and to frozen macOS and Linux builds;
+  frozen Windows builds never re-ran <code>__main__</code> in children.</li>
+<li>Quiet parent: hidden or minimized, its two 1 s page timers run every 5 s;
+  Qt's shared thread pool is capped at 4.</li>
+<li>Worker pools, as listed: <code>ao-progressive</code> (decode, up to the CPU count,
+  CPU-bound: left), <code>BackgroundDDS</code> (16 ceiling, CPU-bound: left), exact rows
+  (2), cache writers (2, unused with the store), long-term cache (2 + 4),
+  read-ahead (2), DDS cache maintenance (2), fallback resolve (4, per call).
+  None is I/O or coordination sized by logical CPUs, so none was capped; the
+  worker's thread count is mostly OpenMP teams (item 6) and FUSE threads.</li>
+<li>Not measured: processes, threads and helper memory in cruise.</li>
+</ul>
+<h3 id="6-stable-native-build-threads_1">6. Stable native build threads</h3>
+<ul>
+<li><strong>Waiting on its gate.</strong> The only team count available is the 2026-11-22
+  flight with the prefetch loop in it: 49,858 teams released x 0.65 ms =
+  32 s, 2.7 % of the worker's 1,204 CPU seconds. Most of those builds came
+  from the loop, which is fixed. <code>compare.py</code> computes the gate from B0; build
+  the lanes only if it is above 1 %.</li>
+</ul>
+<h3 id="7-prefetch-passes-keep-their-row-builds">7. Prefetch passes keep their row builds</h3>
+<ul>
+<li><code>Tile.exact_rows_in_flight()</code>; <code>_defer_candidate</code> keeps the lease while rows
+  are queued, building or built and unsaved, up to 10 s from the first
+  deferral that held it (counters <code>prefetch_lease_held_for_rows</code>,
+  <code>prefetch_lease_row_hold_expired</code>); <code>_run_exact_prefetch_row</code> resets a row
+  on a closed tile. Tests in <code>test_prefetch_coordinator.py</code> and
+  <code>test_exact_rows_in_flight.py</code>.</li>
+<li>Not measured: <code>native_partial_dds_cleared</code> on <code>cruise-cached</code>.</li>
+</ul>
+<h3 id="definition-of-done_1">Definition of done</h3>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1 to 4 (against OrthoStudio)</td>
+<td>Not measured: needs flights with its <code>fly.py</code> tooling</td>
+</tr>
+<tr>
+<td>5 to 9 (against B0)</td>
+<td>Two rounds, B1 at <code>balanced</code> 2026-12-07 (section 0, "B1 at <code>balanced</code>"): 5 fails (new ground costs as much CPU as before), 6 passes, 7 open (B1 no slower in any run), 8 fails on processes and threads, 9 open (1.9 %, within noise)</td>
+</tr>
+<tr>
+<td>10 (imagery quality)</td>
+<td>Not lower than B0: the same mipmap-0 bytes exact (99.97 % or more) and as many near stand-ins, within what B0's runs differ by. Under <code>smooth</code> it is lower by design</td>
+</tr>
+<tr>
+<td>11 (tests)</td>
+<td>Every test file run on its own; no failure that clean HEAD does not have</td>
+</tr>
+<tr>
+<td>12 (hour-long flights)</td>
+<td>Not done</td>
+</tr>
+<tr>
+<td>13 (million-file cache taken over)</td>
+<td>Converter and read-through built and tested on small folders; not run on the real cache</td>
+</tr>
+<tr>
+<td>14 (settings)</td>
+<td><code>chunk_store</code>, <code>partial_direct_reads</code>, <code>provider_broker_autoscale</code> in <code>aoconfig.py</code> (so the registry), documented in <code>docs/config.md</code></td>
+</tr>
+<tr>
+<td>15 (this file)</td>
+<td>This section, with B0's two rounds and B1 at <code>balanced</code> (2026-12-07)</td>
+</tr>
+</tbody>
+</table>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

@@ -9,7 +9,7 @@
       
       
       
-        <link rel="prev" href="../resource-usage-plan/">
+        <link rel="prev" href="../roadmap/">
       
       
         <link rel="next" href="../settings-refactor-proposal/">
@@ -806,6 +806,202 @@
   
   
     <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0 (draft)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../resource-usage-plan/" class="md-nav__link">
         
   
@@ -814,6 +1010,34 @@
     
   
     Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
   
 
     
@@ -1153,7 +1377,11 @@ banner in <code>autoortho/ui/shell.py</code>, and the workers in <code>autoortho
    update it is the <em>new</em> build, run from its staging folder, so it never
    holds files in the install folder. It:</li>
 <li>waits for the old process and anything started from the install folder
-     (mount workers, the crash collector) to exit;</li>
+     (mount workers, the crash collector) to exit. After a few seconds it ends
+     <code>multiprocessing</code> children whose AutoOrtho is gone (up to 3.4.3 a crashed
+     or killed AutoOrtho left its stats process running, which locks the
+     folder on Windows). If another AutoOrtho is still open from that folder
+     after a minute, the update stops on Windows and the result says so;</li>
 <li>renames the install folder to <code>&lt;name&gt;.previous-&lt;old version&gt;</code> and copies
      the staged build into its place;</li>
 <li>starts the new version and waits up to two minutes for it to write
@@ -1231,7 +1459,9 @@ private half as its own <code>AO_UPDATE_SIGNING_KEY</code> secret. Publish two r
 workflow, install the older one, and update from it.</p>
 <p>Checklist per platform: zip, installer for the current user, installer for
 all users, macOS app, both Linux tarballs; update while streaming; update with
-a file in the install folder held open; decline the administrator prompt;
+a file in the install folder held open; update after ending AutoOrtho in Task
+Manager and starting it again; update with a second AutoOrtho open; decline the
+administrator prompt;
 make the new version exit at startup (rollback); Go Back.</p>
 <h2 id="code-signing">Code signing</h2>
 <p>The builds are not code-signed. Signing would make Windows SmartScreen and

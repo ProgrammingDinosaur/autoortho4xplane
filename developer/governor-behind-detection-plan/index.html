@@ -12,7 +12,7 @@
         <link rel="prev" href="../../windows-native-diagnostics/">
       
       
-        <link rel="next" href="../resource-usage-plan/">
+        <link rel="next" href="../hybrid-read-path-plan/">
       
       
         
@@ -980,6 +980,202 @@
   
   
     <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0 (draft)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../resource-usage-plan/" class="md-nav__link">
         
   
@@ -988,6 +1184,34 @@
     
   
     Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
   
 
     
@@ -1494,6 +1718,22 @@ keeps its own small deque of <code>(time, track_deg)</code> from <code>current_c
 by more than 30° in the last 60 s, count the miss as
 <code>near_miss_never_turn</code> instead of <code>wide</code>. A wider radius is the wrong fix
 for a turn; SimBrief prefetch already covers planned turns.</p>
+<p><strong>Ready, yet blurry.</strong> A <code>done</code> miss contradicts the ledger: prefetch
+finished the tile and the read was still not sharp. The read hook passes on
+what it saw and bumps one <code>near_miss_done_&lt;reason&gt;</code> counter
+(<code>prefetch_ledger.DONE_REASONS</code>) next to <code>near_miss_done</code>:</p>
+<ul>
+<li><code>mm0_inexact_bytes</code>: mipmap 0 was wanted and the rows this read was given
+  held stand-in imagery.</li>
+<li><code>mm0_unobserved</code>: mipmap 0 was wanted and this read's rows were not checked.</li>
+<li><code>coarser_tile_state</code>: a coarser level was wanted and the tile's finest
+  real level is coarser still.</li>
+<li><code>other</code>: none of the above.</li>
+</ul>
+<p>These say what the read saw, not why: a background build that never reached
+the DDS cache and a tile rebuilt after eviction can both show as
+<code>coarser_tile_state</code>. The governor does not read them; the flight report
+lists them under <em>Ready, yet blurry</em>.</p>
 <h3 id="43-governor">4.3 Governor</h3>
 <p>New <code>Sample</code> fields (cumulative counters, all workers summed, read like
 <code>near_reads_standin</code>):</p>

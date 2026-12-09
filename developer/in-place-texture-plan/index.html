@@ -1,0 +1,3116 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../hybrid-read-path-plan/">
+      
+      
+        <link rel="next" href="../performance-gap-plan/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>In-place texture plan: one file per texture, built where it is served - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#in-place-texture-plan-one-file-per-texture-built-where-it-is-served" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              In-place texture plan: one file per texture, built where it is served
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../governor-behind-detection-plan/" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#the-idea-in-short" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The idea in short
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-this-plan-can-and-cannot-buy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What this plan can and cannot buy
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#terms" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Terms
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#where-autoortho-is-now" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where AutoOrtho is now
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Where AutoOrtho is now">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#what-a-cache-entry-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What a cache entry is
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#who-writes-it" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Who writes it
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#how-a-texture-built-at-read-time-reaches-the-cache" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How a texture built at read time reaches the cache
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measured
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#not-measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Not measured
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-orthostudio-does-for-the-same-things" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What OrthoStudio does for the same things
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-we-want" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What we want
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#constraints" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Constraints
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#design" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Design
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Design">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-the-texture-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. The texture file
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-rules-for-writers-and-readers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Rules for writers and readers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-one-writer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. One writer
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-serving" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Serving
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#5-building-into-the-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Building into the file
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#6-crash-safety-without-a-sync-per-row" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Crash safety without a sync per row
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#7-eviction-and-the-budget" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Eviction and the budget
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#8-the-texture-table" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. The texture table
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9-old-caches" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9. Old caches
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#alternatives-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alternatives considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation plan
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation plan">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#t0-measure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T0. Measure
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t1-the-state-block-and-the-writer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T1. The state block and the writer
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t2-the-cache-stores-through-the-writer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T2. The cache stores through the writer
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t3-aofast-reads-the-live-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T3. aofast reads the live state
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t4-tiles-build-into-the-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T4. Tiles build into the file
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t5-the-texture-table" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T5. The texture table
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t6-wait-or-open-in-c-gated" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T6. Wait or open in C (gated)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t7-retire" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T7. Retire
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-this-fits-the-other-two-plans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How this fits the other two plans
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#order-across-the-plans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Order across the plans
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#risks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Risks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#definition-of-done" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#open-questions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Open questions
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0 (draft)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#the-idea-in-short" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The idea in short
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-this-plan-can-and-cannot-buy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What this plan can and cannot buy
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#terms" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Terms
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#where-autoortho-is-now" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where AutoOrtho is now
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Where AutoOrtho is now">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#what-a-cache-entry-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What a cache entry is
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#who-writes-it" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Who writes it
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#how-a-texture-built-at-read-time-reaches-the-cache" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How a texture built at read time reaches the cache
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measured
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#not-measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Not measured
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-orthostudio-does-for-the-same-things" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What OrthoStudio does for the same things
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-we-want" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What we want
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#constraints" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Constraints
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#design" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Design
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Design">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-the-texture-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. The texture file
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-rules-for-writers-and-readers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Rules for writers and readers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-one-writer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. One writer
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-serving" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Serving
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#5-building-into-the-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Building into the file
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#6-crash-safety-without-a-sync-per-row" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Crash safety without a sync per row
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#7-eviction-and-the-budget" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Eviction and the budget
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#8-the-texture-table" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. The texture table
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9-old-caches" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9. Old caches
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#alternatives-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alternatives considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation plan
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation plan">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#t0-measure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T0. Measure
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t1-the-state-block-and-the-writer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T1. The state block and the writer
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t2-the-cache-stores-through-the-writer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T2. The cache stores through the writer
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t3-aofast-reads-the-live-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T3. aofast reads the live state
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t4-tiles-build-into-the-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T4. Tiles build into the file
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t5-the-texture-table" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T5. The texture table
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t6-wait-or-open-in-c-gated" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T6. Wait or open in C (gated)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#t7-retire" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        T7. Retire
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-this-fits-the-other-two-plans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How this fits the other two plans
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#order-across-the-plans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Order across the plans
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#risks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Risks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#definition-of-done" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#open-questions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Open questions
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="in-place-texture-plan-one-file-per-texture-built-where-it-is-served">In-place texture plan: one file per texture, built where it is served</h1>
+<p>Date: 2026-11-26. <strong>Status: proposal. Nothing here is implemented.</strong>
+Gates W, R and M were read on the reference flight of 2026-12-04 (one
+route, so provisional): W open, R closed, M open, W and M on the cold
+flight only (the third warm replay, 2026-12-05). Read again on the slow
+reference flight of 2026-12-06: W closed, R closed, M open. See T0.</p>
+<p>Related: <a href="../hybrid-read-path-plan/">hybrid-read-path-plan.md</a> (closed: a
+ready texture is read in C at close to the speed of a plain file),
+<a href="../ready-share-plan/">ready-share-plan.md</a> (keeps what was built; waits for
+two flights), <a href="../prediction-plan/">prediction-plan.md</a> (decides what is
+built ahead; not started). The three plans answer three questions: what to
+build (prediction), whether it is still there next time (ready share), and
+how a texture is stored and served (this one). <a href="../roadmap/">roadmap.md</a>
+puts their stages in one sequence and holds their state.</p>
+<h2 id="the-idea-in-short">The idea in short</h2>
+<p>OrthoStudio XP builds the files X-Plane will read and steps aside. AutoOrtho
+keeps the virtual disk, because only something between X-Plane and the file
+can hold a read until the full-quality texture is there. This plan takes
+OrthoStudio's other half: the texture exists once, as a file in the shape
+X-Plane reads, and everything else works on that file.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Today</th>
+<th>This plan</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Where a texture being built lives</td>
+<td>in the worker's memory, in Python buffers</td>
+<td>in its cache file, from the first row</td>
+</tr>
+<tr>
+<td>How it reaches the cache</td>
+<td>copied there afterwards, by one of nine functions</td>
+<td>it was built there; there is nothing to copy</td>
+</tr>
+<tr>
+<td>Files per texture</td>
+<td><code>.dds</code>, <code>.ddm</code> (JSON), <code>.ddm.rows</code>, <code>.ddm.lock</code>, temporary files</td>
+<td>one</td>
+</tr>
+<tr>
+<td>What says which parts are valid</td>
+<td>JSON rewritten on every change, SHA-256 per row</td>
+<td>a small binary block in the file, one bit per row</td>
+</tr>
+<tr>
+<td>A read of a part already built</td>
+<td>Python, if the texture is still being built</td>
+<td>C, from the file, whoever built it and whenever</td>
+</tr>
+<tr>
+<td>A read of a part not built</td>
+<td>Python decides: wait or stand-in</td>
+<td>the same; the wait policy does not move</td>
+</tr>
+</tbody>
+</table>
+<h2 id="what-this-plan-can-and-cannot-buy">What this plan can and cannot buy</h2>
+<p>Read this before the design. The first version of the idea said "the round
+trips are on the store side". The flight reports say otherwise for CPU.</p>
+<ul>
+<li><strong>Not CPU in the store step.</strong> In the session of 2026-11-25 17:07
+  (26.6 minutes, central Mexico, max zoom 17), <code>cache.dds_store</code> ran 116
+  times at 46 ms: 5.4 s in all.</li>
+<li><strong>Not the time X-Plane waits for textures that are not ready.</strong> That
+  session's live reads took 1,197 s of X-Plane's loader threads. Nearly
+  all of it is waiting for downloads and builds (<code>chunk.resolve</code> 38,682 s
+  of thread time, <code>image.compose</code> 641 s, <code>dds.native_partial_build</code>
+  289 s). That is the prediction plan's subject.</li>
+<li><strong>Not a faster read of a ready texture.</strong> It is already within 20 % of
+  the fastest a mounted file can be.</li>
+</ul>
+<p>What is left, and what T0 has to measure before anything is built:</p>
+<ol>
+<li><strong>Memory.</strong> The worker's memory reached 3.58 GB in that session with up
+   to 3,047 tiles held, of which X-Plane had at most 21 open at once. How
+   much of that is texture bytes is not measured. Bytes in a file are held
+   by the system's file cache: shared, given back under pressure, not
+   AutoOrtho's.</li>
+<li><strong>Disk writes.</strong> The worker wrote 13.1 GB in those 26.6 minutes. It
+   downloaded 125,223 chunks (about 1.1 GB at the chunk store's 9 KB
+   average) and stored 116 complete textures (at most 5.2 GB). Level 0 is
+   written twice today, once as row records and once in the complete file.
+   The rest is not attributed.</li>
+<li><strong>Reads of a texture that is still open as a live tile.</strong> Every one is
+   a Python call, also for bytes built seconds ago: 28,783 in that
+   session. How many could have been answered from a file is not measured.</li>
+<li><strong>One writer instead of nine.</strong> Two defects of this month came from the
+   spread: native builds stored 16 bytes short and never served
+   (<code>fff86acd</code>), and levels completed by piecewise reads never stored
+   (<code>782fad5f</code>, 2,227 levels in one replay pass).</li>
+<li><strong>A simpler target for the prediction plan.</strong> Its level builder (P3)
+   and its texture table (P2) need exactly the file and the state this
+   plan defines.</li>
+</ol>
+<p>If T0 shows items 1 to 3 are small, the plan stops after T2 (one format,
+one writer), which items 4 and 5 justify on their own.</p>
+<h2 id="terms">Terms</h2>
+<ul>
+<li><strong>Texture, level, ready, stand-in</strong>: as in the hybrid plan.</li>
+<li><strong>Row</strong>: one row of 256 px chunks of a level. Level 0 of an 8,192 px
+  texture has 32 rows of about 1 MB (BC1); level k has <code>max(1, 32 &gt;&gt; k)</code>.</li>
+<li><strong>Real</strong>: built from the provider's imagery at that level's own zoom.</li>
+<li><strong>Substitute</strong>: anything else in a row (imagery from a lower zoom, the
+  missing colour).</li>
+<li><strong>Texture file</strong>: the one cache file of a texture at one target zoom.</li>
+<li><strong>State block</strong>: the part of the texture file that says what the file
+  holds.</li>
+<li><strong>Writer</strong>: the one module that changes texture files.</li>
+</ul>
+<h2 id="where-autoortho-is-now">Where AutoOrtho is now</h2>
+<h3 id="what-a-cache-entry-is">What a cache entry is</h3>
+<p>Per texture and target zoom, under
+<code>dds_cache/&lt;10° band&gt;/&lt;1° cell&gt;/&lt;maptype&gt;/&lt;row&gt;_&lt;col&gt;_z&lt;zoom&gt;</code>:</p>
+<table>
+<thead>
+<tr>
+<th>File</th>
+<th>Holds</th>
+<th>Written</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>.dds</code></td>
+<td>the texture, sparse: unwritten levels cost no disk space</td>
+<td>whole (temporary file, <code>fsync</code>, rename), or one level in place</td>
+</tr>
+<tr>
+<td><code>.ddm</code></td>
+<td>JSON: size, format, which levels are populated, a manifest per level-0 row with a SHA-256</td>
+<td>rewritten whole with <code>fsync</code> and a rename at every change</td>
+</tr>
+<tr>
+<td><code>.ddm.rows</code></td>
+<td>level-0 rows built so far, appended with a header and a SHA-256</td>
+<td>one <code>fsync</code> per row</td>
+</tr>
+<tr>
+<td><code>.ddm.lock</code></td>
+<td>a lock between processes</td>
+<td>at each sidecar change</td>
+</tr>
+</tbody>
+</table>
+<p>The level-0 rows in <code>.ddm.rows</code> are not servable from disk: the entry is
+kept out of <code>populated_mipmaps</code> until a live tile has every row and stores
+the complete file.</p>
+<h3 id="who-writes-it">Who writes it</h3>
+<p>All in <a href="../../autoortho/aopipeline/dynamic_dds_cache.py">dynamic_dds_cache.py</a>:
+<code>store</code> (a complete texture from memory), <code>store_incremental</code> (levels 1 and
+coarser), <code>store_from_file</code> (a file the native builder staged elsewhere,
+linked in and finished to 13 levels), <code>append_partial_row</code>, <code>_do_patch</code>
+(healing), <code>upgrade_zl</code>, <code>downgrade_zl</code>, <code>_promote_uncompressed</code>,
+<code>migrate_uncompressed</code>. Each has its own rules for the sidecar.</p>
+<h3 id="how-a-texture-built-at-read-time-reaches-the-cache">How a texture built at read time reaches the cache</h3>
+<ol>
+<li>Chunks are decoded and compressed into <code>bytes</code>.</li>
+<li>They are written into the tile's buffers
+   (<a href="../../autoortho/pydds.py">pydds.py</a>): <code>SparseMipmapBuffer</code> joins
+   neighbouring segments by concatenation; <code>DenseMipmapBuffer.write_at</code>
+   copies the whole level for every write.</li>
+<li>Each real level-0 row is queued, hashed, appended to <code>.ddm.rows</code> and
+   synced; the <code>.ddm</code> is rewritten and synced.</li>
+<li>When the last row lands, the whole texture is read out of the buffers
+   (44.7 MB at 8,192 px), checked against every row's SHA-256 again,
+   written to a temporary file, synced and renamed; the <code>.ddm</code> is written
+   again and <code>.ddm.rows</code> deleted.</li>
+<li>The tile keeps its buffers until the cleaner drops it.</li>
+<li>X-Plane's next open is served from the file, in C.</li>
+</ol>
+<p>Until step 4 is done, and for as long as X-Plane keeps that open, every
+read goes through the tile in Python.</p>
+<h3 id="measured">Measured</h3>
+<table>
+<thead>
+<tr>
+<th>Fact</th>
+<th>Value</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Worker memory, tiles held, tiles open</td>
+<td>3.58 GB, up to 3,047, at most 21</td>
+<td>session 2026-11-25 17:07</td>
+</tr>
+<tr>
+<td>Written by the worker</td>
+<td>13.1 GB in 26.6 min</td>
+<td>same</td>
+</tr>
+<tr>
+<td>Complete stores</td>
+<td>116, 46 ms each</td>
+<td>same</td>
+</tr>
+<tr>
+<td>Live reads</td>
+<td>28,783, 1,197 s</td>
+<td>same</td>
+</tr>
+<tr>
+<td>Reads in all, imagery on disk but no textures</td>
+<td>147 s, 156 CPU s</td>
+<td>replay of flight 3, pass "warm 1"</td>
+</tr>
+<tr>
+<td>The same with the route in the cache</td>
+<td>6.8 s, 37 CPU s</td>
+<td>pass "warm 2"</td>
+</tr>
+</tbody>
+</table>
+<p>That session ran before the ready-share fixes: the cache evicted
+constantly and the worker had no aircraft position. Its numbers show the
+size of the question, not the answer.</p>
+<h3 id="not-measured">Not measured</h3>
+<ul>
+<li>How much of the worker's memory is texture bytes in tile buffers.</li>
+<li>Bytes written by kind (complete stores, row records, levels, sidecars,
+  the chunk store, logs).</li>
+<li>What <code>store_incremental</code> and the row records cost. Found on the way:
+  the profile stage <code>cache.dds_store_incremental</code> is attached to
+  <code>_store_coarser_levels</code>, which never runs with default settings, so
+  <code>store_incremental</code> itself is not in any report.</li>
+<li>How many live reads ask for bytes that were already built.</li>
+</ul>
+<h2 id="what-orthostudio-does-for-the-same-things">What OrthoStudio does for the same things</h2>
+<p>From its sources (<code>live/texture.py</code>, <code>live/filesystem.py</code>):</p>
+<ul>
+<li>One sparse DDS per texture in the scenery pack, holding the levels from
+  the one built down; finer levels are the neutral texture's, shared on
+  disk.</li>
+<li>A build writes a temporary file and renames it over the old one
+  (<code>write_sparse</code>). On a disk that clones files (APFS) the temporary file
+  starts as a clone and only the new levels are written; on NTFS and ext4
+  every level the file holds is written again each time it gets sharper.</li>
+<li>No state beside the file: the level a file is built to is kept in
+  Live's own record of textures.</li>
+<li>It cannot replace a file X-Plane holds open on Windows, and cannot make
+  X-Plane wait.</li>
+</ul>
+<p>To take: one file in X-Plane's own format; sparse; what is built is what
+is served. Not to take: rewrite and rename (AutoOrtho's file sits behind
+the mount, so it can be changed in place while X-Plane reads it), and a
+neutral colour for what is late.</p>
+<h2 id="what-we-want">What we want</h2>
+<ol>
+<li><strong>One texture file is the only place a texture's bytes are kept.</strong>
+   Bytes at offset 0 onward are exactly the DDS X-Plane reads.</li>
+<li><strong>Built in place.</strong> A row is written into the file when it is built
+   and is servable from that moment.</li>
+<li><strong>One writer.</strong> Every change to a texture file goes through one
+   module with one set of rules.</li>
+<li><strong>Any valid byte is served in C</strong>, whether the texture is complete,
+   partial, or being built right now.</li>
+<li><strong>The wait stays AutoOrtho's.</strong> A read of bytes that are not there
+   goes to Python, which applies <code>texture_wait_policy</code> as today.</li>
+<li><strong>Never the wrong bytes, never an I/O error to X-Plane.</strong> As in the
+   hybrid plan: on any doubt the read goes to Python.</li>
+<li><strong>Existing caches keep working.</strong> No user rebuilds tens of gigabytes.</li>
+</ol>
+<p>Not goals:</p>
+<ul>
+<li>Removing the virtual disk, or reads that leave it (gate B of the hybrid
+  plan stays closed).</li>
+<li>Changing what is built or when (the prediction plan).</li>
+<li>Storing stand-ins. A stand-in is made for one read and is not written.</li>
+<li>Moving the wait policy into C. Only if a later measurement asks for it
+  (T6).</li>
+</ul>
+<h2 id="constraints">Constraints</h2>
+<ol>
+<li><strong>A write error must be an error code, not a crash.</strong> Writing through
+   a memory mapping of a sparse file turns "disk full" into an access
+   violation. Texture bytes are written with positional writes; only the
+   state block, allocated when the file is created, is mapped.</li>
+<li><strong>Windows does not update a file's time for mapped writes, and cannot
+   delete a mapped file.</strong> Nothing may identify a file's content by size
+   and time (today <code>disk_texture</code>, <code>_direct_info</code> and <code>aofast_register</code>
+   do); eviction must close the mapping first.</li>
+<li><strong>NTFS allocates a sparse file in 64 KB pieces and reports its
+   allocation late</strong> (ready-share plan, K1). The cache's count is
+   re-measured as it is today.</li>
+<li><strong>Mapping offsets are aligned differently per system</strong> (4 KB, 16 KB on
+   Apple silicon, 64 KB on Windows). The writer hides it.</li>
+<li><strong>macOS runs one worker per mount</strong>, so two processes may open one
+   texture file. One writes at a time; readers need no lock.</li>
+<li><strong>Season colours are applied as bytes are served.</strong> The file holds the
+   photos as downloaded.</li>
+<li><strong>X-Plane reads once.</strong> Whatever a read was answered with stays on
+   screen until X-Plane opens the texture again.</li>
+<li><strong>A tile's buffers hold real bytes and substitutes alike today.</strong> The
+   file must hold only what its state block says.</li>
+</ol>
+<h2 id="design">Design</h2>
+<h3 id="1-the-texture-file">1. The texture file</h3>
+<pre><code>offset 0            128                                  size of the DDS
+| DDS header | level 0 | level 1 | ... | 1x1 level | pad | state block |
+</code></pre>
+<p>The DDS part is byte for byte what <code>pydds.DDS</code> lays out (13 levels for
+4,096 px). Unwritten ranges are holes. The state block follows, one
+4 KB block:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>magic, version, checksum of the fixed fields</td>
+<td>recognise the block; refuse what is not understood</td>
+</tr>
+<tr>
+<td>tile row, column, map type, tile zoom, target zoom</td>
+<td>the entry's identity, so a file names itself</td>
+</tr>
+<tr>
+<td>width, height, format, compressor</td>
+<td>what staleness checks today (<code>_is_stale</code>)</td>
+</tr>
+<tr>
+<td>change counter</td>
+<td>goes up at every change; replaces size and time as "has this file changed"</td>
+</tr>
+<tr>
+<td>session mark: boot id, process id, clean flag</td>
+<td>crash safety (part 6)</td>
+</tr>
+<tr>
+<td>per level: a 64-bit set of valid rows</td>
+<td>what may be served</td>
+</tr>
+<tr>
+<td>per level-0 row: kind (absent, real, final substitute, substitute to heal), generation, checksum, one source byte per chunk</td>
+<td>what the row manifests hold today, without the SHA-256</td>
+</tr>
+<tr>
+<td>per level: checksum, set when the level is complete</td>
+<td>the crash check</td>
+</tr>
+</tbody>
+</table>
+<p>A "final substitute" is a row whose holes are chunks the provider has no
+imagery for (hybrid plan, N4): building it again gives the same bytes.</p>
+<p>The mount reports the DDS size and never serves the state block.</p>
+<p><strong>State block at the end of the file, or a sidecar?</strong> Recommended: at the
+end. One file per texture (the cache is heading for tens of thousands of
+entries, and each file costs a directory entry, an antivirus look and a
+64 KB minimum when sparse), a file and its state cannot be separated, and
+the DDS at offset 0 stays one any tool can open. The alternative is a
+4 KB binary <code>.ddm</code> beside an untouched <code>.dds</code>: simpler mapping, and an
+older AutoOrtho would overwrite what it cannot parse instead of leaving
+files it does not see. T1 decides, on the three points under "Open
+questions".</p>
+<h3 id="2-rules-for-writers-and-readers">2. Rules for writers and readers</h3>
+<ul>
+<li><strong>Write, then mark.</strong> Bytes are written to the file, then the row's bit
+  is set with one atomic operation on the mapped block. A reader that
+  sees the bit sees the bytes.</li>
+<li><strong>Readers take no lock.</strong> Read the bit; if set, read the bytes.</li>
+<li><strong>Replacing a row</strong> (a substitute healed, a chunk patched): the row's
+  generation is made odd, the bytes written, the generation made even. A
+  reader that finds it odd, or changed across its read, reads again.</li>
+<li><strong>Removing</strong> (eviction of level 0, a failed check): clear the bits,
+  wait for the readers that hold the file, then give the range back to
+  the file system.</li>
+<li><strong>One writing process at a time</strong> per file: a byte-range lock on the
+  state block, taken by the writer only.</li>
+</ul>
+<h3 id="3-one-writer">3. One writer</h3>
+<p><code>aotex</code>, in C beside <code>aofast</code> and <code>aodds</code> in the aopipeline library, with
+a thin Python wrapper. It owns the format and nothing else:</p>
+<pre><code>create(path, identity, layout) / open(path) -&gt; handle
+write_rows(handle, level, first_row, bytes, kind, sources)
+write_level(handle, level, bytes)
+state(handle) -&gt; levels, rows, kinds, change counter
+read(handle, offset, length) -&gt; bytes, or &quot;not valid&quot;
+drop(handle, level)            give a level's space back
+seed_from(handle, other, shift)   levels of another zoom's file
+check(handle) -&gt; rows and levels whose checksum fails
+close(handle)
+</code></pre>
+<p><code>DynamicDDSCache</code> keeps its public methods and calls these underneath, so
+nothing outside the cache changes when the storage does. That is what lets
+T2 land before or after the prediction plan's level builder.</p>
+<h3 id="4-serving">4. Serving</h3>
+<p><code>aofast</code> holds a pointer to the state block instead of the copy of
+<code>verified</code> and <code>finest_level</code> it is given at open today.</p>
+<ul>
+<li>Every row a read touches is valid: answer from the file (season table
+  as today).</li>
+<li>The read only touches missing bytes in passing (the header piece, the
+  tail of the level before the wanted one): stand-in blocks, as today.</li>
+<li>The read wants bytes that are not valid: hand it to Python. Python
+  applies the wait policy, raises the build's priority, and answers from
+  the file when the rows appear, or with a stand-in when the policy says
+  so. The handle stays native: the next read of that open is tried in C
+  again.</li>
+</ul>
+<p>An open no longer changes sides. Today a texture is served either from
+its file or from a live tile for the whole open, a texture open as a live
+tile refuses the file (<code>dds_direct_skip_live_tile</code>), and a file read that
+needs a finer level moves the open to a tile
+(<code>_switch_direct_to_live</code>). With one file there is one way.</p>
+<h3 id="5-building-into-the-file">5. Building into the file</h3>
+<ul>
+<li>The native builders already write into a buffer the caller gives
+  (<code>aodds_build_partial_mipmap</code>, <code>aodds_build_single_mipmap</code>): the output
+  goes to a pooled buffer, then one positional write. The background
+  builder writes into the final file: no staging path, no link, no
+  finishing of short files.</li>
+<li>For live tiles, a third <code>MipmapBuffer</code> beside the dense and sparse
+  ones: <code>FileMipmapBuffer</code>. Real rows go to the file through the writer.
+  Substitutes stay in a small overlay in memory that a read uses only
+  where the file has nothing. <code>coverage()</code> and <code>gaps()</code> answer from the
+  state block. The tile's code keeps its shape.</li>
+<li><code>_queue_partial_rows</code>, <code>_maybe_persist_complete_dds</code> and
+  <code>_try_incremental_dds_store</code> have nothing left to do: a row is
+  persisted by being built.</li>
+<li>A tile X-Plane has closed holds no texture bytes and is dropped at
+  once. The tile memory limit then counts decode buffers and chunks only.</li>
+</ul>
+<p>Constraint 8 is the hard part here. Every write into a tile's buffer has
+to say whether it is real, and the paths that fill levels with coarser
+imagery and mark them done (<code>_green_mipmaps</code>, the far-read fallbacks,
+sealing) must be found and sent to the overlay. T4 starts with that
+inventory.</p>
+<h3 id="6-crash-safety-without-a-sync-per-row">6. Crash safety without a sync per row</h3>
+<p>Today's order is: sync the data, then publish it in a synced sidecar. Per
+8,192 px texture that is about 66 syncs. Instead:</p>
+<ul>
+<li>Opening a file for writing sets its session mark (boot id, process id,
+  not clean). Closing it cleanly clears the flag.</li>
+<li>AutoOrtho killed or crashed: the system still holds every written page.
+  The mark is found with the same boot id; nothing is lost.</li>
+<li>The system crashed or lost power: the mark has another boot id. Rows
+  written in that session may be marked and empty. <code>check</code> verifies their
+  checksums in the background before the entry is served natively; rows
+  that fail are cleared and built again.</li>
+<li>A checksum is CRC32C, computed when the row is written. No SHA-256, and
+  no check on the read path.</li>
+</ul>
+<h3 id="7-eviction-and-the-budget">7. Eviction and the budget</h3>
+<ul>
+<li>The count stays the one the ready-share plan made true (allocated
+  bytes, small entries last, re-measured after writes).</li>
+<li>New: an entry can shrink. Dropping level 0 of a far texture frees
+  almost all of its space and keeps the levels X-Plane reads from a
+  distance. This is item 9 of the prediction plan, and <code>drop</code> is its
+  mechanism.</li>
+<li>Pins stay as they are: a file held by a reader is not evicted.</li>
+</ul>
+<h3 id="8-the-texture-table">8. The texture table</h3>
+<p>Specified once, in the prediction plan (its design part 1, "The texture
+table"), which lists every use and column. This plan adds no table of its
+own. What it brings to that one: <code>ready_level</code> and <code>complete</code> are read
+from the state block, the writer reports every change, and <code>drop</code> lets
+eviction give back level 0 while a row stays.</p>
+<h3 id="9-old-caches">9. Old caches</h3>
+<ul>
+<li>A version-5 entry (<code>.dds</code> and JSON <code>.ddm</code>) is converted the first time
+  it is opened: the state block is written from the JSON, the JSON is
+  deleted. No texture bytes are rewritten.</li>
+<li><code>.ddm.rows</code> of an unfinished level 0: the rows are written into the
+  file in place, then the records deleted.</li>
+<li>zstd-compressed entries: decompressed on first use, as
+  <code>_promote_uncompressed</code> does now. <code>dds_compression</code> is already ignored
+  while textures are served from disk; it is retired with T7.</li>
+<li>Going back to an older AutoOrtho: its scan lists <code>.ddm</code> files, so it
+  does not see converted entries. They stay on disk uncounted until the
+  cache is cleared. The release note says so; "Clean cache" removes both
+  kinds.</li>
+</ul>
+<h2 id="alternatives-considered">Alternatives considered</h2>
+<table>
+<thead>
+<tr>
+<th>Alternative</th>
+<th>Why not</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Real files in the scenery pack, no virtual disk (OrthoStudio)</td>
+<td>Cannot wait for full quality, and a wrong prediction stays on screen. Decided in the hybrid plan.</td>
+</tr>
+<tr>
+<td>Leave the mount for ready files (links, passthrough, projected files)</td>
+<td>Gate B of the hybrid plan: about 3 s of loader time per flight to gain, and seasons, the paging model's samples and the wait to give up. This plan keeps the DDS at offset 0 clean, so the door is not closed.</td>
+</tr>
+<tr>
+<td>Map the whole file and compress straight into it</td>
+<td>Constraint 1: a full disk becomes a crash. One copy of a row costs about 0.1 ms.</td>
+</tr>
+<tr>
+<td>Keep the JSON sidecar, only add in-place rows</td>
+<td>Keeps the rewrite and sync at every change, and gives C nothing it can read while a build runs.</td>
+</tr>
+<tr>
+<td>One database for all textures (chunks are in SQLite already)</td>
+<td>A texture read would be a query, not a file read, and the DDS would no longer be a file X-Plane's format describes.</td>
+</tr>
+<tr>
+<td>Rewrite the builder or the mount in another language</td>
+<td>The hot paths are C already. What is left in Python is deciding, which is where the releases change.</td>
+</tr>
+<tr>
+<td>Do nothing</td>
+<td>Possible. T0 decides how much of this is worth building.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="implementation-plan">Implementation plan</h2>
+<p>Sizes as in the prediction plan (S under 200 lines, M under 600, L more).</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>What it buys</th>
+<th>Size</th>
+<th>Risk</th>
+<th>Depends on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>T0</td>
+<td>Measure memory, writes and live reads by kind (done as part of P0 of the prediction plan)</td>
+<td>the gates below</td>
+<td>S</td>
+<td>low</td>
+<td>the ready-share flights flown</td>
+</tr>
+<tr>
+<td>T1</td>
+<td>The state block and the writer, not wired in</td>
+<td>the format, tested alone</td>
+<td>M</td>
+<td>low</td>
+<td>T0</td>
+</tr>
+<tr>
+<td>T2</td>
+<td>The cache stores through the writer</td>
+<td>one writer, one file, level 0 written once, rows servable</td>
+<td>L</td>
+<td>medium</td>
+<td>T1</td>
+</tr>
+<tr>
+<td>T3</td>
+<td><code>aofast</code> reads the live state</td>
+<td>valid bytes in C during a build; an open has one way</td>
+<td>M</td>
+<td>medium</td>
+<td>T2, native reads on by default (K5)</td>
+</tr>
+<tr>
+<td>T4</td>
+<td>Tiles and the background builder build into the file</td>
+<td>memory; no persistence step</td>
+<td>L</td>
+<td>high</td>
+<td>T3, gate M</td>
+</tr>
+<tr>
+<td>T5</td>
+<td>The texture table, shared</td>
+<td>cheap open, the planner's <code>ready_level</code>, level-0 eviction</td>
+<td>M</td>
+<td>medium</td>
+<td>T2; with P2</td>
+</tr>
+<tr>
+<td>T6</td>
+<td>Wait or open in C</td>
+<td>only what a measurement asks for</td>
+<td>M</td>
+<td>medium</td>
+<td>T3, its own gate</td>
+</tr>
+<tr>
+<td>T7</td>
+<td>Retire the old writers, sidecars and settings</td>
+<td>less code</td>
+<td>S</td>
+<td>low</td>
+<td>T4, one release later</td>
+</tr>
+</tbody>
+</table>
+<h3 id="t0-measure">T0. Measure</h3>
+<p>Since 2026-11-29 this is not a stage of its own. Its measurements (bytes
+written by kind, texture bytes in tile buffers, live reads split by
+whether their bytes were already built, the store paths timed, the time
+from "row built" to "servable") are listed and done in the prediction
+plan, under "P0 in detail": the same replay and the same scorecard, one
+"done when". No behaviour changes; counters and gauges only. Counting
+writes where each is decided follows OrthoStudio's <code>writes.py</code>.</p>
+<p><em>2026-12-02:</em> the counters exist (STATS lines, per worker):
+<code>cache_write_bytes_&lt;kind&gt;</code> and <code>cache_writes_&lt;kind&gt;</code> for <code>complete</code>,
+<code>staging</code>, <code>level</code>, <code>rows</code>, <code>sidecar</code>, <code>promote</code>, <code>recompress</code> and <code>heal</code>,
+plus <code>cache_write_bytes_chunks</code> and <code>cache_fsyncs</code>;
+<code>tile_buffer_bytes_open</code> and <code>tile_buffer_bytes_closed</code> (also profile
+gauges); <code>live_reads_header</code>, <code>live_reads_built</code> and <code>live_reads_waited</code>,
+each with <code>live_read_us_&lt;kind&gt;_total</code>; the profile stages
+<code>cache.dds_store_incremental</code> (moved to <code>store_incremental</code>),
+<code>cache.dds_store_coarser</code>, <code>cache.dds_store_from_file</code> and
+<code>cache.dds_store_row</code>; and <code>row_servable_ms_total</code>, <code>row_servable_count</code>
+and <code>row_servable_over_1s</code>. <code>tools/bench/scorecard.py --log</code> reads the
+gates below from them. They are still to be read on a replay or flight.</p>
+<p>What stays here is what those numbers decide.</p>
+<p><strong>Gates</strong>, in absolute terms (the hybrid plan's lesson: a share of a
+small number opens nothing useful):</p>
+<ul>
+<li><strong>W (build T1 and T2):</strong> texture bytes written are more than 1.5 times
+  the texture bytes kept, or more than 2 GB an hour above them. <em>Changed
+  2026-12-01:</em> it no longer opens just because the prediction plan's
+  level builder (P3) will be built. P3 is built whatever Gate 0 says, so
+  that clause opened W every time and made T0's measurement decide
+  nothing. Instead, if W is closed on today's flights, P3 is built on
+  today's storage with its writes counted (bytes, sidecar rewrites and
+  <code>fsync</code>s per level it stores), and W is read again on P3's first
+  flights with the same thresholds. T1 and T2 follow only if it opens
+  then.</li>
+<li><strong>R (build T3):</strong> reads of bytes already built cost X-Plane more than
+  30 s per 25 minutes of flight through Python.</li>
+<li><strong>M (build T4):</strong> texture bytes in tile buffers are above 500 MB in
+  steady flight, or above a quarter of the worker's memory.</li>
+</ul>
+<p><strong>Done when</strong> P0 is done and each gate is marked open or closed here,
+with its numbers.</p>
+<p><em>Read 2026-12-04 on ref1</em> (the prediction plan's reference flight, cold,
+131 minutes, and its two warm replays; <code>scorecard.py --log</code>, files in
+<code>D:\ao-traces\ref1</code>). One route, so provisional: the rule asks for two.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Cold flight</th>
+<th>Warm 1</th>
+<th>Warm 2</th>
+<th>Warm 3</th>
+<th>Gate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Texture written; kept</td>
+<td>23.2 GB; 16.7 GB</td>
+<td>3.7 GB; 17.1 GB</td>
+<td>2.1 GB; 17.2 GB</td>
+<td>0.07 GB; 17.2 GB</td>
+<td></td>
+</tr>
+<tr>
+<td>Written above kept, per hour</td>
+<td>3.0 GB</td>
+<td>none</td>
+<td>none</td>
+<td>none</td>
+<td><strong>W open</strong> (cold: above 2 GB an hour; 1.39 times what is kept)</td>
+</tr>
+<tr>
+<td>Written by kind (cold)</td>
+<td>rows 9.3 GB, whole textures 7.6 GB, levels 6.9 GB, sidecars 0.05 GB; 34,248 <code>fsync</code>s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>Built reads through Python, per 25 minutes</td>
+<td>12.2 s</td>
+<td>4.3 s</td>
+<td>0.2 s</td>
+<td>0.0 s</td>
+<td><strong>R closed</strong> (30 s)</td>
+</tr>
+<tr>
+<td>Tile buffers, median; share of the worker</td>
+<td>3.1 GB; 44 %</td>
+<td>1.2 GB; 46 %</td>
+<td>1.1 GB; 35 %</td>
+<td>0; 0 %</td>
+<td><strong>M open</strong> (500 MB, a quarter)</td>
+</tr>
+</tbody>
+</table>
+<p>Warm 3 is the replay of 2026-12-05, after the ready share plan's R17 fix:
+no texture went to a live tile in flight. The warm passes before it wrote
+3.3 and 2.0 GB of whole textures and held over 1 GB in tile buffers; on
+warm 3 those were 0.04 GB and nothing, so both came from the live tiles
+R17 opened. W and M open on the cold flight only, and both come down to
+what a cold flight builds through tiles. By the roadmap's rule T1 and T2
+come before P3. Nothing in this plan falls away on these numbers.</p>
+<p><em>Read 2026-12-06 on heli1</em> (the prediction plan's slow reference flight,
+cold, a session of 74 minutes with 63 in the air and 96 km flown; code
+<code>b189b34a</code>; <code>D:\ao-traces\heli1\scorecard.json</code>):</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Cold flight</th>
+<th>Gate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Texture written; kept</td>
+<td>2.98 GB; 2.63 GB</td>
+<td></td>
+</tr>
+<tr>
+<td>Written above kept, per hour</td>
+<td>0.29 GB (1.13 times what is kept)</td>
+<td><strong>W closed</strong></td>
+</tr>
+<tr>
+<td>Written by kind</td>
+<td>levels 1.27 GB, rows 1.11 GB, whole textures 0.67 GB, sidecars 0.007 GB; 5,982 <code>fsync</code>s</td>
+<td></td>
+</tr>
+<tr>
+<td>Built reads through Python, per 25 minutes</td>
+<td>7.3 s (4,512 reads, 21.5 s)</td>
+<td><strong>R closed</strong></td>
+</tr>
+<tr>
+<td>Tile buffers, median; 90th percentile; share of the worker</td>
+<td>1.19 GB; 1.87 GB; 42 %</td>
+<td><strong>M open</strong></td>
+</tr>
+<tr>
+<td>Row built to servable</td>
+<td>1,249 rows, 20 ms at the mean, none over 1 s</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p>Two routes are read now, as the rule asks. R is closed on both and M is
+open on both, on cold flights. W disagrees: it opened on ref1, a jet
+cruise that built 23 GB in two hours, and stayed closed on heli1, a slow
+flight that builds little. So ref1's reading alone puts T1 and T2 before
+P3; <em>decided 2026-12-06:</em> one route of two is not enough, P3 goes first on
+today's storage and W is read again on its writes. Gate 0 passed the same day: the planner (P2,
+P4) is not built, so T1 no longer runs beside P2, and what T3 and T4 wait
+for is the prefetcher patches and P3 (roadmap steps 3a and 6).</p>
+<h3 id="t1-the-state-block-and-the-writer">T1. The state block and the writer</h3>
+<p><code>aopipeline/aotex.c</code> and <code>.h</code>, <code>AoTex.py</code>, added to the three Makefiles.
+Nothing calls it yet.</p>
+<p><strong>Tests.</strong> A file written by <code>aotex</code> row by row equals, in its DDS part,
+the file <code>store</code> writes from the same bytes. Sixteen readers against one
+writer replacing rows: no reader returns a mix of two generations. A
+write that fails (a full volume, simulated) returns an error and leaves
+the bits unset. A file marked by another boot id with a damaged row:
+<code>check</code> clears that row only. Sparse accounting on NTFS, ext4 and APFS.
+Conversion of a version-5 entry, complete and partial. Built with
+AddressSanitizer on Linux, and the readers-against-writer test also with
+ThreadSanitizer: AddressSanitizer finds bad memory, not data races or
+missing ordering, and the generation counter and the row bits are
+exactly that kind of code (added 2026-12-01, from the outside review).
+On Windows: eviction punching a hole (<code>FSCTL_SET_ZERO_DATA</code>) in a file
+whose state block a reader has mapped, the reader then gets an error or
+whole old bytes, never a mix (Constraint 2).</p>
+<p><strong>Decides</strong> the end-of-file block against the sidecar.</p>
+<p><strong>Done when</strong> the tests pass on Windows, the same tests run on Linux and
+macOS (beta, decision of 2026-11-26: they run and are reported, and do
+not hold the stage), and a converted copy of this PC's cache is
+byte-equal in every DDS part.</p>
+<h3 id="t2-the-cache-stores-through-the-writer">T2. The cache stores through the writer</h3>
+<p><code>DynamicDDSCache</code> keeps its public methods; inside, the nine writers
+become calls to <code>aotex</code>. <code>append_partial_row</code> writes the row into the
+file. <code>store</code> of a complete texture writes only what the file lacks.
+<code>open_direct</code> and <code>_direct_info</code> read the state block; "changed" is the
+change counter. The start scan lists texture files. Tiles still build in
+memory; <code>aofast</code> is still given a copy of the state at open.</p>
+<p><strong>To check while implementing.</strong> That the ready-share plan's counting
+(<code>_record_store</code>, <code>remeasure_recent</code>, small entries evicted last) sees
+every in-place growth. That K3 (<code>any_level</code>) and K4
+(<code>partial_levels_kept</code>) behave the same. That a level-0 with some rows is
+offered by <code>open_direct</code> only to a read that asks for those rows.</p>
+<p><strong>Done when</strong> the flight-3 replay's "warm 2" pass is no worse than on
+2026-11-26 (95.8 % of textures from the file, reads p50 0.05 ms), texture
+bytes written are at most 1.1 times the texture bytes kept, and every
+read returns the bytes it returns today.</p>
+<h3 id="t3-aofast-reads-the-live-state">T3. <code>aofast</code> reads the live state</h3>
+<p>Registration passes the mapped state block. The read path of part 4. The
+texture tile and its file stop excluding each other: a tile, when one
+exists, is the builder of the file.</p>
+<p><strong>Tests.</strong> The hybrid plan's byte-equality suite, plus: a texture read in
+X-Plane's pattern while its rows are written in random order returns, for
+every read answered in C, the bytes of the finished file. A row replaced
+during a read. A level dropped while a handle is open.</p>
+<p><strong>Done when</strong> on the "warm 1" pass at least 90 % of the reads whose bytes
+were built at the time are answered in C, with no native error.</p>
+<h3 id="t4-tiles-build-into-the-file">T4. Tiles build into the file</h3>
+<p><code>FileMipmapBuffer</code>, behind <code>[pydds] build_in_place</code> for one release,
+default off until a flight has run on it.</p>
+<ol>
+<li>The inventory of constraint 8: every write into a tile buffer, marked
+   real or substitute.</li>
+<li>Level 0 first (it is nearly all the bytes), then the other levels.</li>
+<li>The background builder finalizes into the texture file.</li>
+<li>The persistence calls removed; closed tiles dropped at once; the
+   memory limit and the live-admission weights recalculated.</li>
+</ol>
+<p><strong>Done when</strong> on the replay and on one flight the worker's memory in
+steady flight is down by at least the texture bytes T0 measured in closed
+tiles, CPU and read times are no worse, and byte equality holds.</p>
+<h3 id="t5-the-texture-table">T5. The texture table</h3>
+<p>The table of the prediction plan's design part 1. If P2 is built first,
+T5 is making that table the cache's own index and adding <code>drop</code> to
+eviction (level 0 of far textures first). If T5 is first, it builds the
+table as specified there and P2 starts from it.</p>
+<h3 id="t6-wait-or-open-in-c-gated">T6. Wait or open in C (gated)</h3>
+<p>Nothing is designed. Two candidates, each needing its own evidence from a
+flight: a read that waits on a row's bit in C and is woken by the writer;
+and the native open of the hybrid plan (S5), which with the texture table
+is a lookup. The ready-share plan's K2 and K6 say today that neither is
+needed.</p>
+<h3 id="t7-retire">T7. Retire</h3>
+<p>The JSON writer, row records, staging paths, zstd storage and
+<code>dds_compression</code>. The converter of part 9 stays one more release.</p>
+<h2 id="how-this-fits-the-other-two-plans">How this fits the other two plans</h2>
+<table>
+<thead>
+<tr>
+<th>Their item</th>
+<th>Effect of this plan</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Ready share K1 (true sizes, eviction order)</td>
+<td>Kept as is. T2 must feed the same count.</td>
+</tr>
+<tr>
+<td>K3, K4 (partial entries on the loading screen, levels kept)</td>
+<td>Same behaviour after T2. After T4, K4's store on the read path is gone: the level was built in the file.</td>
+</tr>
+<tr>
+<td>K2, K6 (empty opens, native open)</td>
+<td>Decided by the flights, not here. If either is built, it is built on T5's table.</td>
+</tr>
+<tr>
+<td>K5 (native reads on by default)</td>
+<td>Must be closed before T3.</td>
+</tr>
+<tr>
+<td>The two pending flights</td>
+<td>Flown on today's checkout. Nothing of this plan lands before them.</td>
+</tr>
+<tr>
+<td>Prediction P0 (trace, simulator, scorecard)</td>
+<td>T0 is part of it: one stage, listed under "P0 in detail" there. The gates stay here.</td>
+</tr>
+<tr>
+<td>P2 (texture table)</td>
+<td>The same table as T5, specified once in the prediction plan's design part 1. <code>ready_level</code> comes from the state block.</td>
+</tr>
+<tr>
+<td>P3 (level builder)</td>
+<td>Writes through the cache's public methods, so it works on either storage. Cheaper on T2.</td>
+</tr>
+<tr>
+<td>P4 (planner on)</td>
+<td>Changes the same parts of <code>getortho.py</code> as T4: one after the other, never together.</td>
+</tr>
+<tr>
+<td>Design part 9 (eviction that knows the plan)</td>
+<td><code>drop</code> is how level 0 is evicted while coarse levels stay.</td>
+</tr>
+<tr>
+<td>Risk "a level file written while X-Plane holds it open"</td>
+<td>Covered by part 2's rules.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="order-across-the-plans">Order across the plans</h2>
+<p>Moved on 2026-11-29 to <a href="../roadmap/">roadmap.md</a>, the one place that holds
+the order and the state of every open plan's stages. In short, for this
+plan: T0 is measured with the prediction plan's P0; T1 runs beside P2; T2
+comes before the level builder (P3) if gate W is open on today's flights,
+otherwise P3 goes first on today's storage and W is read again on it; T3
+before the planner is switched on (P4); T5 (which needs T2) with P5; T4
+after P4, never together with it; T7 and T6 last. <em>2026-12-06:</em> Gate 0
+passed and P2 and P4 are skipped: where this says P4, read the
+prefetcher patches and P3 (roadmap steps 3a and 6), and T1 stands alone
+in step 4.</p>
+<h2 id="risks">Risks</h2>
+<table>
+<thead>
+<tr>
+<th>Risk</th>
+<th>What limits it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The gain is small</td>
+<td>T0 and three gates in absolute terms; the plan can stop after T2.</td>
+</tr>
+<tr>
+<td>A substitute ends up in the file as real</td>
+<td>T4 starts with the inventory; the state records a kind per row; the byte-equality suite compares against today's files.</td>
+</tr>
+<tr>
+<td>A defect in the writer damages many entries</td>
+<td>One module, tested alone (T1) before anything calls it; checksums; a damaged row is rebuilt, not served.</td>
+</tr>
+<tr>
+<td>The conversion breaks a user's cache</td>
+<td>It rewrites no texture bytes, runs per entry at first open, and is tested on a copy of a real cache.</td>
+</tr>
+<tr>
+<td>Downgrade leaves files the old version does not count</td>
+<td>Release note; "Clean cache" handles both layouts.</td>
+</tr>
+<tr>
+<td>Two plans changing <code>getortho.py</code> at once</td>
+<td>The order above: P4 and T4 never overlap.</td>
+</tr>
+<tr>
+<td>macOS, several workers on one file</td>
+<td>One writer at a time by lock; macOS is beta for these plans.</td>
+</tr>
+<tr>
+<td>A full disk in the middle of a row</td>
+<td>Positional writes return the error; the bit is never set; the read is answered by Python as a build failure is today.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="definition-of-done">Definition of done</h2>
+<ol>
+<li>One file per texture in the cache; no JSON sidecar, row records or
+   staging files are written.</li>
+<li>Texture bytes written are at most 1.1 times the texture bytes kept.</li>
+<li>Every read whose bytes are valid at the time is answered in C,
+   whether or not the texture is being built (at least 90 % on the
+   building replay pass).</li>
+<li>A tile X-Plane has closed holds no texture bytes. The worker's memory
+   in steady flight is down by what T0 measured there.</li>
+<li>No read returns bytes that differ from today's.</li>
+<li>Existing caches are served without a rebuild.</li>
+<li>With <code>build_in_place</code> off, behaviour is as after T3.</li>
+<li>The gates and their numbers are recorded here.</li>
+</ol>
+<h2 id="open-questions">Open questions</h2>
+<ol>
+<li>End-of-file block or sidecar (T1): the cost of a second file per entry
+   at 50,000 entries (scan, antivirus), the mapping code on the three
+   systems, and what an older AutoOrtho does with each.</li>
+<li>Does anything read cache <code>.dds</code> files besides AutoOrtho (a user's
+   viewer, a backup tool), and does a block after the DDS disturb it?</li>
+<li>How many of a session's 3,000 held tiles hold texture bytes, and for
+   how long after X-Plane closed them (T0).</li>
+<li>Should a level-0 with only some real rows be offered at open, or only
+   once complete? Today it never is.</li>
+<li>Is CRC32C enough for the crash check, or should a full check of a
+   cache be offered as a tool?</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

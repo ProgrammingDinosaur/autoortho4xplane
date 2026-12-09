@@ -1,0 +1,4223 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../governor-behind-detection-plan/">
+      
+      
+        <link rel="next" href="../in-place-texture-plan/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Hybrid read path: plain-file speed for ready textures, a choice for the others - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#hybrid-read-path-plain-file-speed-for-ready-textures-a-choice-for-the-others" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Hybrid read path: plain-file speed for ready textures, a choice for the others
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../governor-behind-detection-plan/" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-status-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation status (2026-11-25)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation status (2026-11-25)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#re-measured-on-the-mount-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Re-measured on the mount (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s3-measured-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S3 measured (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#safe-changes-made-without-a-flight-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Safe changes made without a flight (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#busy-worker-spin-and-replays-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Busy worker, spin and replays (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#flights-and-closure-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flights and closure (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-idea-in-short" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The idea in short
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#m0-results-2026-11-24-and-what-they-change" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        M0 results (2026-11-24) and what they change
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="M0 results (2026-11-24) and what they change">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-reader-thread-worker-idle-winfsp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One reader thread, worker idle (WinFsp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#eight-reader-threads-worker-idle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Eight reader threads, worker idle
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#how-many-threads-x-plane-reads-with" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How many threads X-Plane reads with
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sixteen-and-thirty-two-reader-threads-worker-idle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sixteen and thirty-two reader threads, worker idle
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#worker-busy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Worker busy
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#dokan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Dokan
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#where-autoorthos-time-goes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where AutoOrtho's time goes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#findings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Findings
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The gates
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#order-of-work-after-m0" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Order of work after M0
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#terms" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Terms
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#where-autoortho-is-now" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where AutoOrtho is now
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Where AutoOrtho is now">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-mount" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The mount
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-one-texture-costs-today" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What one texture costs today
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#three-ways-a-read-is-answered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Three ways a read is answered
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-already-predicts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What already predicts
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-happens-when-a-texture-is-not-ready" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What happens when a texture is not ready
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-is-measured-and-what-is-not" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What is measured, and what is not
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-orthostudio-does-for-the-same-cases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What OrthoStudio does for the same cases
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-we-want" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What we want
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#constraints" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Constraints
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#design" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Design
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Design">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#overview" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Overview
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#part-1-a-native-read-path" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 1. A native read path
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#part-2-three-things-the-native-path-must-learn-to-keep" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 2. Three things the native path must learn to keep
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#part-3-one-setting-for-what-happens-when-a-texture-is-not-ready" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 3. One setting for what happens when a texture is not ready
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#part-4-reads-that-leave-the-virtual-disk-only-if-m0-asks-for-it" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 4. Reads that leave the virtual disk (only if M0 asks for it)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#alternatives-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alternatives considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation plan
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation plan">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#m0-measure-a-ready-read" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        M0. Measure a ready read
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s1-texture_wait_policy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S1. texture_wait_policy
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s2-native-reads-for-complete-textures" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S2. Native reads for complete textures
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s3-partial-entries-row-checks-and-seasons" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S3. Partial entries, row checks and seasons
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s4-flights-against-orthostudio" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S4. Flights against OrthoStudio
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s5-native-open-and-getattr-gate-c" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S5. Native open and getattr (gate C)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s6-passthrough-spikes-gate-b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S6. Passthrough spikes (gate B)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#risks-across-the-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Risks across the plan
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#definition-of-done" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#open-questions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Open questions
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0 (draft)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-status-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation status (2026-11-25)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation status (2026-11-25)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#re-measured-on-the-mount-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Re-measured on the mount (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s3-measured-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S3 measured (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#safe-changes-made-without-a-flight-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Safe changes made without a flight (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#busy-worker-spin-and-replays-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Busy worker, spin and replays (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#flights-and-closure-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flights and closure (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-idea-in-short" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The idea in short
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#m0-results-2026-11-24-and-what-they-change" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        M0 results (2026-11-24) and what they change
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="M0 results (2026-11-24) and what they change">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-reader-thread-worker-idle-winfsp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One reader thread, worker idle (WinFsp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#eight-reader-threads-worker-idle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Eight reader threads, worker idle
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#how-many-threads-x-plane-reads-with" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How many threads X-Plane reads with
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sixteen-and-thirty-two-reader-threads-worker-idle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sixteen and thirty-two reader threads, worker idle
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#worker-busy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Worker busy
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#dokan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Dokan
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#where-autoorthos-time-goes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where AutoOrtho's time goes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#findings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Findings
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The gates
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#order-of-work-after-m0" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Order of work after M0
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#terms" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Terms
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#where-autoortho-is-now" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where AutoOrtho is now
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Where AutoOrtho is now">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-mount" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The mount
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-one-texture-costs-today" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What one texture costs today
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#three-ways-a-read-is-answered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Three ways a read is answered
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-already-predicts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What already predicts
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-happens-when-a-texture-is-not-ready" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What happens when a texture is not ready
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-is-measured-and-what-is-not" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What is measured, and what is not
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-orthostudio-does-for-the-same-cases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What OrthoStudio does for the same cases
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-we-want" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What we want
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#constraints" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Constraints
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#design" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Design
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Design">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#overview" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Overview
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#part-1-a-native-read-path" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 1. A native read path
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#part-2-three-things-the-native-path-must-learn-to-keep" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 2. Three things the native path must learn to keep
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#part-3-one-setting-for-what-happens-when-a-texture-is-not-ready" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 3. One setting for what happens when a texture is not ready
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#part-4-reads-that-leave-the-virtual-disk-only-if-m0-asks-for-it" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Part 4. Reads that leave the virtual disk (only if M0 asks for it)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#alternatives-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Alternatives considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation plan
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation plan">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#m0-measure-a-ready-read" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        M0. Measure a ready read
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s1-texture_wait_policy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S1. texture_wait_policy
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s2-native-reads-for-complete-textures" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S2. Native reads for complete textures
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s3-partial-entries-row-checks-and-seasons" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S3. Partial entries, row checks and seasons
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s4-flights-against-orthostudio" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S4. Flights against OrthoStudio
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s5-native-open-and-getattr-gate-c" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S5. Native open and getattr (gate C)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#s6-passthrough-spikes-gate-b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        S6. Passthrough spikes (gate B)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#risks-across-the-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Risks across the plan
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#definition-of-done" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#open-questions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Open questions
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="hybrid-read-path-plain-file-speed-for-ready-textures-a-choice-for-the-others">Hybrid read path: plain-file speed for ready textures, a choice for the others</h1>
+<p>Date: 2026-11-24. <strong>Status: closed on 2026-11-25.</strong> Every stage that was to
+be built is built, measured and committed on
+<code>fix/prefetch-loop-and-dds-staging</code> (M0, N1 to N8, S1 to S3); S6 was closed
+by gate B, S5 is not built (gate C, see "Flights and closure"), S4 is
+deferred. What was built and measured is in "Implementation status" right
+below; what the flights showed and what carries over is in "Flights and
+closure". The work continues in
+<a href="../ready-share-plan/">ready-share-plan.md</a>.</p>
+<h2 id="implementation-status-2026-11-25">Implementation status (2026-11-25)</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>What was built</th>
+<th>Where</th>
+<th>Checked by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>N1</td>
+<td>A DDS read at or past the end returns nothing; one that straddles the end is cut there (<code>fuse_reads_past_end</code>). The tile clamps too.</td>
+<td><code>AutoOrtho._read</code>, <code>Tile.read_dds_bytes</code></td>
+<td><code>test_dds_fallback.py</code></td>
+</tr>
+<tr>
+<td>N2</td>
+<td>Rows found good outlive the open: <code>disk_texture._verified</code>, keyed by path, size and modification time, guarded by the file's identity; a failed check forgets the file.</td>
+<td><code>disk_texture.py</code></td>
+<td><code>test_direct_open_cost.py</code></td>
+</tr>
+<tr>
+<td>N3</td>
+<td>The parsed <code>.ddm</code> is kept (<code>DynamicDDSCache._direct_info</code>) while both files keep size and time: two <code>stat</code> calls per open instead of reading and parsing it. Row manifests are loaded only if a read needs a row checked, and a <code>.ddm</code> rewritten since the open hands the open to a live tile (<code>DiskTextureStale</code>, not a fault). Direct reads are counted once per open.</td>
+<td><code>dynamic_dds_cache.py</code>, <code>disk_texture.py</code></td>
+<td><code>test_direct_open_cost.py</code></td>
+</tr>
+<tr>
+<td>N4</td>
+<td>An entry whose only holes are lower-zoom fallbacks for chunks the chunk store remembers as "no imagery" is servable (<code>dds_direct_no_imagery_opens</code>). A failed download is never recorded so; missing-colour chunks keep a texture live.</td>
+<td><code>DynamicDDSCache._no_imagery_holes</code></td>
+<td><code>test_direct_open_cost.py</code></td>
+</tr>
+<tr>
+<td>N5</td>
+<td><code>[streaming] texture_wait_policy</code> = <code>quality</code> / <code>balanced</code> / <code>smooth</code>, as Part 3 says; hand-set means written in the user's file, so the governor's run-time changes do not count. "When scenery is not ready" in Settings &gt; Streaming and on Essentials; counters <code>wait_policy_&lt;policy&gt;_reads</code>, <code>_read_ms_total</code>, <code>_near_standins</code>. HTTP and live-queue timeouts keep the configured wait.</td>
+<td><code>wait_policy.py</code>, <code>wait_bands.py</code>, <code>getortho._prefetch_quality_mode</code>, UI, <code>docs/config.md</code></td>
+<td><code>test_wait_policy.py</code>, <code>test_essentials.py</code></td>
+</tr>
+<tr>
+<td>N6</td>
+<td>Code only: a read event in the trace has <code>tier</code> (direct, partial, live, ..._to_live), <code>tid</code> and <code>got</code>; <code>python -m autoortho.read_trace &lt;file&gt;</code> prints the share of ready opens and how many reads overlap. The recorded flight is still to fly.</td>
+<td><code>autoortho_fuse.read</code>, <code>read_trace.summarize</code></td>
+<td><code>test_bench_tools.py</code></td>
+</tr>
+<tr>
+<td>N7</td>
+<td>Stage S2: <code>aopipeline/aofast.c</code> in the aopipeline library (all three Makefiles), <code>AoFast.py</code>, the hook in mfusepy's <code>fuse_main_real</code> (<code>autoortho_fuse.native_reads_for</code>, used by <code>run</code> and the mount worker), one native entry point per mount (32), <code>[streaming] native_direct_reads</code>, default off. Complete entries without season colours only; unchecked rows, short reads, disabled or stale handles go to Python; the C classifier is <code>read_pattern.classify</code> line for line.</td>
+<td><code>aofast.c/.h</code>, <code>AoFast.py</code>, <code>autoortho_fuse.py</code>, <code>mount_worker.py</code></td>
+<td><code>test_native_reads.py</code> (classifier parity, byte equality, fallbacks, 16 readers racing a release), <code>test_dds_fallback.py::test_native_reads_through_the_mount</code></td>
+</tr>
+<tr>
+<td>N8</td>
+<td><code>readbench.c</code>, <code>aoprobe.c</code>, <code>minifs.py</code> and <code>read_cost.py build</code> build on Linux and macOS (POSIX calls).</td>
+<td><code>tools/bench/read_cost/</code></td>
+<td>built and smoke-tested on Linux (WSL); no recorded Linux or macOS run</td>
+</tr>
+<tr>
+<td>S3</td>
+<td>Native reads of <strong>partial entries</strong> (the header from the file, bytes of levels the file lacks as the coarsest block repeated, as <code>DiskTexture._standin</code>; a read that needs such a level goes to Python, which serves the open live) and of textures with <strong>season colours</strong> (<code>colour_table.apply</code> ported line for line; the table is taken at open and held in one of 32 library entries, reused once no open uses it). <strong>Row checks</strong> moved off the read path, the plan's second option: rows of a file this process stored, from bytes it had just checked against their manifests, are remembered as checked (<code>disk_texture.remember_verified</code>, from <code>store</code>, a hard-linked or staged <code>store_file</code> and the zstd promotion), so a texture built ahead in this session is never checked again; files from earlier sessions or other processes are checked at first read as before. SHA-256 in C was not done: a portable C implementation is several times slower than Python's OpenSSL one.</td>
+<td><code>aofast.c</code>, <code>AoFast.py</code>, <code>disk_texture.py</code>, <code>dynamic_dds_cache.py</code>, <code>autoortho_fuse.py</code></td>
+<td><code>test_native_reads.py</code> (partial and season byte equality against tier 2, recolour parity, table reuse), <code>test_direct_open_cost.py</code></td>
+</tr>
+</tbody>
+</table>
+<p>| Extras | Found while measuring (see "Busy worker, spin and replays"): <code>store_from_file</code> finishes the native builder's 11-level files to the 13 levels the tile serves (they were never servable); <code>dds_direct_skip_*</code> counters, one per reason an open is not direct; a read trace keeps native reads on (<code>native_opens</code>); the load-ahead queue searched through a grid (<code>load_ahead_waiting</code>, <code>_max</code>). | <code>dynamic_dds_cache.py</code>, <code>getortho.py</code>, <code>autoortho_fuse.py</code>, <code>read_trace.py</code>, <code>load_ahead.py</code>, <code>tools/bench/replay.py</code> | <code>test_dynamic_dds_cache.py</code>, <code>test_native_reads.py</code>, <code>test_bench_tools.py</code>, <code>test_load_ahead.py</code> |</p>
+<p>The committed libraries were built before <code>aofast.c</code>: until CI rebuilds them,
+<code>AoFast.load()</code> finds no <code>aofast_*</code> symbols, the native tests skip and the
+mount reads through Python as before. <code>AO_TEST_AOFAST_LIB</code> points the tests
+at a local build. On Linux (WSL, gcc 13) the native tests pass with the
+library built plain and with AddressSanitizer and UBSan. On 2026-11-25 a
+Windows <code>aopipeline.dll</code> with <code>aofast.c</code> was built locally (MinGW gcc 15,
+the Makefile's flags) and put in <code>lib/windows/</code> for a flight test; it is not
+a CI build and must not be committed.</p>
+<p>In-process cost of a direct open (no file system; open, the reads, close;
+4096 px BC1, medians, <code>getortho.open_disk_texture</code> against a temporary cache):</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Before N2/N3</th>
+<th>After</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Open and close</td>
+<td>508 µs</td>
+<td>100 µs</td>
+</tr>
+<tr>
+<td>Level 3 (header piece and 4 reads)</td>
+<td>819 µs</td>
+<td>145 µs</td>
+</tr>
+<tr>
+<td>Level 1 (44 reads)</td>
+<td>1,645 µs</td>
+<td>603 µs</td>
+</tr>
+<tr>
+<td>Level 0 (171 reads)</td>
+<td>6,600 µs</td>
+<td>2,279 µs</td>
+</tr>
+</tbody>
+</table>
+<p>What is left of an open is two <code>stat</code> calls (about 36 µs each on this PC) and
+opening the file.</p>
+<p>N4 needed two more changes to have any effect, found on the real mount: the
+cache refused to store a mipmap 0 that was not all target imagery
+(<code>real_only</code>), and a live tile with any fallback never asked to be stored
+(<code>_dds_needs_healing</code>). Both now let through a texture whose only holes are
+remembered no-imagery chunks (<code>DynamicDDSCache._store_no_imagery_holes</code>,
+<code>Tile._holes_are_no_imagery</code>, asking the chunk store; a tile's own chunk
+objects do not know, as its rows may come from row records).</p>
+<h3 id="re-measured-on-the-mount-2026-11-25">Re-measured on the mount (2026-11-25)</h3>
+<p><code>read_cost</code> as in M0, on the same PC: a lone worker in an isolated home, Bing
+ZL16 around Vágar, 25 textures of 4096 px BC1 (two of them coastal, with
+no-imagery chunks, now served from disk), medians of runs 2 to 5, the files
+in the system's file cache. "Python" is this branch with
+<code>native_direct_reads</code> off (N1 to N4), "native" with it on (a standalone build
+of <code>aofast.c</code>). Whole textures in milliseconds; M0 is the table above.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Level 0, 1 thread</th>
+<th>8</th>
+<th>16</th>
+<th>Level 1, 1</th>
+<th>8</th>
+<th>16</th>
+<th>Level 3, 1</th>
+<th>8</th>
+<th>16</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plain file (M0)</td>
+<td>1.07</td>
+<td>1.27</td>
+<td>1.95</td>
+<td>0.28</td>
+<td>0.35</td>
+<td>0.49</td>
+<td>0.04</td>
+<td>0.07</td>
+<td>0.11</td>
+</tr>
+<tr>
+<td>Minimal FS, read in C (M0)</td>
+<td>3.14</td>
+<td>5.76</td>
+<td>10.5</td>
+<td>1.09</td>
+<td>2.02</td>
+<td>3.71</td>
+<td>0.46</td>
+<td>1.08</td>
+<td>1.99</td>
+</tr>
+<tr>
+<td>AutoOrtho at M0</td>
+<td>10.0</td>
+<td>41.8</td>
+<td>95.6</td>
+<td>2.79</td>
+<td>14.1</td>
+<td>30.5</td>
+<td>1.23</td>
+<td>5.87</td>
+<td>11.2</td>
+</tr>
+<tr>
+<td>Python (N1-N4)</td>
+<td>9.4</td>
+<td>60.7</td>
+<td>113</td>
+<td>3.3</td>
+<td>17.3</td>
+<td>35.1</td>
+<td>0.7</td>
+<td>4.6</td>
+<td>8.0</td>
+</tr>
+<tr>
+<td>Native</td>
+<td><strong>4.0</strong></td>
+<td><strong>8.4</strong></td>
+<td><strong>13.0</strong></td>
+<td><strong>1.5</strong></td>
+<td><strong>3.7</strong></td>
+<td><strong>6.7</strong></td>
+<td><strong>0.7</strong></td>
+<td><strong>3.3</strong></td>
+<td><strong>5.6</strong></td>
+</tr>
+</tbody>
+</table>
+<p>Single reads, native: p50 17 µs and p95 34 µs with one thread (minimal FS in
+C: 14.3 µs at M0), 33 and 60 µs with eight (25.7 µs), 47 and 94 µs with
+sixteen. Every read of every texture was answered natively
+(<code>dds_native_reads</code> = the reads made), and every run returned the same bytes
+(by hash) with native reads off and on. Opens still go through Python: 0.55 to
+0.6 ms with one thread, 1.9 to 4.5 ms with eight and sixteen, now most of a
+far texture's time.</p>
+<p>What this says:</p>
+<ul>
+<li>Native reads take AutoOrtho to within about 25 % of the minimal file system
+  with the read in C (whole textures 4.0 against 3.14 ms, 13.0 against
+  10.5 ms at 16 threads), and 2.5 to 7 times below M0. S2's "done when"
+  (within 20 % at p50 and p95 per read) is about met with one thread and not
+  quite with eight; the busy-worker runs are still to do.</li>
+<li>Without native reads, the Python path with N1 to N4 is faster at level 3
+  (the cheap open: 1.23 to 0.7 ms) but not at level 0 or with many threads.
+  The row check is gone (N2), yet a level-0 texture with one thread still
+  takes 9.4 ms: this run's worker had other Python work at the time (its
+  start, load-ahead), which the native path does not feel. The in-process
+  numbers above show what N2 and N3 save.</li>
+<li>The open is now the cost that is left (gate C, S5): 0.6 ms at one thread,
+  several milliseconds when sixteen readers take turns for the GIL.</li>
+</ul>
+<p>Run summary: <code>tools/bench/runs/read-cost-20261125.json</code>.</p>
+<h3 id="s3-measured-2026-11-25">S3 measured (2026-11-25)</h3>
+<p>Same setup. Whole textures in milliseconds at 1 / 8 / 16 reader threads,
+medians of runs 2 to 5; Python is <code>native_direct_reads</code> off.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Python</th>
+<th>Native</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Far, partial entries (levels 4+), read at level 4</td>
+<td>0.7 / 3.3 / 5.5</td>
+<td>0.7 / 2.8 / 4.5</td>
+</tr>
+<tr>
+<td>Seasons on, complete, level 1</td>
+<td>10.0 / 83.0 / 154</td>
+<td>1.8 / 3.8 / 5.8</td>
+</tr>
+<tr>
+<td>Seasons on, complete, level 3</td>
+<td>1.5 / 12.9 / 18.8</td>
+<td>0.7 / 2.6 / 4.9</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Seasons</strong> gain most: Python recolours every read with numpy (about
+  0.2 ms a read with one thread, milliseconds with many), the library does it
+  inline. Every run returned the same bytes with native reads off and on.</li>
+<li><strong>Partial entries</strong>: a far read takes 32 µs instead of 104 (one thread) and
+  31 instead of 315 (eight), but a far texture is two reads, so its time is
+  the open's (0.5 to 3.7 ms, Python). The open (S5) is what is left there.
+  A lone worker has no camera, so the benchmark pinned the partial level the
+  paging model would give (<code>AO_BENCH_PARTIAL_LEVEL</code> in a scratch probe).</li>
+<li><strong>Row checks</strong> were not timed on the mount: unit tests show a texture this
+  process stored is read with no check. In flight that covers the textures
+  built ahead by prefetch and predictive builds.</li>
+</ul>
+<p>Run summary: <code>tools/bench/runs/read-cost-s3-20261125.json</code>.</p>
+<h3 id="safe-changes-made-without-a-flight-2026-11-25">Safe changes made without a flight (2026-11-25)</h3>
+<ul>
+<li><strong>The end-of-file cut uses only sizes an open recorded.</strong> N1 first cut at
+  the size cache, which also holds getattr's estimate from the configured
+  zoom. Under dynamic or airport zoom that estimate can be smaller than the
+  texture, and a read cut there would hand X-Plane short data. Now
+  <code>AutoOrtho._opened_sizes</code> holds real sizes only; without one nothing is
+  cut in the mount (the tile and the cache file cut at their own size).</li>
+<li><strong>Opens are timed in the read trace</strong> (<code>ms</code>, <code>tier</code>, <code>native</code>, <code>tid</code>), and
+  <code>read_trace.summarize</code> reports <code>ready_open_ms</code> and
+  <code>ready_open_time_share</code>, the two numbers the new gate C reads.</li>
+<li><strong>A texture open no longer scans the load-ahead queue.</strong> Every open called
+  <code>LoadAhead.note_texture_request</code>, which walked the whole queue of waiting
+  textures under the lock the load-ahead worker also takes. With 3,000
+  waiting (X-Plane loading a few DSFs) that was 165 µs per open; with a tile
+  index it is 1.4 µs, the same entries removed.</li>
+<li><strong>The load-ahead worker no longer scans its queue for the nearest
+  texture.</strong> <code>LoadAhead.take_next</code> looked at every waiting texture, in
+  Python, holding the queue's lock and the GIL, once per texture warmed:
+  0.17 ms with 1,200 waiting (2×2 DSFs at ZL16), 0.5 ms with 2,600, 2 ms
+  with 10,800, 3.3 ms with 18,000 (2×2 DSFs at ZL18), and every Python
+  open of the mount waited behind it. A grid of 0.1° cells, searched in
+  growing windows around the focus and stopped at the window's edge
+  distance, takes 65 to 165 µs at every one of those sizes and returns a
+  texture exactly as near (a randomised test checks it against a full
+  scan). A focus far from everything waiting falls back to the scan.
+  <code>load_ahead_waiting</code> and <code>load_ahead_waiting_max</code> (per worker, in the
+  STATS lines) show how large the queue gets in flight.</li>
+</ul>
+<p>The rest of the Python open was profiled and left alone: of about 100 µs in
+<code>open_disk_texture</code>, two <code>stat</code> calls (21 µs each) and opening and closing
+the file are most of it, and the second <code>stat</code> (the <code>.ddm</code>) is what keeps a
+rewritten sidecar from being served stale.</p>
+<h3 id="busy-worker-spin-and-replays-2026-11-25">Busy worker, spin and replays (2026-11-25)</h3>
+<p><strong>Read cost with the worker busy (S2's "done when").</strong> <code>read_cost</code> as above,
+with the <code>aopipeline.dll</code> built from this branch. Busy: the same worker
+downloads and builds uncached textures (Munich) through a second reader
+meanwhile. Spin: two pure-Python threads spin in the worker (M0's worst
+case). Later reads in µs, p50 / p95; the minimal C file system from M0 in
+brackets; whole textures in ms.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Python, idle</th>
+<th>Native, idle</th>
+<th>Python, busy</th>
+<th>Native, busy</th>
+<th>Minimal C</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Level 0, 1 thread</td>
+<td>28 / 71</td>
+<td>14 / 31</td>
+<td>30 / 308</td>
+<td>14 / 35</td>
+<td>(14 / 30)</td>
+</tr>
+<tr>
+<td>Level 0, 8</td>
+<td>173 / 426</td>
+<td>25 / 46</td>
+<td>373 / 1,358</td>
+<td>25 / 49</td>
+<td>(26 / 47)</td>
+</tr>
+<tr>
+<td>Level 0, 16</td>
+<td>297 / 854</td>
+<td>43 / 84</td>
+<td>780 / 2,208</td>
+<td>42 / 108</td>
+<td>(49 / 88)</td>
+</tr>
+<tr>
+<td>Level 1, 8</td>
+<td>171 / 409</td>
+<td>26 / 47</td>
+<td>387 / 1,303</td>
+<td>23 / 46</td>
+<td>(24 / 44)</td>
+</tr>
+<tr>
+<td>Level 0 texture, 1 / 8 / 16</td>
+<td>6.7 / 36 / 66</td>
+<td>3.4 / 6.6 / 11.2</td>
+<td>14 / 93 / 168</td>
+<td>4.3 / 7.4 / 14.5</td>
+<td>(3.1 / 5.8 / 10.5)</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Spin (two busy Python threads)</th>
+<th>Python</th>
+<th>Native</th>
+<th>Minimal C, spin</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Level 1 read, 1 thread</td>
+<td>158 ms / 412 ms</td>
+<td>14 / 30 µs</td>
+<td>(15 / 31 µs)</td>
+</tr>
+<tr>
+<td>Level 1 texture, 1 thread</td>
+<td>8.5 s</td>
+<td>0.66 s (the open)</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>S2's "done when" is met at levels 0 and 1</strong>: native reads are within
+  20 % of the minimal C file system at p50 and mostly at p95 (0.8 to 1.4
+  times), idle and busy, at 1, 8 and 16 threads. A busy worker leaves them
+  as they were; the Python path gets 2 to 16 times slower and its slowest
+  reads reach 12 ms. Under spin a Python read waits 158 ms, a native one
+  14 µs.</li>
+<li><strong>Level 3</strong> (far textures, 4 reads each) at 8 and 16 threads with the
+  worker busy: p95 0.1 to 1 ms. Those reads queue behind slow Python opens
+  for the file system's dispatch threads. Under spin a texture is its open:
+  0.6 to 2 s. That is S5's case, and the open is what gate C weighs.</li>
+<li>81,725 of 82,125 reads were answered natively (idle and busy); the other
+  400 are first reads of level-0 rows not checked yet in this process,
+  answered by Python on purpose (S3).</li>
+</ul>
+<p>Summary: <code>tools/bench/runs/read-cost-busy-20261125.json</code>.</p>
+<p><strong>Replays (S1 and S3).</strong> A synthetic route (<code>make_scenario.py</code>): the
+Faroes, Vágar eastward at 250 kt and 3,000 m, 60 s of loading then 8
+minutes of flight, ZL16 textures within 25 km: 239 opens, 6,820 reads. The
+whole app from source (parent, worker, brokers) in an isolated home, Bing,
+positions from the fake X-Plane; cold runs on a new cache.</p>
+<ul>
+<li><strong><code>smooth</code></strong>: no read in flight above 100 ms (the slowest 26 ms; the
+  worker's own trace). The loading screen still waits (up to 380 ms here),
+  as Part 3 leaves the start wait alone. S1's check holds for <code>smooth</code>.</li>
+<li><strong><code>quality</code></strong>: no level-0 bytes served from a lower zoom, as asked, but
+  65 MB of level 0 served in <code>missing_color</code>: the chunks Bing has no
+  imagery for at ZL16 (the sea). <code>quality</code> sets <code>strict_target</code>, which turns
+  every fallback off (<code>_get_fallback_level</code> returns 0), so a chunk that
+  will never arrive is painted flat where <code>balanced</code> upscales the lower
+  zoom. <strong>Decided and fixed (2026-11-25):</strong> under <code>quality</code> a chunk the
+  provider has no imagery for (<code>failure_reason == "no_imagery"</code>) gets the
+  configured <code>fallback_level</code> (<code>Tile._no_imagery_fallback_level</code>, passed to
+  <code>FallbackResolver</code> as <code>no_imagery_level</code>); every other chunk stays
+  strict. A <code>fallback_level = none</code> the user set is kept.</li>
+<li><strong>Warm cache</strong>: only 16 of 239 opens were direct. Counting why (new
+  <code>dds_direct_skip_*</code> counters) found:</li>
+<li><em>Native builds stored 16 bytes short.</em> The native builder (aodds.c)
+     stops at the 4×4 level: 11 levels for a 4,096 px texture, while the
+     tile, the cache and X-Plane count 13. <code>store_from_file</code> stored those
+     files as they came, and every open then refused them (size). In the
+     replay caches 133 of 152 complete entries were short: most complete
+     textures could never be served from disk. <strong>Fixed</strong>: the stored file
+     is finished with the tile's header and the 4×4 block copied into the
+     2×2 and 1×1 levels, the bytes a live tile serves there. Entries
+     already short stay refused until rebuilt and stored again.</li>
+<li><em>Partial entries too coarse</em> (106 opens): the cold flight read these
+     textures from level 1, but what was stored starts at level 4 (the
+     ZL12 imagery load-ahead warms). The level-1 data the live tiles built
+     is not kept as a partial entry.</li>
+<li><em>No level during the load</em> (61 opens): partial entries are served
+     only when the paging model names a level, and it has no camera on
+     the loading screen.</li>
+</ul>
+<p>After the fix, the warm replay with native reads: 70 direct opens (all
+  native) instead of 16, ready share 29 % instead of 7 %, read p50 0.11
+  instead of 0.29 ms, the app's CPU 39 instead of 55 s. Items 2 and 3 are
+  where the rest of the ready share is; they belong with the prediction
+  plan (what to store and when), not here.
+- <strong>S3's 95 %</strong>: of the reads of direct textures in the warm replay, 3,421
+  were native and 315 went to Python, 92 %: all 315 are first reads of
+  level-0 rows of a cache written by an earlier process (checked once per
+  process, by design). Within one process it is 99.5 % (above). Keeping
+  checked rows across sessions would reach 95 % here, but would trust a
+  file the process has not read; not done.
+- <strong>A read trace no longer turns native reads off.</strong> With both on, the
+  trace keeps opens (marked <code>native</code>) and releases, and <code>summarize</code> counts a
+  native open as ready (<code>native_opens</code>); its reads are not in the trace.
+  So gate C can be read from a flight with native reads on. A trace meant
+  for replaying needs every read: record it with native reads off.
+- Gate C on this synthetic route (record only, the gate is for a real
+  flight): ready share 0.29, open p95 4.3 ms: closed by criterion 1.</p>
+<p>Summary: <code>tools/bench/runs/replay-faroes-20261125.json</code>.</p>
+<p><strong>Found on the way, outside this plan:</strong> <code>ChunkGrid.ensure_range</code> reads its
+slots back after releasing its lock, so a tile closed meanwhile raises
+<code>KeyError</code> and the prefetch coordinator logs "admission failed" (2 to 10
+times per replay). The candidate was for a closed tile, so nothing is lost
+but the log line; still a race to fix.</p>
+<h3 id="flights-and-closure-2026-11-25">Flights and closure (2026-11-25)</h3>
+<p>Three flights over the same route (central Mexico, max zoom 17, WinFsp),
+with <code>AO_READ_TRACE</code> and <code>native_direct_reads</code> on, the third under <code>smooth</code>.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Flight 1</th>
+<th>Flight 2</th>
+<th>Flight 3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Traced minutes</td>
+<td>26</td>
+<td>25</td>
+<td>7</td>
+</tr>
+<tr>
+<td>Texture opens / textures</td>
+<td>31,326 / 3,583</td>
+<td>48,316 / 3,562</td>
+<td>18,984 / 2,245</td>
+</tr>
+<tr>
+<td>Opens served from the cache file</td>
+<td>0</td>
+<td>4</td>
+<td>16, all native (147 reads, 101 MB)</td>
+</tr>
+<tr>
+<td>Worker had the aircraft position</td>
+<td>no</td>
+<td>no</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Errors from the mount or native reads</td>
+<td>none</td>
+<td>none</td>
+<td>none</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Native reads are stable</strong> in real flights: installed in every session
+  ("Native texture reads on"), no crash, no fallback, and the opens they
+  served took 0.8 ms (p50).</li>
+<li><strong>They had almost nothing to serve.</strong> Two causes, neither in the read
+  path. (1) <em>The mount worker lost the parent's statistics store</em> 30 to
+  40 s into flights 1 and 2 and never got it back, so it had no aircraft
+  position: no prefetch ahead, no partial entries. Found with new log lines
+  (<code>14c21f52</code>) and fixed (<code>447c5a59</code>: WinError 10048, one connection per
+  short-lived thread; the worker now shares one and reconnects). (2) <em>The
+  cache does not hold the route</em>: in flight 3, with the position back,
+  89 % of the opens found no cache entry for a route flown twice an hour
+  before. That is the subject of
+  <a href="../ready-share-plan/">ready-share-plan.md</a>.</li>
+<li><strong>Gate C: closed on its numbers, but they do not mean what the gate
+  meant.</strong> Ready share 0.08 % (criterion 1 needs 50 %), so by the gate S5
+  is not built. The flights showed the gate asks the wrong question twice
+  over: the ready share is low because of the cache, not because few
+  textures could be ready; and the opens that cost X-Plane time are not
+  the ready ones but the 85 % of opens that read nothing (5 to 7 ms each,
+  112 to 254 s per flight). The new plan measures those and decides there.</li>
+</ul>
+<p><strong>Definition of done, as closed:</strong></p>
+<ol>
+<li>Done: <code>texture_wait_policy</code> in the UI and docs; <code>smooth</code> has no
+   in-flight read above 100 ms on the replay; <code>quality</code> fills no-imagery
+   chunks from a lower zoom (decided 2026-11-25).</li>
+<li>Done at levels 0 and 1, idle and busy (within 20 % of the C file
+   system). Level 3 with many readers is bound by the Python open.</li>
+<li>92 % on the warm replay, 99.5 % within one process: the rest are first
+   reads of rows checked once per process, by design. Accepted.</li>
+<li>Done: byte equality on every run, native off and on.</li>
+<li>Done: with the library missing or the setting off, tests and behaviour
+   are as before.</li>
+<li>Done: flights flown, no crash, no unexpected fallback. Gate C read, see
+   above.</li>
+<li>Done: gate B closed (M0), gate C closed (above).</li>
+</ol>
+<p><strong>Carried over to <a href="../ready-share-plan/">ready-share-plan.md</a>:</strong> the cache
+budget, the opens that read nothing, partial entries on the loading
+screen and live-built levels (prediction plan F11, F12), turning
+<code>native_direct_reads</code> on by default (needs CI's libraries and a flight on
+them), recorded runs on Linux and macOS, and S5 under a new gate. S4 (the
+OrthoStudio comparison) stays deferred.</p>
+<p>This follows <a href="../performance-gap-plan/">performance-gap-plan.md</a> and
+<a href="../resource-usage-plan/">resource-usage-plan.md</a>, and uses the terms of
+<a href="../read-fallbacks/">read-fallbacks.md</a>.</p>
+<h2 id="the-idea-in-short">The idea in short</h2>
+<p>AutoOrtho and OrthoStudio XP Live both predict what X-Plane will read and build
+it ahead. They differ in what a read costs and in what happens when the
+prediction was late.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>AutoOrtho today</th>
+<th>OrthoStudio XP Live</th>
+<th>This plan</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Texture ready</td>
+<td>read passes through the virtual disk and Python</td>
+<td>X-Plane reads an ordinary file</td>
+<td>read passes through the virtual disk and a few lines of C, no Python</td>
+</tr>
+<tr>
+<td>Texture not ready</td>
+<td>waits a bounded time, then serves coarser imagery</td>
+<td>serves the coarser file at once</td>
+<td>the user chooses: wait for full quality, today's bounded wait, or never wait</td>
+</tr>
+<tr>
+<td>Prediction wrong (teleport, turn)</td>
+<td>the read starts the build</td>
+<td>neutral colour until X-Plane loads the place again</td>
+<td>as AutoOrtho today</td>
+</tr>
+</tbody>
+</table>
+<p>So: keep the virtual disk, because it is the only thing that can make X-Plane
+wait and the only safety net for a wrong prediction, and make it cost almost
+nothing when it has nothing to decide.</p>
+<h2 id="m0-results-2026-11-24-and-what-they-change">M0 results (2026-11-24) and what they change</h2>
+<p>Measured with <a href="../../tools/bench/read_cost/README.md">tools/bench/read_cost</a> on
+this PC (Ryzen 9 9950X3D, Windows 11, Python 3.14.7 with the GIL), idle, on the
+working tree of <code>fix/prefetch-loop-and-dds-staging</code> (<code>48a2fb14</code> plus
+uncommitted changes), with a lone mount worker in an isolated home: Bing
+imagery, zoom 16, default settings otherwise. 34 textures of 4096 px (BC1,
+11.2 MB) that AutoOrtho serves straight from its cache, read by a C client the
+way X-Plane reads (the header piece, then from a level's start to the end in
+64 KB pieces). Every target read the same files, already in the system's file
+cache, and returned the same bytes (checked by hash). Medians of four runs. The
+summary is in <code>tools/bench/runs/read-cost-20261124.json</code>.</p>
+<p>The targets:</p>
+<ul>
+<li><strong>Plain file</strong>: the cache files on NTFS. The floor.</li>
+<li><strong>Minimal file system, read in C</strong>: a passthrough over the cache folder
+  through mfusepy, whose <code>read</code> is a C function swapped into the
+  <code>fuse_operations</code> struct (the hook Part 1 proposes). Open stays Python.</li>
+<li><strong>Minimal file system, read in Python</strong>: the same with the least Python a
+  read can be (lock, seek, read).</li>
+<li><strong>AutoOrtho</strong>: its mount, textures ready.</li>
+</ul>
+<h3 id="one-reader-thread-worker-idle-winfsp">One reader thread, worker idle (WinFsp)</h3>
+<p>Times in microseconds, whole textures in milliseconds.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Open</th>
+<th>First read</th>
+<th>Later reads</th>
+<th>Level 0 (171 reads)</th>
+<th>Level 1 (44)</th>
+<th>Level 3 (4)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plain file</td>
+<td>23</td>
+<td>8</td>
+<td>5.2</td>
+<td>1.07 ms</td>
+<td>0.28 ms</td>
+<td>0.04 ms</td>
+</tr>
+<tr>
+<td>Minimal, read in C</td>
+<td>350</td>
+<td>40</td>
+<td>14.3</td>
+<td>3.14 ms</td>
+<td>1.09 ms</td>
+<td>0.46 ms</td>
+</tr>
+<tr>
+<td>Minimal, read in Python</td>
+<td>350</td>
+<td>75</td>
+<td>22.5</td>
+<td>4.83 ms</td>
+<td>1.50 ms</td>
+<td>0.54 ms</td>
+</tr>
+<tr>
+<td>AutoOrtho</td>
+<td>710 to 780</td>
+<td>330</td>
+<td>27.6 (mean 52 at level 0)</td>
+<td>10.0 ms</td>
+<td>2.79 ms</td>
+<td>1.23 ms</td>
+</tr>
+</tbody>
+</table>
+<p>Inside AutoOrtho's Python (the probe, per call): open 490 to 510, read 30 to 37
+(of which <code>DiskTexture.read</code> 24 to 33), release 23 to 33, getattr 14 to 16,
+twice per open.</p>
+<h3 id="eight-reader-threads-worker-idle">Eight reader threads, worker idle</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Open</th>
+<th>Later reads</th>
+<th>Level 0</th>
+<th>Level 1</th>
+<th>Level 3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plain file</td>
+<td>27 to 47</td>
+<td>5.8</td>
+<td>1.27 ms</td>
+<td>0.35 ms</td>
+<td>0.07 ms</td>
+</tr>
+<tr>
+<td>Minimal, read in C</td>
+<td>820 to 965</td>
+<td>25.7</td>
+<td>5.76 ms</td>
+<td>2.02 ms</td>
+<td>1.08 ms</td>
+</tr>
+<tr>
+<td>Minimal, read in Python</td>
+<td>710 to 820</td>
+<td>88.8</td>
+<td>17.8 ms</td>
+<td>5.56 ms</td>
+<td>1.64 ms</td>
+</tr>
+<tr>
+<td>AutoOrtho</td>
+<td>2,830 to 3,680</td>
+<td>173 to 386</td>
+<td>41.8 ms</td>
+<td>14.1 ms</td>
+<td>5.87 ms</td>
+</tr>
+</tbody>
+</table>
+<h3 id="how-many-threads-x-plane-reads-with">How many threads X-Plane reads with</h3>
+<p>From the session reports of past flights on this PC
+(<code>~/.autoortho-data/reports</code>). Each report keeps the 200 slowest operations
+with their start, length and texture. Reads that were in flight at the same
+moment on different textures are different X-Plane threads, each blocked on its
+own read.</p>
+<table>
+<thead>
+<tr>
+<th>Session</th>
+<th>Reads in flight at once</th>
+<th>On different textures</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-11-19 22:10</td>
+<td>17</td>
+<td>17</td>
+</tr>
+<tr>
+<td>2026-11-17 11:56</td>
+<td>16</td>
+<td>16</td>
+</tr>
+<tr>
+<td>2026-11-22 23:10</td>
+<td>11</td>
+<td>11</td>
+</tr>
+<tr>
+<td>2026-11-21 13:06</td>
+<td>9</td>
+<td>9</td>
+</tr>
+</tbody>
+</table>
+<p>The most textures X-Plane held open at once (<code>tile_cache.open_references</code>) was
+23 to 32 in every flight of 15 minutes or more, and never above 32. This PC has
+32 logical cores. So X-Plane reads with at least 17 threads here, and most
+likely with one per logical core. This shows the size of its pool, from reads
+that were waiting; how often that many fast reads overlap is not recorded.</p>
+<h3 id="sixteen-and-thirty-two-reader-threads-worker-idle">Sixteen and thirty-two reader threads, worker idle</h3>
+<p>Whole textures, in milliseconds.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Level 0, 16 threads</th>
+<th>32 threads</th>
+<th>Level 1, 16</th>
+<th>32</th>
+<th>Level 3, 16</th>
+<th>32</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plain file</td>
+<td>1.95</td>
+<td>2.91</td>
+<td>0.49</td>
+<td>0.77</td>
+<td>0.11</td>
+<td>0.12</td>
+</tr>
+<tr>
+<td>Minimal, read in C</td>
+<td>10.5</td>
+<td>17.9</td>
+<td>3.71</td>
+<td>6.47</td>
+<td>1.99</td>
+<td>3.38</td>
+</tr>
+<tr>
+<td>Minimal, read in Python</td>
+<td>51.9</td>
+<td>108</td>
+<td>15.0</td>
+<td>30.7</td>
+<td>3.39</td>
+<td>6.30</td>
+</tr>
+<tr>
+<td>AutoOrtho</td>
+<td>95.6</td>
+<td>191</td>
+<td>30.5</td>
+<td>58.7</td>
+<td>11.2</td>
+<td>21.1</td>
+</tr>
+</tbody>
+</table>
+<p>AutoOrtho's time per texture grows in step with the number of readers (10,
+41.8, 95.6, 191 ms at 1, 8, 16, 32 threads): the readers take turns, so the
+whole mount serves about 140 level-0 textures a second however many threads
+ask. The 34 textures took 0.24 s through AutoOrtho, 0.05 s through the read in
+C and 0.03 s from plain files. With 32 readers an AutoOrtho open takes 14 ms
+(median), two thirds of a far texture's 21 ms.</p>
+<h3 id="worker-busy">Worker busy</h3>
+<p>AutoOrtho's ready textures, read while the same worker downloaded and built 80
+other textures:</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Idle</th>
+<th>Busy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Level 1, one thread</td>
+<td>2.79 ms</td>
+<td>5.32 ms</td>
+</tr>
+<tr>
+<td>Level 1, eight threads</td>
+<td>14.1 ms</td>
+<td>32.8 ms</td>
+</tr>
+<tr>
+<td>Level 3, one thread</td>
+<td>1.23 ms</td>
+<td>1.67 ms</td>
+</tr>
+<tr>
+<td>Level 3, eight threads</td>
+<td>5.87 ms</td>
+<td>7.89 ms</td>
+</tr>
+</tbody>
+</table>
+<p>The slowest single ready read in any busy run took 4.6 ms; the 95th percentile
+stayed under 2 ms. Real builds hold the GIL little, because decode and
+compression are native code that releases it.</p>
+<p>The worst case, made on purpose: two threads running pure Python without pause
+in the minimal file system's process.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Idle</th>
+<th>Two busy Python threads</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Read in Python</td>
+<td>22 µs</td>
+<td>64 ms</td>
+</tr>
+<tr>
+<td>Read in C</td>
+<td>14.3 µs</td>
+<td>14.6 µs</td>
+</tr>
+<tr>
+<td>Open (Python in both)</td>
+<td>0.35 ms</td>
+<td>190 to 300 ms</td>
+</tr>
+</tbody>
+</table>
+<h3 id="dokan">Dokan</h3>
+<p>The minimal file system on Dokan 2.3.0 gives the same picture: a later read
+takes 16.4 µs in C and 24.8 µs in Python (one thread), 27 and 93 µs (eight
+threads). The C read hook works unchanged on both drivers.</p>
+<h3 id="where-autoorthos-time-goes">Where AutoOrtho's time goes</h3>
+<p>For one level-0 texture, one thread: 10.0 ms against a floor of 1.07 ms. Of the
+8.9 ms above the floor:</p>
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th>Time</th>
+<th>How it was derived</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Kernel round trip</td>
+<td>2.1 ms</td>
+<td>minimal read-in-C minus plain file</td>
+</tr>
+<tr>
+<td>The least a Python callback costs</td>
+<td>1.7 ms</td>
+<td>minimal read-in-Python minus read-in-C</td>
+</tr>
+<tr>
+<td>The row check, repeated at every open</td>
+<td>about 4.2 ms</td>
+<td>9 % of reads take 270 µs; later reads average 52 µs against a median of 28</td>
+</tr>
+<tr>
+<td>The rest of AutoOrtho's Python (open, classify, counters)</td>
+<td>about 0.9 ms</td>
+<td>remainder</td>
+</tr>
+</tbody>
+</table>
+<p>For a far texture (level 3) the open is most of it: 0.71 of 1.23 ms, then the
+first read with its row check, 0.33 ms.</p>
+<p>CPU is not the issue. The worker spent about 9 ms of CPU per level-0 texture
+and 1 to 2.5 ms per far one. If every one of a flight's 4,330 opens were ready
+that is about 10 CPU seconds, under 1 % of the 1,204 the worker used on the
+flight of 2026-11-22. What ready textures cost is X-Plane's time: about 11 s of
+its loader threads over that flight with one thread reading, four to five
+times that with eight, against under 1 s from plain files. For comparison, X-Plane spent 325 s
+in reads of textures that were not ready on that flight.</p>
+<h3 id="findings">Findings</h3>
+<ol>
+<li><strong>The row check runs at every open, not once per file.</strong> The record of
+   verified rows lives on the shared file object, which
+   <code>disk_texture._release_file</code> drops when the last open closes. The first pass
+   in a fresh process cost the same as every later pass (9.9 and 10.0 ms). This
+   is about 4 ms of each level-0 texture and 0.3 ms of every open of a complete
+   texture.</li>
+<li><strong>An open costs 0.5 ms of Python.</strong> It reads and parses the <code>.ddm</code> sidecar
+   and checks the file each time. With eight threads it takes 2.2 to 2.8 ms,
+   because the threads take turns.</li>
+<li><strong>Python makes concurrent readers take turns.</strong> Eight threads read a
+   texture four to five times slower than one. The read in C keeps its speed
+   (26 µs) and is untouched by busy Python threads.</li>
+<li><strong>Textures with chunks the provider has no imagery for are never served
+   from disk.</strong> 14 of the 48 textures cached for this test (open sea around
+   Vágar) had complete cache files and still went through a live tile at every
+   open, because their level-0 rows do not count as exact.</li>
+<li><strong>A live texture answers reads past its end with data.</strong> On a texture
+   served by the live path, a read at or beyond the file size returns a full
+   64 KB every time, even 50 MB past the end, and a read that straddles the end
+   returns 64 KB where 100 bytes remain. A ready texture answers correctly.
+   X-Plane never reads past the end, but any program that reads until
+   end-of-file (an antivirus, an indexer, a copy) never stops: the first
+   version of the test client made 10 million reads of four textures and used
+   608 s of the worker's Python time before it was stopped.</li>
+<li><strong>The file-system library's open path costs about 0.33 ms</strong> whatever the
+   file system does (350 µs against 23 µs for a plain file). No design that
+   keeps the virtual disk gets a far texture below about 0.45 ms.</li>
+</ol>
+<h3 id="the-gates">The gates</h3>
+<ul>
+<li><strong>A (build the native read, S2): open.</strong> Python accounts for 65 to 77 % of
+  what AutoOrtho adds to a plain-file read, above the 50 % the gate asked for.
+  The second criterion is not met: a ready read with the worker busy stayed
+  under 2 ms at the 95th percentile, not above 5 ms. The decision is to
+  build it, but not first: findings 1 and 2 take out about two thirds of
+  AutoOrtho's own cost in Python alone, on every platform, at far lower risk.
+  What is left for S2 is concurrency, and the session reports settle that:
+  X-Plane reads with 17 or more threads, where the read in C is five to ten
+  times faster per texture than AutoOrtho today.</li>
+<li><strong>B (reads that leave the virtual disk, S6): closed.</strong> By its second
+  criterion the gate is open: the round trip adds 190 % to a level-0 texture.
+  That criterion was badly set, relative to a floor too small to matter. In
+  absolute terms the round trip costs 0.4 to 2 ms per texture, about 3 s of
+  loader time over a flight, and about 0.3 % of the worker's CPU, for mechanisms
+  that differ on every platform and give up seasons, the paging model's samples
+  and the wait. Not worth building on these numbers.</li>
+<li><strong>C (native open and getattr, S5): not evaluated as written</strong> (it needs the
+  <code>cruise-cached</code> replay; on 2026-11-25 the gate was rewritten: see "Gates"
+  under "M0. Measure a ready read" below). The evidence points at the open: it is most of a
+  far texture's cost, and with 32 readers it takes 14 ms because the opens
+  take turns. The cheaper answer comes first (finding 2, in Python); S5 is
+  built after S2 if opens still take turns for milliseconds then.</li>
+</ul>
+<h3 id="order-of-work-after-m0">Order of work after M0</h3>
+<p>Ranked for optimization, quality, speed, stability and all platforms alike.
+Each is its own branch.</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Item</th>
+<th>Why now</th>
+<th>Size</th>
+<th>Risk</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>N1</td>
+<td>Reads past the end of a live texture return nothing (finding 5)</td>
+<td>stability: a third program reading a texture can pin the worker</td>
+<td>S</td>
+<td>low</td>
+</tr>
+<tr>
+<td>N2</td>
+<td>Verified rows survive a close (finding 1)</td>
+<td>level-0 textures 10.0 to about 5.8 ms; every complete open 0.3 ms shorter; pure Python, all platforms</td>
+<td>S</td>
+<td>low</td>
+</tr>
+<tr>
+<td>N3</td>
+<td>A cheap open: the parsed cache entry kept in memory, checked against the file's size and time (finding 2)</td>
+<td>far textures 1.23 to about 0.6 ms; less turn-taking with many readers</td>
+<td>S to M</td>
+<td>low</td>
+</tr>
+<tr>
+<td>N4</td>
+<td>Textures with no-imagery chunks served from disk (finding 4)</td>
+<td>29 % of this test's textures; coasts and islands</td>
+<td>M</td>
+<td>medium</td>
+</tr>
+<tr>
+<td>N5</td>
+<td><code>texture_wait_policy</code> (S1)</td>
+<td>the user's choice between quality and smoothness</td>
+<td>S</td>
+<td>low</td>
+</tr>
+<tr>
+<td>N6</td>
+<td>A recorded flight: the share of opens that are ready, and how many reads overlap when they are fast (thread ids added to the read trace)</td>
+<td>the share of ready opens is the number that matters most, and it is still unknown</td>
+<td>M</td>
+<td>low</td>
+</tr>
+<tr>
+<td>N7</td>
+<td>Native reads (S2, then S3)</td>
+<td>X-Plane reads with 17 or more threads: with 16 readers, level 0 from 95.6 to about 16 ms; immune to busy Python</td>
+<td>M</td>
+<td>medium</td>
+</tr>
+<tr>
+<td>N8</td>
+<td><code>read_cost</code> on Linux and macOS (the client and the probe with <code>pread</code>)</td>
+<td>the other platforms measured, not assumed, before N7 ships there</td>
+<td>S</td>
+<td>low</td>
+</tr>
+</tbody>
+</table>
+<p>N1 to N3 are to be re-measured with <code>read_cost</code> before and after. After N2 and
+N3 the expected figures for one thread are about 5.5 ms (level 0), 2.0 ms
+(level 1) and 0.6 ms (level 3). N4 needs care: "the provider has no imagery
+here" must be told apart from a download that failed, or a texture would be
+frozen with a hole in it.</p>
+<p>Not done in M0: the busy and idle runs were made three to five times, not on a
+replayed flight; nothing was measured on Linux or macOS; the share of opens
+that are ready in a real flight is still the figure from before the fixes
+(11 %).</p>
+<h2 id="terms">Terms</h2>
+<ul>
+<li><strong>Texture</strong>: one <code>.dds</code> file X-Plane opens, named <code>row_col_maptype_zoom.dds</code>.</li>
+<li><strong>Level</strong>: one mipmap of a texture. Level 0 is the sharpest (4096 px, or
+  8192 px one zoom above the mesh).</li>
+<li><strong>Ready</strong>: the DDS cache file of the texture holds, on disk and valid, every
+  level X-Plane wants at this open.</li>
+<li><strong>Direct read</strong>: a read answered from the cache file
+  (<a href="../../autoortho/disk_texture.py">disk_texture.py</a>). Today it still runs
+  Python.</li>
+<li><strong>Live read</strong>: a read answered by a <code>Tile</code> in memory, which downloads and
+  builds what is missing.</li>
+<li><strong>Stand-in</strong>: coarser imagery served in place of a level that is not built.</li>
+</ul>
+<h2 id="where-autoortho-is-now">Where AutoOrtho is now</h2>
+<h3 id="the-mount">The mount</h3>
+<p><code>autoortho_fuse.AutoOrtho</code> is an <code>mfusepy.Operations</code> object. mfusepy is a
+ctypes binding: it fills a C <code>fuse_operations</code> struct with Python callbacks and
+calls <code>fuse_main_real</code>. The kernel side is WinFsp or Dokan on Windows, macFUSE
+on a Mac, libfuse on Linux. The whole scenery pack is mounted (DSF, <code>.ter</code>,
+<code>.png</code> and textures), not only the textures.</p>
+<p>Every call X-Plane makes on the pack therefore becomes a Python call on a
+thread the file-system library owns. That thread must take the GIL first. The
+worker's Python is a GIL build (checked on the <code>ao314</code> environment: Python
+3.14.7, <code>sys._is_gil_enabled()</code> is true, switch interval 5 ms).</p>
+<h3 id="what-one-texture-costs-today">What one texture costs today</h3>
+<p>X-Plane reads a texture in 64 KB pieces
+(<a href="../../autoortho/read_pattern.py">read_pattern.py</a>): first the header piece
+(the 128-byte header and the start of level 0), then from the piece that holds
+the start of the level it wants to the end of the file. A 4096 px BC1 texture
+is 11.2 MB:</p>
+<table>
+<thead>
+<tr>
+<th>X-Plane wants</th>
+<th>Bytes read</th>
+<th>Reads</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>level 0 (4096 px, next to the camera)</td>
+<td>11.2 MB</td>
+<td>about 171</td>
+</tr>
+<tr>
+<td>level 1 (2048 px)</td>
+<td>2.8 MB</td>
+<td>about 44</td>
+</tr>
+<tr>
+<td>level 3 (512 px)</td>
+<td>0.2 MB</td>
+<td>about 4</td>
+</tr>
+</tbody>
+</table>
+<p>macFUSE splits each of these into 32 KB pieces, so twice as many calls there.</p>
+<p>For each open of a texture, in Python
+(<a href="../../autoortho/autoortho_fuse.py">autoortho_fuse.py</a>, <code>open</code>):</p>
+<ol>
+<li>Match the path, resolve the map type, note the request for load-ahead.</li>
+<li><code>getortho.open_disk_texture</code>: check no live tile holds the texture, work out
+   the target zoom, ask the paging model which level X-Plane wants, then
+   <code>DynamicDDSCache.open_direct</code>: read the <code>.ddm</code> sidecar (JSON, with the row
+   manifests), check it is not stale, <code>stat</code> the file, pin the entry against
+   eviction.</li>
+<li>If that gives an entry, make a <code>DiskTexture</code>. Otherwise open a live <code>Tile</code>.</li>
+</ol>
+<p>For each read of a direct texture, in Python (<code>_read</code>, then
+<code>DiskTexture.read</code>):</p>
+<ol>
+<li>mfusepy's wrapper: path bytes to <code>str</code>, the result copied into the buffer.</li>
+<li>Match the path again, resolve the map type, check for shutdown and injected
+   faults, find the handle.</li>
+<li>Classify the read (header piece, wanted level) and feed the paging model.</li>
+<li>The first time each level-0 row is read: read the row and check its SHA-256
+   against the manifest. The code means this to happen once per file; M0 found
+   it happens at every open (finding 1).</li>
+<li><code>pread</code> from the cache file. For a partial entry, build the answer from the
+   file's header, stand-in bytes and the file's levels.</li>
+<li>Apply the season colour table, if one applies
+   (<a href="../../autoortho/colour_table.py">colour_table.py</a>, numpy).</li>
+<li>Count the read.</li>
+</ol>
+<h3 id="three-ways-a-read-is-answered">Three ways a read is answered</h3>
+<table>
+<thead>
+<tr>
+<th>Way</th>
+<th>When</th>
+<th>Cost</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Direct, full</td>
+<td>cache file complete and exact at level 0</td>
+<td>the Python above; no tile, no decode</td>
+</tr>
+<tr>
+<td>Direct, partial</td>
+<td>cache file holds the level the paging model expects and coarser (<code>partial_direct_reads</code>)</td>
+<td>the same; a read that wants a finer level switches the open to a live tile</td>
+</tr>
+<tr>
+<td>Live</td>
+<td>anything else</td>
+<td>a <code>Tile</code> in memory, downloads, decode, compress, waits by band</td>
+</tr>
+</tbody>
+</table>
+<h3 id="what-already-predicts">What already predicts</h3>
+<p>All on by default (<a href="../../autoortho/aoconfig.py">aoconfig.py</a>):</p>
+<ul>
+<li>The path ahead: velocity and the SimBrief route, <code>prefetch_lookahead</code> 10
+  minutes, <code>prefetch_radius_nm</code> 30.</li>
+<li>X-Plane's own hints: a DSF open queues its neighbours; a <code>.ter</code> open queues
+  its texture 20 to 45 s before X-Plane reads it (<code>ter_load_ahead</code>).</li>
+<li>The level by distance: <code>paging_prefetch</code> fetches each texture only to the
+  level X-Plane will want <code>paging_lead_seconds</code> (60) from now. The paging
+  constant is measured in flight from the reads themselves.</li>
+<li>Building ahead: <code>predictive_dds_enabled</code> builds the textures in the
+  background and stores them in the DDS cache.</li>
+</ul>
+<h3 id="what-happens-when-a-texture-is-not-ready">What happens when a texture is not ready</h3>
+<ul>
+<li><strong>Wait bands</strong> (<a href="../../autoortho/wait_bands.py">wait_bands.py</a>): a near or
+  middle read waits up to <code>band_max_wait_seconds</code> (6 s) in flight and
+  <code>near_wait_seconds</code> (60 s) while a flight loads; a far read waits
+  <code>far_wait_seconds</code> (0.5 s).</li>
+<li><strong>Quality mode</strong> (<code>prefetch_quality_mode</code>): <code>responsive</code> (bounded wait, then
+  lower-zoom imagery), <code>prefer_target</code> (a short grace period for exact
+  imagery), <code>strict_target</code> (never lower-zoom imagery in level 0, up to
+  <code>strict_target_deadline_sec</code>, 120 s).</li>
+<li><strong>After the wait</strong> (<a href="../read-fallbacks/">read-fallbacks.md</a>): the tile's own
+  bytes, with unbuilt levels upscaled from the nearest coarser built level.
+  <code>low_zoom_base</code> keeps the ZL12 chunks on disk for good, so this is real
+  imagery almost everywhere after a first visit.</li>
+</ul>
+<p>X-Plane reads each texture once and keeps what it got until it opens the
+texture again. Whatever a read is answered with stays on screen until then.</p>
+<h3 id="what-is-measured-and-what-is-not">What is measured, and what is not</h3>
+<table>
+<thead>
+<tr>
+<th>Fact</th>
+<th>Value</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Opens served direct</td>
+<td>476 of 4,330 (11 %)</td>
+<td>flight of 2026-11-22, before the fix that saves background builds and before partial direct reads</td>
+</tr>
+<tr>
+<td>Events in a read trace</td>
+<td>833 for nine textures</td>
+<td>smoke test of <code>AO_READ_TRACE</code></td>
+</tr>
+<tr>
+<td>Worker CPU in the kernel</td>
+<td>44 %</td>
+<td>same flight, inflated by the prefetch loop since fixed</td>
+</tr>
+<tr>
+<td>GIL</td>
+<td>enabled, 5 ms switch interval</td>
+<td><code>ao314</code> environment</td>
+</tr>
+</tbody>
+</table>
+<p>Not measured:</p>
+<ul>
+<li>The share of direct opens since the fixes. The plan's baseline B0 has not
+  been run.</li>
+<li>What a direct read costs, and how that splits between the kernel round trip,
+  the wait for the GIL and the Python work.</li>
+<li>How many <code>getattr</code> and passthrough calls (DSF, <code>.ter</code>, <code>.png</code>) a flight
+  makes.</li>
+</ul>
+<p>The second of these is now measured ("M0 results" above). The first and third
+still need a flight. The rough count made before the measurement, kept here
+because it turned out right about CPU and about latency: 4,330 opens at 44 to 171 reads each is
+200,000 to 700,000 reads a flight. At some tens of microseconds of Python each
+that is 10 to 30 CPU seconds in a worker that used 1,204. If that holds, the
+CPU gain of a native read path is small, and its value is latency: a read that
+has to wait for the GIL while other Python threads work can wait milliseconds,
+many times per texture.</p>
+<h2 id="what-orthostudio-does-for-the-same-cases">What OrthoStudio does for the same cases</h2>
+<p>From its sources (<code>D:\Programs\orthostudio-xp</code>, v2.4.0,
+<code>src/orthostudio/live/</code>):</p>
+<ul>
+<li>Textures are real files in the scenery pack. A planner runs every 2 s and
+  builds, for every texture within 300 km, the level X-Plane will read of it
+  (<code>rings.py</code>: distances measured on probe flights). A finished file replaces
+  the old one with <code>rename</code>.</li>
+<li>X-Plane's read is an NTFS read. OrthoStudio is not involved and cannot delay
+  it.</li>
+<li>At a flight's start its X-Plane plugin holds the loading screen until
+  everything X-Plane will read there is built (<code>gate.py</code>).</li>
+<li>In flight, a texture built late is read coarse. It copies the level below up
+  into the missing one so the result is blur and not the neutral colour. After
+  a jump it did not foresee, what X-Plane already read stays neutral until
+  X-Plane loads the place again.</li>
+<li>On Windows it cannot replace a file X-Plane holds open; it logs that and
+  leaves the file.</li>
+<li>It has no way to know which level X-Plane read. It relies on its measured
+  rings.</li>
+</ul>
+<h2 id="what-we-want">What we want</h2>
+<ol>
+<li><strong>A ready texture costs no Python.</strong> Its reads are answered by native code
+   from the cache file, on the file-system library's own thread, without the
+   GIL.</li>
+<li><strong>Later, a ready texture costs no Python at open either.</strong></li>
+<li><strong>When a texture is not ready, the user decides</strong>, with one setting:</li>
+<li><em>Full quality</em>: the read waits until the texture is built at the zoom the
+     user set. X-Plane may stutter or hold its loading screen longer.</li>
+<li><em>Balanced</em>: today's behaviour.</li>
+<li><em>Never wait in flight</em>: the read is answered at once with the best
+     imagery at hand, as OrthoStudio does. The build goes on behind it.</li>
+<li><strong>Never the wrong bytes.</strong> The native path serves exactly what the Python
+   direct path serves today, byte for byte. On any doubt it hands the read to
+   Python. No I/O error ever reaches X-Plane (it crashes on Windows).</li>
+<li><strong>Every platform keeps working.</strong> Without the native library, or with it
+   switched off, the mount behaves as today.</li>
+</ol>
+<p>Not goals:</p>
+<ul>
+<li>Removing the virtual disk. See "Alternatives".</li>
+<li>Rewriting the file system in another language. The logic that decides what a
+  texture is (target zoom, staleness, seasons, streaming, time exclusion) stays
+  in Python; only the case with nothing left to decide moves.</li>
+</ul>
+<h2 id="constraints">Constraints</h2>
+<p>These come from the code and from earlier incidents. Each one rules out
+something that looks simpler.</p>
+<ol>
+<li><strong>A plain file cannot wait.</strong> Holding a read until a build ends needs
+   something between X-Plane and the file. <em>Full quality</em> therefore needs the
+   virtual disk (or another interception) for every texture that is not ready.</li>
+<li><strong>X-Plane reads once.</strong> A coarse answer stays until X-Plane opens the
+   texture again, which it does only for a sharper level or a scenery load.
+   <em>Never wait</em> cannot promise that the sharp texture appears as soon as it is
+   built.</li>
+<li><strong>The reads are AutoOrtho's measurement of X-Plane.</strong> Each read says which
+   level X-Plane wanted; the paging model is fitted to that. A path that hides
+   reads from AutoOrtho must still report the wanted level, or the model drifts.</li>
+<li><strong>Season colours are applied as bytes are served</strong> (<code>read_time_colours</code>).
+   The cache file holds the photos as downloaded. Bytes X-Plane reads straight
+   from the cache file would have no season.</li>
+<li><strong>One texture name maps to several cache files.</strong> The cache path includes
+   the target zoom, entries may be compressed (zstd), stale, or evicted, and an
+   open pins its entry.</li>
+<li><strong>Level-0 rows are checked against their manifest on first read.</strong></li>
+<li><strong>Windows cannot replace a file X-Plane holds open.</strong></li>
+<li><strong>Three operating systems, two Windows drivers, no administrator rights.</strong></li>
+</ol>
+<h2 id="design">Design</h2>
+<h3 id="overview">Overview</h3>
+<p>A read goes to the first tier that can answer it:</p>
+<pre><code>X-Plane read
+   |
+   v
+kernel driver (WinFsp, Dokan, macFUSE, Linux FUSE)
+   |
+   v
+tier 1  native   handle is in the native table and the bytes are in the file
+   |             -&gt; pread into the reply buffer, count, return        (no GIL)
+   v
+tier 2  Python direct   today's DiskTexture.read (row check, seasons, partial)
+   |
+   v
+tier 3  Python live     Tile: download, build, wait by policy, stand-in
+</code></pre>
+<p>Tier 1 is new. Tiers 2 and 3 are today's code, unchanged. Tier 1 never decides
+anything: it answers only what Python declared answerable when the texture was
+opened.</p>
+<h3 id="part-1-a-native-read-path">Part 1. A native read path</h3>
+<p><strong>The library.</strong> <code>aofast</code>, in C, built next to <code>aopipeline</code> with the same three
+Makefiles and loaded the same way. C and not Rust because the toolchain, the
+build scripts and the packaging for three systems already exist for C; a Rust
+library would add a toolchain to every build for about 500 lines of code. The
+code is small enough that C's risks are manageable with the tests below.</p>
+<p><strong>The hook.</strong> mfusepy builds the <code>fuse_operations</code> struct in <code>FUSE.__init__</code>
+and passes it to <code>fuse_main_real</code>. A subclass replaces the struct's <code>read</code>
+field with <code>aofast_read</code> before the mount starts and gives the library the
+Python callback it replaced. <code>aofast_read</code> has the standard signature, the same
+in the FUSE 2 API (Windows, Mac) and FUSE 3 (Linux). The offset of <code>fh</code> inside
+<code>fuse_file_info</code> differs by platform; Python reads it from mfusepy's ctypes
+struct and passes it at start, so the C code includes no FUSE header.</p>
+<p><strong>The handle table.</strong> A fixed array of slots (4,096 to start). When Python's
+<code>open</code> gets a <code>DiskTexture</code>, it registers it:</p>
+<pre><code>aofast_register(os_handle, file_size, level_table, finest_level,
+                standin_block, flags) -&gt; slot
+</code></pre>
+<p>and returns to FUSE a file handle with a tag bit set and the slot in the low
+bits. Untagged handles (live tiles, DSF, <code>.ter</code>) go straight to the Python
+callback, at the cost of one comparison.</p>
+<p><strong>A read, in <code>aofast_read</code>:</strong></p>
+<ol>
+<li><code>fh</code> not tagged, or the fast path switched off: call the Python callback.</li>
+<li>Take the slot (reference count up; a slot being released refuses).</li>
+<li>Clip the range to the file size. Classify the read with the same rules as
+   <code>read_pattern.classify</code> (header piece, wanted level), kept in the slot's
+   cursor.</li>
+<li>Decide whether the file can answer:</li>
+<li>the range lies in levels the slot holds, or is the incidental part of a
+     finer level (then stand-in bytes, as <code>DiskTexture._standin</code> builds them);</li>
+<li>every level-0 row in the range is marked verified;</li>
+<li>no season table applies to the slot.
+   If not: call the Python callback. It answers through tier 2 and updates the
+   slot (marks rows verified, or switches the open to a live tile and clears
+   the tag's slot).</li>
+<li><code>pread</code> (Windows: <code>ReadFile</code> with an <code>OVERLAPPED</code> offset) straight into the
+   reply buffer. A short read or an error: call the Python callback, which
+   marks the file bad as today.</li>
+<li>Add to the slot's counters: reads, bytes, and the wanted level if this read
+   revealed it.</li>
+</ol>
+<p><strong>Statistics without Python.</strong> Python drains the counters of every slot once a
+second and at release, and feeds <code>dds_direct_reads</code> and the paging model
+(<code>note_texture_wanted</code>) from them. The model gets the same samples as today, a
+second later.</p>
+<p><strong>The read trace.</strong> With <code>AO_READ_TRACE</code> set, the fast path is off, so a trace
+still holds every read with its latency. A trace records behaviour, not this
+path's speed.</p>
+<p><strong>Lifetime.</strong> <code>release</code> in Python unregisters the slot, waits for its reference
+count to reach zero, then closes the <code>DiskTexture</code>, which unpins the cache
+entry. Eviction cannot remove a file a slot uses, because the entry is pinned
+for as long as the <code>DiskTexture</code> lives, as today.</p>
+<p><strong>Switch.</strong> <code>[streaming] native_direct_reads</code>, default off until stage S2's
+gate passes, then on. Off, or the library missing, is exactly today.</p>
+<h3 id="part-2-three-things-the-native-path-must-learn-to-keep">Part 2. Three things the native path must learn to keep</h3>
+<p>Part 1 alone hands many reads back to Python. Three additions close that:</p>
+<ul>
+<li><strong>Row checks (S3).</strong> Today the first read of each level-0 row in a process
+  goes to Python for its SHA-256. For a near texture opened for the first time
+  in a session that is every level-0 read. Either the library checks the row
+  itself (one small SHA-256 implementation, the digests passed at register), or
+  the check moves off the read path: verified once when the file is stored by
+  this process, and in the background at first open otherwise. M0's numbers
+  choose between them.</li>
+<li><strong>Season colours (S3).</strong> <code>colour_table.apply</code> maps the two RGB565 colours of
+  each block through a 65,536-entry table. In C that is a loop over the reply
+  buffer. The table is passed at register and replaced when the season
+  changes.</li>
+<li><strong>Open and getattr (S5).</strong> A ready table in the library, keyed by texture
+  name, filled by Python when a cache entry becomes servable and cleared when
+  it is evicted, goes stale, or the zoom or season settings change. A native
+  <code>open</code> that finds the name answers without Python and queues a note for
+  Python (the request, the pin). Built only if M0 shows that opens and
+  <code>getattr</code> calls cost enough to matter.</li>
+</ul>
+<h3 id="part-3-one-setting-for-what-happens-when-a-texture-is-not-ready">Part 3. One setting for what happens when a texture is not ready</h3>
+<p>A new setting, shown in the UI as <strong>"When scenery is not ready"</strong>, that sets
+the existing knobs together. No new mechanism.</p>
+<p><code>[streaming] texture_wait_policy</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>In flight</th>
+<th>While a flight loads</th>
+<th>Level 0 may hold lower-zoom imagery</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>quality</code></td>
+<td>waits up to <code>strict_target_deadline_sec</code> (120 s)</td>
+<td>waits (60 s per read, as today)</td>
+<td>no (<code>strict_target</code>)</td>
+</tr>
+<tr>
+<td><code>balanced</code> (default)</td>
+<td>near and middle 6 s, far 0.5 s</td>
+<td>60 s</td>
+<td>yes, after the wait</td>
+</tr>
+<tr>
+<td><code>smooth</code></td>
+<td>no wait in any band</td>
+<td>60 s</td>
+<td>yes, at once</td>
+</tr>
+</tbody>
+</table>
+<p>Notes on each:</p>
+<ul>
+<li><code>quality</code> keeps a deadline. Without one, a provider that stops answering
+  would freeze X-Plane for good. After the deadline the read is answered as a
+  fallback is today and counted.</li>
+<li><code>smooth</code> still waits on the loading screen. X-Plane is not drawing then, so a
+  wait costs no stutter, and OrthoStudio holds the loading screen too. In
+  flight a read is answered with the tile's own bytes: built levels as they
+  are, unbuilt levels upscaled from the nearest coarser one, never a neutral
+  colour where any imagery exists. The build X-Plane's read started keeps the
+  reader's priority, so the texture is ready for X-Plane's next open.</li>
+<li>In <code>smooth</code>, constraint 2 applies: the coarse texture stays until X-Plane
+  opens it again. The doc and the UI text must say so.</li>
+<li>A user who sets the individual knobs keeps them: the policy only supplies
+  defaults for values not set by hand, as auto-tuning does.</li>
+</ul>
+<p>This part is independent of the native path and is the part users see. It can
+ship first.</p>
+<h3 id="part-4-reads-that-leave-the-virtual-disk-only-if-m0-asks-for-it">Part 4. Reads that leave the virtual disk (only if M0 asks for it)</h3>
+<p>After Part 1 a ready read still makes the kernel round trip: X-Plane to the
+driver, to the worker, and back. If M0 shows that this round trip, and not
+Python, is most of a ready read's cost, three mechanisms can remove it. Each
+decides per open, not per read, so each needs the file to be right for the
+whole open.</p>
+<table>
+<thead>
+<tr>
+<th>Mechanism</th>
+<th>System</th>
+<th>How</th>
+<th>Not verified</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FUSE passthrough</td>
+<td>Linux 6.9+, libfuse 3.17+</td>
+<td>at open, the worker hands the kernel a descriptor of the cache file; the kernel serves the reads</td>
+<td>privileges it needs; mfusepy support</td>
+</tr>
+<tr>
+<td>Projected File System</td>
+<td>Windows 10 1809+</td>
+<td>the pack becomes a projected folder; a file is filled on first read by a callback that may wait, and is an ordinary file afterwards</td>
+<td>whether a file can be filled level by level; the optional Windows feature must be enabled once with administrator rights</td>
+</tr>
+<tr>
+<td>Symbolic link answer</td>
+<td>all</td>
+<td>the mount reports a ready texture as a link to its cache file; the system opens the cache file itself</td>
+<td>WinFsp and Dokan support for links that leave the mount; attribute caching when a texture changes from link to file</td>
+</tr>
+</tbody>
+</table>
+<p>What every one of them has to solve (the constraints above):</p>
+<ul>
+<li><strong>Seasons (4).</strong> The file must already hold the season's colours, or the
+  mechanism is used only where no table applies.</li>
+<li><strong>The paging model (3).</strong> AutoOrtho sees the open, not the reads. The model
+  would be fitted on the textures that were not ready only.</li>
+<li><strong>A wrong level (1, 2).</strong> If the file holds levels 3 and coarser and X-Plane
+  reads level 1, nothing can intercept. So in <code>quality</code> only complete files
+  qualify; in <code>smooth</code> a partial file must have its missing levels filled with
+  upscaled imagery first.</li>
+<li><strong>Replacing a file X-Plane holds (7).</strong></li>
+</ul>
+<p>None of this is designed further here. Stage S6 is a spike per mechanism, run
+only if the gate in M0 opens.</p>
+<h2 id="alternatives-considered">Alternatives considered</h2>
+<table>
+<thead>
+<tr>
+<th>Alternative</th>
+<th>Why not</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>No virtual disk, real files only (OrthoStudio's model)</td>
+<td>Cannot wait in flight (constraint 1), so no <em>full quality</em> mode, and a wrong prediction shows until the next scenery load.</td>
+</tr>
+<tr>
+<td>Rewrite the whole file system in C or Rust</td>
+<td>The decisions live in nearly 30,000 lines of Python that change every release. The hot case is one function.</td>
+</tr>
+<tr>
+<td>Free-threaded Python (3.14t)</td>
+<td>Would remove the wait for the GIL without native code. Every C extension in the worker would have to support it (numpy, zstandard, the ctypes libraries are fine; the rest is unknown), and per-call Python cost stays. Worth one run in M0 if it starts; not a plan.</td>
+</tr>
+<tr>
+<td>Serve the file through memory mapping in Python</td>
+<td>Saves the <code>pread</code>, not the callback or the GIL.</td>
+</tr>
+<tr>
+<td>Do nothing; partial direct reads are enough</td>
+<td>Possible. M0 decides.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="implementation-plan">Implementation plan</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>What it buys</th>
+<th>Size</th>
+<th>Risk</th>
+<th>Depends on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>M0</td>
+<td>Measure a ready read</td>
+<td>the decision for every stage below</td>
+<td>S</td>
+<td>low</td>
+<td>B0 scenarios of the performance plan</td>
+</tr>
+<tr>
+<td>S1</td>
+<td><code>texture_wait_policy</code></td>
+<td>the user's choice between quality and smoothness</td>
+<td>S</td>
+<td>low</td>
+<td>nothing</td>
+</tr>
+<tr>
+<td>S2</td>
+<td>Native reads for complete textures</td>
+<td>ready reads without Python or GIL</td>
+<td>M</td>
+<td>medium</td>
+<td>M0 gate A</td>
+</tr>
+<tr>
+<td>S3</td>
+<td>Partial entries, row checks, seasons in the native path</td>
+<td>the same for far textures, first opens and season users</td>
+<td>M</td>
+<td>medium</td>
+<td>S2</td>
+</tr>
+<tr>
+<td>S4</td>
+<td>Flights against OrthoStudio (deferred)</td>
+<td>proof, or the next gap</td>
+<td>M</td>
+<td>low</td>
+<td>S1 to S3</td>
+</tr>
+<tr>
+<td>S5</td>
+<td>Native open and getattr</td>
+<td>opens without Python</td>
+<td>M</td>
+<td>medium</td>
+<td>M0 gate C</td>
+</tr>
+<tr>
+<td>S6</td>
+<td>Passthrough spikes</td>
+<td>reads without the kernel round trip</td>
+<td>L</td>
+<td>high</td>
+<td>M0 gate B</td>
+</tr>
+</tbody>
+</table>
+<p>S1 can be done at any time. S2 and S3 are one branch each. S5 and S6 are built
+only if their gate opens.</p>
+<p>M0 is done. It added four items ahead of S2 and closed S6: the order to follow
+is the table "Order of work after M0" near the top of this file.</p>
+<h3 id="m0-measure-a-ready-read">M0. Measure a ready read</h3>
+<p><strong>Why.</strong> The design assumes Python and the GIL are what a ready read costs. If
+it is the kernel round trip instead, Part 1 buys little and Part 4 is the work.
+If neither is large, this plan stops at S1.</p>
+<p><strong>Changes.</strong></p>
+<ul>
+<li><code>tools/bench/read_cost.py</code>: replays one recorded read pattern (opens, offsets,
+  lengths, in order, as fast as they return and then on the trace's timeline)
+  against three targets and reports per-read and per-texture latency (p50, p95,
+  p99) and the CPU seconds of every process involved:</li>
+<li>the cache files themselves, on NTFS: the floor;</li>
+<li>the same files behind a passthrough file system written in C (WinFsp
+     ships one as a sample): the kernel round trip alone;</li>
+<li>AutoOrtho's mount with every texture ready: the round trip plus Python.</li>
+<li>The same replay with the worker busy: a second scenario prefetching and
+  building elsewhere at the same time. This shows the wait for the GIL.</li>
+<li>Counters in the mount, per call type: <code>getattr</code>, <code>open</code>, <code>read</code>, <code>release</code>,
+  split into texture and passthrough (DSF, <code>.ter</code>, <code>.png</code>), with total time.
+  They stay in after M0: they are cheap and every later gate reads them.</li>
+<li>The read trace's <code>read</code> event gains the tier that answered (direct, partial,
+  live).</li>
+</ul>
+<p><strong>Gates.</strong></p>
+<ul>
+<li><strong>A (build S2):</strong> Python and the GIL account for at least half of the
+  difference between targets 3 and 1, or the p95 of a ready read with the
+  worker busy is above 5 ms.</li>
+<li><strong>B (run S6):</strong> after subtracting what S2 removes, the round trip (target 2
+  minus target 1) times the reads of a flight is more than 5 % of the worker's
+  CPU, or adds more than 20 % to the time X-Plane takes to load a ready
+  texture.</li>
+<li><strong>C (build S5):</strong> ~~<code>open</code> plus <code>getattr</code> on textures take more than 5 % of
+  the worker's CPU on <code>cruise-cached</code>~~. Replaced on 2026-11-25: like gate B's
+  second criterion, it measured the wrong thing. An open costs X-Plane time,
+  not the worker's CPU: 4,330 opens of a flight at the old 0.5 ms are about
+  2 s, near 0.2 % of the 1,204 CPU seconds of the flight of 2026-11-22, so
+  the gate could never open, while sixteen readers waited 3.7 to 4.5 ms per
+  open for their turn. The new gate is read from a <strong>recorded flight</strong> with
+  <code>AO_READ_TRACE</code> (<code>python -m autoortho.read_trace &lt;file&gt;</code>) and opens when
+  both hold:</li>
+<li>at least half of the texture opens are ready (<code>ready_share</code> &gt;= 0.5):
+     a native open only helps those;</li>
+<li>the open is a large part of a ready texture's time at the flight's own
+     concurrency: <code>ready_open_time_share</code> &gt; 0.25, or the p95 of
+     <code>ready_open_ms</code> &gt; 2 ms.</li>
+</ul>
+<p>S5 also has a cost the old gate did not weigh: the open feeds load-ahead
+  and the paging model and decides the zoom and the partial level, which a
+  native open would have to defer to Python. Late notes mean later
+  prediction, and prediction misses cost X-Plane far more than opens do.</p>
+<p><strong>Done when</strong> the three targets and both worker states are measured three times
+each on an idle PC, and this file records the numbers and which gates opened.</p>
+<h3 id="s1-texture_wait_policy">S1. <code>texture_wait_policy</code></h3>
+<p><strong>Changes.</strong></p>
+<ul>
+<li>The setting in <a href="../../autoortho/aoconfig.py">aoconfig.py</a> and the settings
+  registry, with the table of Part 3 as its presets. It supplies
+  <code>prefetch_quality_mode</code>, <code>band_max_wait_seconds</code>, <code>far_wait_seconds</code> and the
+  strict deadline where the user has not set them.</li>
+<li><code>wait_bands.wait_seconds</code> returns 0 for every band in flight under <code>smooth</code>.</li>
+<li>The UI: one choice of three with a sentence each on what the pilot will see.
+  <code>docs/config.md</code>.</li>
+<li>Counters per policy: reads that waited, total wait, reads answered with a
+  stand-in in level 0 or 1.</li>
+</ul>
+<p><strong>To check while implementing.</strong> How <code>strict_target</code> and the wait bands combine
+today inside <code>Tile.read_dds_bytes</code>, and what a read is answered with when the
+strict deadline passes.</p>
+<p><strong>Tests.</strong> A near read of an unbuilt texture, with downloads held back: under
+<code>smooth</code> it returns in under 50 ms with upscaled imagery and the build is still
+queued at the reader's priority; under <code>quality</code> it returns only when the build
+ends, with exact bytes; under <code>balanced</code> as today. A hand-set
+<code>band_max_wait_seconds</code> survives a policy change.</p>
+<p><strong>Done when</strong> on the <code>load</code> and <code>cruise-cold</code> replays <code>smooth</code> shows no
+in-flight read above 100 ms, and <code>quality</code> shows no level-0 read answered with
+lower-zoom imagery before the deadline.</p>
+<h3 id="s2-native-reads-for-complete-textures">S2. Native reads for complete textures</h3>
+<p><strong>Changes.</strong></p>
+<ul>
+<li><code>autoortho/aopipeline/aofast.c</code> and <code>.h</code>: the slot table, <code>aofast_read</code>,
+  register, unregister, drain; <code>AoFast.py</code>, the ctypes wrapper. Added to the
+  three Makefiles and to the packaging.</li>
+<li><a href="../../autoortho/autoortho_fuse.py">autoortho_fuse.py</a>: the <code>FUSE</code> subclass
+  that swaps <code>read</code>; <code>open</code> registers a complete <code>DiskTexture</code> with no season
+  table and returns a tagged handle; <code>release</code> unregisters; a one-second drain
+  feeds the counters and the paging model.</li>
+<li>In this stage a slot answers only what needs no check: levels 1 and coarser,
+  and level-0 rows already verified. Everything else goes to tier 2, which
+  marks rows verified in the slot as it checks them.</li>
+<li><code>[streaming] native_direct_reads</code>.</li>
+</ul>
+<p><strong>Risks.</strong> A fault in C takes the worker down, and the mount with it. The code
+keeps to fixed arrays, bounds-checks every offset against the slot's file size,
+and holds no pointer into Python memory after register. Handle reuse: a slot
+carries a generation number in the tagged handle, so a late read on a released
+handle goes to Python and not to another texture's file.</p>
+<p><strong>Tests.</strong></p>
+<ul>
+<li>Byte equality: for a set of cached textures (4096 and 8192 px, BC1 and BC3),
+  every read of a recorded pattern returns the same bytes through tier 1 and
+  tier 2.</li>
+<li>Concurrency: sixteen threads reading one slot while another releases it; no
+  read returns another texture's bytes, none crashes.</li>
+<li>Fallbacks: a truncated file, a file deleted under the slot, a read past the
+  end, an untagged handle. Each ends in tier 2's answer.</li>
+<li>The library absent: the mount starts and serves as today.</li>
+<li>An address-sanitizer build of the library run under the same tests on Linux.</li>
+</ul>
+<p><strong>Done when</strong> on <code>read_cost.py</code> a ready read through the mount is within 20 %
+of the C passthrough file system (target 2) at p50 and p95, idle and with the
+worker busy, and byte equality holds on every scenario.</p>
+<h3 id="s3-partial-entries-row-checks-and-seasons">S3. Partial entries, row checks and seasons</h3>
+<p><strong>Changes.</strong></p>
+<ul>
+<li>Partial entries: the slot holds <code>finest_level</code> and the stand-in block; the
+  incidental bytes of finer levels are tiled from it, as <code>_standin</code> does. A
+  read that wants a finer level goes to Python, which switches the open to a
+  live tile.</li>
+<li>Row checks: the choice made from M0's numbers (in the library, or off the
+  read path).</li>
+<li>Seasons: the table passed at register, applied in the library; a season
+  change replaces the table of every slot.</li>
+</ul>
+<p><strong>Tests.</strong> S2's byte-equality suite on partial entries and with a season table.
+A corrupted level-0 row is still caught and the entry dropped. A season change
+during a read returns a buffer coloured wholly by one table.</p>
+<p><strong>Done when</strong> on <code>cruise-cached</code> at least 95 % of the reads of direct textures
+are answered by tier 1, with and without seasons.</p>
+<h3 id="s4-flights-against-orthostudio">S4. Flights against OrthoStudio</h3>
+<p><strong>Deferred (2026-11-25), outside this plan's definition of done.</strong> No
+decision in this plan waits on it: turning <code>native_direct_reads</code> on by
+default needs CI's libraries and one AutoOrtho flight with it on; S5 needs
+gate C, read from that flight's trace; the wait policy needs the replays
+and a flight under <code>balanced</code> and <code>smooth</code>. S4 measures the wider goal,
+AutoOrtho against OrthoStudio XP, and is kept as its own comparison.</p>
+<p>The comparison the performance plan's definition of done asks for (items 1 to
+4), flown with OrthoStudio's test pilot on the same scripted paths, the two
+programs interleaved in one session, cold and warm. AutoOrtho is flown under
+<code>balanced</code> and under <code>smooth</code>. Reported: each program's CPU and memory, the
+rest of the machine's CPU (antivirus, kernel), disk writes, X-Plane's loading
+times and long frames, and sharpness of the test pilot's screenshots.</p>
+<p><strong>Done when</strong> the table is in this file.</p>
+<h3 id="s5-native-open-and-getattr-gate-c">S5. Native open and getattr (gate C)</h3>
+<p>As Part 2 describes. The difficult part is keeping the ready table true: every
+event that makes a cache entry unservable (eviction, staleness, a zoom or
+season setting, a live tile taking the texture) must clear its row before the
+change takes effect. The table is therefore cleared in the same critical
+section that pins and unpins entries in <code>DynamicDDSCache</code>.</p>
+<h3 id="s6-passthrough-spikes-gate-b">S6. Passthrough spikes (gate B)</h3>
+<p>One spike of two to three days per mechanism, each answering the "not
+verified" column of Part 4 on a real mount with X-Plane reading. A spike ends
+with a go or no-go and a measured read cost, not with shipped code.</p>
+<h2 id="risks-across-the-plan">Risks across the plan</h2>
+<ul>
+<li><strong>The gain is small.</strong> The rough count above says the CPU saved may be 1 to
+  3 % of the worker. M0 exists to find that out for two days of work and not
+  after three weeks.</li>
+<li><strong>Two paths to keep equal.</strong> Tier 1 and tier 2 must return the same bytes
+  for good. The byte-equality suite runs in CI on every platform that builds
+  the library.</li>
+<li><strong>Dokan and WinFsp differ</strong> in how they call <code>read</code> (threads, buffer
+  sizes). S2's tests run on both.</li>
+<li><strong>Fewer samples for the paging model, later.</strong> Tier 1 keeps them (drained
+  counters). Part 4 would lose them; that is one of the reasons it is last.</li>
+</ul>
+<h2 id="definition-of-done">Definition of done</h2>
+<ol>
+<li><code>texture_wait_policy</code> exists with three values, is in the UI and the docs,
+   and each value does what Part 3's table says on the replays.</li>
+<li>With <code>native_direct_reads</code> on, a ready read costs within 20 % of a C
+   passthrough file system, idle and with the worker busy.</li>
+<li>At least 95 % of the reads of direct textures are answered without Python
+   on <code>cruise-cached</code>.</li>
+<li>No read returns bytes that differ from today's direct path.</li>
+<li>With the library missing or the setting off, behaviour and tests are as
+   before this plan.</li>
+<li>~~The flights of S4 are recorded here, AutoOrtho under <code>balanced</code> and
+   <code>smooth</code>.~~ S4 is deferred (see S4). Instead: one AutoOrtho flight with
+   <code>AO_READ_TRACE</code> and <code>native_direct_reads</code> on, partly under <code>smooth</code>, ends
+   with no crash and no native fallback beyond the expected ones, and its
+   trace decides gate C.</li>
+<li>Gates B and C are recorded as open or closed, with their numbers.</li>
+</ol>
+<h2 id="open-questions">Open questions</h2>
+<ul>
+<li>What a ready read costs today and where (M0).</li>
+<li>How X-Plane's reads arrive through Dokan and WinFsp: the same 64 KB pieces,
+  or merged or split.</li>
+<li>Whether the first-read row check should stay on the read path at all.</li>
+<li>Whether <code>smooth</code> should also shorten the loading-screen wait for users who
+  prefer a fast start to a sharp one. Left at 60 s here.</li>
+<li>The "not verified" column of Part 4.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

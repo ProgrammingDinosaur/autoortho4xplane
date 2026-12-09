@@ -1,0 +1,2118 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../resource-usage-plan/">
+      
+      
+        <link rel="next" href="../self-updater/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Roadmap: the open performance work in one sequence - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#roadmap-the-open-performance-work-in-one-sequence" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Roadmap: the open performance work in one sequence
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../governor-behind-detection-plan/" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0 (draft)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#the-plans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The plans
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-sequence" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The sequence
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#releases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Releases
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rules-of-the-order" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rules of the order
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-can-fall-away" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What can fall away
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#specified-once" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Specified once
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#next-action" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Next action
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#the-plans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The plans
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-sequence" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The sequence
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#releases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Releases
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rules-of-the-order" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rules of the order
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-can-fall-away" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What can fall away
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#specified-once" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Specified once
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#next-action" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Next action
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="roadmap-the-open-performance-work-in-one-sequence">Roadmap: the open performance work in one sequence</h1>
+<p>Date: 2026-11-29. Updated 2026-12-01: step 1 flown, step 1b added, and
+the cross-plan points an outside review found (gate W, T5's need of T2,
+P0 carrying the performance plan's baseline, Linux and macOS as beta).
+Updated 2026-12-02: R14 found (a queue for the interpreter lock), K6
+decided, step 1c added for the native open; step 1b done. Updated
+2026-12-05: the reference flight (ref1) flown and replayed warm twice;
+K4 reopened by what the replays showed (R17) and fixed, step 2a added
+for its replay; gates W, R and M read on ref1. Step 2a done the same day:
+K4 closed, 100 % ready in flight warm. Gate 0 passes on ref1. B0's rounds
+1 and 2 ran the same day; B1's runs are to be run again at the packaged
+wait policy. Updated 2026-12-06: the slow flight (heli1) flown, Gate 0
+final: it passes. The sequence is redrawn without the planner (P2, P4)
+and with the prefetcher patches as step 3a; gates W, R and M read on
+heli1. Steps 3 and 3a built and replayed the same day: their exit is
+met (decided, step 3a), a flight is to do. The 3.5.0 releases added ("Releases" below).
+Updated 2026-12-07: B1 run again at <code>balanced</code>; step 2 done. Step 1c run on a
+real mount and merged for 3.5.0; its replay met K2's rule, and so did its
+flight the same evening, so it is on by default on every system (decided the
+same day); the upgrade test passed. R19 found on that flight and fixed.
+No beta: what is built is released as 3.5.0, and step 6 goes into 3.6.0
+(decided 2026-12-07). Updated 2026-12-08: the native tests passed on a Mac at
+GitHub, R19's fix is replayed, pull request 537 is merged in and tested. The flight at
+the packaged settings is flown ("The flight on Balanced"). It showed R20, R21 and R22, which are
+fixed, and confirmed on a second flight the same day ("The second flight on Balanced").</p>
+<p>This file holds the order and the state of the work, nothing else. Each
+plan keeps its own evidence, design, gates and "done when". When a stage
+changes state, change it here and in its plan's status line.</p>
+<h2 id="the-plans">The plans</h2>
+<table>
+<thead>
+<tr>
+<th>Plan</th>
+<th>The question it answers</th>
+<th>State</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="../resource-usage-plan/">resource-usage-plan.md</a></td>
+<td>Where RAM and CPU go by design</td>
+<td>implemented</td>
+</tr>
+<tr>
+<td><a href="../performance-gap-plan/">performance-gap-plan.md</a></td>
+<td>The gap to OrthoStudio XP Live</td>
+<td>implemented in code; its baseline is measured (step 2, 2026-12-07): much cheaper on cached ground, no cheaper on new ground; definition of done 5 and 8 fail. Step 11 is left</td>
+</tr>
+<tr>
+<td><a href="../hybrid-read-path-plan/">hybrid-read-path-plan.md</a></td>
+<td>What a ready texture costs to serve</td>
+<td>closed 2026-11-25</td>
+</tr>
+<tr>
+<td><a href="../ready-share-plan/">ready-share-plan.md</a></td>
+<td>Is what was built still there next time</td>
+<td>flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c) and flown 2026-12-07, which closes K2; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: <code>smooth</code> gave a new texture's base level no wait) found and fixed 2026-12-05 on branch <code>fix/r18-coarse-missing-color</code>: confirmed on a replay, merged and flown 2026-12-07. R19 (the memory cleanup stopped all of Python) found on that flight, fixed the same day, replayed 2026-12-08; Python's own full collections are left</td>
+</tr>
+<tr>
+<td><a href="../prediction-plan/">prediction-plan.md</a></td>
+<td>What is built ahead, and when</td>
+<td>proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6)</td>
+</tr>
+<tr>
+<td><a href="../in-place-texture-plan/">in-place-texture-plan.md</a></td>
+<td>How a texture is stored and served</td>
+<td>proposal, not started; gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="the-sequence">The sequence</h2>
+<p>Stage letters: K ready share, P prediction (PF: the prefetcher patches
+that Gate 0 put in the planner's place), T in-place texture.</p>
+<table>
+<thead>
+<tr>
+<th>Step</th>
+<th>What</th>
+<th>Stages</th>
+<th>Size</th>
+<th>Decides</th>
+<th>Needs</th>
+<th>State</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Fly the central Mexico route twice with a read trace, read the traces</td>
+<td>K1 to K6</td>
+<td>2 flights</td>
+<td>K2 and K6 closed or built; native reads on by default (K5); the cache budget</td>
+<td>nothing</td>
+<td><strong>done 2026-12-01</strong>: K1, K3, K5, budget pass; K4 6.0 % (target 5 %); K2, K6 open (R14). The cache store race found by the review fixed</td>
+</tr>
+<tr>
+<td>1b</td>
+<td>Find the wait of native opens and releases (R14); native reads on by default on Windows; the trace counts native reads per handle, records <code>.ter</code> and <code>.dsf</code> opens and costs less (R16); the replay fails on read errors and reads counters per run</td>
+<td>K5, K6, R15, R16</td>
+<td>S</td>
+<td></td>
+<td>step 1</td>
+<td>done 2026-12-02. R14: a queue for the interpreter lock, which no Python change removes; K6 decided. Native reads on by default on Windows; trace, replay and sampler fixed. CI rebuilt the native libraries (aofast 1.2.0)</td>
+</tr>
+<tr>
+<td>1c</td>
+<td>The native open: <code>aofast.c</code> answers a ready texture's <code>getattr</code>, <code>open</code> and <code>release</code>; the first read calls Python once. Design first</td>
+<td>K2, S5 of the hybrid plan</td>
+<td>M to L</td>
+<td>K2 closed on one flight</td>
+<td>step 1b; its table of ready textures is the first piece of the texture table; may overlap step 2</td>
+<td>design proposed 2026-12-05 (ready share plan, under K6): a late open in C for textures in a ready table, the first read calls Python once, an unread open never does. Its step 1 (2026-12-05): warm, every unread open is of a ready texture; cold, 10 % of them (26 % of their time), the rest being textures not ready (the late open left open). Code written 2026-12-06, off by default (<code>[streaming] native_open</code>). 2026-12-07: run on a real mount (same bytes on and off, no read errors), compiled and tested on Linux, and merged: it goes into 3.5.0. The warm replay of ref1 on an idle PC met K2's rule (2026-12-07: unread opens 0.31 ms on against 0.79 ms off, 10.8 s against 16.7 s per 25 minutes). <strong>Flown 2026-12-07</strong>: on cached ground C answered 99 to 100 % of the opens and K2's rule holds. On by default on every system (decided the same day), mounted on Linux, never mounted on a Mac; its tests passed on a Mac at GitHub. <strong>Done 2026-12-07</strong></td>
+</tr>
+<tr>
+<td>2</td>
+<td>Measure: trace fields, simulator, scorecard, reference traces; memory, writes and live reads by kind; the performance plan's B0 and its gates</td>
+<td>P0 (the in-place plan's T0 and the performance plan's B0 are part of it)</td>
+<td>M</td>
+<td>Gate 0 (patch the prefetcher or build the planner); gates W, R, M (how much of the in-place plan is built); the performance plan's open gates</td>
+<td>step 1b</td>
+<td>tools built 2026-12-02 (trace fields, scorecard, simulator, counters). Read from the 2026-12-01 flights: rings measured over the ground, F7 holds, Gate 0 passes provisionally on flight A (prediction plan, "P0 status"). Reference flight ref1 flown cold 2026-12-04 and replayed warm three times: ready in flight 10 % cold; 84 %, 86 % and, after step 2a, 100 % warm; F7 holds again; gates W open and M open on the cold flight only, R closed. The replay now puts back the reads native code answered. Gate 0 from the simulator on ref1 2026-12-05: passes (patched 97.6 % in flight at 36 Mbit/s, about 29 Mbit/s needed; current 56 %). B0's protocol decided and set up 2026-12-05 (performance plan, section 0: the code before the plan against this branch, scenarios cut from ref1, <code>tools/bench/b0.py</code>); later that day run by sections (a round each, about two hours, a third only if a check is still open), with imagery quality (definition of done 10) in its report. Rounds 1 and 2 ran 2026-12-05 (performance plan, "Baseline B0: rounds 1 and 2"): cached CPU halved, read p95 down three to five times in cruise, item 6 closed by its gate; definition of done 5, 6 (memory) and 8 fail; but B1 ran under the user's <code>smooth</code> wait policy, so 10 was not a fair comparison, and B1's runs were run again at <code>balanced</code> on 2026-12-07 (performance plan, "B1 at <code>balanced</code>"): on cached ground CPU down 65 %, memory down 59 %, read p95 from 44 to 1.4 ms; on new ground no cheaper (CPU up 2.6 %, memory up 11 %); imagery quality not lower; definition of done 6 now passes, 5 and 8 fail. The slow flight heli1 flown 2026-12-06 and simulated: patched 99 %, Gate 0 final, with F9 and a shorter lead added to the patches (prediction plan, "Gate 0 on heli1"). <strong>Done 2026-12-07</strong></td>
+</tr>
+<tr>
+<td>2a</td>
+<td>K4 again: partial entries served in flight from the levels they hold (ready share plan, R17); a third warm replay of ref1</td>
+<td>K4</td>
+<td>S</td>
+<td>K4 closed; step 2's warm baseline</td>
+<td>ref1's cache</td>
+<td><strong>done 2026-12-05</strong>: 9,319 of 9,319 opens that read in flight served from the cache, none refused or fallen back; K4 closed; the warm baseline</td>
+</tr>
+<tr>
+<td>3</td>
+<td>True track, vertical speed, turn rate; the ring model saved per screen; waste counted in the prefetch ledger</td>
+<td>P1</td>
+<td>S</td>
+<td>path error under 5 degrees</td>
+<td>nothing; may overlap step 2</td>
+<td><strong>built 2026-12-06</strong>, exit passes: 0.1 to 0.2 degrees at the median on the three traces (3 to 10 before); the ring constant fits at 3,665 to 3,685 and is kept per screen (prediction plan, "P1 and PF status")</td>
+</tr>
+<tr>
+<td>3a</td>
+<td>Today's prefetcher patched: a corridor around the path, looked at every cycle, ordered by ring crossing, along the true track, a share kept while X-Plane reads, from about 5 m/s, a lead of at most about 120 s</td>
+<td>PF (F1, F2, F4, F8, F6, F9)</td>
+<td>M</td>
+<td>the simulator's numbers kept by the code; Gate B, read with step 6</td>
+<td>step 3 (true track, waste counted). B1 runs from a frozen checkout, so it does not wait for B0's rerun</td>
+<td>added 2026-12-06 by Gate 0, in place of the planner; <strong>built the same day</strong>: the simulator with the code's rule and constants gives 100, 97.8 and 99.2 % in flight with 10 to 14 % waste. Cold replay of ref1 2026-12-06: passes its exit (causes other than <code>late</code> 3.4 % of the blurry near reads, 71 % as flown; waste 12.2 %); ready in flight 11.7 %, which waits for step 6. heli1 the same evening: 11 % (8 of 73) against the limit of 5 %, all 8 of them imagery that had arrived and was not built, which is step 6's work; none was planned wrong; waste 22.6 %. Decided 2026-12-06: those are judged at step 6, and 3a's exit is met. <strong>Flown 2026-12-07</strong> over new ground: causes other than <code>late</code> 4.0 %, waste 12.0 % (prediction plan, "PF flown"). Done</td>
+</tr>
+<tr>
+<td>4</td>
+<td>The texture file's format and its writer, not wired in. (The planner in shadow, P2, was here: skipped, Gate 0, 2026-12-06)</td>
+<td>T1</td>
+<td>M</td>
+<td>state block at the end of the file or a sidecar</td>
+<td>gate W</td>
+<td>not started</td>
+</tr>
+<tr>
+<td>5</td>
+<td>The cache stores through the one writer</td>
+<td>T2</td>
+<td>L</td>
+<td></td>
+<td>T1</td>
+<td>not started</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Background jobs build coarse levels as files</td>
+<td>P3</td>
+<td>M</td>
+<td>gate W read again on P3's writes, if it was closed; blurry near reads whose imagery was in but not built (<code>done</code>, from step 3a: 8 of 73 on heli1, 15 of 475 on ref1)</td>
+<td>step 3a (what is fetched is what gets built). Not step 5: decided 2026-12-06, first, on today's storage</td>
+<td>not started</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Native reads follow the file's live state</td>
+<td>T3</td>
+<td>M</td>
+<td></td>
+<td>T2, K5 closed, gate R</td>
+<td>not started</td>
+</tr>
+<tr>
+<td>8</td>
+<td>The load-level floor, with the texture table as the cache's index and level-0 eviction. (The planner on, P4, was here: skipped, Gate 0, 2026-12-06; Gate B moved to steps 3a and 6)</td>
+<td>P5 and T5</td>
+<td>S, M</td>
+<td>load-level reads ready: at least 95 %</td>
+<td>steps 3a and 6; T2 for T5</td>
+<td>not started</td>
+</tr>
+<tr>
+<td>9</td>
+<td>Tiles and the background builder build into the file</td>
+<td>T4</td>
+<td>L</td>
+<td>gate M, read again after step 8</td>
+<td>T3; steps 3a, 6 and 8 done</td>
+<td>not started</td>
+</tr>
+<tr>
+<td>10</td>
+<td>Governor, start and route, yielding</td>
+<td>P6, P7, P8</td>
+<td>M, M, S</td>
+<td></td>
+<td>steps 3a and 6 (P6's levers and P8's rules were the planner's: restated for the patched prefetcher)</td>
+<td>not started</td>
+</tr>
+<tr>
+<td>11</td>
+<td>Retire the old writers; wait or open in C if its gate opened; Linux and macOS (beta: recorded, not gating); comparison flights against OrthoStudio XP</td>
+<td>T7, T6, P9, S4 of the hybrid plan</td>
+<td>S</td>
+<td>the performance plan's definition of done</td>
+<td>everything above</td>
+<td>not started</td>
+</tr>
+</tbody>
+</table>
+<h2 id="releases">Releases</h2>
+<p>Added 2026-12-06. The sequence above is cut into releases, so that what
+is built gets used on other PCs before step 6 changes how textures are
+built. <em>Decided 2026-12-07:</em> no beta. What is built now is released as 3.5.0,
+and step 6 is 3.6.0. Draft notes: <a href="../release-notes-3.5.0/">release-notes-3.5.0.md</a>.</p>
+<table>
+<thead>
+<tr>
+<th>Release</th>
+<th>Comes after</th>
+<th>What it carries</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>3.5.0</strong></td>
+<td>the checks below</td>
+<td>the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix, step 1c (the native open, on by default on every system; decided 2026-12-07), R19's fix, the update helper's fix of pull request 537 (decided 2026-12-08)</td>
+</tr>
+<tr>
+<td><strong>3.6.0</strong></td>
+<td>step 6 flown (Gate B)</td>
+<td>step 6: background jobs that build coarse levels as files, the gain in new areas. Proposed with it: Python's own full collections made rare (R19), stretched levels not saved as real ones (R23). Problems reported from 3.5.0 come first</td>
+</tr>
+<tr>
+<td>later, after 3.6.0</td>
+<td>gate W read on step 6's writes</td>
+<td>the in-place texture stages (T1 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet</td>
+</tr>
+</tbody>
+</table>
+<p><strong>What is left for 3.5.0</strong> (2026-12-08), in this order. Each push, merge and
+publication is the user's decision.</p>
+<p>Done on 2026-12-08: this branch went into <code>develop</code> as pull request 538 (6c086f71; 537
+closed as merged with it, 534 closed); <code>release/3.5.0</code> was cut from it, and pull request 539
+(<code>release/3.5.0</code> to <code>main</code>) is open as a draft with the notes as its text. The notes then told
+people to edit the config file to turn the new options off; the user asked for them in the
+settings window instead (2026-12-08): Cached Textures under Settings &gt; Advanced (native reads,
+native opens, partly filled files), "Pack downloaded imagery into a few files" under
+Setup &amp; Storage, and "Start extra download processes only when needed" under Advanced &gt;
+Engine, Network and Memory. The user chose a plain check box for the packed format: whoever
+wants to be able to go back to 3.4.3 copies the cache folder before updating.</p>
+<ol>
+<li>That settings change into <code>develop</code> as a pull request, and <code>develop</code> into <code>release/3.5.0</code>.
+   Pushing to 539 while it is a draft publishes nothing.</li>
+<li>539 out of draft publishes <code>3.5.0-rc-1</code>; merging it publishes 3.5.0. The user is asked
+   before each.</li>
+<li>If wanted, one more screenshot for the notes (Home while the imagery cache is being moved). The
+   chart and the other screenshot are in since 2026-12-08. The chart's two sides are the
+   code before this work and a build of 2026-12-05; they are not replayed again with
+   3.4.3 and the final 3.5.0 (decided 2026-12-08: the tests done are enough).</li>
+</ol>
+<p><strong>The checks for 3.5.0:</strong></p>
+<table>
+<thead>
+<tr>
+<th>What</th>
+<th>Why</th>
+<th>Who</th>
+<th>State</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Step 3a's cold replays of ref1 and heli1, then one flight</td>
+<td>the new prefetcher has only been replayed</td>
+<td>replays: idle PC; flight: the user</td>
+<td>replays done 2026-12-06, exit met (step 3a); <strong>flown 2026-12-07</strong>, the same numbers (prediction plan, "PF flown")</td>
+</tr>
+<tr>
+<td>R18's fix merged, and tried on one load</td>
+<td>dark distant terrain in new areas under <code>smooth</code></td>
+<td>the user, at the start of step 3a's flight</td>
+<td>merged and <strong>flown 2026-12-07</strong>: the distant terrain looked right</td>
+</tr>
+<tr>
+<td>B1's runs again at <code>balanced</code>, and its report</td>
+<td>imagery quality (definition of done 10) was not compared fairly, and B1's worker held 4.5 GB on a cold cache against B0's 1.7 GB</td>
+<td>idle PC, about 2 h 20 min</td>
+<td><strong>done 2026-12-07</strong>: quality not lower than B0; 1.9 GB at <code>balanced</code>, so the 4.5 GB came with <code>smooth</code>, up to the memory limit. The notes say so under "Known limits"</td>
+</tr>
+<tr>
+<td>An upgrade from a 3.4.3 cache folder (a copy), with the packaged build: the chunk files move, a stop in the middle resumes, nothing is downloaded again; then back to 3.4.3</td>
+<td>the packed chunk store moves every user's imagery, and is the change that is hardest to take back</td>
+<td>idle PC</td>
+<td><strong>done 2026-12-07</strong> ("The upgrade test" below): no image lost, and the notes' part about going back corrected</td>
+</tr>
+<tr>
+<td>R19's fix in a cold replay under <code>smooth</code>, before and after</td>
+<td>the fix is timed in a test process only</td>
+<td>idle PC, about 45 min</td>
+<td><strong>done 2026-12-08</strong>: the cleanup's pauses (29 of about 0.3 s) are gone. Reads are no faster over the whole replay, and Python's own full collections stay (13, up to 0.38 s), proposed for 3.6.0 (ready share plan, R19)</td>
+</tr>
+<tr>
+<td>R20's fix: a replay that compares the bytes served with the right ones, then a look in X-Plane at the same place</td>
+<td>found on the flight on Balanced (2026-12-08): distant textures show a pale band along their south edge</td>
+<td>replay: idle PC; look: the user, with a new packaged build</td>
+<td>fixed 2026-12-08 with tests; <strong>replayed the same day</strong>: the band is wrong in all of 642 recorded opens without the fix and in none with it, and the same in the packaged builds (24 of 24, 0 of 24). <strong>Flown the same day</strong>: no pale rectangles (the user), with 641 of the reads that caused them</td>
+</tr>
+<tr>
+<td>R21's and R22's fixes: saves that Windows refuses are tried again, and the flight report counts a read by the level X-Plane asked for</td>
+<td>found in the logs of the flight on Balanced (2026-12-08)</td>
+<td>the user, on the same flight as R20's look</td>
+<td>fixed 2026-12-08 with tests; R21 tried in the packaged builds (0 of 6 textures saved before, 6 of 6 after), R22 replayed (ready share plan); <strong>flown the same day</strong>: no save given up, "Smooth flight", 100 % sharp</td>
+</tr>
+<tr>
+<td>The native tests on macOS (<code>test-native-macos</code>, new in pull request 533), with a library built as the release does</td>
+<td>native reads and the native open are on by default there and have never run; the old macOS job does not touch the native code. No mount, so a real Mac stays unchecked</td>
+<td>CI, after a push</td>
+<td><strong>passed 2026-12-07</strong>: 51 tests, none skipped</td>
+</tr>
+<tr>
+<td>One short flight at the packaged settings (<code>balanced</code>); proposed 2026-12-07</td>
+<td>without an rc, 3.5.0 goes to everyone at once at these settings; ref1 and heli1 were flown under <code>smooth</code></td>
+<td>the user</td>
+<td><strong>flown 2026-12-08</strong> ("The flight on Balanced" below): no crash, no failed read; found R20, and that the memory figure in the notes was too low</td>
+</tr>
+<tr>
+<td>Pull request 537 merged in (issue 531: a leftover AutoOrtho process blocks a self-update on Windows), and tried with packaged builds</td>
+<td>it had only run on Linux, and the bug is on Windows. Its change to the stats process is left out: that process is gone here</td>
+<td></td>
+<td><strong>done 2026-12-08</strong> ("The self-update test" below)</td>
+</tr>
+<tr>
+<td><code>main</code> merged in: <code>f6828223</code> (mount workers and <code>PYTHONPATH</code>, in 3.4.3) was on neither <code>develop</code> nor this branch</td>
+<td>a 3.4.3 fix would be lost</td>
+<td></td>
+<td><strong>done 2026-12-07</strong></td>
+</tr>
+<tr>
+<td>The full tests per file against the known failures, and the read path tests in CI (pull request 533)</td>
+<td>533's last run (2026-12-02) failed: one Windows test needs a FUSE library, which the test machine had not, and four Linux tests failed. (The "library without native reads" errors in its log are its own check that a broken library fails the tests.)</td>
+<td>idle PC; CI</td>
+<td>per file done 2026-12-07 with step 1c merged (<code>90c93b4d</code>): all 151 files, the same 91 tests that fail or cannot run on this PC as on <code>b189b34a</code> and no new one. Again the same day with both native settings on and R19's fix: 152 files, the same 91. CI: the causes are fixed, and the run of 2026-12-07 passed every Windows and Linux job. GitHub had no Mac for the macOS job then. Run again the same day with the new defaults: all seven jobs passed. <code>test-macos</code> needed a second try, because <code>test_get_best_chunk</code> downloads from Bing and once got nothing in 5 s. The run of 2026-12-08 (<code>df027a5a</code>) failed two files. <code>test_native_reads.py</code> on Windows and Linux: those jobs load the library in the repository, built 2026-12-02 without R20's fix. <code>test_base_level_wait.py</code> on Windows: creating the chunk store's database probably took over 1 s there and used up the wait the tests measure; a delay of 1.1 s fails the same 7 of 12 here, and the tests now create it first. With the three libraries rebuilt (<code>4a18956f</code>, <code>60f235da</code>) every Windows and Linux job passed, and so did both Mac jobs at the second try (GitHub had no Mac machine for the first). <strong>533 merged 2026-12-08</strong> (<code>a6fcfa22</code>). A change to the native sources needs the workflow "Build aopipeline libraries" run by hand before these tests can pass</td>
+</tr>
+</tbody>
+</table>
+<p>Definition of done 5 and 8 of the performance plan do not hold 3.5.0 back.
+8 misses its targets but is better than B0. 5 misses them too: on new
+ground 3.5.0 costs about what the old code did (CPU up 2.6 %, memory of
+all processes up 11 %), and the notes promise nothing there.</p>
+<p><strong>The upgrade test (2026-12-07).</strong> A packaged build of this branch on a copy of
+a cache with 175,933 chunk files (3 GB), with 3.4.3 run from its tag. After
+every step all images were compared with the originals, byte by byte.</p>
+<table>
+<thead>
+<tr>
+<th>Step</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3.4.3 reads half of the cruise scenario's textures</td>
+<td>the cache is unchanged</td>
+</tr>
+<tr>
+<td>3.5.0's window starts, and is killed at 30 %</td>
+<td>nothing lost or damaged; 7 images in both places</td>
+</tr>
+<tr>
+<td>3.5.0 mounts the half converted cache</td>
+<td>as many images found and missed as in a repeated pass of 3.4.3 (17,736 and 56), nothing downloaded; the conversion pauses, and what is read moves over</td>
+</tr>
+<tr>
+<td>3.5.0's window starts again</td>
+<td>it resumes; all images are in the store. 113,740 files in 40 s</td>
+</tr>
+<tr>
+<td>3.5.0 mounts the converted cache, native open off and on</td>
+<td>the same bytes as on the half converted cache over what X-Plane uses of all 1,193 textures; with the native open on all 7,629 reads are the same</td>
+</tr>
+<tr>
+<td>Back to 3.4.3</td>
+<td>it runs. It downloads imagery again, removes built textures (700 of 1,193: it counts partly filled ones at full size) and does not use the ones that hold only distant levels. The draft notes said built textures are kept; corrected</td>
+</tr>
+<tr>
+<td>3.5.0 again</td>
+<td>it takes over the files 3.4.3 wrote in between (a fix of the same day, <code>1ed54572</code>)</td>
+</tr>
+<tr>
+<td><code>chunk_store = False</code></td>
+<td>nothing is converted, and new images are written as files</td>
+</tr>
+</tbody>
+</table>
+<p>1,179 of the 1,193 textures are the same from 3.4.3 and 3.5.0. In the other 14
+the levels from 5 down were made from another photo of the same place: the
+provider's own coarse image instead of the finer one halved. Most textures
+are like that in both versions (1,040 and 1,054).</p>
+<p>The test found one defect: mounting a single folder from the command line did not
+pause the conversion. "Start streaming" in the window did. Fixed (<code>38ac7e3d</code>).</p>
+<p><strong>The self-update test (2026-12-08).</strong> Packaged builds on Windows, a 3.4.3 folder
+install (as from the zip), its main process ended as in Task Manager, then the
+update helper of the new build, started with a plan as the app writes it
+(<code>D:/ao-bench/selfupdate/selfupdate.py</code>). Not covered: the download, and installs
+made with the installer.</p>
+<table>
+<thead>
+<tr>
+<th>Case</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3.4.3 is ended</td>
+<td>its stats process stays, which is the cause 537 suspected</td>
+</tr>
+<tr>
+<td>3.5.0 without the fix</td>
+<td>fails after 81 s with <code>WinError 32</code>, as in the issue; 3.4.3 stays installed and starts again</td>
+</tr>
+<tr>
+<td>3.5.0 with the fix</td>
+<td>ends the leftover process after 5 s and is installed and running after 11 s</td>
+</tr>
+<tr>
+<td>the same with a second 3.4.3 open</td>
+<td>stops after 61 s and says that another AutoOrtho is running; that one keeps running, and only the leftover process is ended</td>
+</tr>
+<tr>
+<td>3.5.0 is ended the same way</td>
+<td>nothing stays</td>
+</tr>
+</tbody>
+</table>
+<p>An install made with the installer runs a copy of its own version's helper, so it
+gets the fix one update later, after 3.5.0.</p>
+<p><strong>The flight on Balanced (2026-12-08).</strong> The packaged build of <code>4707e185</code> at the packaged
+settings, 46 minutes over new ground with a new cache, max zoom 17 and a memory limit
+of 8 GB. The recording and the logs are in <code>D:/ao-traces/bal350-1.trace</code> and
+<code>D:/ao-traces/bal350/</code>. A disk search I started by mistake ran for a minute or two while X-Plane
+was loading, so the loading times do not count.</p>
+<table>
+<thead>
+<tr>
+<th>What</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Crashes, failed reads</td>
+<td>none</td>
+</tr>
+<tr>
+<td>Reads in flight (24,153)</td>
+<td>median 9 ms, 95 % within 102 ms, 99 % within 200 ms; 3 over 1 s, two of them 5.1 s</td>
+</tr>
+<tr>
+<td>The two reads of 5.1 s</td>
+<td>level 4 reads whose image came late; they waited the full 5 s that Balanced allows</td>
+</tr>
+<tr>
+<td>Pauses</td>
+<td>none seen: the position came every second, the longest gap was 1.3 s</td>
+</tr>
+<tr>
+<td>Sharpest level</td>
+<td>every byte served was the real imagery</td>
+</tr>
+<tr>
+<td>Prefetched images that were not read</td>
+<td>12 to 14 %</td>
+</tr>
+<tr>
+<td>Memory, all processes</td>
+<td>2.0 GB after 13 minutes, 4.5 GB after 40, 5.9 GB at the peak</td>
+</tr>
+<tr>
+<td>How it looked</td>
+<td>"very good" (the user), but for the pale bands on distant textures: R20</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Memory:</strong> 2.6 GB of it were buffers of textures X-Plane had already closed. They are
+  kept for the next open and dropped near the memory limit, which this flight did not
+  reach. The replays were 20 minutes long and showed about 2 GB before and after this
+  work, so it is the design and not new. The notes now give this flight's figure.</li>
+<li><strong>Finished textures not saved (R21)</strong> and <strong>a wrong verdict in the flight report (R22)</strong>
+  were found in the logs. Neither shows in X-Plane. Both were fixed the same day
+  (ready share plan).</li>
+</ul>
+<p><strong>The second flight on Balanced (2026-12-08).</strong> The packaged build of <code>9ff65310</code>, with the fixes of R20,
+R21 and R22, at the same settings: 40 minutes and 234 nm with an empty texture cache. 75 % of the
+imagery was still there from earlier flights, so its times do not compare with the first flight's. The
+recording and the logs are in <code>D:/ao-traces/bands350-1.trace</code> and <code>D:/ao-traces/bands350/</code>.</p>
+<table>
+<thead>
+<tr>
+<th>What</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Crashes, failed reads, errors in the log</td>
+<td>none</td>
+</tr>
+<tr>
+<td>Pale rectangles (R20)</td>
+<td>none seen (the user); X-Plane made 641 of the reads that caused them</td>
+</tr>
+<tr>
+<td>Saves Windows refused (R21)</td>
+<td>12 went through at a later try, none was given up</td>
+</tr>
+<tr>
+<td>Verdict (R22)</td>
+<td>"Smooth flight", 100 % of nearby reads sharp (233 of 233); no byte of level 0 came from a lower zoom, no image was missing</td>
+</tr>
+<tr>
+<td>Automatic tuning</td>
+<td>0 decisions</td>
+</tr>
+<tr>
+<td>Reads in flight (19,397)</td>
+<td>median 6 ms, 95 % within 59 ms, 99 % within 120 ms, the longest 0.8 s</td>
+</tr>
+<tr>
+<td>Pauses</td>
+<td>none seen: the position came every second, the longest gap was 1.4 s</td>
+</tr>
+<tr>
+<td>Memory, all processes</td>
+<td>5.0 GB at the peak</td>
+</tr>
+</tbody>
+</table>
+<p><strong>How it is cut.</strong> This branch goes to <code>develop</code>, then <code>release/3.5.0</code> is
+opened as a pull request to <code>main</code> with the notes as its text, as a draft
+until everything above is done. Merging it publishes 3.5.0. A draft cannot
+be merged, and as soon as the pull request is not a draft the workflow
+publishes <code>3.5.0-rc-1</code> on its own (<code>release_candidate.yml</code>), as it did for
+3.4.0 to 3.4.3. It is then only the test of the release build, offered to users
+on the "Release candidates" update channel, and the merge follows once it has
+built. To have no rc at all, that workflow has to be changed first.</p>
+<h2 id="rules-of-the-order">Rules of the order</h2>
+<ul>
+<li><strong>Nothing landed before step 1.</strong> The flights tested the checkout as
+  built (with <code>develop</code> merged for the prefetch admission fix).</li>
+<li><strong>Measure before building.</strong> Step 2 can cut whole steps (below).</li>
+<li><strong>Storage before the stage that multiplies writes</strong> (5 before 6) when
+  gate W says the writes cost: the level builder writes many levels, and today
+  each one rewrites and syncs a JSON sidecar. If gate W is closed, P3
+  goes first on today's storage and counts its own writes. <em>2026-12-06:</em>
+  the gate disagreed between the two routes, and P3 goes first.</li>
+<li><strong>Windows decides.</strong> Linux and macOS are beta for these plans (decision
+  of 2026-11-26): their tests run and their numbers are recorded, and no
+  stage waits on them.</li>
+<li><strong>One branch at a time on the cache and on the tile from step 5 on.</strong>
+  P3 and T4 change the same parts of <code>getortho.py</code> and never overlap
+  (until 2026-12-06 this named P4, now skipped; step 3a changes the
+  prefetcher, not the tile).</li>
+<li><strong>The riskiest stage last of its plan</strong> (T4), after the patches and
+  the level builder have changed how much is built through tiles.</li>
+</ul>
+<h2 id="what-can-fall-away">What can fall away</h2>
+<ul>
+<li><strong>Gate 0 passes</strong> (the patched prefetcher is enough): P2 and P4 are
+  skipped. <strong>This happened on 2026-12-06.</strong> The texture table is then
+  built by step 1c (its first piece) and T5 alone, if the in-place
+  plan still needs it.</li>
+<li><strong>Gate W stays closed on today's flights and on P3's:</strong> T1 to T7 are
+  not built. (Until 2026-12-01 gate W opened whenever P3 was planned,
+  and P3 is always planned, so it could never close.)</li>
+<li><strong>Gate R closes:</strong> T3 is built only if gate M is open, because T4
+  needs it.</li>
+<li><strong>Gate M closes:</strong> T4 is not built.</li>
+</ul>
+<p>On ref1 (2026-12-04, one route, so provisional) nothing falls away yet:
+W opened on the cold flight (3.0 GB an hour written above what was
+kept), R stayed closed, M opened (3.1 GB of tile buffers at the median).
+After step 2a a warm pass opens neither W nor M (0.07 GB written, no tile
+buffers), so both turn on what a cold flight builds through tiles.
+Gate 0 is final (2026-12-06): it passes on flight A, ref1 and heli1. P2
+and P4 fall away (steps 4 and 8 lose the planner) and the patches (F1, F2,
+F4, F8, F6, F9 and a lead of at most about 120 s) take a step of their own
+before P3: step 3a in the table above, redrawn the same day. On heli1
+gate W stayed closed (0.3 GB an hour written above what was kept), R
+stayed closed and M opened again (1.2 GB of tile buffers), so the two
+routes disagree on W alone, and with it on whether steps 4 and 5 come
+before step 6. With R17 fixed, the paging model
+no longer decides which cache entries are served, only what is fetched
+ahead, so P1 matters for prefetch alone.</p>
+<h2 id="specified-once">Specified once</h2>
+<p>Two pieces of work appear in more than one plan. Each has one home; the
+other plans point to it.</p>
+<table>
+<thead>
+<tr>
+<th>Piece</th>
+<th>Home</th>
+<th>Used by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The texture table (one row per texture: what is ready, what X-Plane holds)</td>
+<td>prediction plan, design part 1</td>
+<td>P2's planner (skipped 2026-12-06), the cheap open (hybrid N3), the native open (K2, K6; step 1c builds its first piece: ready textures and their size), the in-place plan's index and eviction (T5)</td>
+</tr>
+<tr>
+<td>The measurement stage (one replay harness, one scorecard, one "done when")</td>
+<td>prediction plan, "P0 in detail"</td>
+<td>Gate 0 and Gate A of the prediction plan; gates W, R, M of the in-place plan; the performance plan's baseline B0 and its gates</td>
+</tr>
+</tbody>
+</table>
+<h2 id="next-action">Next action</h2>
+<p><em>2026-12-08.</em> Steps 1 to 3a are done. Gate 0 is final (the slow
+flight heli1; prediction plan, "Gate 0 on heli1"): today's prefetcher is
+patched, the planner is not built, and the sequence above is redrawn
+(step 3a added; steps 4, 8 and 10 changed). Steps 3 and 3a are built, with
+the simulator's numbers kept, and did in the replays and in X-Plane what they were
+built for. On new ground most near reads are still <code>late</code>, which is step 6's work.</p>
+<p>The last tests:</p>
+<ul>
+<li><em>Flown 2026-12-07:</em> the flight under <code>smooth</code> over new ground. R18's fix, step
+  3a's prefetcher and step 1c's native open all did what they were built for
+  (ready share plan, "Step 1c"; prediction plan, "PF flown"). It found R19:
+  memory cleanup passes that stop Python for up to 0.8 s (ready share plan).</li>
+<li>
+<p><em>Replayed 2026-12-08:</em> R19's fix. The cleanup's pauses are gone; the reads are no
+  faster over the whole replay, and Python's own full collections stay.</p>
+</li>
+<li>
+<p><em>Flown 2026-12-08:</em> the flight at the packaged settings ("Releases"). R20, R21 and R22 were found on
+  it, fixed, and confirmed on a second flight the same day.</p>
+</li>
+</ul>
+<p>What 3.5.0 still waits for is under "Releases", "What is left for 3.5.0".</p>
+<p>Next code, proposed in this order:</p>
+<ol>
+<li>Step 6 (P3), for 3.6.0, which turns the corridor's downloads into files and keeps
+   a builder going while X-Plane reads. It is what step 3a's gain waits
+   for: without it a predicted coarse level is still built by X-Plane's
+   read.</li>
+<li>Python's own full collections made rare in the mount worker, for 3.6.0: what is
+   left of R19 after its fix (2026-12-07) and its replay (2026-12-08). Small, but
+   it needs a run of some hours that shows memory does not grow.</li>
+</ol>
+<p><em>Decided 2026-12-06:</em> step 6 comes before steps 4 and 5, on today's
+storage, and counts its own writes. Gate W opened on ref1 and stayed closed
+on heli1 (the in-place plan, T0); it is read again on P3's writes.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

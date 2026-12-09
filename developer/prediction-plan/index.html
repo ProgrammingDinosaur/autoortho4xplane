@@ -1,0 +1,4340 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../performance-gap-plan/">
+      
+      
+        <link rel="next" href="../read-fallbacks/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Prediction plan: every texture ready before X-Plane asks - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#prediction-plan-every-texture-ready-before-x-plane-asks" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Prediction plan: every texture ready before X-Plane asks
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../governor-behind-detection-plan/" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#the-idea-in-short" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The idea in short
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The idea in short">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#with-the-in-place-texture-plan-added-2026-11-26" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        With the in-place texture plan (added 2026-11-26)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#terms" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Terms
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-your-flights-show" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What your flights show
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="What your flights show">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#blurry-near-reads-by-what-prefetch-had-done-for-the-texture" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Blurry near reads, by what prefetch had done for the texture
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-flight-of-22-november-in-detail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The flight of 22 November in detail
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-line-was-not-the-limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The line was not the limit
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#limits-of-these-numbers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Limits of these numbers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-was-not-checked" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What was not checked
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#why-prediction-falls-short-today" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why prediction falls short today
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-x-plane-asks-for-textures" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How X-Plane asks for textures
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-orthostudio-does-and-what-to-take-from-it" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What OrthoStudio does, and what to take from it
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#design" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Design
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Design">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-the-texture-table" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. The texture table
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-the-ring-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. The ring model
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-where-the-aircraft-will-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Where the aircraft will be
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-the-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. The plan
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#5-the-level-builder" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. The level builder
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#6-order-of-work-and-what-happens-under-load" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Order of work, and what happens under load
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#7-the-load-level-floor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. The load-level floor
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#8-start-pre-flight-and-arrival" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Start, pre-flight and arrival
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9-eviction-that-knows-the-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9. Eviction that knows the plan
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#10-what-is-retired" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10. What is retired
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-governor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The governor
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The governor">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#new-signals-in-governorsample" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        New signals (in governor.Sample)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#miss-causes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Miss causes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#levers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Levers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#rules" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rules
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#retired-settings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Retired settings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#proving-it-without-flying-every-time" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Proving it without flying every time
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation plan
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation plan">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#p0-in-detail-one-measurement-stage-for-two-plans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        P0 in detail (one measurement stage for two plans)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#p0-status-2026-12-02" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        P0 status (2026-12-02)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#p0-status-the-reference-flight-2026-12-04" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        P0 status: the reference flight (2026-12-04)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gate-0-on-ref1-2026-12-05" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gate 0 on ref1 (2026-12-05)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gate-0-on-heli1-final-2026-12-06" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gate 0 on heli1, final (2026-12-06)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#p1-and-pf-status-2026-12-06" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        P1 and PF status (2026-12-06)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#risks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Risks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#definition-of-done" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#open-questions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Open questions
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0 (draft)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#the-idea-in-short" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The idea in short
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The idea in short">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#with-the-in-place-texture-plan-added-2026-11-26" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        With the in-place texture plan (added 2026-11-26)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#terms" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Terms
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-your-flights-show" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What your flights show
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="What your flights show">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#blurry-near-reads-by-what-prefetch-had-done-for-the-texture" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Blurry near reads, by what prefetch had done for the texture
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-flight-of-22-november-in-detail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The flight of 22 November in detail
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-line-was-not-the-limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The line was not the limit
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#limits-of-these-numbers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Limits of these numbers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-was-not-checked" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What was not checked
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#why-prediction-falls-short-today" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why prediction falls short today
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-x-plane-asks-for-textures" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How X-Plane asks for textures
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-orthostudio-does-and-what-to-take-from-it" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What OrthoStudio does, and what to take from it
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#design" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Design
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Design">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-the-texture-table" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. The texture table
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-the-ring-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. The ring model
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-where-the-aircraft-will-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Where the aircraft will be
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-the-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. The plan
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#5-the-level-builder" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. The level builder
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#6-order-of-work-and-what-happens-under-load" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Order of work, and what happens under load
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#7-the-load-level-floor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. The load-level floor
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#8-start-pre-flight-and-arrival" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Start, pre-flight and arrival
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9-eviction-that-knows-the-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9. Eviction that knows the plan
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#10-what-is-retired" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10. What is retired
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-governor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The governor
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The governor">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#new-signals-in-governorsample" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        New signals (in governor.Sample)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#miss-causes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Miss causes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#levers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Levers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#rules" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rules
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#retired-settings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Retired settings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#proving-it-without-flying-every-time" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Proving it without flying every time
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#implementation-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Implementation plan
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Implementation plan">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#p0-in-detail-one-measurement-stage-for-two-plans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        P0 in detail (one measurement stage for two plans)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#p0-status-2026-12-02" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        P0 status (2026-12-02)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#p0-status-the-reference-flight-2026-12-04" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        P0 status: the reference flight (2026-12-04)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gate-0-on-ref1-2026-12-05" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gate 0 on ref1 (2026-12-05)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gate-0-on-heli1-final-2026-12-06" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gate 0 on heli1, final (2026-12-06)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#p1-and-pf-status-2026-12-06" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        P1 and PF status (2026-12-06)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#risks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Risks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#definition-of-done" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Definition of done
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#open-questions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Open questions
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="prediction-plan-every-texture-ready-before-x-plane-asks">Prediction plan: every texture ready before X-Plane asks</h1>
+<p>Status: proposal (2026-11-24). P0's tools exist since 2026-12-02 (trace
+fields, scorecard, simulator, the in-place plan's counters). The reference
+flight ref1 was flown on 2026-12-04 and replayed warm three times: ready
+in flight 10 % cold, 100 % warm on the third replay (2026-12-05, after the
+ready share plan's R17 fix). Gate 0 passes on ref1 (2026-12-05: the
+patched prefetcher 97.6 % in flight at this PC's line) as on flight A,
+and on the slow flight heli1 (2026-12-06: 99 %), which makes it final:
+the prefetcher is patched, and P2 and P4 are skipped. P1 and PF were built
+the same day (see "P1 and PF status"): the simulator with the code's own rule
+and constants keeps Gate 0's numbers. Replayed cold the same day: ref1
+passes PF's exit; heli1 was over the limit as written, and PF's exit is
+taken as met, its <code>done</code> misses going to P3's (decided 2026-12-06).
+Flown 2026-12-07 over new ground with the same numbers ("PF flown").
+B0's rounds 1 and 2 ran 2026-12-05, and B1's runs again at the packaged
+wait policy 2026-12-07 (the performance plan, section 0).
+See "P0 status" under "P0 in detail".
+Related: <a href="../hybrid-read-path-plan/">hybrid-read-path-plan.md</a> (how cheap a ready
+texture is to serve), <a href="../governor-behind-detection-plan/">governor-behind-detection-plan.md</a>
+(the miss causes the governor reads today), <a href="../performance-gap-plan/">performance-gap-plan.md</a>,
+<a href="../ready-share-plan/">ready-share-plan.md</a> (2026-11-25: the cache could not hold a route and most
+opens read nothing; do its K1 before P0, and F11 and F12 below are its K4 and K3),
+<a href="../in-place-texture-plan/">in-place-texture-plan.md</a> (2026-11-26: how a texture is stored;
+see "With the in-place texture plan" below).</p>
+<p>The hybrid read-path plan makes a ready texture cost almost nothing to serve.
+This plan decides how many textures are ready. If prediction is wrong, the fast
+path has nothing to serve and X-Plane waits for a build, so this plan matters
+more than the other.</p>
+<hr />
+<h2 id="the-idea-in-short">The idea in short</h2>
+<p>X-Plane does not ask for textures at random. It asks for one detail level of
+each texture when the aircraft comes within a fixed distance of it, and for the
+next sharper level at the next, shorter distance. Given the list of textures
+X-Plane has loaded and where the aircraft will be in the next minute or two,
+its requests can be listed in advance, each with the moment it will arrive.</p>
+<p>AutoOrtho does not use this today. It samples points on a straight line ahead
+of the aircraft and queues the texture under each point at full detail. It
+fetches the rest once, at whatever level looked right when X-Plane loaded the
+area, and never revisits them. The result on your flights: about half of the
+near reads are blurry, and very few opens find a finished file.</p>
+<p>The plan replaces that with one planner:</p>
+<ol>
+<li>Keep a table of every texture X-Plane has loaded, with the level that is
+   ready on disk and the level X-Plane last read.</li>
+<li>Every second, work out the next level X-Plane will read of each texture
+   and when (the deadline), from the aircraft's position, track, turn rate and
+   climb rate.</li>
+<li>Build exactly that level as a finished file, earliest deadline first,
+   early enough that it is done before the deadline.</li>
+<li>Measure how long building takes and how often the plan was wrong or
+   wasteful, and let the governor set the few numbers that remain.</li>
+</ol>
+<p>A texture the plan misses is still built on demand at full quality, as today.
+The pull path stays as the safety net. That is the advantage over OrthoStudio,
+which shows a neutral colour when its prediction is late.</p>
+<h3 id="with-the-in-place-texture-plan-added-2026-11-26">With the in-place texture plan (added 2026-11-26)</h3>
+<p><a href="../in-place-texture-plan/">in-place-texture-plan.md</a> proposes one file per
+texture, built in place, with one writer (its stages T0 to T7). It changes how
+a level is stored, not what this plan builds or when. Four places meet:</p>
+<table>
+<thead>
+<tr>
+<th>Here</th>
+<th>There</th>
+<th>What follows</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P0 (trace, simulator, scorecard)</td>
+<td>T0 (memory, writes and live reads by kind)</td>
+<td>One stage since 2026-11-29: "P0 in detail" below holds both lists and the one "done when".</td>
+</tr>
+<tr>
+<td>The texture table (design part 1, P2)</td>
+<td>The texture table (its part 8, T5)</td>
+<td>One structure, specified in design part 1 here. <code>ready_level</code> is read from the file's state block. Whichever stage comes first builds it for both.</td>
+</tr>
+<tr>
+<td>The level builder (design part 5, P3)</td>
+<td>The writer and the cache on it (T1, T2)</td>
+<td>P3 calls the cache's public methods (<code>store_incremental</code> today), which T2 keeps, so P3 works on either storage. It is cheaper on T2: the planner multiplies level writes, and today each one rewrites and syncs a JSON sidecar.</td>
+</tr>
+<tr>
+<td>Eviction that knows the plan (design part 9)</td>
+<td><code>drop</code> (its part 7)</td>
+<td>Level 0 of a far texture is given back to the disk while its coarse levels stay.</td>
+</tr>
+</tbody>
+</table>
+<p>P4 and its stage T4 change the same parts of <code>getortho.py</code> and are never done
+at the same time. The order of all stages of the open plans, and their state,
+is in <a href="../roadmap/">roadmap.md</a>.</p>
+<hr />
+<h2 id="terms">Terms</h2>
+<ul>
+<li><strong>Texture</strong>: one <code>.dds</code> file X-Plane reads, 4096 px or 8192 px wide.</li>
+<li><strong>Level</strong>: one mipmap of a texture. Level 0 is full size, each next level is
+  half the width. A 4096 px texture needs 256 imagery chunks for level 0, then
+  64, 16, 4 and 1 for levels 1 to 4.</li>
+<li><strong>Load level</strong>: the coarse level X-Plane reads of every texture when it
+  loads an area (level 4).</li>
+<li><strong>Ring</strong>: the distance from the aircraft within which X-Plane reads a given
+  level. One ring per level.</li>
+<li><strong>Deadline</strong>: the moment a texture will cross its next ring, so the moment
+  X-Plane will read its next level.</li>
+<li><strong>Lead</strong>: how long before the deadline the plan wants the level finished.</li>
+<li><strong>Slack</strong>: deadline minus the expected finish time. Negative slack means the
+  level will be late.</li>
+<li><strong>Ready</strong>: the level is in the DDS cache as a file <code>open</code> can serve directly,
+  with no build.</li>
+<li><strong>Ready share</strong>: the share of X-Plane's opens that found the wanted level
+  ready. The number this plan exists to raise.</li>
+<li><strong>Waste</strong>: levels built that X-Plane never read.</li>
+</ul>
+<hr />
+<h2 id="what-your-flights-show">What your flights show</h2>
+<p>Source: the governor's samples (<code>~/.autoortho-data/governor/samples-*.jsonl</code>),
+the session reports and the <code>STATS</code> lines of the flights of 17 to 22 November.</p>
+<h3 id="blurry-near-reads-by-what-prefetch-had-done-for-the-texture">Blurry near reads, by what prefetch had done for the texture</h3>
+<p>"Near" is a read that wants level 0 or 1. "Sharp" is the share answered with
+real imagery at that level, in flight (starts excluded).</p>
+<table>
+<thead>
+<tr>
+<th>Flight</th>
+<th>In flight</th>
+<th>Sharp</th>
+<th>Blurry reads</th>
+<th>never predicted</th>
+<th>coarse</th>
+<th>late</th>
+<th>ready yet blurry</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>17 Nov 22:25</td>
+<td>21 min</td>
+<td>48 %</td>
+<td>243</td>
+<td>2</td>
+<td>192</td>
+<td>40</td>
+<td>9</td>
+</tr>
+<tr>
+<td>17 Nov 23:03</td>
+<td>14 min</td>
+<td>68 %</td>
+<td>80</td>
+<td>1</td>
+<td>64</td>
+<td>14</td>
+<td>1</td>
+</tr>
+<tr>
+<td>17 Nov 23:22</td>
+<td>12 min</td>
+<td>71 %</td>
+<td>44</td>
+<td>0</td>
+<td>29</td>
+<td>12</td>
+<td>3</td>
+</tr>
+<tr>
+<td>19 Nov 22:10</td>
+<td>17 min</td>
+<td>65 %</td>
+<td>115</td>
+<td>0</td>
+<td>103</td>
+<td>12</td>
+<td>0</td>
+</tr>
+<tr>
+<td>20 Nov 15:48</td>
+<td>17 min</td>
+<td>62 %</td>
+<td>173</td>
+<td>3</td>
+<td>120</td>
+<td>43</td>
+<td>7</td>
+</tr>
+<tr>
+<td>21 Nov 21:20</td>
+<td>121 min</td>
+<td>51 %</td>
+<td>377</td>
+<td>71</td>
+<td>208</td>
+<td>52</td>
+<td>46</td>
+</tr>
+<tr>
+<td>22 Nov 13:14</td>
+<td>136 min</td>
+<td>56 %</td>
+<td>1,286</td>
+<td>19</td>
+<td>853</td>
+<td>316</td>
+<td>98</td>
+</tr>
+</tbody>
+</table>
+<p>"Coarse" means prefetch had fetched the texture, but only at a coarser level
+than X-Plane then asked for. It is the largest cause in every flight, 55 to
+90 % of the misses. "Never predicted" is nearly absent: prefetch knows which
+textures exist. It asks for too little of them, or too late.</p>
+<h3 id="the-flight-of-22-november-in-detail">The flight of 22 November in detail</h3>
+<p>165 minutes, 748 nm, maximum zoom 17 (18 near airports), Bing imagery.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Measured</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Texture reads by X-Plane</td>
+<td>67,086, taking 4,757 s in total (71 ms each on average)</td>
+</tr>
+<tr>
+<td>Reads over 100 ms / over 1 s</td>
+<td>10.9 % / 0.7 %</td>
+</tr>
+<tr>
+<td>Read calls that start in level 0 / in levels 1 to 5</td>
+<td>9,052 / 46,316 (16 % / 84 %)</td>
+</tr>
+<tr>
+<td>Opens served from a finished file</td>
+<td>488 of 96,632</td>
+</tr>
+<tr>
+<td>Full-detail textures prefetch chose</td>
+<td>2,671</td>
+</tr>
+<tr>
+<td>of which finished</td>
+<td>1,280</td>
+</tr>
+<tr>
+<td>of which dropped as no longer on the path</td>
+<td>1,145</td>
+</tr>
+<tr>
+<td>of which X-Plane opened first</td>
+<td>238, when prefetch still expected them 30 to 210 s later</td>
+</tr>
+<tr>
+<td>Prefetch passes deferred because X-Plane was reading</td>
+<td>4,112</td>
+</tr>
+<tr>
+<td>Prefetch passes refused for lack of a free slot</td>
+<td>47,393</td>
+</tr>
+<tr>
+<td>"Ready ahead" distance published for Home</td>
+<td>2 km</td>
+</tr>
+<tr>
+<td>Downloaded</td>
+<td>3.8 GB, 3.1 Mbit/s on average; the line measured 36 Mbit/s</td>
+</tr>
+<tr>
+<td>Governor</td>
+<td>pushed "prefetch lead time" to its maximum (180 s), then reported "the limit is how much detail prefetch asks for"</td>
+</tr>
+</tbody>
+</table>
+<p>The 4,757 s are thread time: X-Plane reads with 17 or more threads, so this is
+not 79 minutes of frozen screen. It is the time its loader threads spent
+waiting on AutoOrtho. The flight of 21 November shows the same: 4,875 s over
+152 minutes. With finished files the same reads cost a few seconds in total.</p>
+<h3 id="the-line-was-not-the-limit">The line was not the limit</h3>
+<p>Rough demand at 450 kt and low altitude, zoom 16, a texture 7.5 km wide
+(an estimate from the rings, not a measurement):</p>
+<table>
+<thead>
+<tr>
+<th>Level</th>
+<th>Ring</th>
+<th>Textures crossing it per hour</th>
+<th>Chunks per hour</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>13.6 km</td>
+<td>400</td>
+<td>104,000 (four times that at zoom 17)</td>
+</tr>
+<tr>
+<td>1</td>
+<td>23.7 km</td>
+<td>700</td>
+<td>45,000</td>
+</tr>
+<tr>
+<td>2</td>
+<td>42.9 km</td>
+<td>1,300</td>
+<td>20,000</td>
+</tr>
+<tr>
+<td>3</td>
+<td>81.4 km</td>
+<td>2,400</td>
+<td>10,000</td>
+</tr>
+<tr>
+<td>4 (load)</td>
+<td>every texture loaded</td>
+<td>5,000</td>
+<td>5,000</td>
+</tr>
+</tbody>
+</table>
+<p>That is about 1.5 Mbit/s for level 0 at zoom 16, 6 Mbit/s at zoom 17, and about
+1 Mbit/s for all the other levels together. Your line carries 36. At cruise
+altitude the rings reach less ground and demand drops further. The misses on
+these flights are a prediction and scheduling problem, not a capacity problem.</p>
+<p>Two more things follow from the table:</p>
+<ul>
+<li>Making every coarse level ready costs less than level 0 alone, yet levels 1
+  to 5 are 84 % of X-Plane's reads.</li>
+<li>AutoOrtho's whole "predictive DDS" machinery aims at level 0.</li>
+</ul>
+<h3 id="limits-of-these-numbers">Limits of these numbers</h3>
+<ul>
+<li>The flights ran before two fixes of 22 November: background builds are saved
+  to the DDS cache again (<code>4cbe69ea</code>), and far textures can be served from a
+  partly filled cache file (<code>3d91866d</code>). No flight has been flown since. The
+  ready share of the current code is unknown and is the first thing to measure.</li>
+<li>Opens include ones X-Plane makes without reading a level, so "488 of 96,632"
+  understates the share. The performance plan counted 476 of 4,330 opens that
+  asked for a level in the first 73 minutes of the same session (11 %). Either
+  way most opens were built on demand.</li>
+<li>"Sharp" understates level 0 slightly: level 0 counts as real only once every
+  row is exact.</li>
+<li>One PC, one line, one provider.</li>
+</ul>
+<h3 id="what-was-not-checked">What was not checked</h3>
+<p>The findings below show the current prefetch logic is not optimal. They do not
+show how far it is from optimal, or what the cheapest fix is.</p>
+<ul>
+<li>No experiment was run. The findings come from reading the code and from
+  counters of past flights. No test lists which textures prefetch queued
+  against which X-Plane read.</li>
+<li>Not read in depth: the coordinator's admission, priority and retry rules
+  (<code>prefetch.py</code>), the background builder, the live-pressure controller and
+  the SimBrief route path. The route path does collect textures within the
+  radius, so F1 applies to flights without a route, as all of yours were.</li>
+<li>The alternative of patching the current prefetcher (F1, F2, F4, F8) and
+  keeping its structure was not tested against the planner. Stage P0 does
+  that, and Gate 0 stops the refactor if the patches are enough.</li>
+</ul>
+<hr />
+<h2 id="why-prediction-falls-short-today">Why prediction falls short today</h2>
+<p>Each finding names the code. None needs a new measurement to be believed,
+except F7.</p>
+<p><strong>F1. The "corridor" is a line of points.</strong> <code>_do_velocity_prefetch_cycle</code>
+(getortho.py) walks points along the heading and calls
+<code>get_all_tiles_for_position(lat, lon)</code>, which returns the textures under that
+one point. <code>prefetch_radius_nm</code> is used only as the spacing between points
+(half the radius, at most 15 nm) and in the fallback without a terrain index.
+With the default radius of 40 nm the points are 28 km apart: about one texture
+in four on the centre line is queued at full detail, and none beside it. Your
+governor shrank the radius to its minimum of 10 nm, which made the points
+denser.</p>
+<p><strong>F2. Textures beside the track are fetched once and never upgraded.</strong> The
+<code>.ter</code> load-ahead and the DSF prefetch fetch each texture at the level the
+paging model gives at that moment, when the area loads and the texture is far
+away. Nothing looks at it again as the aircraft approaches. X-Plane then asks
+for level 3, 2, 1 and 0 in turn, and each is built on demand. This is the
+"coarse" column above.</p>
+<p><strong>F3. A predicted coarse level is chunks, not a file.</strong>
+<code>_prefetch_tile(first_mip=k)</code> downloads the JPEG chunks of level k and
+coarser. No DDS is built. A coarse level becomes a servable file only after a
+read has built it live once (<code>store_incremental</code>). On a first pass over an
+area, every level-1-to-4 read is a live build in Python, even when prediction
+was right.</p>
+<p><strong>F4. Urgency is measured to the wrong place.</strong> A candidate's ETA is its
+distance divided by speed: the time until the aircraft is over it. X-Plane
+reads it one ring earlier, 14 to 80 km before. The 238 textures X-Plane opened
+while prefetch still held them had ETAs of 30 to 210 s. The order of work is
+off by one to three minutes.</p>
+<p><strong>F5. Full-detail work is chosen too far ahead and thrown away.</strong> Lookahead is
+10 to 30 minutes. 43 % of the full-detail candidates went stale before they
+were finished. OrthoStudio measured the same and settled on two minutes.</p>
+<p><strong>F6. Prefetch stops when X-Plane reads.</strong> Live pressure defers every
+prefetch pass. But X-Plane reads because prefetch was late, so prefetch is
+stopped exactly when it is behind, and the next wave of reads is live too.</p>
+<p><strong>F7. The level rule may be one level off for 8192 px textures (to verify).</strong>
+<code>paging_model</code> measures distance in the texture's own pixels, so it expects an
+8192 px texture's level 0 at half the distance of a 4096 px one. OrthoStudio
+traced X-Plane and found it counts levels from the top of the file whatever
+its size: an 8192 px file is read whole at the same ring as a 4096 px file.
+If that holds here, every zoom-17 texture is predicted one level too coarse
+until the in-flight fit corrects it, and the fit is thrown away at the end of
+each session (<code>paging_k</code> is not saved).</p>
+<p><strong>F8. The path is extrapolated from magnetic heading.</strong> The dataref read is
+<code>mag_psi</code>, averaged over 60 s. The ground track differs by the magnetic
+variation (over 15 degrees in Alaska or Greenland) and by wind drift, and the
+average lags a turn by half a minute. Vertical speed is not read at all.</p>
+<p><strong>F9. Nothing runs below 50 kt.</strong> <code>MIN_SPEED_MPS = 25</code>. A helicopter, a slow
+climb or a taxi gets no velocity prefetch. <em>2026-12-06: on the patch list
+(Gate 0 on heli1): the limit goes down to about 5 m/s, together with a lead
+of at most about two minutes, because today's lead grows as the aircraft
+slows.</em></p>
+<p><strong>F10. The governor steers levers that do not control the outcome.</strong> Radius
+is a spacing (F1). Lead time changes a level guess that is made once (F2). And
+there is no measure of waste, so evidence only ever pushes one way and the
+levers end at their limits: lead 180 s, chunks per cycle 704, radius 10.</p>
+<p><strong>F11. A live build of a coarse level is often not kept either (found
+2026-11-25, hybrid read path replays).</strong> F3 assumes a level becomes a file
+once a read has built it live. On a synthetic cruise (Faroes, 239 textures
+read from level 1), the warm pass found the stored entries starting at
+level 4, the ZL12 imagery the <code>.ter</code> load-ahead warms, not at the level 1
+the cold pass had built: 106 of 239 opens were refused as "partial entry
+too coarse" (<code>dds_direct_skip_partial_coarse</code>). The likely cause:
+<code>Tile._try_incremental_dds_store</code> persists only levels whose whole buffer
+was built and skips prepopulated tiles, while those level-1 reads were
+answered by row-range builds (<code>native_partial_strict_build</code>, about 800 per
+pass) that never complete a whole level. To confirm in P0; P3's level
+builder makes it moot for predicted textures, and live row builds that do
+complete a level should be kept too.</p>
+<p><strong>F12. Partial entries are not served while X-Plane loads.</strong> A partial
+entry is served only at the level the paging model names, and on the
+loading screen there is no camera: <code>open_direct</code> gets no level and refuses
+every partial entry (61 of 239 opens in the same replay,
+<code>dds_direct_skip_partial_no_level</code>). Those textures are built live although
+their coarse levels are on disk. Once the start position is known (item 8,
+open question 2), the level can come from the distance to it; until then,
+serving the entry from its finest level and letting a finer read fall back
+to a live tile costs one extra open in the worst case.</p>
+<hr />
+<h2 id="how-x-plane-asks-for-textures">How X-Plane asks for textures</h2>
+<p>This is the rule the plan rests on. It comes from OrthoStudio's probe flights
+(<code>live/rings.py</code>, <code>live/streamer.py</code>), from AutoOrtho's own read pattern
+(<code>read_pattern.py</code>, <code>load_ahead.py</code>) and from the flights above.</p>
+<ul>
+<li>When X-Plane loads an area (130 to 230 km ahead), it opens every <code>.ter</code>
+  file of it, then 20 to 45 s later reads the load level of every texture.</li>
+<li>As the aircraft approaches, X-Plane opens a texture again for each sharper
+  level, at that level's ring. It reads from the start of that level to the
+  end of the file, once, and keeps the result.</li>
+<li>Measured rings for a zoom-16 texture: level 3 within 81 km, level 2 within
+  43 km, level 1 within 24 km, level 0 within 14 km. A zoom-18 texture follows
+  the same rule four times closer.</li>
+<li>Distance is from the aircraft, in three dimensions. Camera views do not
+  matter. At cruise a texture straight below is already 10 to 12 km away.
+  <em>2026-12-02:</em> the flights of 2026-12-01 say otherwise. At cruise the rings
+  double from level to level when measured over the ground to the texture's
+  near edge (ratios 1.96 to 1.99), and not in three dimensions to its centre
+  (1.54 to 1.93). The scorecard picks whichever distance doubles best, and
+  the simulator uses it (P0 status below).</li>
+<li>The rings scale with the screen: a wider image or a narrower field of view
+  moves every ring out.</li>
+</ul>
+<p>So for each texture the next read is known: one level sharper than the last
+one X-Plane read, at the moment the texture crosses that level's ring. The
+only uncertainty is where the aircraft will be, and only over the next minute
+or two, because nothing needs to be finished earlier than that.</p>
+<hr />
+<h2 id="what-orthostudio-does-and-what-to-take-from-it">What OrthoStudio does, and what to take from it</h2>
+<table>
+<thead>
+<tr>
+<th>OrthoStudio</th>
+<th>Verdict</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A planner that compares, for every texture within 300 km, the level needed soon with the level built, every 2 s</td>
+<td><strong>Take</strong></td>
+<td>This is the missing piece (F1, F2). AutoOrtho has producers that each queue a texture once.</td>
+</tr>
+<tr>
+<td>Builds exactly the level that will be read, as a finished file</td>
+<td><strong>Take</strong></td>
+<td>F3. AutoOrtho already has the file format for it (partly filled cache files, served directly).</td>
+</tr>
+<tr>
+<td>Urgency = distance left to the ring</td>
+<td><strong>Take</strong>, as time</td>
+<td>F4. In seconds it works at any speed.</td>
+</tr>
+<tr>
+<td>Every texture in the loaded area has at least its load level</td>
+<td><strong>Take</strong></td>
+<td>Up to 22,000 of the read calls on 22 November start at that level.</td>
+</tr>
+<tr>
+<td>Rings by level index, scaled by screen width and field of view</td>
+<td><strong>Check, then take</strong></td>
+<td>F7. AutoOrtho's one-constant model is close; the file-size rule differs.</td>
+</tr>
+<tr>
+<td>Two minutes of path, not ten</td>
+<td><strong>Take</strong> as the starting point</td>
+<td>F5. AutoOrtho derives the lead from measured build times instead of fixing it.</td>
+</tr>
+<tr>
+<td>Distance from the aircraft in 3-D, climb and descent anticipated</td>
+<td><strong>Take</strong></td>
+<td>F8. Add true track and vertical speed.</td>
+</tr>
+<tr>
+<td>The airport's whole block at full detail before the flight starts</td>
+<td><strong>Take</strong></td>
+<td>Departure and arrival are the worst phase here (44 % sharp).</td>
+</tr>
+<tr>
+<td>Pause work ahead while X-Plane loads scenery or its worker threads are all busy</td>
+<td><strong>Take</strong></td>
+<td>Costs one dataref. AutoOrtho only watches frame time today.</td>
+</tr>
+<tr>
+<td>No full detail above 18,500 ft, where the screen cannot show it</td>
+<td><strong>Take as an option</strong></td>
+<td>Half of OrthoStudio's downloads at cruise. A quality choice, so the user or the governor decides.</td>
+</tr>
+<tr>
+<td>Scripted test flights and probes</td>
+<td><strong>Take</strong></td>
+<td>The plan needs traces to tune and to prove itself.</td>
+</tr>
+<tr>
+<td>Fixed constants (2 min, 4 encoders, 11 % margin) tuned on one Mac</td>
+<td><strong>Leave</strong></td>
+<td>The governor and measured times replace them.</td>
+</tr>
+<tr>
+<td>Neutral colour when late; a plugin to hold the loading screen</td>
+<td><strong>Leave</strong></td>
+<td>AutoOrtho's pull path already waits or serves a stand-in, on every platform, with no plugin.</td>
+</tr>
+<tr>
+<td>Real files swapped by rename</td>
+<td><strong>Leave</strong></td>
+<td>Decided in the hybrid plan.</td>
+</tr>
+</tbody>
+</table>
+<p>AutoOrtho keeps three things OrthoStudio lacks: a miss is repaired on demand
+at full quality, the ring model calibrates itself to each user's screen, and
+the governor tunes the rest per PC and line.</p>
+<hr />
+<h2 id="design">Design</h2>
+<p><em>2026-12-06: Gate 0 passed, so the planner of parts 1, 3, 4 and 6 is not
+built (stages P2 and P4 are skipped). Today's prefetcher is patched instead
+(stage PF in the implementation plan). The ring model (part 2), the level
+builder (5), the floor (7), start and arrival (8) and eviction (9) stand.
+The design is kept as written: it is what Gate B falls back to if the
+patches do not reach in flight what the simulator gives them.</em></p>
+<p>The parts below are pure Python on top of builders and caches that exist.
+Nothing is specific to an operating system.</p>
+<h3 id="1-the-texture-table">1. The texture table</h3>
+<p>One row per texture X-Plane may read.</p>
+<ul>
+<li><strong>Where rows come from.</strong> The <code>.ter</code> files X-Plane opens (an exact list, the
+  hook exists: <code>note_terrain_opened</code>), and the terrain index for the 1-degree
+  squares within load distance, so rows exist before X-Plane opens them.</li>
+<li><strong>What a row holds.</strong> Centre position, ground size, file width, target zoom;
+  <code>ready_level</code>, the sharpest level servable from disk (kept current by the DDS
+  cache's store and evict hooks); <code>held_level</code>, the level X-Plane last read
+  (from the read hook, forgotten when the area unloads); <code>building_level</code>.</li>
+<li><strong>Size.</strong> About 3,000 zoom-16 textures lie within 230 km, plus airports:
+  under 10,000 rows held as flat arrays. One pass over them takes a few
+  milliseconds, so the planner runs every second at well under 1 % of a core.
+  The prefetch loop it replaces used a quarter of a core while parked.</li>
+</ul>
+<p><code>ready_level</code> in memory is also what the hybrid plan needs for a cheap <code>open</code>
+(its step N3) and later for a native <code>open</code>. Build it once and use it for both.</p>
+<p><strong>This part is the one specification of the table</strong> (2026-11-29, see
+<a href="../roadmap/">roadmap.md</a>). The other plans point here and add no table of
+their own. What their uses add to a row:</p>
+<table>
+<thead>
+<tr>
+<th>Column</th>
+<th>For</th>
+<th>Kept current by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>complete</code> (every level valid at the target zoom)</td>
+<td>the cheap open; a native open if a flight reopens it (ready-share K2, K6)</td>
+<td>the cache, at store and evict</td>
+</tr>
+<tr>
+<td>bytes on disk, last use, pins</td>
+<td>the cache's count and eviction, level 0 of far textures first (design part 9; in-place plan T5)</td>
+<td>the cache</td>
+</tr>
+</tbody>
+</table>
+<p>A row exists for every texture X-Plane may read (the planner's need) and for
+every texture file in the cache (the cache's need); most rows are both. With
+the in-place texture plan, <code>ready_level</code> and <code>complete</code> are read from the
+texture file's state block. Whether the table is also saved to disk is decided
+by the start scan's time at 50,000 entries (0.9 s for 20,000 today, from the
+directory listing alone). Whichever stage is built first, P2 or T5, builds the
+table for every use listed here. <em>2026-12-06: P2 is skipped (Gate 0). The
+first piece is the native open's table of ready textures (roadmap step 1c);
+the rest is T5's, if the in-place plan is built.</em></p>
+<h3 id="2-the-ring-model">2. The ring model</h3>
+<ul>
+<li>Start from one rule: the ring of level n is twice the ring of level n-1, and
+  all rings scale with screen width and field of view. This is what
+  <code>paging_model</code> holds today as the constant k.</li>
+<li>Learn it per user. Every open gives a sample (level, distance, file width).
+  The fit that exists is kept, with two changes: file width is handled as the
+  trace says it must be (F7), and the result is saved between sessions, keyed
+  by window width and field of view. A flight then starts from what the last
+  one measured, not from a guess.</li>
+<li>Be generous when unsure. Until a fit exists, use the larger of the guess and
+  the shipped default. Building a level slightly early costs a little;
+  building it late costs a wait.</li>
+<li>A margin on top (start 1.12, governed) covers what the fit cannot.</li>
+</ul>
+<h3 id="3-where-the-aircraft-will-be">3. Where the aircraft will be</h3>
+<p>Inputs, all from X-Plane's datarefs over UDP: position, true ground track
+(<code>hpath</code>, or derived from successive positions when X-Plane reports none),
+ground speed, height above ground, vertical speed, and the turn rate taken
+from the track's change over the last five seconds.</p>
+<ul>
+<li><strong>Central path.</strong> Hold the current turn rate for the lead time, then fly
+  straight. With a SimBrief route loaded and the aircraft on it, follow the
+  route's legs instead. Height along the path follows the vertical speed, so
+  a descent brings the rings down to the ground ahead of time.</li>
+<li><strong>What the aircraft could do.</strong> In t seconds it cannot move more than
+  speed times t, whatever the pilot does. Every texture whose next ring lies
+  within that distance is "reachable". Reachable textures off the central
+  path get a later, lower-priority deadline. If capacity covers them all, no
+  manoeuvre can make X-Plane wait. A governed number (<code>plan_turn_cover</code>)
+  sets how much of this set is built at the finest levels.</li>
+<li><strong>Slow or stopped.</strong> Below 10 m/s there is no path, only the rings around
+  the aircraft. That covers taxi and hover (F9).</li>
+</ul>
+<h3 id="4-the-plan">4. The plan</h3>
+<p>For each row, every second:</p>
+<ol>
+<li>The level needed is the sharpest level whose ring the texture is inside at
+   any point of the path within the lead.</li>
+<li>If <code>ready_level</code> is already that sharp, nothing to do.</li>
+<li>Otherwise a job: build to the needed level, with the deadline of the first
+   missing level (the moment the path first enters its ring).</li>
+</ol>
+<p>Jobs whose deadline lies beyond the lead are not started. A job that has
+started is finished unless the texture is by then two rings away, so a small
+change of heading does not throw work away (F5).</p>
+<h3 id="5-the-level-builder">5. The level builder</h3>
+<p>Prediction must end in a file, not in chunks (F3).</p>
+<ul>
+<li><strong>Levels 1 and coarser.</strong> Download the chunks of that level's zoom (64 or
+  fewer), encode the level, derive the coarser levels from it by halving when
+  they are missing, and write them into the texture's cache file in the format
+  <code>store_incremental</code> already writes. The direct open then serves the
+  texture from the levels it holds, with no build (since 2026-12-04 in
+  flight too, ready share plan R17). Partly filled files and their direct reads exist
+  since <code>3d91866d</code>; what is new is that a background job fills them, not only
+  a live read.</li>
+<li><strong>Level 0.</strong> The existing full-quality path stays: <code>PrefetchCoordinator</code>
+  and <code>BackgroundDDSBuilder</code>, with exact-row manifests and the
+  <code>prefetch_quality_mode</code> rules. The plan feeds it; the velocity samples no
+  longer do.</li>
+<li><strong>Hand-over.</strong> If X-Plane opens a texture whose level is still being built,
+  the open takes over the chunks already fetched, as promotion does today.</li>
+<li><strong>Cost.</strong> Levels 3 and 4 together are five chunks and a few milliseconds of
+  encoding. Level 1 is 64 chunks.</li>
+</ul>
+<h3 id="6-order-of-work-and-what-happens-under-load">6. Order of work, and what happens under load</h3>
+<p>Three classes:</p>
+<table>
+<thead>
+<tr>
+<th>Class</th>
+<th>What</th>
+<th>Runs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Due</td>
+<td>slack at or below zero, or X-Plane is waiting on it</td>
+<td>always, at live priority</td>
+</tr>
+<tr>
+<td>Planned</td>
+<td>deadline within the lead</td>
+<td>earliest deadline first</td>
+</tr>
+<tr>
+<td>Ahead</td>
+<td>load levels of the next squares, the route beyond the lead</td>
+<td>spare capacity only</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>When the work due exceeds what the line or the CPU delivers</strong>, the plan
+  trims by level, not by area: every texture gets its coarse levels on time
+  before any gets its finest. Under the <code>quality</code> wait policy X-Plane then
+  waits only for the finest levels. Under <code>smooth</code> it never waits and shows
+  one level less. No lever is needed for this; it is the order of the queue.</li>
+<li><strong>A floor for planned work.</strong> While X-Plane reads, the plan keeps a small
+  share of the download slots and one builder (F6). The governor sets the
+  share.</li>
+<li><strong>Yielding.</strong> While X-Plane loads scenery (one more dataref,
+  <code>async_scenery_load_in_progress</code>), while frames are slow, or while the RAM
+  brake is on: "ahead" stops, "planned" slows, "due" continues.</li>
+</ul>
+<h3 id="7-the-load-level-floor">7. The load-level floor</h3>
+<ul>
+<li>When X-Plane opens a square's <code>.ter</code> files, build the load level of all its
+  textures at once. X-Plane reads them 20 to 45 s later. A square has about
+  170 textures at one chunk each.</li>
+<li>Better, build it before that. X-Plane loads squares as the aircraft crosses
+  degree lines, so the next row or column is known from the path. The terrain
+  index lists its textures.</li>
+<li>Keep these coarse levels on disk longest. A second flight anywhere you have
+  flown starts with every load-level read ready.</li>
+</ul>
+<p>These reads come in bursts of hundreds across all of X-Plane's loader threads,
+which is where AutoOrtho's serialised read path hurts most.</p>
+<h3 id="8-start-pre-flight-and-arrival">8. Start, pre-flight and arrival</h3>
+<ul>
+<li><strong>Start.</strong> X-Plane's loading screen already waits on AutoOrtho's reads. The
+  plan runs as soon as the position is known: from the first dataref, or
+  before that from the SimBrief origin or the last session's final position,
+  confirmed when the first <code>.ter</code> opens fall in the same square. It builds the
+  rings around the start and the whole block of zoom-18 textures of the
+  airport at full detail.</li>
+<li><strong>Pre-flight.</strong> With a SimBrief plan loaded and X-Plane not yet flying,
+  AutoOrtho can prepare the origin block, the destination block and the load
+  level along the route. Bounded by the disk budget and a polite download
+  rate, with a setting to turn it off.</li>
+<li><strong>Arrival.</strong> From the top of descent the destination's block is planned
+  work, not spare-capacity work.</li>
+</ul>
+<h3 id="9-eviction-that-knows-the-plan">9. Eviction that knows the plan</h3>
+<p>The cache never evicts a level the plan lists within its horizon. It evicts
+what lies behind the aircraft first and the coarse base levels last.</p>
+<h3 id="10-what-is-retired">10. What is retired</h3>
+<p>The velocity point sampling, the <code>paging_split</code> warm-up, and the one-shot
+level choices of DSF prefetch and <code>.ter</code> load-ahead. Their hooks stay as
+sources of table rows. <code>SpatialPrefetcher</code> shrinks to the SimBrief route
+provider. <code>PrefetchCoordinator</code> stays as the executor for level 0.</p>
+<hr />
+<h2 id="the-governor">The governor</h2>
+<p>You asked that the new settings work with the governor so each PC finds its
+own best values. Three rules make that possible.</p>
+<ol>
+<li><strong>Everything is in seconds or ratios.</strong> No distances, no chunk counts. The
+   same value means the same thing at 100 kt and at 500 kt, on 10 Mbit/s and
+   on 1 Gbit/s.</li>
+<li><strong>What can be measured is not tuned.</strong> The lead is computed from how long
+   this PC and line take to make a level ready. A slow line gets a longer lead
+   by itself. The governor only trims a factor on top.</li>
+<li><strong>Every lever has evidence in both directions.</strong> Misses push a lever up,
+   waste pushes it down. Today there is no waste signal, so levers ratchet to
+   their limits (F10).</li>
+</ol>
+<h3 id="new-signals-in-governorsample">New signals (in <code>governor.Sample</code>)</h3>
+<table>
+<thead>
+<tr>
+<th>Signal</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ready_opens</code>, <code>built_opens</code></td>
+<td>opens served from a finished file / built on demand, by level class (0, 1 to 2, 3 and coarser)</td>
+</tr>
+<tr>
+<td><code>plan_slack_p10_s</code></td>
+<td>slack of the tightest tenth of planned jobs; negative means behind</td>
+</tr>
+<tr>
+<td><code>time_to_ready_p95_s</code></td>
+<td>measured time from job start to ready file, by level class</td>
+</tr>
+<tr>
+<td><code>plan_built_bytes</code>, <code>plan_unread_bytes</code></td>
+<td>what the plan built / what X-Plane never read before the texture fell behind</td>
+</tr>
+<tr>
+<td>miss counters (below)</td>
+<td>why an open was not ready</td>
+</tr>
+</tbody>
+</table>
+<h3 id="miss-causes">Miss causes</h3>
+<p>They replace <code>never_*</code>, <code>coarse</code> and <code>late</code> in <code>prefetch_ledger</code>. Each has one
+cause and one owner.</p>
+<table>
+<thead>
+<tr>
+<th>Cause</th>
+<th>Meaning</th>
+<th>Move</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ring</code></td>
+<td>the plan's level for the texture was coarser than X-Plane read</td>
+<td>ring margin up; refit the model</td>
+</tr>
+<tr>
+<td><code>turn</code></td>
+<td>outside the central path because the aircraft manoeuvred</td>
+<td>turn cover up</td>
+</tr>
+<tr>
+<td><code>late_lead</code></td>
+<td>planned and started, but started too close to the deadline</td>
+<td>lead factor up</td>
+</tr>
+<tr>
+<td><code>late_capacity</code></td>
+<td>planned in time, then waited in the queue</td>
+<td>the existing network and compute states; plan share up if it was starved by live reads</td>
+</tr>
+<tr>
+<td><code>paused</code></td>
+<td>the plan was paused (RAM, gate, yielding)</td>
+<td>none; a notice names the pause</td>
+</tr>
+<tr>
+<td><code>evicted</code></td>
+<td>ready, then evicted</td>
+<td>the existing memory rule</td>
+</tr>
+<tr>
+<td><code>not_served</code></td>
+<td>ready on disk, yet the open built live</td>
+<td>none; a defect counter</td>
+</tr>
+<tr>
+<td><code>unknown</code></td>
+<td>the texture was not in the table</td>
+<td>none; a defect counter</td>
+</tr>
+</tbody>
+</table>
+<p>Reads while a flight starts are excluded, as today.</p>
+<h3 id="levers">Levers</h3>
+<table>
+<thead>
+<tr>
+<th>Setting (<code>[streaming]</code>)</th>
+<th>Meaning</th>
+<th>Range</th>
+<th>Start</th>
+<th>Up on</th>
+<th>Down on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>plan_lead_factor</code></td>
+<td>lead = factor x <code>time_to_ready_p95_s</code> + one planner period</td>
+<td>1.2 to 4</td>
+<td>2</td>
+<td><code>late_lead</code></td>
+<td>waste</td>
+</tr>
+<tr>
+<td><code>plan_ring_margin</code></td>
+<td>rings widened by this</td>
+<td>1.00 to 1.40</td>
+<td>1.12</td>
+<td><code>ring</code></td>
+<td>waste</td>
+</tr>
+<tr>
+<td><code>plan_turn_cover</code></td>
+<td>share of the reachable set built at the finest levels</td>
+<td>0 to 1</td>
+<td>0.5</td>
+<td><code>turn</code></td>
+<td>waste</td>
+</tr>
+<tr>
+<td><code>plan_share</code></td>
+<td>least share of download slots the plan keeps while X-Plane reads</td>
+<td>0.1 to 0.5</td>
+<td>0.25</td>
+<td><code>late_capacity</code> during live reads</td>
+<td>near reads waiting longer</td>
+</tr>
+<tr>
+<td><code>plan_horizon_min</code></td>
+<td>how far along the path or route spare capacity is spent</td>
+<td>2 to 30 min</td>
+<td>from the tuning plan</td>
+<td>headroom</td>
+<td>any pressure state</td>
+</tr>
+</tbody>
+</table>
+<p>Parallel downloads, builders and the memory levers stay as they are.</p>
+<h3 id="rules">Rules</h3>
+<ul>
+<li>The plan states run only when the ready share is below target and no
+  resource state (memory, network, compute, frame time) explains it, as the
+  miss states do today.</li>
+<li>One lever, one step, keep or revert, as today. The judged metric is the
+  ready share, and for downward moves the waste share.</li>
+<li>With the ready share at target and waste above 25 %, the governor eases the
+  lever with the most unread bytes behind it. This is today's "headroom"
+  easing, given a direction.</li>
+<li>When the line or CPU is the limit, no plan lever moves. The queue already
+  trims by level (design part 6), and the governor reports what limits it,
+  as it does now.</li>
+<li>Start values come from the tuning plan (line speed, cores, target zoom) and
+  from the learned profile of earlier flights. The ring model is saved per
+  screen.</li>
+</ul>
+<h3 id="retired-settings">Retired settings</h3>
+<p><code>prefetch_lookahead</code>, <code>prefetch_radius_nm</code>, <code>paging_lead_seconds</code> and
+<code>prefetch_max_chunks</code> stop being governed. They are read for one more release:
+a pinned lookahead maps to <code>plan_horizon_min</code>; the others are ignored with a
+line in the log. <code>prefetch_enabled</code> and <code>predictive_dds_enabled</code> keep working
+as the off switches.</p>
+<hr />
+<h2 id="proving-it-without-flying-every-time">Proving it without flying every time</h2>
+<ul>
+<li><strong>Trace.</strong> Extend the opt-in read trace (<code>AO_READ_TRACE</code>) with, per open:
+  time, texture, level wanted, how it was served (ready, partly ready, built),
+  the wait, and the aircraft's position, track, speed and height. Add the
+  aircraft's state once a second.</li>
+<li><strong>Simulator.</strong> <code>tools/bench/predict_sim.py</code> replays a trace through a
+  planner and a capacity model (downloads per second, builds per second) and
+  prints the ready share by level, the lead each open would have needed, and
+  the waste. Old and new planner run on the same traces. No network, no
+  X-Plane, seconds per run.</li>
+<li><strong>Matrix.</strong> The simulator runs each trace across line speeds (5, 20,
+  100 Mbit/s), core counts (4, 8, 16) and zooms (16, 17, 18), with the
+  governor in the loop. This is the check that the levers settle for every
+  kind of user and not only on this PC.</li>
+<li><strong>Scorecard.</strong> The flight report gains ready share by level and phase, miss
+  causes, waste share and the measured rings.</li>
+<li><strong>Reference flights.</strong> Three scripted flights (a jet leg with a turn, a low
+  GA circuit, a helicopter hop), flown cold and warm. OrthoStudio's test pilot
+  can fly them; its AutoOrtho runner is Mac-only today.
+  <em>Decided 2026-12-02:</em> the jet leg and the circuit are one flight: take-off
+  from an airport with zoom-18 textures in an area the cache does not hold,
+  a climb, at least 20 minutes of cruise with a 45 to 90 degree turn, a
+  descent to 450 to 900 m above the ground 40 to 50 km out, 10 to 15 minutes
+  low, a full circuit and a landing at another airport with zoom-18
+  textures. The scorecard and the simulator split it by segment
+  (<code>scorecard.Segments</code>). Its warm pass is a replay of its trace against the
+  cache it filled, not a second flight. The helicopter hop comes last.
+  <em>Flown 2026-12-06</em> as heli1, with an ultralight in place of the
+  helicopter: what the hop is for is flight below 25 m/s (F9), and a slow
+  aeroplane gives it ("Gate 0 on heli1").</li>
+</ul>
+<hr />
+<h2 id="implementation-plan">Implementation plan</h2>
+<p>Each stage ships alone. Sizes: S under 200 lines, M under 600, L more.</p>
+<table>
+<thead>
+<tr>
+<th>Stage</th>
+<th>Content</th>
+<th>Main files</th>
+<th>Size</th>
+<th>Gate or exit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P0 Measure</td>
+<td>Trace fields, simulator, scorecard, three reference traces. Re-baseline the current branch. Settle F7 from the trace. Run the simulator on two candidates: the current prefetcher, and the current prefetcher with F1, F2, F4 and F8 patched. Both are scored with predicted levels counted as finished files, because the level builder (P3, which fixes F3) is needed whichever candidate wins.</td>
+<td><code>read_pattern.py</code>, <code>diagnostics.py</code>, new <code>tools/bench/predict_sim.py</code></td>
+<td>M</td>
+<td>The baseline ready share and ring fit are recorded. <strong>Gate 0:</strong> if the patched prefetcher reaches the definition of done on the traces, ship the patches and P3, and skip P2 and P4. Otherwise its score is the bar the planner must beat at Gate A.</td>
+</tr>
+<tr>
+<td>P1 Inputs</td>
+<td>True track, vertical speed, turn rate, scenery-loading flag. Save the ring model per screen. Waste accounting in the ledger.</td>
+<td><code>datareftrack.py</code>, <code>paging_model.py</code>, <code>prefetch_ledger.py</code>, <code>governor.py</code> (profiles)</td>
+<td>S</td>
+<td>Path error on the traces under 5 degrees. <strong>Built 2026-12-06, exit passes</strong> (0.1 to 0.2 degrees at the median over the next 30 s).</td>
+</tr>
+<tr>
+<td>PF Prefetcher patches (added 2026-12-06 by Gate 0; <strong>built and replayed the same day, flown 2026-12-07</strong>)</td>
+<td>Today's prefetcher, patched. Every texture within the radius of the path, not only those under the centre line (F1). Looked at every cycle, so its level rises as the aircraft approaches (F2). Ordered by the moment it crosses the ring of the level it needs (F4). Along the true track (F8, from P1). Prefetch keeps a share while X-Plane's reads are built (F6). From about 5 m/s (F9). A lead of at most about 120 s.</td>
+<td>new <code>prefetch_corridor.py</code>, <code>getortho.py</code> (<code>SpatialPrefetcher</code>), <code>prefetch.py</code>, <code>paging_model.py</code></td>
+<td>M</td>
+<td>Proposed: the simulator, run again with the constants the code ends with, keeps Gate 0's numbers on the three traces (95 % ready, waste under 25 %); on a cold replay of ref1 and heli1 the session's miss causes other than <code>late</code> fall under 5 % of the asks. <strong>Gate B</strong> (80 % ready on a cold reference flight, CPU not above the baseline) is read on this stage and P3 together.</td>
+</tr>
+<tr>
+<td>P2 Planner in shadow. <strong>Skipped</strong> (Gate 0, 2026-12-06)</td>
+<td>Texture table and a pure planner module (no <code>getortho</code> import, injected clock, like <code>prefetch_ledger</code>). It acts on nothing; it logs what it would have had ready.</td>
+<td>new <code>texture_table.py</code>, new <code>level_plan.py</code>, hooks in <code>getortho.py</code></td>
+<td>L</td>
+<td><strong>Gate A:</strong> on the reference traces the shadow plan names at least 95 % of X-Plane's opens (texture and level) a full lead ahead, with waste under 30 %. If not, fix the model before going on.</td>
+</tr>
+<tr>
+<td>P3 Level builder</td>
+<td>Background jobs that write levels 1 and coarser into cache files. (F11, keeping the levels live row builds complete, was built as K4 of the ready share plan.)</td>
+<td><code>getortho.py</code> (<code>BackgroundDDSBuilder</code>), <code>dynamic_dds_cache.py</code></td>
+<td>M</td>
+<td>A level built in the background is served directly and returns the same bytes as a live build.</td>
+</tr>
+<tr>
+<td>P4 Planner on. <strong>Skipped</strong> (Gate 0, 2026-12-06)</td>
+<td>Setting <code>[streaming] planner = off / shadow / on</code>. The plan feeds the level builder and the level-0 coordinator. The old producers stop when it is on.</td>
+<td><code>getortho.py</code>, <code>prefetch.py</code>, <code>aoconfig.py</code>, <code>settings_registry.py</code></td>
+<td>L</td>
+<td><strong>Gate B:</strong> ready share at least 80 % on a cold reference flight, CPU not above the baseline. The old path stays the default until this passes.</td>
+</tr>
+<tr>
+<td>P5 Floor</td>
+<td>Load level at <code>.ter</code> open and for the next squares; base levels evicted last.</td>
+<td><code>load_ahead.py</code>, <code>disk_budget_manager.py</code></td>
+<td>S</td>
+<td>Load-level reads ready: at least 95 %.</td>
+</tr>
+<tr>
+<td>P6 Governor</td>
+<td>Signals, miss causes, levers, rules, start values, texts for Home and Tuning, retired settings.</td>
+<td><code>governor.py</code>, <code>tuning_plan.py</code>, <code>settings_registry.py</code>, <code>home_snapshot.py</code></td>
+<td>M</td>
+<td>Simulator matrix: the levers settle within range in every cell, and no cell ends with a lever at its limit while waste is above 25 %.</td>
+</tr>
+<tr>
+<td>P7 Start and route</td>
+<td>Start position, airport block, pre-flight preparation, arrival. (F12, a partial-entry level on the loading screen, was built as K3 of the ready share plan; P7 only picks the level from the distance to the start.)</td>
+<td><code>getortho.py</code>, <code>flighttrack.py</code>, UI</td>
+<td>M</td>
+<td>A start at a known airport waits for no near read after the loading screen.</td>
+</tr>
+<tr>
+<td>P8 Yield and caps</td>
+<td>Yield rules; the height-aware detail cap as a governed option.</td>
+<td><code>level_plan.py</code>, <code>governor.py</code></td>
+<td>S</td>
+<td>No frame-time regression on the reference flights.</td>
+</tr>
+<tr>
+<td>P9 Platforms</td>
+<td>Reference flights on Linux and macOS.</td>
+<td>none</td>
+<td>S</td>
+<td>Linux and macOS are beta for these plans (decision of 2026-11-26): the flights are recorded and their numbers published, and Windows decides the definition of done.</td>
+</tr>
+</tbody>
+</table>
+<p>Order, redrawn 2026-12-06 after Gate 0: P0 and P1 first, then PF, then P3;
+P5 to P8 in any order after PF and P3. P2 and P4 are skipped. P6's levers
+and P8's yield rules were written for the planner (<code>plan_*</code>,
+<code>level_plan.py</code>) and are restated for the patched prefetcher when PF is
+designed. (Before Gate 0: P2 and P3 side by side, P4 after both, P5 to P8
+after P4.) The hybrid plan's step N3 (the in-memory index for a
+cheap <code>open</code>) and P2's texture table are the same structure: whoever builds
+one should build it for both. The in-place texture plan's table (T5) is that
+structure too (design part 1 specifies it for all). The stages of every open
+plan are placed in one sequence in <a href="../roadmap/">roadmap.md</a>.</p>
+<h3 id="p0-in-detail-one-measurement-stage-for-two-plans">P0 in detail (one measurement stage for two plans)</h3>
+<p>Since 2026-11-29 P0 also carries the measurements the in-place texture plan
+asked for as its T0: the two were the same replay and the same scorecard. One
+stage, one "done when".</p>
+<p><strong>For this plan</strong> (as in the table above):</p>
+<ul>
+<li>The trace fields, the simulator, the scorecard, three reference traces.</li>
+<li>The current branch re-baselined on a cache that holds a route.</li>
+<li>F7 settled from the trace.</li>
+<li>The simulator run on the two candidates (Gate 0).</li>
+</ul>
+<p><strong>For the in-place texture plan</strong> (counters and gauges only, no behaviour
+changes; read on the flight-3 replay's cold and "warm 1" passes, the ones that
+build, and on one flight):</p>
+<ul>
+<li>Bytes written by kind, counted where each write is decided: complete
+  stores, row records, single levels, sidecars, chunk store, logs.</li>
+<li>Texture bytes held in tile buffers (the sum of <code>allocated_bytes()</code> over
+  every tile's levels), beside <code>process.memory_bytes</code>, split into tiles
+  X-Plane has open and tiles it does not.</li>
+<li>Live reads split in two: the bytes were already built when the read
+  arrived, or the read waited for a build. Count and time of each.</li>
+<li>The store paths timed: <code>store_incremental</code> (its profile stage
+  <code>cache.dds_store_incremental</code> is attached to <code>_store_coarser_levels</code> and
+  never fires; move it), the row-record worker, <code>store_from_file</code>.</li>
+<li>The time from "row built" to "servable from the file", per texture.</li>
+</ul>
+<p><strong>For the performance plan</strong> (<a href="../performance-gap-plan/">performance-gap-plan.md</a>,
+added 2026-12-01; the roadmap counts its baseline in this stage, and until then
+no list here named it):</p>
+<ul>
+<li>Its baseline B0 as that plan defines it ("A benchmark in the repo, and a
+  fresh baseline"): the three scenarios three times each, one real flight,
+  and the <code>py-spy record --gil</code> flame graphs of the worker, one broker and
+  the parent.</li>
+<li>The gates that read B0, each marked open or closed with its numbers:
+  item 5's (brokers on demand against four, on the <code>load</code> replay), item 6's
+  (<code>native_teams_released</code>), and the cost of diagnostics.</li>
+</ul>
+<p>These go on the same scorecard as the ready share, so one replay answers all
+three plans. The replay harness is fixed first (ready share plan, R15): a pass
+with read errors fails, and counters are read per run, not as differences of
+log lines across restarts.</p>
+<p><strong>Done when</strong> the trace fields, simulator and scorecard exist, the reference
+traces are recorded, the baseline is in this file (ready share by level and
+phase, ring fit, and memory, writes and live reads by kind), and every gate
+that reads it is marked open or closed with its numbers: Gate 0 here, and
+gates W, R and M in <a href="../in-place-texture-plan/">in-place-texture-plan.md</a>,
+which keeps their thresholds, and B0 with its gates in
+<a href="../performance-gap-plan/">performance-gap-plan.md</a>.</p>
+<h3 id="p0-status-2026-12-02">P0 status (2026-12-02)</h3>
+<p><strong>Built</strong> (roadmap step 2's code; how to run the tools is in
+<a href="../../tools/bench/README.md">tools/bench/README.md</a>):</p>
+<ul>
+<li>Trace fields. Every open carries the file's size. A release of a natively
+  served open carries the levels X-Plane read through <code>aofast</code> (<code>levels</code>;
+  until now those opens had no level in the trace). Positions carry the
+  window width and field of view (<code>w</code>, <code>fov</code>). <code>.ter</code> and <code>.dsf</code> opens are
+  traced (step 1b).</li>
+<li><code>tools/bench/scorecard.py</code>: ready share by level and phase, X-Plane's
+  wait by level, the rings, which distance X-Plane measures, the ring
+  constant, F7, miss causes from the session report, and with <code>--log</code> the
+  in-place plan's gates W, R and M from the STATS counters.</li>
+<li><code>tools/bench/predict_sim.py</code>: Gate 0's two candidates over a trace's
+  demand, with a capacity model and the matrix (5, 20 and 100 Mbit/s; 4, 8
+  and 16 cores; zoom shifts -1, 0 and +1).</li>
+<li>The in-place plan's counters (T0), listed there.</li>
+</ul>
+<p><strong>Read from the flights of 2026-12-01</strong> (flight A cold, flight B warm,
+<code>D:\ao-traces\mx-a.trace</code> and <code>mx-b.trace</code>; recorded before the new fields):</p>
+<ul>
+<li>X-Plane measures over the ground. The 8192 px zoom-16 textures (9 km
+  wide) were first asked for levels 0 to 3 at 8.4, 16.5, 32.6 to 32.8 and
+  64.6 to 65.2 km from their near edge (medians, both flights): each ring
+  twice the last (1.96 to 1.99). In 3-D to the centre the ratios are 1.54
+  to 1.93.</li>
+<li>F7 holds. Counted from the top of the file, the ring constant is 3,696
+  for 8192 px files and 3,786 for the 4096 px zoom-18 ones; counted in each
+  file's own pixels, 7,393 against 3,786. Only 19 to 20 zoom-18 asks back
+  it (no airport approach), so the reference flights should end with one.</li>
+<li><code>paging_model.fit</code> lands √2 high on these samples (5,360 against 3,696).
+  It treats a sample as anywhere inside its level's band and takes the
+  band's geometric middle, but a first ask sits on the ring itself, the
+  band's lower end. The fit P1 saves should read first asks as boundaries.</li>
+<li>Level 4 is the load level: read when an area loads, 197 to 306 km away,
+  at no ring. The fits leave it out.</li>
+<li>The measured ready share by level is 0 at every level on both traces,
+  which says nothing: those traces have a level only for opens served
+  through Python, the misses. The baseline needs traces with <code>levels</code>.</li>
+</ul>
+<p><strong>Gate 0, provisional, on flight A only.</strong> The simulator at this PC's line
+(36 Mbit/s) and 8 cores, zoom as flown, cold:</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Current prefetcher</th>
+<th>Patched (F1, F2, F4, F8)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Ready in flight</td>
+<td>68.9 %</td>
+<td>99.97 %</td>
+</tr>
+<tr>
+<td>Misses</td>
+<td>949 never planned by the prefetcher, 65 planned too coarse, 1 late</td>
+<td>1 never planned</td>
+</tr>
+<tr>
+<td>X-Plane's waits</td>
+<td>2,485 s</td>
+<td>1 s</td>
+</tr>
+<tr>
+<td>Waste</td>
+<td>23 %</td>
+<td>16 %</td>
+</tr>
+<tr>
+<td>Lead at level 0 (10th percentile)</td>
+<td>56 s</td>
+<td>112 s (4.7 s needed)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The patched prefetcher holds 99.97 % down to 9 Mbit/s and collapses below
+  8 (10 % at 7 Mbit/s); the current one falls gradually (42 % at 9 Mbit/s).
+  One zoom level finer (zoom 18 for these textures), the patched one needs
+  more than 20 Mbit/s; one coarser, 5 Mbit/s is enough. Cores never limit.</li>
+<li>Below capacity both collapse because prefetch stops while X-Plane's reads
+  are built (F6, kept in both candidates as the stage defines them): the
+  live builds never catch up and nothing is prefetched again. So F6 belongs
+  on the patch list, or the governor must shed detail before the line runs
+  out.</li>
+<li>Flight B's demand is not usable: with only the misses carrying a level,
+  its asks are a biased half of the flight.</li>
+<li>Limits (in the simulator's docstring): the textures are those X-Plane
+  opened, so waste is a lower bound; area loads are taken 30 s before a
+  texture's first ask (no <code>.ter</code> opens in these traces); asks keep their
+  recorded times, where X-Plane would wait and ask later, which overstates
+  how deep the collapse goes, not that it happens; the prefetch
+  coordinator is not modelled.</li>
+</ul>
+<p>Gate 0 is decided on the reference traces. On flight A the patched
+prefetcher reaches the cold definition of done at this PC's capacity.</p>
+<p><strong>Still to do for P0:</strong> see the end of the next section.</p>
+<h3 id="p0-status-the-reference-flight-2026-12-04">P0 status: the reference flight (2026-12-04)</h3>
+<p><strong>The flight.</strong> ref1, cold: 11 minutes on the ground, a 3-minute departure,
+a 9-minute climb, 66 minutes of cruise (691 km at 9.4 km above the ground,
+with a turn), a 7-minute descent, 25 minutes low (145 km at 350 m), a
+landing at an airport with zoom-18 textures. Its warm passes are replays
+of its trace against the cache it filled. Files in <code>D:\ao-traces\ref1</code>;
+the run itself is in the ready share plan ("Implementation status",
+2026-12-04).</p>
+<p><strong>Ready share by segment</strong> (opens that read; the definition of done asks
+for 95 % in flight cold and 99 % warm):</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Cold</th>
+<th>Warm 2</th>
+<th>Warm 3 (2026-12-05)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Loading screen</td>
+<td>0 %</td>
+<td>99.9 %</td>
+<td>100 %</td>
+</tr>
+<tr>
+<td>Ground</td>
+<td>59 %</td>
+<td>86 %</td>
+<td>100 %</td>
+</tr>
+<tr>
+<td>Departure</td>
+<td>3 %</td>
+<td>99 %</td>
+<td>100 %</td>
+</tr>
+<tr>
+<td>Climb</td>
+<td>0 %</td>
+<td>92 %</td>
+<td>100 %</td>
+</tr>
+<tr>
+<td>Cruise</td>
+<td>1 %</td>
+<td>85 %</td>
+<td>100 %</td>
+</tr>
+<tr>
+<td>Descent</td>
+<td>38 %</td>
+<td>78 %</td>
+<td>100 %</td>
+</tr>
+<tr>
+<td>Low</td>
+<td>47 %</td>
+<td>86 %</td>
+<td>100 %</td>
+</tr>
+<tr>
+<td><strong>In flight</strong></td>
+<td><strong>10 %</strong></td>
+<td><strong>85.6 %</strong></td>
+<td><strong>100 %</strong> (9,319 of 9,319)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>The warm misses were not prediction's.</strong> The open refused partial
+  entries that held the level X-Plane read (ready share plan, R17). With
+  the fix the third replay (roadmap step 2a) served every open that read
+  in flight from the cache, at every level, and X-Plane waited 0.4 s on
+  live tiles in all, on the loading screen. <strong>This is the warm baseline:
+  the warm definition of done (99 %) is met on ref1.</strong> What is left for
+  prediction is the cold flight.</li>
+<li><strong>The cold flight ran short.</strong> The chunk budget ran out 208,303 times
+  and 16,245 levels were built with missing colour, which are never
+  stored (ready share plan, R18). This is the gap the prefetcher has to
+  close. <em>Corrected 2026-12-05:</em> the 16,245 levels were not the
+  prefetcher's gap but <code>smooth</code> giving the base-level build of each new
+  texture no wait on the loading screen (R18; fixed, merged
+  2026-12-07). The 208,303 exhausted budgets are
+  <code>smooth</code> filling reads in flight from lower zooms, as designed.</li>
+<li><strong>The paging model decides less.</strong> Until R17's fix it also decided which
+  partial cache entries an open could serve. Now it decides only what is
+  fetched ahead, so P1's ring model matters for prefetch alone.</li>
+<li><strong>The rings again.</strong> The 8192 px textures were first asked for levels 0
+  to 3 at 8.2, 16.2, 32.1 and 63.9 km from their near edge, over the
+  ground; the 4096 px zoom-18 textures of the airport approach at 2.1,
+  4.1, 8.1 and 16.0 km. Level 4 loads 202 to 219 km out (medians).</li>
+<li><strong>F7 holds</strong> with 118 zoom-18 asks (19 to 20 on 2026-12-01). From the
+  top of the file the ring constant is 3,687 for 8192 px and 3,748 for
+  4096 px; in each file's own pixels 7,374 against 3,748. The in-flight
+  fit still lands about √2 high (10,567 in own pixels for 8192 px).</li>
+<li><strong>The simulator on ref1</strong> (36 Mbit/s, 8 cores, zoom as flown,
+  <code>sim-36mbit-20kb.json</code>): in flight the current prefetcher 56 %, the
+  patched one 97.6 %; X-Plane's waits 11,664 s against 333 s; waste 29 %
+  against 14 %. Both count predicted levels as finished files (the level
+  builder, P3), so "current" is not today's system, which measured 10 %.
+  The patched prefetcher clears the cold 95 % on this one run.</li>
+</ul>
+<h3 id="gate-0-on-ref1-2026-12-05">Gate 0 on ref1 (2026-12-05)</h3>
+<p><code>predict_sim.py</code> on <code>ref1.trace</code> with 20 KB chunks: the cold flight
+averaged 18.3 KB (10.1 GB in 541,508 chunks); the 9 KB default came from
+the flights of 2026-12-01. The matrix is in <code>sim-matrix-20kb.json</code> beside
+the trace.</p>
+<p><strong>The check against the measured cold flight.</strong> Today's system is not one
+of the candidates (it builds no file from what it fetches, F3), so the
+check compares what can be compared, ask by ask:</p>
+<ul>
+<li><strong>Downloads:</strong> the current candidate fetched 521,255 chunks (10.4 GB);
+  the flight downloaded 541,505 (10.1 GB).</li>
+<li><strong>What the flight had ready:</strong> of the 935 opens ready in flight, the
+  current candidate had 897 ready (96 %).</li>
+<li><strong>What X-Plane waited for:</strong> of the 153 live builds that kept X-Plane
+  1 to 5 s, the current candidate had 130 not ready.</li>
+<li><strong>What cannot be checked:</strong> 5,793 of the 8,341 live opens in flight
+  waited under 0.1 s, as many where the candidate had the level ready as
+  where it did not (2,895 and 2,898). The wait policy caps the wait and
+  fills missing chunks from coarser imagery (208,303 times, ready share
+  plan R18), so a fast build does not say the chunks were there. For the
+  same reason the simulator's waits are the time to full detail, not
+  X-Plane's stall: 11,664 s for the current candidate against 887 s
+  measured.</li>
+</ul>
+<p>Nothing in the trace contradicts the model; its 56 % for the current
+prefetcher is not confirmed either.</p>
+<p><strong>The result</strong> in flight, cold, zoom as flown, 8 cores:</p>
+<table>
+<thead>
+<tr>
+<th>Line</th>
+<th>Current</th>
+<th>Patched</th>
+<th>Patched at level 4</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>5 Mbit/s</td>
+<td>4.7 %</td>
+<td>1.0 %</td>
+<td></td>
+</tr>
+<tr>
+<td>20 Mbit/s</td>
+<td>21 %</td>
+<td>81.5 %</td>
+<td></td>
+</tr>
+<tr>
+<td>24 Mbit/s</td>
+<td>28.5 %</td>
+<td>90.4 %</td>
+<td>84.6 %</td>
+</tr>
+<tr>
+<td>28 Mbit/s</td>
+<td>38.4 %</td>
+<td>94.8 %</td>
+<td>91.8 %</td>
+</tr>
+<tr>
+<td>30 Mbit/s</td>
+<td>43.5 %</td>
+<td>95.7 %</td>
+<td>93.3 %</td>
+</tr>
+<tr>
+<td>32 Mbit/s</td>
+<td>47.0 %</td>
+<td>96.4 %</td>
+<td>94.4 %</td>
+</tr>
+<tr>
+<td><strong>36 Mbit/s (this PC)</strong></td>
+<td>56.1 %</td>
+<td><strong>97.6 %</strong></td>
+<td>96.4 %</td>
+</tr>
+<tr>
+<td>36 Mbit/s, 18.3 KB chunks</td>
+<td>60.1 %</td>
+<td>98.4 %</td>
+<td>97.7 %</td>
+</tr>
+<tr>
+<td>100 Mbit/s</td>
+<td>71.1 %</td>
+<td>99.8 %</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Gate 0 passes on ref1</strong> at this PC's line: 97.6 % (98.4 % with the
+  measured chunk size), as on flight A (99.97 %). Here the patched
+  prefetcher needs about 29 Mbit/s, against 9 on flight A (9 KB chunks
+  then, 20 now, and a cruise that loads level 4 over a wider area).</li>
+<li><strong>Below that the load level runs short, not prediction.</strong> Levels 0 to 3
+  stay at 99.4 to 99.7 % from 24 Mbit/s up. The misses are level-4 asks
+  not fetched in time by the load-ahead, which is the same in both
+  candidates: X-Plane reads an area's load level 20 to 45 s after its
+  <code>.ter</code> opens, and on a fast cruise those bursts outrun the line.
+  Fetching the load level earlier (P5's "next squares") is what would
+  lower the line this route needs.</li>
+<li><strong>F6 again.</strong> At 5 Mbit/s both collapse, the patched one further:
+  prefetch stops while X-Plane's reads are built. As on flight A, F6 goes
+  on the patch list.</li>
+<li><strong>Zoom and cores.</strong> One zoom level coarser, the patched prefetcher holds
+  99.8 % at 20 Mbit/s (78 % at 5); one finer, it reaches 92 % only at
+  100 Mbit/s. Cores never limit.</li>
+<li><strong>The loading screen</strong> is 84 % ready in both: a cold start reads its
+  first area before anything is predicted (P7).</li>
+</ul>
+<p><strong>What it decides.</strong> By the stage's rule: ship the patches (F1, F2, F4
+and F8, with F6) and P3, and skip P2 and P4. Both fixed-wing traces pass.
+The slow flight, the last reference trace, is next.</p>
+<h3 id="gate-0-on-heli1-final-2026-12-06">Gate 0 on heli1, final (2026-12-06)</h3>
+<p><strong>The flight.</strong> An ultralight in place of the helicopter, cold, from
+Querétaro west: 63 minutes in the air, 96 km, 327 m above the ground at
+the median, 42 minutes of it below 25 m/s. Three scenery squares loaded in
+flight at 24.8 m/s (about 4,200 texture opens in 30 s). Code <code>b189b34a</code>,
+<code>smooth</code>. Files in <code>D:\ao-traces\heli1</code>.</p>
+<p>A first attempt the same morning was not traced (<code>D:\ao-traces\heli0-untraced</code>:
+in <code>cmd</code>, <code>set AO_READ_TRACE = "..."</code> sets a variable whose name ends in a
+space; <code>tools/bench/README.md</code> now gives the form).</p>
+<p><strong>Measured</strong> (<code>scorecard.json</code>; 21,706 texture opens, 3,015 of which read):</p>
+<table>
+<thead>
+<tr>
+<th>Segment</th>
+<th>Time</th>
+<th>Opens that read</th>
+<th>Ready</th>
+<th>X-Plane's wait on live tiles</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Loading screen</td>
+<td></td>
+<td>2,139</td>
+<td>0 %</td>
+<td>406.5 s</td>
+</tr>
+<tr>
+<td>Ground</td>
+<td>5.1 min</td>
+<td>34</td>
+<td>2.9 %</td>
+<td>5.1 s</td>
+</tr>
+<tr>
+<td>Low (25 m/s and above)</td>
+<td>21.5 min, 33 km</td>
+<td>524</td>
+<td>1.7 %</td>
+<td>46.8 s</td>
+</tr>
+<tr>
+<td>Slow (below 25 m/s)</td>
+<td>41.9 min, 61 km</td>
+<td>318</td>
+<td>1.9 %</td>
+<td>52.0 s</td>
+</tr>
+<tr>
+<td><strong>After loading</strong></td>
+<td></td>
+<td><strong>876</strong></td>
+<td><strong>1.8 %</strong> (16)</td>
+<td>103.9 s</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Ready after loading: 1.8 %</strong> (ref1 10 %), by level 3 of 33, 4 of 52,
+  7 of 89, 2 of 197 and 0 of 505 for levels 0 to 4. It is as low above
+  25 m/s as below it, so the speed limit is not what today's system lacks
+  first: nothing it fetches becomes a file (F3).</li>
+<li><strong>No file call in flight took over 1 s</strong>: 15 of 10,788 opens and reads
+  took over 250 ms, the slowest 0.43 s (<code>smooth</code>).</li>
+<li><strong>The rings are ref1's.</strong> 8192 px textures were first asked for levels 0
+  to 3 at 8.2, 16.4, 32.8 and 65.5 km from their near edge; 4096 px ones
+  at 2.1, 4.1, 8.2 and 16.4 km (18 asks). Level 4 loads 214 km out at the
+  median and up to 291 km. <strong>F7 holds</strong> (366 samples; the ring constant
+  from the top of the file is 3,665 and 3,670).</li>
+<li><strong>The session's own miss causes</strong> (the governor's, 27 in all): 18
+  <code>never_paused</code>, 4 <code>never_inside</code>, 4 <code>coarse</code>, 1 <code>late</code>. It downloaded
+  1.29 GB in 84,122 chunks (16.4 KB each) and called itself "Often
+  blurry".</li>
+<li><strong>On the loading screen</strong> 1,742 new textures got their base level and
+  every coarser one painted in missing colour, 15,678 levels (ready share
+  plan, R18; this flight ran without its fix).</li>
+<li><strong>Gates</strong> (in-place plan, T0): W closed (0.29 GB an hour written above
+  what was kept), R closed (7.3 s per 25 minutes), M open (1.19 GB of
+  tile buffers at the median, 42 % of the worker).</li>
+</ul>
+<p><strong>The simulator</strong> at 36 Mbit/s, 20 KB chunks, 8 cores. The check that can
+be made: the current candidate fetched 75,109 chunks, the flight 84,122
+(16.4 KB each).</p>
+<table>
+<thead>
+<tr>
+<th>In flight, cold</th>
+<th>Ready</th>
+<th>Below 25 m/s</th>
+<th>Waste</th>
+<th>Chunks</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Current</td>
+<td>63.1 %</td>
+<td>32.7 %</td>
+<td>13 %</td>
+<td>75,109</td>
+</tr>
+<tr>
+<td>Patched (F1, F2, F4, F8)</td>
+<td>99.0 %</td>
+<td>99.4 %</td>
+<td><strong>39 %</strong></td>
+<td>115,765</td>
+</tr>
+<tr>
+<td>Patched, speed limit 5 m/s</td>
+<td>99.2 %</td>
+<td>99.7 %</td>
+<td><strong>47 %</strong></td>
+<td>133,861</td>
+</tr>
+<tr>
+<td>Patched, lead at most 120 s</td>
+<td>97.4 %</td>
+<td>95.3 %</td>
+<td>6 %</td>
+<td>77,657</td>
+</tr>
+<tr>
+<td><strong>Patched, limit 5 m/s, lead at most 120 s</strong></td>
+<td><strong>99.2 %</strong></td>
+<td>99.7 %</td>
+<td><strong>9 %</strong></td>
+<td>79,497</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>The ready share passes</strong> (95 %), as on flight A and ref1. The line it
+  needs is about 31 Mbit/s with 20 KB chunks and 25 with the measured
+  16.4 KB. Again the load level runs short first, when the three squares
+  load at once.</li>
+<li><strong>The waste does not, as the patches were specified.</strong> The definition of
+  done asks for under 25 %. The candidate keeps today's lead
+  (<code>paging_split</code>): the time to fly a quarter of the radius, the gap
+  between two plans, which grows as the aircraft slows (13 minutes at
+  25 m/s). With F2 patched there is no such gap. A lead of at most 120 s
+  brings the waste under 25 % on all three flights and costs no ready
+  share once the speed limit is lowered too:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Limit 5 m/s, lead at most 120 s</th>
+<th>Ready</th>
+<th>Waste</th>
+<th>Chunks (flown)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Flight A</td>
+<td>99.97 %</td>
+<td>15 %</td>
+<td>208,316</td>
+</tr>
+<tr>
+<td>ref1</td>
+<td>97.6 %</td>
+<td>9 %</td>
+<td>556,251 (541,505)</td>
+</tr>
+<tr>
+<td>heli1</td>
+<td>99.2 %</td>
+<td>9 %</td>
+<td>79,497 (84,122)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>F9 goes on the patch list.</strong> On this flight the limit of 25 m/s costs
+  only 0.2 points, but only because the aircraft kept crossing it (93 %
+  of its moving time was between 20 and 30 m/s). With the limit above its
+  top speed, which is what an aircraft that never reaches 25 m/s gets
+  today, the patched prefetcher falls to 61 % in flight and 30 % in the
+  slow segment. The two changes belong together: a lower limit alone
+  raises the waste, a shorter lead alone loses level 1 to 3 asks while
+  the limit holds prefetch back.</li>
+<li><strong>Slow lines stay open.</strong> The definition of done's 10 Mbit/s with four
+  cores (90 % ready) holds on flight A (99.97 %), not on heli1 (42 %) nor
+  ref1 (4 %). The misses are the load level and what F6 stops behind it.
+  F6's patch is not in the simulator's candidates, so its effect is not
+  known yet; the load level is P5's.</li>
+<li><strong>The speed limit alone</strong>, patched, lead as today: 99.2 % at 0.5, 5 and
+  15 m/s, 99.0 % at 25, 87 % at 30, 61 % from 35 up. Waste 47, 47, 43 and
+  39 % at the first four.</li>
+<li><strong>The lead alone</strong>, patched, limit 25 m/s: at most 300 s 99.0 % (waste
+  17 %), 180 s 98.2 % (9 %), 120 s 97.4 % (6 %), 60 s 93.5 % (2 %). With
+  the limit at 5 m/s every one of them gives 99.2 % (waste 23, 13, 9 and
+  3 %), so the cap can go lower than 120 s here; ref1 and flight A lose
+  nothing at 60 s either (97.6 % and 99.91 %).</li>
+<li><strong>The line</strong>, patched as specified: 77 % at 20 Mbit/s, 89 % at 24, 93 %
+  at 28, 95 % at 30, 96 % at 32, 99 % at 36; with 16.4 KB chunks 91 % at
+  20, 94 % at 24, 98 % at 28. Levels 0 to 2 stay at 97 to 100 % from
+  10 Mbit/s up; level 4 falls first (63 % at 20 Mbit/s, 9 % at 10).</li>
+<li><strong>Zoom and cores</strong> (the matrix): one zoom level coarser, 99.8 % at
+  20 Mbit/s and 63 % at 5; one finer, 92 % at 100 Mbit/s and 7 % at 20.
+  Cores never limit the patched prefetcher.</li>
+<li><strong>The loading screen</strong> is 83 % ready in both candidates, as on ref1
+  (84 %): P7's.</li>
+<li><strong>Limits.</strong> As before: waste is a lower bound (the textures are those
+  X-Plane opened), predicted levels count as finished files (P3), and
+  the rings are known exactly. F6's patch and the lead cap are not
+  candidates of <code>predict_sim.py</code> itself: the cap and the limit were
+  varied by the two scripts named below.</li>
+</ul>
+<p>The runs are in <code>sim-36mbit-20kb.json</code>, <code>sim-matrix-20kb.json</code>,
+<code>sim-speed-limit-20kb.json</code> and <code>sim-lead-cap.json</code> beside the trace, with
+the two scripts that varied the limit and the lead (<code>heli_sim.py</code>,
+<code>lead_sim.py</code>).</p>
+<p><strong>Gate 0 is final: it passes at this PC's line.</strong> Ship the patches and P3,
+and skip P2 and P4. The patches are F1, F2, F4, F8, F6, F9 (the limit down
+to about 5 m/s) and a lead of at most about 120 s.</p>
+<h3 id="p1-and-pf-status-2026-12-06">P1 and PF status (2026-12-06)</h3>
+<p>Built, with tests; replayed (PF's exit, below) and flown 2026-12-07 ("PF flown"). All 149 test files were run
+one by one: the 91 tests that fail on this PC are the same ones that fail on
+a clean checkout of <code>b189b34a</code>.</p>
+<p><strong>P1.</strong></p>
+<ul>
+<li><strong>The path</strong> comes from positions a few seconds apart
+  (<code>datareftrack.PathEstimator</code>), not from a dataref, so a replay has it
+  too. A baseline of at least 5 s and 40 m; a gap or a jump starts again.
+  It gives the true track and the turn rate. Everything that extrapolates
+  the path uses it (the prefetcher, the averager behind altitude-based
+  quality, the DSF filter).</li>
+<li><strong>Path error on the traces</strong>, the track against the direction flown over
+  the next 30 s, median and 90th percentile. <strong>The exit (under 5 degrees)
+  passes</strong> at the median; what is left is turns.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Flight A</th>
+<th>ref1</th>
+<th>heli1</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Magnetic heading (until now)</td>
+<td>10.5 / 11.3</td>
+<td>9.3 / 13.9</td>
+<td>3.3 / 5.5</td>
+</tr>
+<tr>
+<td>True track</td>
+<td>0.1 / 3.0</td>
+<td>0.1 / 7.8</td>
+<td>0.2 / 4.4</td>
+</tr>
+<tr>
+<td>True track, not turning</td>
+<td>0.1 / 0.2</td>
+<td>0.1 / 2.4</td>
+<td>0.2 / 0.8</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>The ring model</strong> counts over the ground and from the top of the file
+  (F7), and reads each first ask of a level as a point on its ring. Fed
+  the traces' asks it lands at 3,685, 3,681 and 3,665, and has its first
+  fit after 3, 7 and 15 minutes. The fit is kept per window width and
+  field of view (<code>~/.autoortho-data/paging_rings.json</code>), so the next
+  flight starts with it.</li>
+<li><strong>Found: the workers never had the window and the field of view.</strong> The
+  parent did not pass them on, so every worker's model started from 8,000
+  in the texture's own pixels and no trace holds them. They are in the
+  shared flight state now, with the track, turn rate, vertical speed and
+  the scenery-loading flag. The last four are in the trace's position
+  events (except the turn rate) and nothing acts on vertical speed or the
+  flag yet.</li>
+<li><strong>Waste</strong>: the ledger counts the chunks queued per level and, five
+  minutes later (or three after they were due), whether X-Plane read that
+  level or a sharper one: <code>prefetch_ledger_read_chunks</code> and
+  <code>prefetch_ledger_unread_chunks</code>. The governor does not read them yet (P6).</li>
+</ul>
+<p><strong>PF.</strong> The rule is in <code>prefetch_corridor.py</code>, which the prefetcher and the
+simulator's new candidate <code>shipped</code> both call, so the simulator scores the
+code's rule and constants. What it does not run is the code around the rule
+(the queues, the download gate, the coordinator's builds): that is for the
+replays.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Patch</th>
+<th>In the code</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>F1</td>
+<td>A corridor</td>
+<td>Every texture of the scenery in it: files by name at zooms 14 to 17, the airport index, or the streamed package's list. A plan takes about 13 ms (150 ms the first) on the North America package, every 5 s</td>
+</tr>
+<tr>
+<td>F2</td>
+<td>Looked at again</td>
+<td>Every 5 s, and at once after a turn of 10 degrees</td>
+</tr>
+<tr>
+<td>F4</td>
+<td>Urgency</td>
+<td>The moment the aircraft crosses the ring of the level; it is the download priority too, and undated work (DSF, route) goes last</td>
+</tr>
+<tr>
+<td>F8</td>
+<td>True track</td>
+<td>From P1, with the speed of the moment, not a 60 s average</td>
+</tr>
+<tr>
+<td>F6</td>
+<td>A share while X-Plane reads</td>
+<td>Prefetch of what is due keeps <code>prefetch_live_share</code> (25 %) of the download slots; X-Plane's downloads are still admitted first. Until now any live download stopped all prefetch but a trickle</td>
+</tr>
+<tr>
+<td>F9</td>
+<td>Slow flight</td>
+<td>From 5 m/s</td>
+</tr>
+<tr>
+<td></td>
+<td>The lead</td>
+<td><code>paging_lead_seconds</code> 90 (was 60, with a quarter of the radius flown and 30 s on top: 110 s at 170 m/s, six minutes at 40); the governor and the tuning plan stay within 30 to 120</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Constants, from a sweep on the three traces</strong> (36 Mbit/s, 8 cores): rings
+widened by 1.06 (1.12 is no readier and wastes 2 to 8 points more, 1.00
+loses 0.2 points on ref1), lead 90 s (60, 90 and 120 s are equally ready;
+waste grows by up to 4 points a step, and real builds need more room than
+the simulator's).</p>
+<p><strong>The numbers kept</strong> (ready in flight, waste; cold, 36 Mbit/s):</p>
+<table>
+<thead>
+<tr>
+<th>Candidate</th>
+<th>Flight A</th>
+<th>ref1</th>
+<th>heli1</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>current</code></td>
+<td>68.9 %, 23 %</td>
+<td>56.1 %, 29 %</td>
+<td>63.1 %, 13 %</td>
+</tr>
+<tr>
+<td><code>patched</code> (Gate 0)</td>
+<td>99.97 %, 16 %</td>
+<td>97.6 %, 14 %</td>
+<td>99.0 %, 39 %</td>
+</tr>
+<tr>
+<td><code>shipped</code></td>
+<td>100 %, 14 %</td>
+<td>97.8 %, 10 %</td>
+<td>99.2 %, 13 %</td>
+</tr>
+</tbody>
+</table>
+<p>Levels 0 to 3 are ready at 100 % on flight A and ref1 and at 97 to 100 % on
+heli1; what is missing is the load level (P5). The loading screen is as it
+was (P7).</p>
+<p><strong>Found while building:</strong></p>
+<ul>
+<li><strong>The radius setting cut the corridor.</strong> Gate 0 was scored at 40 nm, but
+  the packaged radius is 30 and the tuning plan and governor go down to 15
+  and 10. At 30 nm the same rule gives 97.3, 94.2 and 97.5 %; at 10 nm 84.5,
+  80.1 and 73.4 %. X-Plane reads level 3 out to its ring wherever the setting
+  ends (about 54 km for a zoom-16 texture at 47 degrees, 80 km at the
+  equator), and covering it costs about 4 % more chunks. The corridor
+  therefore always reaches that ring, and the setting can only widen it.</li>
+<li><strong>With a map chosen, the prefetcher found no textures.</strong> It looked for
+  terrain files named after the chosen map (<code>..._APPLE16.ter</code>), but a
+  scenery's files keep the map they were made with (<code>BI</code>). It then guessed:
+  at most 5 by 5 textures around each point, at the zoom set as the maximum,
+  which need not be the scenery's. The corridor looks by the scenery's own
+  names. The SimBrief route still guesses (P7).</li>
+<li>
+<p><strong>A level skipped.</strong> With a lead that spans two rings, a texture first
+  seen close by was due at its sharpest level only, though X-Plane reads
+  the coarser one first. A level due within 20 s is fetched on its own
+  before the sharper one.</p>
+</li>
+<li>
+<p><strong>The batch per second.</strong> One 8192 px texture at level 1 is 340 chunks, so
+  a small batch would hold a cold start on a fast line to about one such
+  texture a second. The corridor may queue 512 chunks a cycle, which is the
+  most the download queue holds.</p>
+</li>
+</ul>
+<p><strong>Left to other stages:</strong></p>
+<ul>
+<li>P3: one background builder that keeps building while X-Plane reads (the
+  other half of F6; it reworks <code>BackgroundDDSBuilder</code>), and coarse levels
+  as files. Until then a predicted coarse level is downloaded, not built:
+  X-Plane's read builds it from imagery at hand (F3).</li>
+<li>P6: the radius lever no longer narrows the corridor, so "behind, wide"
+  and the network easing need other levers (the lead, the share); waste as
+  the signal that pushes a lever down.</li>
+<li>P7: the route's textures from the scenery's list, as the corridor's.</li>
+</ul>
+<p><strong>PF's exit</strong> is a cold replay of ref1 and heli1 each (an idle PC): miss
+causes other than <code>late</code> under 5 % of the asks, and the waste counters
+beside the simulator's waste. Both were replayed 2026-12-06: ref1
+passes, heli1 does not as the limit was written (below). <em>Decided the same
+day by the user:</em> <code>done</code> misses (the imagery in, the level not built) are
+judged at P3's exit, and PF's exit is met.</p>
+<p><strong>ref1, cold replay of PF (2026-12-06, 124 minutes, code <code>d46a1656</code>,
+<code>smooth</code>, empty cache).</strong> Run folder <code>D:/ao-bench/pf/runs/01-ref1-cold-PF</code>.
+The flight column is ref1 as flown on older code with X-Plane running, so
+the waits are not a clean comparison; the replay has no X-Plane beside it.</p>
+<table>
+<thead>
+<tr>
+<th>ref1, cold</th>
+<th>As flown 2026-12-04</th>
+<th>Replay of PF</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Blurry near reads, by cause: <code>late</code>, <code>done</code>, <code>coarse</code>, <code>never_*</code></td>
+<td>204, 82, 376, 50</td>
+<td>459, 15, 1, 0</td>
+</tr>
+<tr>
+<td>Causes other than <code>late</code></td>
+<td>508 of 712 (71 %)</td>
+<td>16 of 475 (3.4 %); 2.8 % of the 581 near reads counted</td>
+</tr>
+<tr>
+<td>Prefetched chunks never read (waste)</td>
+<td>not counted</td>
+<td>12.2 % (simulator: 10 %)</td>
+</tr>
+<tr>
+<td>Ready in flight, opens that read</td>
+<td>936 of 9,280 (10.1 %)</td>
+<td>1,083 of 9,275 (11.7 %)</td>
+</tr>
+<tr>
+<td>The same, levels 0 to 3</td>
+<td>13.5 %</td>
+<td>17.6 %</td>
+</tr>
+<tr>
+<td>Live wait in flight</td>
+<td>886 s</td>
+<td>834 s</td>
+</tr>
+<tr>
+<td>Downloaded</td>
+<td>10.1 GB</td>
+<td>10.3 GB</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>PF passes its exit on ref1.</strong> The plan names the textures X-Plane reads,
+  at the right level, and wastes little.</li>
+<li><strong>The ready share hardly moved, as expected without P3.</strong> Ready means
+  served from a file, and nothing turns the corridor's downloads into files
+  before X-Plane reads. The simulator's 97.8 % assumes a builder.</li>
+<li><strong>Two kinds of open are left for P3 and P5.</strong> At levels 0 to 3, 2,508 of
+  3,592 opens had a file with coarser levels and fell back to a live tile.
+  At level 4, 5,233 of 5,683 opens were built live, 64 % of all the flight's
+  opens that were not ready.</li>
+<li><strong><code>late</code> does not say the download was late.</strong> A coarse level is noted as
+  done only when prefetch submits it again and finds every chunk there, and
+  the corridor does not submit it again. So <code>late</code> holds both "still
+  downloading" and "downloaded, not built". When a near or middle read gave
+  up on chunks in flight, they came within 1 s in 3,796 of 3,838 cases
+  (99 %; as flown 94 %), but that does not separate the two either. Before
+  P3 is judged, the ledger must note when a coarse level's last chunk
+  arrives.</li>
+</ul>
+<p><strong>heli1, cold replay of PF (2026-12-06, 70 minutes, code <code>d46a1656</code>,
+<code>smooth</code>, empty cache).</strong> Run folder <code>D:/ao-bench/pf/runs/02-heli1-cold-PF</code>,
+no read errors. The flight column ran on <code>b189b34a</code> with X-Plane beside it.</p>
+<table>
+<thead>
+<tr>
+<th>heli1, cold</th>
+<th>As flown 2026-12-06</th>
+<th>Replay of PF</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Blurry near reads, by cause: <code>late</code>, <code>done</code>, <code>coarse</code>, <code>never_*</code></td>
+<td>1, 0, 4, 22</td>
+<td>65, 8, 0, 0</td>
+</tr>
+<tr>
+<td>Causes other than <code>late</code></td>
+<td>26 of 27 (96 %)</td>
+<td><strong>8 of 73 (11 %)</strong>; 7.3 % of the 110 near reads counted</td>
+</tr>
+<tr>
+<td>Prefetched chunks never read (waste)</td>
+<td>not counted</td>
+<td>22.6 % (simulator: 13 %)</td>
+</tr>
+<tr>
+<td>Ready after loading, opens that read</td>
+<td>16 of 876 (1.8 %)</td>
+<td>14 of 843 (1.7 %)</td>
+</tr>
+<tr>
+<td>Live wait after loading</td>
+<td>103.9 s</td>
+<td>54.7 s</td>
+</tr>
+<tr>
+<td>Gates W, R, M</td>
+<td>closed, closed, open</td>
+<td>closed (0.66 GB an hour), closed, open (0.86 GB)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>The exit is not met as written</strong> (under 5 %), on a small count. All 8
+  are <code>done</code>, with the reason <code>coarser_tile_state</code>: the imagery was in, and
+  the tile's finest built level was coarser than X-Plane wanted. 15 of
+  ref1's 16 are the same.</li>
+<li><strong>What PF decides is right on both flights.</strong> Of the misses, none on heli1
+  and one on ref1 was a texture never queued or queued too coarse. Building
+  what was fetched is P3's work, so <code>done</code> is judged at P3's exit and
+  PF's is taken as met (the user's decision, 2026-12-06).</li>
+<li><strong>The waste is under the definition of done's 25 %, and 1.7 times the
+  simulator's.</strong> The simulator cannot count textures X-Plane never opened,
+  so its figure is a lower bound. 8,136 of the 9,106 unread chunks were
+  judged in the first 35 minutes, while the aircraft was still turning; on
+  the steady track after that 4 % were not read. That points to the
+  corridor fetching along tracks the aircraft then left, which is not
+  proven. The flight after this is where to look at it.</li>
+<li><code>scorecard.py</code> first gave gate W as open with nothing kept: the worker
+  had taken its cache gauge back before the last STATS line. It now reads
+  the last line that has the gauge.</li>
+</ul>
+<p><strong>PF flown 2026-12-07</strong> (43 minutes over new ground under <code>smooth</code>, one turn of
+70 degrees, then 12 minutes over the same ground; ready share plan, "Step 1c").
+It holds in X-Plane what the replays showed:</p>
+<ul>
+<li>Causes other than <code>late</code>: 14 of 354 blurry near reads (4.0 %; limit 5 %), all
+  of them <code>done</code>.</li>
+<li>Waste: 12.0 % of the prefetched chunks were never read.</li>
+<li>The turn cost nothing visible: 24 % of the near reads were sharp before it, 26 %
+  in the turn and the 4 minutes after, 30 % from then on.</li>
+<li>Most near reads on new ground are still <code>late</code> (340 of 509 in the session).
+  That is what P3 is for.</li>
+</ul>
+<p><strong>P0 is done (2026-12-07).</strong> B0 and its gates are in the performance plan,
+section 0 (two rounds, B1 at <code>balanced</code>). The warm baseline is the third replay
+(2026-12-05). Gates W,
+R and M are read on ref1 (the in-place plan, T0).</p>
+<hr />
+<h2 id="risks">Risks</h2>
+<table>
+<thead>
+<tr>
+<th>Risk</th>
+<th>What limits it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The ring rule is wrong for some screen, setting or X-Plane version</td>
+<td>The model is fitted per user and saved; <code>ring</code> misses raise the margin; a miss is still built on demand.</td>
+</tr>
+<tr>
+<td>More background work costs frames</td>
+<td>Planned work has a share, not the whole machine; yielding on scenery load and slow frames; the frame-time state already cuts builders. Gate B checks CPU.</td>
+</tr>
+<tr>
+<td>Waste: levels built and never read</td>
+<td>Jobs start only within the lead; waste is measured and pushes the levers down; target under 25 %.</td>
+</tr>
+<tr>
+<td>A level file written while X-Plane holds it open</td>
+<td>A finer level is written into its own range of the sparse file and the metadata is switched atomically, as <code>store_incremental</code> does now. Covered by a byte-identity test in P3. With the in-place texture plan, its "write, then mark" rule (design part 2) covers it.</td>
+</tr>
+<tr>
+<td>Two planners during the transition</td>
+<td>One setting chooses; the old producers are off when the plan is on.</td>
+</tr>
+<tr>
+<td>Imagery servers see more requests</td>
+<td>Total chunks drop (less far-ahead level-0 work thrown away, F5). Pre-flight preparation has its own rate cap.</td>
+</tr>
+<tr>
+<td>The start position is guessed wrong</td>
+<td>The guess must be confirmed by the first <code>.ter</code> opens before anything sharp is built.</td>
+</tr>
+<tr>
+<td>Line slower than demand (fast jet, zoom 18)</td>
+<td>No prediction fixes that. The queue trims by level and the governor says so.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="definition-of-done">Definition of done</h2>
+<p>On the reference flights on Windows (Linux and macOS are beta for these plans,
+decision of 2026-11-26: their reference flights are recorded under P9 and do not
+gate this list):</p>
+<ul>
+<li>At least 95 % of X-Plane's opens in flight find the wanted level ready, cold
+  cache. At least 99 % warm.</li>
+<li>No texture read over 1 s in flight, starts excluded. (0.7 % of reads today.)</li>
+<li>With the hybrid read path in place, X-Plane's time in texture reads is under
+  one minute per flight hour. (About 29 minutes per flight hour today.)</li>
+<li>Waste under 25 % of the bytes the plan built.</li>
+<li>Planner CPU under 1 % of a core. AutoOrtho's total CPU and download volume
+  not above the P0 baseline.</li>
+<li>On a 10 Mbit/s line with four cores (a test setup still to build: a
+  bandwidth limit and a CPU affinity mask on this PC, part of P0's
+  simulator matrix): under <code>smooth</code>, no read waits and at
+  least 90 % of opens are ready; under <code>quality</code>, only level 0 and 1 reads
+  wait, and the governor names the limit.</li>
+<li>In the simulator matrix the governor settles every plan lever inside its
+  range.</li>
+</ul>
+<p><em>Where it stands (2026-12-06).</em> Cold: 10 % measured on ref1 and 1.8 % on
+heli1; the simulator gives the patched prefetcher with the level builder
+97.6 to 99.97 % at 36 Mbit/s on the three traces. Warm: met on ref1
+(100 %, third replay). No read over 1 s in flight: none on heli1. Waste:
+9 to 15 % in the simulator with the lead capped. The 10 Mbit/s line: open
+(Gate 0 on heli1: 42 % there and 4 % on ref1). Time in texture reads,
+CPU and the governor's levers: not measured against this list yet; the
+levers were the planner's and are restated with the patches (PF).</p>
+<hr />
+<h2 id="open-questions">Open questions</h2>
+<ol>
+<li>Does X-Plane count levels from the top of an 8192 px file here, as
+   OrthoStudio found on a Mac (F7)? P0 answers it. <em>2026-12-02: yes on the
+   flights of 2026-12-01, on few zoom-18 samples (P0 status); a reference
+   flight ending with an airport approach confirms it.</em> <em>2026-12-04:
+   confirmed on ref1 with 118 zoom-18 asks.</em></li>
+<li>Does X-Plane send position datarefs while the loading screen is up? If so
+   the start needs no guess.</li>
+<li>How many degree squares does X-Plane load ahead with your scenery-distance
+   setting? The trace of <code>.ter</code> opens against position answers it.</li>
+<li>Should pre-flight preparation run by default, or only when asked?</li>
+<li>The height-aware detail cap lowers what is shown at cruise to what the
+   screen can resolve. Is that acceptable as a default under <code>balanced</code>, or
+   only under <code>smooth</code>?</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

@@ -1,0 +1,1429 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../ready-share-plan/">
+      
+      
+        <link rel="next" href="../resource-usage-plan/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Release notes for 3.5.0 (draft) - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#release-notes-for-350-draft" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Release notes for 3.5.0 (draft)
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../governor-behind-detection-plan/" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0 (draft)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="release-notes-for-350-draft">Release notes for 3.5.0 (draft)</h1>
+<p>Written 2026-12-06, last updated 2026-12-08. There is no beta (decided 2026-12-07):
+this is the text of the stable 3.5.0. What must happen before it is in
+<a href="../roadmap/">roadmap.md</a>, "What is left for 3.5.0". The text under the line is
+what goes into the release pull request; its text becomes the release's
+text. This part above the line does not.</p>
+<p><strong>To settle before publishing:</strong></p>
+<ul>
+<li><em>Settled 2026-12-07, chart added 2026-12-08:</em> the figures in the table and the
+  chart. Medians of two runs at the default settings (performance plan, "B1 at
+  <code>balanced</code>"). Neither side is a released version, and the text says so: "before"
+  is <code>f315eab8</code> (3.4.2 and two fixes 3.4.3 does not have), "3.5.0" is
+  <code>b189b34a</code>, without the new prefetch, the native open and R19's fix.</li>
+<li><em>Settled 2026-12-08:</em> the chart stays as it is. Replaying 3.4.3 itself against the
+  final 3.5.0 was proposed, and the user decided that the tests done are enough.</li>
+<li><strong>Images.</strong> They are in <code>docs/imgs/release-3.5.0</code> and linked by relative paths, which
+  work in this file only. In the pull request each path becomes
+  <code>https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/&lt;commit&gt;/docs/imgs/release-3.5.0/...</code>,
+  with a pushed commit. Keep the <code>/&gt;</code> at the end of the tags, and give them no
+  <code>width</code>: AutoOrtho's own "Release Notes" window drops all the text after an image tag
+  without the <code>/</code>, and shows a large grey block for one with a width (tried
+  2026-12-08). It never loads the images, so the table has every figure of the chart.</li>
+<li><em>Settled 2026-12-07:</em> memory on an empty cache. 2.2 GB for all processes
+  against 2.0 GB at the default setting; the 4.5 GB came with "Never wait in
+  flight", and is under "Known limits".</li>
+<li><em>Settled 2026-12-07:</em> the dark distant terrain fix (R18) is merged and flown. It
+  is not listed, because the defect came with "Never wait in flight", which no
+  release has yet.</li>
+<li><em>Settled 2026-12-07:</em> the PYTHONPATH fix of 3.4.3 is merged in from
+  <code>main</code>. It is not listed, because 3.4.3 users already have it.</li>
+<li><em>Settled 2026-12-07:</em> the upgrade section, tested on a copy of an old cache
+  (roadmap, "The upgrade test"). What it said about going back was wrong and is
+  corrected: 3.4.3 uses few of the built textures.</li>
+<li><em>Settled 2026-12-07:</em> the native open ships on, with native reads, on every
+  system (the user's decision). Flown on Windows, mounted on Linux, never
+  mounted on a Mac: only its native tests ran on one, at GitHub, and passed.</li>
+<li><em>Settled 2026-12-08:</em> the pauses when memory is freed (R19) are gone in a replay
+  too, and listed under "Fixes". Shorter pauses by Python itself stay, as in 3.4.3,
+  and are under "Known limits". The text does not say that the reads over 1 s of
+  the test flight are gone: the replay had none, with or without the fix.</li>
+<li><em>Settled 2026-12-08:</em> the flight on Balanced (roadmap, "The flight on Balanced"). Memory
+  reached 5.9 GB in 46 minutes, so "about 2 GB" under "Known limits" is corrected.</li>
+<li><em>Settled 2026-12-08:</em> R20 (pale bands on distant textures) and R22 (the flight report's wrong verdict)
+  were found on that flight. They are fixed, listed under "Fixes" and confirmed on a second flight
+  the same day (roadmap, "The second flight on Balanced"). R21 (finished textures not saved while the old file is open) is fixed too
+  but not listed: partly filled files are only opened for X-Plane since 3.5.0.</li>
+<li><em>Settled 2026-12-08:</em> pull request 537 (self-updates that fail on Windows, issue
+  531) is in, tested with packaged builds (roadmap, "The self-update test"), and
+  listed under "Fixes" and "Important".</li>
+<li><em>Settled 2026-12-08:</em> the screenshot of "When scenery is not ready" is in. One of Home while the
+  imagery cache is being moved is left out: it shows only while an old cache is converted.</li>
+<li><em>Settled 2026-12-08 (the user):</em> the opening says that this version is about cached areas, and that
+  new areas, the live side, are what 3.6.0 is for. The upgrade notes are a section "Important" with a
+  warning sign before and after its title, near the top. No emoji anywhere else.</li>
+</ul>
+<hr />
+<h1 id="autoortho-continued-350">AutoOrtho Continued 3.5.0</h1>
+<p>This update is about performance <strong>over areas you have already flown</strong>. When a texture is already in your cache, AutoOrtho now hands it to X-Plane straight from the file. Over a cached area it used about a third of the CPU time and less than half the memory in my tests, and answered 95% of texture reads within 1.4 ms instead of 44 ms. It also packs your downloaded imagery into a few files, looks for new scenery along the path you are really flying, and lets you choose what happens when a texture isn't ready in time.</p>
+<p><strong>New areas are not faster yet: that is what 3.6.0 is for.</strong> Over scenery you haven't flown before, the live side, AutoOrtho still builds most textures at the moment X-Plane asks for them, and uses about as much CPU and memory as before. 3.6.0 will build them ahead of the aircraft (see "Coming in 3.6.0").</p>
+<h2 id="important">⚠️ Important ⚠️</h2>
+<p><strong>This version changes how your downloaded imagery is stored.</strong> Please read this before you install it.</p>
+<ul>
+<li><strong>Your imagery cache is moved to the new format.</strong> This runs in the background while AutoOrtho isn't streaming, and Home shows the progress. You can fly at any time: the move pauses for the flight and continues afterwards, and imagery that hasn't moved yet still works. On my PC it took about a minute for 176,000 images (3 GB) on an SSD.</li>
+<li><strong>Going back to 3.4.3 means downloading imagery again.</strong> Older versions can't read the new files, and that includes imagery you downloaded on the map. They can't use most of the textures 3.5.0 has built either. <strong>If you want to be able to go back, copy your cache folder before updating.</strong></li>
+<li>You can turn the new format off later in Settings &gt; Setup &amp; Storage: untick <strong>Pack downloaded imagery into a few files</strong> and click Apply. New imagery is then saved one file per image, as before, but imagery that is already packed isn't used and is downloaded again.</li>
+<li>The long-term cache folder keeps its old format.</li>
+<li><strong>Windows can show the cache folder as much bigger than it is.</strong> Textures that are only partly filled are saved at their full length, but the empty part takes no disk space. In the folder's Properties, look at "Size on disk", not "Size". On my PC, a cache shown as 154 GB used 14 GB. Your cache limit counts the space that is really used. A normal copy of the folder writes the empty parts out too, so it can need the full size.</li>
+<li><strong>If the update from 3.4.3 fails on Windows because a file is in use</strong>, close AutoOrtho, end every remaining <code>autoortho.exe</code> in Task Manager, and update again. 3.4.3 could leave a process behind after a crash. If you used the zip, 3.5.0 takes care of it by itself; if you used the installer, it will from the next update on.</li>
+<li><strong>Cached textures are now answered outside Python on every system.</strong> I could only fly with this on Windows. If you get missing or broken textures, go to Settings &gt; Advanced &gt; <strong>Cached Textures</strong> (tick "Show all settings" to see Advanced), untick <strong>Also answer texture opens in native code</strong>, click Apply and start streaming again. If that doesn't help, untick <strong>Read cached textures in native code</strong> too. Either way, please open an issue.</li>
+</ul>
+<h2 id="main-changes">Main changes</h2>
+<h3 id="scenery-you-already-have-is-much-cheaper">Scenery you already have is much cheaper</h3>
+<p>When a texture is already in the cache, AutoOrtho now hands it to X-Plane straight from the file instead of building it in memory again. This includes distant textures, where only the lower detail levels were ever downloaded. Most of those reads no longer go through Python at all, and neither do the many times X-Plane only opens a texture without reading it.</p>
+<p>I replayed the same 20 minute cruise on the code before this work and on 3.5.0, once over an area that was already in the cache and once over a new area with an empty cache:</p>
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="../imgs/release-3.5.0/versions-dark.png" /><img alt="Bar charts of CPU time, memory and texture read times before this work and with 3.5.0. Over a cached area all three are much lower with 3.5.0. Over a new area CPU time and memory are about the same, and the read times vary too much between runs to compare. The figures are in the table below." src="../imgs/release-3.5.0/versions-light.png" /></picture></p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Cached area, before</th>
+<th>Cached area, 3.5.0</th>
+<th>New area, before</th>
+<th>New area, 3.5.0</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CPU time used by AutoOrtho</td>
+<td>346 s</td>
+<td><strong>120 s</strong></td>
+<td>583 s</td>
+<td>598 s</td>
+</tr>
+<tr>
+<td>Memory used by AutoOrtho (median)</td>
+<td>2.1 GB</td>
+<td><strong>0.9 GB</strong></td>
+<td>2.0 GB</td>
+<td>2.2 GB</td>
+</tr>
+<tr>
+<td>Texture reads (95% answered within)</td>
+<td>44 ms</td>
+<td><strong>1.4 ms</strong></td>
+<td>95 ms</td>
+<td>127 ms</td>
+</tr>
+</tbody>
+</table>
+<p>These are medians of two runs on my Windows PC, at the default settings and with live Bing imagery. "Before" is 3.4.2 with two of the fixes listed below, which is close to 3.4.3 but not the same. "3.5.0" is a test build from 5 December, so the new prefetch and a few later changes aren't in it yet. Read times in a new area depend on how fast the imagery downloads. They were 49 and 141 ms before and 54 and 200 ms with 3.5.0, so I wouldn't read a difference into them.</p>
+<p>In a replay of my test flight over a cache that already had the route, every texture X-Plane read in flight came from the cache.</p>
+<h3 id="downloaded-imagery-is-packed-into-a-few-files">Downloaded imagery is packed into a few files</h3>
+<p>The imagery cache used to be one small file per image, easily a million files in one folder. It's now a few database files, one per 10 degree square of the map. Writing imagery takes at least ten times less CPU, your antivirus has far fewer new files to scan, and it takes less disk space.</p>
+<p>Your current cache moves over by itself, and nothing is downloaded again.</p>
+<h3 id="prefetch-follows-your-real-path">Prefetch follows your real path</h3>
+<ul>
+<li>AutoOrtho now follows the track you fly over the ground. Before it used the magnetic heading, which was 3 to 10 degrees off on my test flights.</li>
+<li>It looks at every texture in a corridor around that path every few seconds and after a turn, and downloads first what X-Plane will need first.</li>
+<li>It learns at which distance X-Plane asks for each detail level with your window size and field of view, and remembers it.</li>
+<li>It keeps working while X-Plane is loading scenery, with a share of the download slots.</li>
+<li>It starts from about 10 knots, so helicopters and slow aircraft get it too.</li>
+</ul>
+<h3 id="choose-what-happens-when-scenery-isnt-ready">Choose what happens when scenery isn't ready</h3>
+<p>There is a new setting, <strong>When scenery is not ready</strong>, on Essentials and in Settings &gt; Streaming:</p>
+<p><img alt="The setting When Scenery Is Not Ready, set to Balanced" src="../imgs/release-3.5.0/when-scenery-is-not-ready.png" /></p>
+<ul>
+<li><strong>Wait for full quality:</strong> X-Plane waits for the sharp texture. It may pause on a slow connection.</li>
+<li><strong>Balanced</strong> (default): waits a few seconds for nearby scenery and half a second for far scenery, like before.</li>
+<li><strong>Never wait in flight:</strong> X-Plane gets the best imagery available right away. A blurry texture stays blurry until X-Plane loads that area again.</li>
+</ul>
+<p>The loading screen always waits for nearby scenery, whatever you choose.</p>
+<h2 id="coming-in-360-new-areas">Coming in 3.6.0: new areas</h2>
+<p>3.6.0 is about the live side. This version already downloads the right imagery ahead of you, but it is only turned into textures when X-Plane asks for them. 3.6.0 will build those textures ahead of time, so that new areas are ready when you get there, the way cached areas are now.</p>
+<h2 id="known-limits">Known limits</h2>
+<ul>
+<li><strong>New areas are still mostly built when X-Plane asks for them</strong>, and cost about as much CPU and memory as before. 3.6.0 will change that (see "Coming in 3.6.0").</li>
+<li><strong>Memory use grows on long flights over new areas.</strong> AutoOrtho keeps textures in memory after X-Plane closes them, and only clears them out near your memory limit. With the limit at 8 GB, Balanced used about 2 GB after 15 minutes and 5.9 GB at most on a 46 minute flight. "Never wait in flight" went up to 7.8 GB, because textures that were shown with lower detail stay in memory too. If that's too much for your PC, lower the memory limit.</li>
+<li><strong>Building new textures can still pause briefly when a lot of scenery is loaded.</strong> Python's own memory cleanup stops it for a moment. In a 20 minute replay over a new area with "Never wait in flight" that happened 13 times, for up to 0.4 seconds.</li>
+</ul>
+<h2 id="full-changelog">Full Changelog</h2>
+<p><strong>Performance</strong></p>
+<ul>
+<li>Cached textures are served directly from their file, including textures that only have their lower detail levels, in flight and on the loading screen.</li>
+<li>Reads of cached textures are answered in native code (Settings &gt; Advanced &gt; Cached Textures).</li>
+<li>Native code also answers when X-Plane only opens a cached texture without reading it, which it does most of the time (same place). This needs the fixed maximum zoom level, which is the default.</li>
+<li>Downloaded imagery is kept in a packed store instead of one file per image (Settings &gt; Setup &amp; Storage). It also remembers for 30 days where the provider has no imagery, so open sea isn't requested again every session.</li>
+<li>AutoOrtho starts with one download process and adds more only under load (Settings &gt; Advanced &gt; Engine, Network and Memory), and the separate statistics process is gone.</li>
+<li>Diagnostics and statistics cost much less, and the window refreshes less often when it's hidden or minimized.</li>
+<li>The texture cache is scanned much faster at start: 20,000 textures take about a second instead of a minute.</li>
+</ul>
+<p><strong>Prefetch</strong></p>
+<ul>
+<li>Prefetch looks at a corridor along the true track, ordered by when X-Plane will need each texture.</li>
+<li>The distances at which X-Plane asks for detail are measured and kept per window size and field of view.</li>
+<li>Prefetch keeps a share of the download slots while X-Plane is reading and works from about 10 knots.</li>
+</ul>
+<p><strong>Fixes</strong></p>
+<ul>
+<li>Textures built ahead of the aircraft were not saved to the texture cache with the default settings, so they were built again the next time.</li>
+<li>Prefetch could rebuild the same finished 8192 px textures for a whole flight, using CPU and disk for nothing.</li>
+<li>Loading near a coast could wait up to a minute for imagery that doesn't exist.</li>
+<li>Mount workers could lose their connection to the main program for the rest of the flight, and with it the aircraft position and prefetch.</li>
+<li>The texture cache counted partly filled textures at their full size, so it could remove scenery you had just flown over while using a fraction of its limit.</li>
+<li>With a low memory limit, AutoOrtho could keep dropping and rebuilding textures without freeing any memory.</li>
+<li>Each time AutoOrtho freed memory, all texture reads could stop for up to 0.8 seconds.</li>
+<li>Distant textures could show a band of blurry, differently coloured imagery along their southern edge.</li>
+<li>Home and the flight report could count sharp textures as blurry, and call a good flight "Often blurry".</li>
+<li>Saving a texture twice at the same time could leave a cached texture with missing parts.</li>
+<li>When a texture read fails, X-Plane now gets the imagery AutoOrtho already has for it, if there is any, instead of a flat colour.</li>
+<li>The scenery list no longer asks GitHub for release information at every refresh, which could also end in a crash report.</li>
+<li>The config file is only written when something in it changed.</li>
+<li>Settings search now also finds options by the text of their check boxes.</li>
+<li>Updating on Windows could fail because a process of an AutoOrtho that had crashed, or was ended in Task Manager, was still running. The updater now ends it. If another AutoOrtho is still open, it says so and leaves it alone.</li>
+</ul>
+<p><strong>Developers</strong></p>
+<ul>
+<li>A read trace (<code>AO_READ_TRACE</code>) and replay tools in <code>tools/bench</code> to measure a recorded flight again without X-Plane.</li>
+<li><code>python -m autoortho</code> starts the app from the repository folder.</li>
+</ul>
+<p>*** The new imagery storage and the new prefetch are the biggest changes in this version. If anything goes wrong, please open an issue and attach your <code>autoortho.log</code>, the performance report (Diagnostic tab) and any files under <code>.autoortho-data\crashes</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
