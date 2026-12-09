@@ -25,7 +25,13 @@ block_cipher = None
 with open(os.path.join(SPECPATH, 'pyproject.toml'), 'rb') as project_file:
     project_version = tomllib.load(project_file)['tool']['poetry']['version']
 release_version = os.environ.get('VERNAME') or project_version
-version_match = re.match(r'^v?(\d+\.\d+\.\d+)', release_version)
+version_pattern = r'^v?(\d+\.\d+\.\d+)'
+version_match = re.match(version_pattern, release_version)
+if version_match is None:
+    # A build named by a word and not a number (the "unstable" build of
+    # develop): the bundle carries the project's version, the name stays in
+    # the file names and in autoortho/.version.
+    version_match = re.match(version_pattern, project_version)
 if version_match is None:
     raise ValueError(f'Invalid application release version: {release_version!r}')
 bundle_version = version_match.group(1)
