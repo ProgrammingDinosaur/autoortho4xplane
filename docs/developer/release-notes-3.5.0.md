@@ -48,17 +48,31 @@ text. This part above the line does not.
   but not listed: partly filled files are only opened for X-Plane since 3.5.0.
 - *Settled 2026-12-08:* pull request 537 (self-updates that fail on Windows, issue
   531) is in, tested with packaged builds (roadmap, "The self-update test"), and
-  listed under "Fixes" and "Heads-up when upgrading".
-- **Screenshots:** "When scenery is not ready" on Essentials is in (2026-12-08). Still
-  to add: Home while the imagery cache is being moved.
+  listed under "Fixes" and "Important".
+- *Settled 2026-12-08:* the screenshot of "When scenery is not ready" is in. One of Home while the
+  imagery cache is being moved is left out: it shows only while an old cache is converted.
+- *Settled 2026-12-08 (the user):* the opening says that this version is about cached areas, and that
+  new areas, the live side, are what 3.6.0 is for. The upgrade notes are a section "Important" with a
+  warning sign before and after its title, near the top. No emoji anywhere else.
 
 ---
 
 # AutoOrtho Continued 3.5.0
 
-This update is about performance. AutoOrtho now does much less work for scenery you have already flown over, it looks for new scenery along the path you are really flying, and you can choose what happens when a texture isn't ready in time.
+This update is about performance **over areas you have already flown**. When a texture is already in your cache, AutoOrtho now hands it to X-Plane straight from the file. Over a cached area it used about a third of the CPU time and less than half the memory in my tests, and answered 95% of texture reads within 1.4 ms instead of 44 ms. It also packs your downloaded imagery into a few files, looks for new scenery along the path you are really flying, and lets you choose what happens when a texture isn't ready in time.
 
-**This version changes how your downloaded imagery is stored**, so please read "Heads-up when upgrading" before you install it.
+**New areas are not faster yet: that is what 3.6.0 is for.** Over scenery you haven't flown before, the live side, AutoOrtho still builds most textures at the moment X-Plane asks for them, and uses about as much CPU and memory as before. 3.6.0 will build them ahead of the aircraft (see "Coming in 3.6.0").
+
+## ⚠️ Important ⚠️
+
+**This version changes how your downloaded imagery is stored.** Please read this before you install it.
+
+- **Your imagery cache is moved to the new format.** This runs in the background while AutoOrtho isn't streaming, and Home shows the progress. You can fly at any time: the move pauses for the flight and continues afterwards, and imagery that hasn't moved yet still works. On my PC it took about a minute for 176,000 images (3 GB) on an SSD.
+- **Going back to 3.4.3 means downloading imagery again.** Older versions can't read the new files, and that includes imagery you downloaded on the map. They can't use most of the textures 3.5.0 has built either. If you want to be able to go back, copy your cache folder before updating. Or keep the old format: close AutoOrtho 3.4.3, add `chunk_store = False` under `[cache]` in its config file (`.autoortho` in your user folder), and then install 3.5.0 by hand.
+- The long-term cache folder keeps its old format.
+- **Windows can show the cache folder as much bigger than it is.** Textures that are only partly filled are saved at their full length, but the empty part takes no disk space. In the folder's Properties, look at "Size on disk", not "Size". On my PC, a cache shown as 154 GB used 14 GB. Your cache limit counts the space that is really used. A normal copy of the folder writes the empty parts out too, so it can need the full size.
+- **If the update from 3.4.3 fails on Windows because a file is in use**, close AutoOrtho, end every remaining `autoortho.exe` in Task Manager, and update again. 3.4.3 could leave a process behind after a crash. If you used the zip, 3.5.0 takes care of it by itself; if you used the installer, it will from the next update on.
+- **Cached textures are now answered outside Python on every system.** I could only fly with this on Windows. If you get missing or broken textures, set `native_open = False` under `[streaming]` in the config file and restart AutoOrtho. If that doesn't help, set `native_direct_reads = False` too. Either way, please open an issue.
 
 ## Main changes
 
@@ -106,18 +120,13 @@ There is a new setting, **When scenery is not ready**, on Essentials and in Sett
 
 The loading screen always waits for nearby scenery, whatever you choose.
 
-### Heads-up when upgrading
+## Coming in 3.6.0: new areas
 
-- **Your imagery cache is moved to the new format.** This runs in the background while AutoOrtho isn't streaming, and Home shows the progress. You can fly at any time: the move pauses for the flight and continues afterwards, and imagery that hasn't moved yet still works. On my PC it took about a minute for 176,000 images (3 GB) on an SSD.
-- **Going back to 3.4.3 means downloading imagery again.** Older versions can't read the new files, and that includes imagery you downloaded on the map. They can't use most of the textures 3.5.0 has built either. If you want to be able to go back, copy your cache folder before updating. Or keep the old format: close AutoOrtho 3.4.3, add `chunk_store = False` under `[cache]` in its config file (`.autoortho` in your user folder), and then install 3.5.0 by hand.
-- The long-term cache folder keeps its old format.
-- **Windows can show the cache folder as much bigger than it is.** Textures that are only partly filled are saved at their full length, but the empty part takes no disk space. In the folder's Properties, look at "Size on disk", not "Size". On my PC, a cache shown as 154 GB used 14 GB. Your cache limit counts the space that is really used. A normal copy of the folder writes the empty parts out too, so it can need the full size.
-- **If the update from 3.4.3 fails on Windows because a file is in use**, close AutoOrtho, end every remaining `autoortho.exe` in Task Manager, and update again. 3.4.3 could leave a process behind after a crash. If you used the zip, 3.5.0 takes care of it by itself; if you used the installer, it will from the next update on.
-- **Cached textures are now answered outside Python on every system.** I could only fly with this on Windows. If you get missing or broken textures, set `native_open = False` under `[streaming]` in the config file and restart AutoOrtho. If that doesn't help, set `native_direct_reads = False` too. Either way, please open an issue.
+3.6.0 is about the live side. This version already downloads the right imagery ahead of you, but it is only turned into textures when X-Plane asks for them. 3.6.0 will build those textures ahead of time, so that new areas are ready when you get there, the way cached areas are now.
 
-### Known limits
+## Known limits
 
-- **New areas are still mostly built when X-Plane asks for them.** Prefetch now downloads the right imagery ahead of you, but it isn't turned into finished textures ahead of time yet. That is the next step, planned for 3.6.0. Flying over a new area also costs about as much CPU and memory as before.
+- **New areas are still mostly built when X-Plane asks for them**, and cost about as much CPU and memory as before. 3.6.0 will change that (see "Coming in 3.6.0").
 - **Memory use grows on long flights over new areas.** AutoOrtho keeps textures in memory after X-Plane closes them, and only clears them out near your memory limit. With the limit at 8 GB, Balanced used about 2 GB after 15 minutes and 5.9 GB at most on a 46 minute flight. "Never wait in flight" went up to 7.8 GB, because textures that were shown with lower detail stay in memory too. If that's too much for your PC, lower the memory limit.
 - **Building new textures can still pause briefly when a lot of scenery is loaded.** Python's own memory cleanup stops it for a moment. In a 20 minute replay over a new area with "Never wait in flight" that happened 13 times, for up to 0.4 seconds.
 
