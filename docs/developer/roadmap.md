@@ -76,10 +76,9 @@ and step 6 is 3.6.0. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.m
 | **3.6.0** | step 6 flown (Gate B) | step 6: background jobs that build coarse levels as files, the gain in new areas. Proposed with it: Python's own full collections made rare (R19), stretched levels not saved as real ones (R23). Problems reported from 3.5.0 come first |
 | later, after 3.6.0 | gate W read on step 6's writes | the in-place texture stages (T1 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet |
 
-**What is left for 3.5.0** (2026-12-08), in this order. Each push, merge and
-publication is the user's decision.
+**3.5.0 was released on 2026-12-09.** How it got there:
 
-Done on 2026-12-08: this branch went into `develop` as pull request 538 (6c086f71; 537
+On 2026-12-08: this branch went into `develop` as pull request 538 (6c086f71; 537
 closed as merged with it, 534 closed); `release/3.5.0` was cut from it, and pull request 539
 (`release/3.5.0` to `main`) is open as a draft with the notes as its text. The notes then told
 people to edit the config file to turn the new options off; the user asked for them in the
@@ -89,14 +88,14 @@ Setup & Storage, and "Start extra download processes only when needed" under Adv
 Engine, Network and Memory. The user chose a plain check box for the packed format: whoever
 wants to be able to go back to 3.4.3 copies the cache folder before updating.
 
-1. That settings change into `develop` as a pull request, and `develop` into `release/3.5.0`.
-   Pushing to 539 while it is a draft publishes nothing.
-2. 539 out of draft publishes `3.5.0-rc-1`; merging it publishes 3.5.0. The user is asked
-   before each.
-3. If wanted, one more screenshot for the notes (Home while the imagery cache is being moved). The
-   chart and the other screenshot are in since 2026-12-08. The chart's two sides are the
-   code before this work and a build of 2026-12-05; they are not replayed again with
-   3.4.3 and the final 3.5.0 (decided 2026-12-08: the tests done are enough).
+On 2026-12-09 that change went into `develop` as pull request 540 (80ad4717) and
+`release/3.5.0` was moved up to it. Taking 539 out of draft published `3.5.0-rc-1` (05:18 UTC,
+all builds green, Mac included); merging 539 into `main` (3216d2a9, 05:42 UTC, on the
+user's "do the release") published 3.5.0. The two red checks on 539 were the "Unstable
+Release" run of the develop push, which still rejects the version name 'unstable' on Windows
+and Mac (a bug from before this work, for 3.6.0). The screenshot of Home during the cache
+conversion was not added; the chart's two sides stay the code before this work and a build
+of 2026-12-05 (decided 2026-12-08: the tests done are enough).
 
 **The checks for 3.5.0:**
 
@@ -290,7 +289,7 @@ The last tests:
 - *Flown 2026-12-08:* the flight at the packaged settings ("Releases"). R20, R21 and R22 were found on
   it, fixed, and confirmed on a second flight the same day.
 
-What 3.5.0 still waits for is under "Releases", "What is left for 3.5.0".
+3.5.0 was released on 2026-12-09 ("Releases").
 
 Next code, proposed in this order:
 
