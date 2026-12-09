@@ -1379,6 +1379,51 @@ over new ground.
    the builder. 6a is not released on the `done` share alone.
 2. The setting's place is right; its form is point 8 above.
 
+**6a status (2026-12-09): built, not measured.** Commit `fdddfc01` on
+`feature/build-ahead-levels`.
+
+- `autoortho/level_builder.py` is the queue: jobs ordered by when the level is due,
+  at most 256 queued, each drop counted by its reason
+  (`level_jobs_dropped_<reason>`), an outcome remembered so that the next prefetch
+  cycles do not bring the same level back.
+- `SpatialPrefetcher._prefetch_tile` registers a job for a level from 1 up when every
+  chunk of it and of the coarser levels is ready or on its way, after it has let the
+  tile go. The path prefetch and the load-ahead both come through it.
+- `Tile.build_level_in_background` and `_run_level_job` do points 2 to 5.
+  `TileCacher._hold_tile_for_build` and `_release_build_hold` are the hold.
+- The ledger has `note_arrived` and `note_built`. Arrival counts as `done`, so `late`
+  now means "still downloading".
+- The setting is `[streaming] build_ahead_levels`, with its checkbox.
+
+What differs from the design above:
+
+- **A read joins a build of the same level only.** Builds are serialized per level,
+  so a read of level 4 while the builder builds level 2 (which makes 3 and 4 too)
+  builds level 4 itself, as two reads of X-Plane do today. The bytes are the same.
+- **"Held" is wider than X-Plane.** A tile the full-detail builder holds is left
+  alone too: `refs` does not tell the two apart, as elsewhere in the prefetcher.
+  The counter `level_jobs_dropped_held` shows how often.
+- **The tile is let go only when nothing else needs it**: no open, no other job of
+  the same texture, no download under way.
+- A build the cache did not take is `not_saved`, not `built`.
+
+Checked:
+
+- 33 tests in `test_level_builder.py`: for levels 1 to 4 a background build has the
+  bytes of a live build, in memory and in the file; nothing is built or saved with an
+  image missing; a read joins a running build; a held tile is not evicted; each drop
+  reason; the way from prefetch to file. 5 tests of the setting. The neighbouring
+  test files pass.
+- In a real mount worker the builder starts with the other services and stops
+  cleanly.
+
+Not checked: anything in flight. Prefetch runs only once X-Plane is in the flight, so
+it takes a replay. A smoke replay was refused on 2026-12-09 because the PC was in use.
+To run on an idle PC, about 3.5 hours: `D:/ao-bench/p3/run_p3.py` (the checkout is
+frozen at `D:/ao-bench/autoortho-p3`). Its first question is the load level: X-Plane
+opens some 4,500 textures in about 20 s when it loads scenery in flight, and one
+builder thread has to keep up with that for Gate B to pass.
+
 ---
 
 ## Risks
