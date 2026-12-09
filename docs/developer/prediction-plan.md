@@ -1424,6 +1424,35 @@ frozen at `D:/ao-bench/autoortho-p3`). Its first question is the load level: X-P
 opens some 4,500 textures in about 20 s when it loads scenery in flight, and one
 builder thread has to keep up with that for Gate B to pass.
 
+**Next steps for 6a (2026-12-09), in order.**
+
+1. **The cold replays**, when the user says the PC is free (X-Plane and AutoOrtho
+   closed, about 3.5 hours): `run_p3.py` runs ref1 (about 133 min), then heli1 (about
+   75 min), each from an empty cache with a read trace.
+2. **Read them**, against PF's replays of the same flights (`D:/ao-bench/pf/runs`):
+   - the builder's counters: registered, arrived, built, and each drop reason. Does it
+     keep up when scenery loads in flight (`queue_full`, `expired`)? How often is a
+     texture `held`?
+   - ready share by level and by segment (`scorecard.py`); Gate B asks for 80 % in
+     flight. PF had 9 % on ref1 and 1.7 % on heli1.
+   - the miss causes: `done` under 5 % of the blurry near reads (heli1 had 11 %).
+   - CPU and memory against PF's replay; the mount worker's threads.
+   - the bytes served, compared with PF's replay from the first byte of the finest
+     level read.
+   - gates W (writes) and M (tile buffers): stage 6c.
+3. **What the result leads to.**
+   - Gate B passes: one flight by the user over new ground, then the pull request
+     into `develop`.
+   - The builder does not keep up with the load level: more than one worker, or a
+     cheaper job for a level of one image, measured again with the 21 min cruise
+     replay (`run_p3.py cruise`) before another long run.
+   - Levels 1 to 4 are ready and level 0 is late: stage 6b.
+   - CPU above PF's: fewer threads, or the builder gives way while a flight loads.
+4. **The pull request** is opened after the replays, not before: the branch is pushed
+   (2026-12-09) so that it is not only on this PC, and it stays out of `develop` and
+   the unstable build until it is measured.
+5. **The notes for 3.6.0** get the option and what it does once the flight is flown.
+
 ---
 
 ## Risks

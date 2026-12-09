@@ -292,15 +292,24 @@ The last tests:
 3.5.0 was released on 2026-12-09 ("Releases").
 
 Since the release (2026-12-09): `main` is merged back into `develop`, and the
-"Unstable Release" build no longer refuses its own name (`autoortho.spec`).
+"Unstable Release" build no longer refuses its own name (`autoortho.spec`), with
+pull request 542 (merged 2026-12-09).
 
 Next, in this order. Problems reported from 3.5.0 come before all of it.
 
 1. Step 6 (P3), for 3.6.0. Its design is decided (prediction plan, "P3 design":
    Gate B stays the bar) and stage 6a is built (2026-12-09, `fdddfc01` on
-   `feature/build-ahead-levels`), with its tests. It is not measured: the cold replays
-   of ref1 and heli1 need the PC idle for about 3.5 hours
-   (`D:/ao-bench/p3/run_p3.py`). Then one flight.
+   `feature/build-ahead-levels`, pushed, no pull request yet), with its tests. It is
+   not measured. In order (the prediction plan, "Next steps for 6a", has the detail):
+   1. the cold replays of ref1 and heli1, when the user says the PC is free for about
+      3.5 hours (`D:/ao-bench/p3/run_p3.py`);
+   2. read them against PF's replays: does the builder keep up when scenery loads in
+      flight, ready share (Gate B: 80 %), `done` misses under 5 %, CPU and memory, the
+      bytes served, gates W and M;
+   3. by the result: a flight by the user, or more builder capacity for the load
+      level, or stage 6b (level 0), or less CPU for the builder;
+   4. the pull request into `develop` after the replays and the flight;
+   5. the notes for 3.6.0.
 2. Python's own full collections made rare in the mount worker, for 3.6.0: what is
    left of R19 after its fix (2026-12-07) and its replay (2026-12-08). Small, but
    it needs a run of some hours that shows memory does not grow. With it R23
