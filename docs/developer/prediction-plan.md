@@ -1323,10 +1323,13 @@ A proposal, with no code yet. It is step 6 of the roadmap and the main change of
 7. **Counted.** Jobs queued, built, saved and dropped by reason, build time and bytes
    written go to the STATS lines and the scorecard; the ledger gets `arrived` and
    `built` beside `queued` and `done`. Gate W is read on these writes.
-8. **One setting, in the window.** "Build textures ahead of the aircraft", on by
-   default, under Settings > Streaming with the prefetch options
-   (`[streaming] build_ahead`). New options go into the settings window (the user,
-   2026-12-08).
+8. **The setting, in the window** (decided 2026-12-09). That group already has
+   "Enable predictive DDS building" (`predictive_dds_enabled`), which promises the same
+   for full-detail textures, so there is no second switch beside it. It is renamed
+   "Build textures ahead of the aircraft", and the new part is an indented option under
+   it, "Also build the distant, less detailed levels" (`[streaming] build_ahead_levels`,
+   on by default), greyed out while the first is off. New options go into the settings
+   window (the user, 2026-12-08).
 
 **What it costs.** The builds are not new work: X-Plane's reads do them today, and
 they move earlier. What is added is the share of prefetched levels X-Plane never
@@ -1368,11 +1371,13 @@ over new ground.
   still asks for it after 6a.
 - The governor's levers for the builder (P6) and the route's textures (P7).
 
-**To decide (the user).**
+**Decided (the user, 2026-12-09).**
 
-1. Is Gate B's 80 % the bar for 3.6.0, or is 6a released once `done` is under 5 % and
-   CPU is not above today's?
-2. The setting's place and text (point 8).
+1. The bar is the one that gives the best experience, for performance and for quality.
+   So Gate B stays as written: at least 80 % of the opens ready on a cold reference
+   flight, CPU not above PF's replay of it, and the bytes served the same as without
+   the builder. 6a is not released on the `done` share alone.
+2. The setting's place is right; its form is point 8 above.
 
 ---
 
