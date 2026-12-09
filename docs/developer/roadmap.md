@@ -79,11 +79,20 @@ and step 6 is 3.6.0. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.m
 **What is left for 3.5.0** (2026-12-08), in this order. Each push, merge and
 publication is the user's decision.
 
-1. This branch into `develop`, as a pull request. It also brings in 537 (below). The merge
-   starts the "Unstable Release" workflow, which puts new Linux files on the public `unstable` release. Its
-   last four runs (November) failed; on 2026-11-29 the Windows and Mac builds stopped at "Invalid application
-   release version: 'unstable'". 534 was only a demonstration for 533 and is to be closed.
-2. `release/3.5.0` to `main`, as under "How it is cut".
+Done on 2026-12-08: this branch went into `develop` as pull request 538 (6c086f71; 537
+closed as merged with it, 534 closed); `release/3.5.0` was cut from it, and pull request 539
+(`release/3.5.0` to `main`) is open as a draft with the notes as its text. The notes then told
+people to edit the config file to turn the new options off; the user asked for them in the
+settings window instead (2026-12-08): Cached Textures under Settings > Advanced (native reads,
+native opens, partly filled files), "Pack downloaded imagery into a few files" under
+Setup & Storage, and "Start extra download processes only when needed" under Advanced >
+Engine, Network and Memory. The user chose a plain check box for the packed format: whoever
+wants to be able to go back to 3.4.3 copies the cache folder before updating.
+
+1. That settings change into `develop` as a pull request, and `develop` into `release/3.5.0`.
+   Pushing to 539 while it is a draft publishes nothing.
+2. 539 out of draft publishes `3.5.0-rc-1`; merging it publishes 3.5.0. The user is asked
+   before each.
 3. If wanted, one more screenshot for the notes (Home while the imagery cache is being moved). The
    chart and the other screenshot are in since 2026-12-08. The chart's two sides are the
    code before this work and a build of 2026-12-05; they are not replayed again with
