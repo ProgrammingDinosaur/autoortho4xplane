@@ -570,6 +570,11 @@ native_direct_reads = True
 # open that reads calls Python. Needs native_direct_reads and
 # max_zoom_mode = fixed. Takes effect at the next start.
 native_open = True
+# Build the distant, less detailed levels of the textures ahead of the
+# aircraft as soon as their imagery has arrived, and save them in the
+# texture's cache file, instead of building them when X-Plane reads them.
+# Needs predictive_dds_enabled. Takes effect when streaming starts.
+build_ahead_levels = True
 
 [pydds]
 # ISPC or STB for dds file compression

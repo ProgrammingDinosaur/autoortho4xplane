@@ -35,6 +35,8 @@ DEFAULTS = {
     # macOS too since 2026-12-07 (the user's decision).
     "native_direct_reads": True,
     "native_open": True,
+    # Prediction plan, P3: prefetched levels are built into the cache file.
+    "build_ahead_levels": True,
 }
 
 

@@ -87,6 +87,13 @@ class LedgerEntry:
     done_at: Optional[float] = None
     done_mip: Optional[int] = None      # finest level known complete
     evicted_at: Optional[float] = None
+    # The level builder's notes (level_builder.py): when the last chunk of
+    # ``arrived_mip`` and the coarser levels settled, and when ``built_mip``
+    # and the coarser levels were built ahead into the texture's cache file.
+    arrived_at: Optional[float] = None
+    arrived_mip: Optional[int] = None
+    built_at: Optional[float] = None
+    built_mip: Optional[int] = None
     last_seen: float = 0.0              # for the TTL
     # Chunks queued per level and not judged yet, and when to judge them.
     queued_chunks: Dict[int, int] = field(default_factory=dict)
@@ -199,6 +206,36 @@ class PrefetchLedger:
             entry.done_at = now
             entry.last_seen = now
             self._entries.move_to_end(key)
+
+    def note_arrived(self, key, mip, now) -> None:
+        """The last chunk of level ``mip`` and the coarser ones settled.
+
+        That is what ``done`` means, so a miss after it is ``done`` (imagery
+        in, level not built) and no longer ``late`` (still downloading).
+        """
+        self.note_done(key, mip, now)
+        mip = max(0, int(mip))
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return
+            entry.arrived_at = now
+            entry.arrived_mip = (
+                mip if entry.arrived_mip is None else min(entry.arrived_mip, mip)
+            )
+
+    def note_built(self, key, mip, now) -> None:
+        """Level ``mip`` and the coarser ones were built ahead into the file."""
+        mip = max(0, int(mip))
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return
+            entry.built_at = now
+            entry.built_mip = (
+                mip if entry.built_mip is None else min(entry.built_mip, mip)
+            )
+            entry.last_seen = now
 
     def note_evicted(self, key, now, done_mip: Optional[int] = None) -> None:
         """``key`` left memory. ``done_mip``: its finest complete level then, if known."""

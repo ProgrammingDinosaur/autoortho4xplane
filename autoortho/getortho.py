@@ -96,6 +96,11 @@ except ImportError:
     import wait_policy
 
 try:
+    from autoortho import level_builder
+except ImportError:
+    import level_builder
+
+try:
     from autoortho import disk_texture
 except ImportError:
     import disk_texture
@@ -129,6 +134,26 @@ def _ledger_done(row, col, zoom, mip):
         )
     except Exception as exc:  # statistics only
         log.debug(f"Prefetch ledger done note failed: {exc}")
+
+
+def _ledger_arrived(row, col, zoom, mip):
+    """The last chunk of level ``mip`` and the coarser ones has settled."""
+    try:
+        tile_ledger.note_arrived(
+            prefetch_ledger.ledger_key(row, col, zoom), mip, time.monotonic()
+        )
+    except Exception as exc:  # statistics only
+        log.debug(f"Prefetch ledger arrival note failed: {exc}")
+
+
+def _ledger_built(row, col, zoom, mip):
+    """Level ``mip`` and the coarser ones were built ahead into the cache file."""
+    try:
+        tile_ledger.note_built(
+            prefetch_ledger.ledger_key(row, col, zoom), mip, time.monotonic()
+        )
+    except Exception as exc:  # statistics only
+        log.debug(f"Prefetch ledger build note failed: {exc}")
 
 
 def _ledger_evicted(tile):
@@ -7519,6 +7544,7 @@ class SpatialPrefetcher:
                 maptype = "EOX"
         
         tile = None
+        level_job = None
         try:
             # Use _open_tile() to properly increment refs (balanced with _close_tile below)
             # This ensures prefetched tiles don't accumulate refs and block eviction.
@@ -7538,6 +7564,10 @@ class SpatialPrefetcher:
             truncated = False
             all_ready = True
             queued_chunks = {}
+            # For the level builder: every chunk of these levels, and whether
+            # each is ready or on its way (see level_builder.py).
+            job_chunks = []
+            job_complete = True
             start_mip = min(max(0, int(first_mip)), tile.max_mipmap)
             # =========================================================================
             # Download chunks for ALL mipmap levels (not just mipmap 0)
@@ -7575,6 +7605,7 @@ class SpatialPrefetcher:
                     if max_chunks is not None and submitted >= max_chunks:
                         truncated = True
                         break
+                    job_chunks.append(chunk)
                     # Skip if already ready, in flight, or failed
                     if chunk.ready.is_set():
                         continue
@@ -7582,6 +7613,7 @@ class SpatialPrefetcher:
                     if chunk.in_queue or chunk.in_flight:
                         continue
                     if chunk.permanent_failure:
+                        job_complete = False
                         continue
 
                     total_submittable += 1
@@ -7602,6 +7634,17 @@ class SpatialPrefetcher:
                     if chunk_getter.submit(chunk, timeout=(5, 10), max_attempts=8):
                         submitted += 1
                         queued_chunks[mipmap] = queued_chunks.get(mipmap, 0) + 1
+                    else:
+                        job_complete = False
+
+            if (
+                start_mip > 0
+                and job_complete
+                and not truncated
+                and job_chunks
+                and level_build_queue is not None
+            ):
+                level_job = (tile.maptype, tile.max_zoom, job_chunks)
 
             complete = not truncated and (
                 (total_submittable == 0) or (submitted == total_submittable)
@@ -7626,6 +7669,10 @@ class SpatialPrefetcher:
                     self._tile_cacher._close_tile(row, col, maptype, zoom)
                 except Exception:
                     pass  # Don't let close errors mask the original exception
+            # After the close: a job whose imagery is all at hand may run at
+            # once, and it leaves a texture that anything else holds.
+            if level_job is not None:
+                _register_level_job(row, col, zoom, start_mip, due_s, *level_job)
 
     def prefetch_tiles(
         self,
@@ -9813,6 +9860,77 @@ disk_budget_manager = None     # type: ignore[assignment]  # DiskBudgetManager i
 _cache_init_thread = None
 _persist_partial_dds: bool = False
 
+# Levels 1 and coarser built ahead of the aircraft into the textures' cache
+# files (level_builder.py; prediction plan, P3). None: off.
+level_build_queue: Optional[level_builder.LevelBuildQueue] = None
+# Native threads of one such build. Live builds go first when both ask.
+LEVEL_BUILD_THREADS = 2
+
+
+def _register_level_job(row, col, zoom, level, due_s, maptype, target_zoom, chunks):
+    """Hand a prefetched level to the level builder. ``due_s`` as in
+    ``_prefetch_tile``; ``chunks``: those of the level and the coarser ones."""
+    queue = level_build_queue
+    if queue is None:
+        return False
+    try:
+        now = time.monotonic()
+        due_at = now if due_s is None else now + min(
+            float(due_s), level_builder.NO_DEADLINE_S
+        )
+        return queue.register(
+            (int(row), int(col), maptype, int(zoom)), level, target_zoom,
+            due_at, chunks,
+        )
+    except Exception as exc:
+        log.debug(f"Level job for {row},{col}@ZL{zoom} mm{level} not taken: {exc}")
+        return False
+
+
+def _level_job_arrived(job):
+    row, col, _maptype, zoom = job.key
+    _ledger_arrived(row, col, zoom, job.level)
+
+
+def _run_level_job(tile_cacher, job):
+    """Build a prefetched level into the texture's cache file.
+
+    The level builder's build function: returns ``level_builder.BUILT`` or
+    the reason nothing was built. The tile is held against eviction without
+    counting as an open, and let go afterwards when nothing else needs it.
+    """
+    cache = dynamic_dds_cache
+    if cache is None or not _persist_partial_dds or is_shutdown_requested():
+        return "disabled"
+    row, col, maptype, zoom = job.key
+    tile = tile_cacher._hold_tile_for_build(row, col, maptype, zoom)
+    if tile is None:
+        return "held"
+    in_file = False
+    try:
+        if tile.max_zoom != job.target_zoom:
+            return "zoom_changed"
+        finest = cache.finest_level(row, col, tile.maptype, zoom, tile.max_zoom)
+        if finest is not None and finest <= job.level:
+            in_file = True
+            return "in_file"
+        outcome = tile.build_level_in_background(
+            job.level, thread_cap=LEVEL_BUILD_THREADS
+        )
+        if outcome == level_builder.BUILT:
+            in_file = True
+            bump(f"level_jobs_built_mm{job.level}")
+            _ledger_built(row, col, zoom, job.level)
+        return outcome
+    finally:
+        queue = level_build_queue
+        tile_cacher._release_build_hold(
+            tile,
+            evict=in_file and not (
+                queue is not None and queue.has_other_jobs(job)
+            ),
+        )
+
 
 def _collect_healing_jpegs(tile, missing_indices):
     """Collect JPEG bytes for missing chunk indices from memory or disk cache.
@@ -10300,6 +10418,21 @@ def start_predictive_dds(tile_cacher=None) -> None:
     _persist_partial_dds = _get_bool_config(
         CFG.autoortho, 'persist_partial_dds_cache', False)
 
+    global level_build_queue
+    if (
+        tile_cacher is not None
+        and _persist_partial_dds
+        and dynamic_dds_cache is not None
+        and streaming_options.flag("build_ahead_levels")
+    ):
+        level_build_queue = level_builder.LevelBuildQueue(
+            lambda job: _run_level_job(tile_cacher, job),
+            count=bump,
+            on_arrived=_level_job_arrived,
+        )
+        level_build_queue.start()
+        log.info("Level builder started: prefetched levels are built ahead")
+
     # Start the builder thread
     background_dds_builder.start()
     if prefetch_coordinator is not None:
@@ -10321,7 +10454,19 @@ def stop_predictive_dds() -> None:
     global background_dds_builder, tile_completion_tracker
     global dynamic_dds_cache, disk_budget_manager
     global _cache_init_thread
-    
+    global level_build_queue
+
+    if level_build_queue is not None:
+        # Before the cache closes: a running job saves into it.
+        level_build_queue.stop()
+        level_stats = level_build_queue.stats()
+        log.info(
+            "Level builder: %s levels built ahead of %s registered",
+            level_stats.get("level_jobs_built", 0),
+            level_stats.get("level_jobs_registered", 0),
+        )
+        level_build_queue = None
+
     if background_dds_builder is not None:
         stats = background_dds_builder.stats
         background_dds_builder.stop()
@@ -11865,6 +12010,11 @@ class Tile(object):
         self._source_lease_lock = threading.Lock()
         self._source_lease_count = 0
         self.refs = 0
+        # Background level builds that hold this tile (level_builder.py).
+        # Eviction skips a held tile, and unlike ``refs`` a hold is not an
+        # open: the prefetcher and the reopen logic read ``refs`` as X-Plane's.
+        # Changed under the tile cache's lock.
+        self._build_holds = 0
         self.imgs = {}
         self._imgs_order = []  # Track insertion order for LRU eviction
         self._img_sizes = {}
@@ -17546,17 +17696,89 @@ class Tile(object):
         else:
             return False  # Default: respect budget
 
+    def _has_downloads_under_way(self):
+        """A chunk of this tile is queued for download or being downloaded."""
+        with self._lock:
+            grids = list(self.chunks.values())
+        for grid in grids:
+            chunks = grid.materialized() if isinstance(grid, ChunkGrid) else (grid or ())
+            for chunk in chunks:
+                if chunk.in_queue or chunk.in_flight:
+                    return True
+        return False
+
+    def build_level_in_background(self, level, thread_cap=None):
+        """Build ``level`` and the coarser ones from imagery at hand, and save them.
+
+        For the level builder (level_builder.py): the build is the live
+        read's own (``_try_native_mipmap_build``), so the bytes are the same.
+        It never downloads, never waits for a build of X-Plane's, and never
+        paints missing imagery: when a chunk of these levels has no data
+        nothing is built, which also keeps the build from making a coarser
+        level by halving, as a live build does when that level's imagery is
+        missing. Returns ``level_builder.BUILT`` or why nothing was built.
+        """
+        level = int(level)
+        if level <= 0 or level > self.max_mipmap:
+            return "build_failed"
+        dds = self.dds
+        if self._closed or dds is None:
+            return "build_failed"
+        if dds.mipmap_list[level].retrieved:
+            return "in_memory"
+        for coarser in range(level, self.max_mipmap + 1):
+            zoom = self.max_zoom - coarser
+            if zoom < self.min_zoom:
+                break
+            datas = self._collect_chunks_for_zoom(zoom)
+            if not datas or any(not data for data in datas):
+                return "missing_imagery"
+        coordinator = self._get_mipmap_build_coordinator(level)
+        # A deadline of now: a level X-Plane is building is left to it.
+        action, revision = coordinator.begin_full(time.monotonic())
+        if action == "complete":
+            return "in_memory"
+        if action != "build":
+            return "live_build"
+        success = False
+        try:
+            if not self._try_native_mipmap_build(
+                level,
+                None,
+                build_priority=PRIORITY_PREFETCH,
+                thread_cap=thread_cap,
+            ):
+                return "build_failed"
+            dds = self.dds
+            with self._lock:
+                green = level in self._green_mipmaps
+            success = bool(
+                dds is not None
+                and dds.mipmap_list[level].retrieved
+                and not green
+            )
+            if not success:
+                return "build_failed"
+            if not self._try_incremental_dds_store(level):
+                # Built, and in memory for a read; the file does not have it.
+                return "not_saved"
+            return level_builder.BUILT
+        finally:
+            coordinator.finish_full(revision, success)
+
     def _try_incremental_dds_store(self, mipmap):
-        """Persist intermediate mipmaps (1+) incrementally to DDS cache."""
+        """Persist intermediate mipmaps (1+) incrementally to DDS cache.
+
+        True when levels were handed to the cache."""
         if mipmap == 0 or dynamic_dds_cache is None or self.dds is None:
-            return
+            return False
         if not _persist_partial_dds:
-            return
+            return False
         _partially_cached = getattr(self, '_dds_populated_mipmaps', None) is not None
         if self._prepopulated and not _partially_cached:
-            return
+            return False
         if self._completion_reported:
-            return
+            return False
         try:
             mm_data = {}
             mm_offsets = {}
@@ -17576,7 +17798,7 @@ class Tile(object):
                 # and compresses the whole texture file, and this often runs
                 # on the read that completed the level (ready share plan,
                 # R15). The level bytes above are copies.
-                dynamic_dds_cache.enqueue_incremental(
+                return bool(dynamic_dds_cache.enqueue_incremental(
                     self.id, self.max_zoom,
                     self.row, self.col, self.maptype,
                     self.tilename_zoom,
@@ -17585,13 +17807,15 @@ class Tile(object):
                     self.dds.width, self.dds.height,
                     self.dds.mipMapCount,
                     mm_data, mm_offsets
-                )
+                ))
         except Exception as e:
             log.warning(f"Incremental DDS cache store failed for {self.id} mm{mipmap}: {e}")
+        return False
 
     @profiled_stage("dds.native_mipmap_build")
     def _try_native_mipmap_build(self, mipmap: int, time_budget=None,
-                                 maxwait=None) -> bool:
+                                 maxwait=None, build_priority=PRIORITY_LIVE,
+                                 thread_cap=None) -> bool:
         """
         Try to build a single mipmap level using native aopipeline.
         
@@ -17612,6 +17836,9 @@ class Tile(object):
             mipmap: Mipmap level to build (1-4 typically, 0 uses full aopipeline)
             time_budget: Optional TimeBudget for chunk collection and downloads
             maxwait: Longest wait for the chunks (``get_maxwait()`` when None)
+            build_priority: The build's place among those asking for native
+                threads (live builds first).
+            thread_cap: At most this many native threads (None: no cap).
 
         Returns:
             True if native build succeeded
@@ -17872,7 +18099,9 @@ class Tile(object):
                 mm0_generation = self._mm0_rows.next_generation()
                 self._mm0_rows.mark_building(range(self.chunks_per_col))
             with self._source_lease(lease_sources):
-                with _native_build_context() as threads:
+                with _native_build_context(
+                    priority=build_priority, cap=thread_cap
+                ) as threads:
                     result = build_fn(
                         *build_args,
                         max_threads=threads,
@@ -19771,7 +20000,7 @@ class TileCacher(object):
         with self.tc_lock:
             candidates = [
                 (idx, t) for idx, t in self.tiles.items()
-                if t.refs <= 0
+                if t.refs <= 0 and getattr(t, "_build_holds", 0) <= 0
                 and (
                     getattr(t, "_dds_persisted", False)
                     or getattr(t, "_dds_persistence_accepted", False)
@@ -19798,7 +20027,7 @@ class TileCacher(object):
         with self.tc_lock:
             for idx in on_disk:
                 t = self.tiles.get(idx)
-                if t is not None and t.refs <= 0:
+                if t is not None and t.refs <= 0 and getattr(t, "_build_holds", 0) <= 0:
                     batch.append((idx, self.tiles.pop(idx)))
         dropped = self._close_evicted(batch)
         if dropped:
@@ -19835,7 +20064,7 @@ class TileCacher(object):
                     t = self.tiles.get(idx)
                     if not t:
                         continue
-                    if t.refs > 0:
+                    if t.refs > 0 or getattr(t, "_build_holds", 0) > 0:
                         continue
                     # Pop from dict immediately - tile is now "orphaned"
                     try:
@@ -20213,6 +20442,9 @@ class TileCacher(object):
                 if t.refs <= 0:
                     release_completed_sources = t
                     release_live_owner = t
+            elif t.refs <= 0 and getattr(t, "_build_holds", 0) > 0:
+                # A level build holds it: _release_build_hold closes it.
+                release_live_owner = t
             elif t.refs <= 0:
                 log.debug(f"No more refs for {tile_id} closing...")
                 t = self.tiles.pop(tile_id)
@@ -20254,6 +20486,56 @@ class TileCacher(object):
             )
         )
 
+    def _hold_tile_for_build(self, row, col, map_type, zoom):
+        """The tile for a background level build, kept from eviction.
+
+        A hold is not an open: ``refs`` stays X-Plane's (and the full-detail
+        builder's). None when one of them holds the tile; the build is theirs.
+        Released with ``_release_build_hold``.
+        """
+        map_type = self._resolve_maptype(row, col, map_type, zoom)
+        idx = self._to_tile_id(row, col, map_type, zoom)
+        with self.tc_lock:
+            tile = self.tiles.get(idx)
+            if tile is None:
+                tile = Tile(
+                    col, row, map_type, zoom,
+                    cache_dir=self.cache_dir,
+                    min_zoom=self.min_zoom,
+                    max_zoom=self._get_target_zoom_level(zoom, row=row, col=col),
+                )
+                self.tiles[idx] = tile
+                self._touch_tile(idx, tile)
+            elif tile.refs > 0:
+                return None
+            tile._build_holds += 1
+        return tile
+
+    def _release_build_hold(self, tile, evict=False):
+        """End a level build's hold. ``evict``: the build's result is in the
+        cache file, so the tile leaves memory unless something else needs it
+        (an open, another hold, or downloads under way)."""
+        idx = f"{tile.row}_{tile.col}_{tile.maptype}_{tile.tilename_zoom}"
+        # Outside tc_lock: takes tile-level locks.
+        wanted = (evict or not self.enable_cache) and not tile._has_downloads_under_way()
+        gone = None
+        with self.tc_lock:
+            tile._build_holds = max(0, tile._build_holds - 1)
+            if (
+                wanted
+                and tile._build_holds <= 0
+                and tile.refs <= 0
+                and self.tiles.get(idx) is tile
+            ):
+                gone = self.tiles.pop(idx)
+        if gone is None:
+            return False
+        bump("level_build_tiles_released")
+        self._close_evicted([(idx, gone)])
+        if prefetch_coordinator is not None:
+            prefetch_coordinator.release_live_tile(gone)
+        return True
+
     def _close_prefetch_tile(self, row, col, map_type, zoom):
         """Release a background lease and evict it unless live code owns it."""
         tile_id = self._to_tile_id(row, col, map_type, zoom)
@@ -20263,7 +20545,7 @@ class TileCacher(object):
             if current is None:
                 return False
             current.refs -= 1
-            if current.refs <= 0:
+            if current.refs <= 0 and getattr(current, "_build_holds", 0) <= 0:
                 tile = self.tiles.pop(tile_id, None)
         if tile is not None:
             if tile_completion_tracker is not None:

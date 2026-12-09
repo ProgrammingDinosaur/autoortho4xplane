@@ -52,6 +52,7 @@ autoortho/tests/test_prefetch_cached_target.py
 autoortho/tests/test_exact_rows_in_flight.py
 autoortho/tests/test_prefetch_ledger.py
 autoortho/tests/test_prefetch_ledger_hooks.py
+autoortho/tests/test_level_builder.py
 autoortho/tests/test_prefetch_queue.py
 autoortho/tests/test_paging_prefetch.py
 autoortho/tests/test_spatial_prefetcher.py
