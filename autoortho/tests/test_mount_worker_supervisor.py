@@ -663,3 +663,108 @@ def test_hung_mount_probe_respects_global_deadline(monkeypatch):
         assert time.monotonic() - started < 0.5
     finally:
         release.set()
+
+
+def test_sanitize_worker_pythonpath_removes_package_dir_and_keeps_others(tmp_path):
+    import process_supervisor as ps
+
+    repo = tmp_path / "repo"
+    pkg = repo / "autoortho"
+    other = tmp_path / "extra_libs"
+    pkg.mkdir(parents=True)
+    other.mkdir()
+
+    env = {"PYTHONPATH": str(pkg)}
+    ps.sanitize_worker_pythonpath(env, package_dir=pkg, cwd=repo)
+    assert "PYTHONPATH" not in env
+
+    env_multi = {"PYTHONPATH": os.pathsep.join([str(pkg), str(other), "autoortho"])}
+    ps.sanitize_worker_pythonpath(env_multi, package_dir=pkg, cwd=repo)
+    assert env_multi["PYTHONPATH"] == str(other)
+
+
+def test_mount_worker_strips_shadowing_pythonpath_non_frozen(monkeypatch, tmp_path):
+    import process_supervisor as ps
+
+    monkeypatch.setattr(ps.Path, "home", classmethod(lambda cls: tmp_path))
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(ps._PACKAGE_DIR), str(other)]),
+    )
+    monkeypatch.setattr(ps, "_is_frozen", lambda: False)
+
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return DummyProcess()
+
+    monkeypatch.setattr(ps.subprocess, "Popen", fake_popen)
+
+    supervisor = AOProcessSupervisor()
+    handle = supervisor.start_mount_worker("/ao/root", "/xp/z_ao", "z_ao", False)
+    try:
+        assert captured["cmd"][:3] == [sys.executable, "-m", "autoortho"]
+        assert captured["kwargs"]["env"]["PYTHONPATH"] == str(other)
+    finally:
+        handle.process.returncode = 0
+        supervisor.stop_all(timeout=0)
+
+
+def test_mount_worker_subprocess_reaches_main_with_shadowing_pythonpath():
+    import process_supervisor as ps
+
+    env = os.environ.copy()
+    env["AO_RUN_MODE"] = "mount_worker"
+    env["PYTHONPATH"] = str(ps._PACKAGE_DIR)
+    ps.sanitize_worker_pythonpath(env, package_dir=ps._PACKAGE_DIR, cwd=ps._REPO_ROOT)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "autoortho", "--help"],
+        cwd=str(ps._REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--mountpoint" in result.stdout
+    assert "--mounts-json" in result.stdout
+    assert "autoortho.py was invoked directly" not in result.stderr
+
+
+def test_dead_startup_worker_logs_exit_code_and_log_tail(caplog, tmp_path):
+    import importlib
+    import logging
+
+    autoortho_mod = importlib.import_module("autoortho")
+    log_file = tmp_path / "worker-z_ao.log"
+    log_file.write_bytes(b"stale previous run output\n")
+    offset = log_file.stat().st_size
+    with open(log_file, "ab") as fp:
+        fp.write(b"autoortho.py: error: unrecognized arguments: --root /x\n")
+
+    proc = DummyProcess(pid=4242)
+    proc.returncode = 2
+    handle = WorkerHandle(
+        process=proc,
+        root="/ao/root",
+        mountpoint="/xp/z_ao",
+        volname="z_ao",
+        log_path=log_file,
+        log_start_offset=offset,
+    )
+    assert handle.read_log_tail() == "autoortho.py: error: unrecognized arguments: --root /x"
+
+    mount = autoortho_mod.AOMount.__new__(autoortho_mod.AOMount)
+    mount.mount_workers = [handle]
+
+    with caplog.at_level(logging.ERROR):
+        mount._log_dead_startup_workers()
+
+    assert "exited during startup (code 2)" in caplog.text
+    assert "unrecognized arguments: --root /x" in caplog.text
+    assert "stale previous run output" not in caplog.text

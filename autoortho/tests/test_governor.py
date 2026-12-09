@@ -686,7 +686,7 @@ def test_headroom_eases_the_new_levers_back():
 def test_levers_for_includes_the_prefetch_levers():
     levers = gv.levers_for(SimpleNamespace())
     assert levers[gv.PAGING_LEAD_LEVER].minimum == 30
-    assert levers[gv.PAGING_LEAD_LEVER].maximum == 180
+    assert levers[gv.PAGING_LEAD_LEVER].maximum == 120
     assert levers[gv.PREFETCH_CHUNKS_LEVER].step == 64
 
 

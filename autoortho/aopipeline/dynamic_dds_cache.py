@@ -16,16 +16,18 @@ Key features:
 """
 
 import json
+import functools
 import hashlib
 import logging
 import os
+import re
 import struct
 import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 try:
     from autoortho.dds_manifest import (
@@ -46,6 +48,13 @@ try:
     from autoortho.diagnostics import profiled_stage
 except ImportError:
     from diagnostics import profiled_stage
+
+try:
+    from autoortho import chunk_store
+except ImportError:
+    import chunk_store
+
+from .disk_usage import allocated_size
 
 try:
     import zstandard
@@ -119,6 +128,24 @@ class _SizeShim:
         self.dds = self._DDS(total_size)
 
 
+class _DirectInfo(NamedTuple):
+    """The parts of an entry's .ddm a direct open needs (see open_direct)."""
+
+    sig: tuple  # (.ddm size, .ddm mtime_ns, .dds size, .dds mtime_ns)
+    max_zl: object
+    fmt: object
+    comp: object
+    disk_compression: object
+    width: int
+    height: int
+    full: bool  # every level populated, mipmap 0 servable
+    finest_run: Optional[int]
+    needs_healing: bool
+    dds_size: int
+    dds_mtime_ns: int
+    no_imagery_chunks: int  # lower-zoom chunks where the provider has none
+
+
 def mm0_row_layout(width: int, height: int, fmt) -> Tuple[int, int, int]:
     """(start, row_bytes, rows) of mipmap 0's 256-pixel rows in a DDS file."""
     block = 16 if str(fmt).upper() in ("BC3", "DXT5") else 8
@@ -153,6 +180,25 @@ writes_allowed = _writes_allowed_default
 # v3 -> v4: adds crash-safe, row-addressable partial mipmap-0 persistence.
 # v4 -> v5: makes immutable, checksummed mipmap-zero row manifests mandatory.
 DDM_VERSION = 5
+
+# The start scan leaves a texture file without metadata alone while it is
+# younger than this: a store writes the texture first, its metadata after.
+ORPHAN_MIN_AGE_S = 60.0
+
+# Level stores waiting on the maintenance pool hold their levels' bytes; past
+# this many, a level store runs on the caller's thread instead.
+INCREMENTAL_PENDING_LIMIT = 256 * 1024 * 1024
+
+# Windows refuses to replace a file that anything has open, and X-Plane often
+# has the older one open when a texture is finished (ready share plan, R21).
+# A store tries again this often, for this long.
+REPLACE_RETRY_S = 0.05
+REPLACE_WAIT_S = 2.0
+
+# Metadata is open only while someone reads it, and is written under the
+# texture's lock: fewer, shorter tries.
+DDM_REPLACE_RETRY_S = 0.01
+DDM_REPLACE_TRIES = 5
 _SUPPORTED_DDM_VERSIONS = frozenset((DDM_VERSION,))
 
 # A row record is deliberately endian-explicit and contains no native-sized
@@ -169,6 +215,31 @@ protect_jpeg = None
 # Predicate on a DDS path: True for built textures of tiles whose imagery
 # is kept (kept_imagery.dds_protector). LRU eviction skips them.
 protect_dds = None
+# ``bump_stat(name, n)``: getortho's batched counter. Without it every count
+# is a round trip to the parent's statistics store, one at a time over the
+# worker's single connection, and open_direct counts on every texture open
+# (ready share plan, R13).
+bump_stat = None
+
+# Eviction deletes entries smaller than this only when deleting every
+# larger one was not enough. A partial entry is a sparse file that uses
+# about 0.1 MB (its coarse levels): deleting it frees nothing and loses a
+# texture X-Plane reads at those levels on every pass over the route, while
+# one complete 8,192 px texture is 44.7 MB (ready share plan, R10).
+_EVICT_SMALL_BYTES = 1024 * 1024
+
+# NTFS says what a sparse file uses only once its data has left the system's
+# write cache: 0 right after the write, the real figure seconds later (6 s
+# and more measured; at once after a flush, which the store path does not
+# pay for). An entry is measured again for this long after each store
+# (``remeasure_recent``, called from the tile cacher's housekeeping loop).
+_REMEASURE_SECONDS = 60.0
+
+# A cache entry's metadata file: <row>_<col>_z<target zoom>.ddm
+# (utils/cache_paths.get_dds_cache_path).
+_ENTRY_FILE = re.compile(r"^(\d+)_(\d+)_z(\d+)\.ddm$")
+# The finest zoom a tile is named at, with room to spare.
+_MAX_TILE_ZOOM = 24
 
 
 def cleanup_source_jpegs(cache_dir: str, col: int, row: int,
@@ -185,6 +256,8 @@ def cleanup_source_jpegs(cache_dir: str, col: int, row: int,
     """
     deleted = 0
     bytes_freed = 0
+    store = chunk_store.store_for(cache_dir)
+    legacy_files = store is None or store.legacy_pending()
     for zoom in range(max_zoom, min_zoom - 1, -1):
         zoom_diff = tilename_zoom - zoom
         if zoom_diff >= 0:
@@ -199,6 +272,22 @@ def cleanup_source_jpegs(cache_dir: str, col: int, row: int,
             scaled_width = width << shift
             scaled_height = height << shift
 
+        if store is not None:
+            keys = [
+                (c, r)
+                for r in range(scaled_row, scaled_row + scaled_height)
+                for c in range(scaled_col, scaled_col + scaled_width)
+                if protect_jpeg is None
+                or not protect_jpeg(f"{c}_{r}_{zoom}_{maptype}.jpg")
+            ]
+            if keys:
+                count, freed = store.delete_many(
+                    maptype, zoom, keys, return_bytes=True
+                )
+                deleted += count
+                bytes_freed += freed
+            if not legacy_files:
+                continue
         for r in range(scaled_row, scaled_row + scaled_height):
             for c in range(scaled_col, scaled_col + scaled_width):
                 jpeg_name = f"{c}_{r}_{zoom}_{maptype}.jpg"
@@ -280,6 +369,8 @@ class DynamicDDSCache:
             thread_name_prefix="dds-cache",
         )
         self._maintenance_lock = threading.Lock()
+        self._incremental_pending_lock = threading.Lock()
+        self._incremental_pending_bytes = 0
         self._closed = False
         self._scan_complete = threading.Event()
         self._partial_row_queue_limit = max(0, int(partial_row_queue_bytes))
@@ -293,6 +384,10 @@ class DynamicDDSCache:
         self._partial_row_coalesced = 0
         self._partial_row_dropped = 0
         self._partial_row_persisted = 0
+        # Rows the cache did not take. Most are ordinary (the tile was
+        # completed or superseded meanwhile); worker exceptions are not.
+        self._partial_row_not_persisted = 0
+        self._partial_row_worker_exceptions = 0
         self._tile_locks = {}
         self._tile_locks_guard = threading.Lock()
 
@@ -303,6 +398,11 @@ class DynamicDDSCache:
 
         # In-flight healing guard (prevents duplicate patch work)
         self._healing_in_progress: set = set()
+
+        # Told of entries stored (entry_stored(key)) and deleted
+        # (entry_gone(key)), on whatever thread does it: the native open's
+        # table of ready textures (native_open.py).
+        self.entry_listener = None
 
         # Optional DiskBudgetManager reference, set by getortho after startup.
         self._budget_manager = None
@@ -315,6 +415,9 @@ class DynamicDDSCache:
         # Guard to prevent duplicate network healing dispatches.
         # Protected by self._lock for thread safety.
         self._network_healing_in_progress: set = set()
+
+        # key -> when it was last stored, for remeasure_recent. Under _lock.
+        self._recent_stores: Dict[object, float] = {}
 
         # Statistics
         self._hits = 0
@@ -337,6 +440,12 @@ class DynamicDDSCache:
         # Eviction skips them (guarded by self._lock).
         self._pins: Dict[str, int] = {}
         self._promoting: set = set()
+        # What a direct open needs from each entry's .ddm, parsed once and
+        # kept while the .ddm and the .dds keep their size and time
+        # (see _direct_info). Without it every open read and parsed the
+        # sidecar: half a millisecond of Python per open.
+        self._direct_memo: OrderedDict = OrderedDict()
+        self._direct_memo_lock = threading.Lock()
 
         if self._enabled:
             os.makedirs(self._dds_root, exist_ok=True)
@@ -351,14 +460,21 @@ class DynamicDDSCache:
 
     @staticmethod
     def _safe_file_size(path: str) -> int:
+        """Disk space ``path`` uses, 0 when it is not there."""
         try:
-            return os.path.getsize(path)
+            return allocated_size(path)
         except OSError:
             return 0
 
     @classmethod
     def _entry_disk_size(cls, dds_path: str, ddm_path: str) -> int:
-        """Return the complete logical size of one compiled-cache entry."""
+        """Disk space one entry uses: its texture, metadata and row records.
+
+        What is allocated, not the files' sizes: a partial entry's texture
+        is a sparse file as large as the whole texture with only its coarse
+        levels written (see disk_usage.py). It grows as levels and rows are
+        added, so every store measures it again (``_record_store``).
+        """
         return sum(
             cls._safe_file_size(path)
             for path in (
@@ -385,6 +501,8 @@ class DynamicDDSCache:
             self._entries[key] = (dds_path, ddm_path, size, time.time())
             self._entries.move_to_end(key)
             self._current_size += size
+            # What was just written may not be counted yet.
+            self._recent_stores[key] = time.monotonic()
             if count_store:
                 self._stores += 1
             over_limit = (
@@ -392,8 +510,79 @@ class DynamicDDSCache:
             )
         if self._budget_manager is not None:
             self._budget_manager.account_dds(size - old_size)
+        self._tell("entry_stored", key)
         if over_limit:
             self._evict_lru_async()
+
+    def _tell(self, event: str, key) -> None:
+        listener = self.entry_listener
+        if listener is None:
+            return
+        try:
+            getattr(listener, event)(key)
+        except Exception as exc:
+            log.debug(f"DDS cache listener failed on {event}: {exc}")
+
+    def touch(self, keys) -> None:
+        """Count these entries as used now, as an open of them does: the
+        native open serves opens the cache does not see."""
+        now = time.time()
+        with self._lock:
+            for key in keys:
+                entry = self._entries.get(key)
+                if entry is not None:
+                    self._entries[key] = (*entry[:3], now)
+                    self._entries.move_to_end(key)
+
+    def remeasure_recent(self) -> int:
+        """Measure again the entries stored in the last minute.
+
+        The size taken at the store can be too small (``_REMEASURE_SECONDS``).
+        Cheap: a few file queries per recent entry, nothing for the rest.
+        Returns the bytes the count changed by.
+        """
+        now = time.monotonic()
+        with self._lock:
+            recent = list(self._recent_stores.items())
+        changed = 0
+        for key, stored_at in recent:
+            with self._lock:
+                entry = self._entries.get(key)
+            size = (
+                self._entry_disk_size(entry[0], entry[1])
+                if entry is not None else 0
+            )
+            delta = 0
+            with self._lock:
+                current = self._entries.get(key)
+                # Stored again meanwhile: that store's size is newer than
+                # this one, and the entry stays on the list.
+                unchanged = self._recent_stores.get(key) == stored_at
+                if (
+                    unchanged and entry is not None and current is not None
+                    and current[:2] == entry[:2]
+                ):
+                    delta = size - current[2]
+                    if delta:
+                        # Assigning to a key that exists keeps its place in
+                        # the eviction order.
+                        self._entries[key] = current[:2] + (size, current[3])
+                        self._current_size = max(0, self._current_size + delta)
+                if unchanged and (
+                    current is None or now - stored_at >= _REMEASURE_SECONDS
+                ):
+                    del self._recent_stores[key]
+            if delta:
+                changed += delta
+                if self._budget_manager is not None:
+                    self._budget_manager.account_dds(delta)
+        with self._lock:
+            over_limit = (
+                self._max_size > 0 and self._current_size > self._max_size
+            )
+        if over_limit:
+            self._evict_lru_async()
+        return changed
 
     def _remove_entry_files(
         self,
@@ -402,6 +591,7 @@ class DynamicDDSCache:
         ddm_path: str,
     ) -> int:
         """Delete one entry and keep both accounting layers synchronized."""
+        self._tell("entry_gone", key)
         with self._lock:
             tracked = self._entries.pop(key, None)
             if tracked is not None:
@@ -483,6 +673,52 @@ class DynamicDDSCache:
             mm0_manifest,
         )
 
+    def enqueue_incremental(self, tile_id: str, max_zoom: int,
+                            row: int, col: int, maptype: str,
+                            tilename_zoom: int,
+                            header_bytes: bytes, total_size: int,
+                            width: int, height: int, mm_count: int,
+                            mipmap_data: dict,
+                            mipmap_offsets: dict) -> bool:
+        """``store_incremental`` on the maintenance pool.
+
+        The level store reads, merges and compresses the whole texture
+        file; on the read that completed the level that was time X-Plane
+        waited for (ready share plan, R15). The levels are copied here, so
+        the tile may close meanwhile. When more than
+        ``INCREMENTAL_PENDING_LIMIT`` bytes already wait, or the pool is
+        shut, the store runs here instead: a level is kept rather than
+        dropped, and memory stays bounded.
+        """
+        try:
+            data = {idx: bytes(buf) for idx, buf in mipmap_data.items()}
+        except (TypeError, ValueError):
+            return False
+        size = sum(len(buf) for buf in data.values())
+        args = (tile_id, max_zoom, row, col, maptype, tilename_zoom,
+                bytes(header_bytes), total_size, width, height, mm_count,
+                data, dict(mipmap_offsets))
+        with self._incremental_pending_lock:
+            queued = self._incremental_pending_bytes + size <= INCREMENTAL_PENDING_LIMIT
+            if queued:
+                self._incremental_pending_bytes += size
+
+        if queued:
+            def run():
+                try:
+                    self.store_incremental(*args)
+                finally:
+                    with self._incremental_pending_lock:
+                        self._incremental_pending_bytes -= size
+
+            if self._submit_maintenance(run):
+                self._bump("dds_cache_incremental_queued")
+                return True
+            with self._incremental_pending_lock:
+                self._incremental_pending_bytes -= size
+        self._bump("dds_cache_incremental_inline")
+        return self.store_incremental(*args)
+
     # ------------------------------------------------------------------
     # Path helpers
     # ------------------------------------------------------------------
@@ -545,6 +781,33 @@ class DynamicDDSCache:
                             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
                     except OSError:
                         pass
+
+    @contextmanager
+    def _put_in_place(self, tmp_dds: str, dds_path: str, ddm_path: str):
+        """Move a finished file over the texture's older one.
+
+        The body runs under the texture's lock, with the file in place, to
+        write its metadata. While Windows refuses the move (the older file is
+        open) it is tried again for ``REPLACE_WAIT_S``, with the lock free in
+        between. Not for a thread X-Plane waits on.
+        """
+        give_up = time.monotonic() + REPLACE_WAIT_S
+        refused = False
+        while True:
+            with self._tile_file_lock(ddm_path):
+                try:
+                    os.replace(tmp_dds, dds_path)
+                except PermissionError:
+                    if time.monotonic() >= give_up:
+                        self._bump("dds_cache_replace_refused")
+                        raise
+                    refused = True
+                else:
+                    if refused:
+                        self._bump("dds_cache_replace_retried")
+                    yield
+                    return
+            time.sleep(REPLACE_RETRY_S)
 
     # ------------------------------------------------------------------
     # DDM metadata helpers
@@ -825,11 +1088,20 @@ class DynamicDDSCache:
         """Write DDM metadata atomically."""
         tmp = ddm_path + f".tmp.{os.getpid()}"
         try:
+            text = json.dumps(meta, separators=(",", ":"))
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(meta, f, separators=(",", ":"))
+                f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, ddm_path)
+            for left in reversed(range(DDM_REPLACE_TRIES)):
+                try:
+                    os.replace(tmp, ddm_path)
+                    break
+                except PermissionError:
+                    if not left:
+                        raise
+                    time.sleep(DDM_REPLACE_RETRY_S)
+            DynamicDDSCache._count_write("sidecar", len(text), fsyncs=1)
         except Exception:
             # Clean up temp file on failure
             try:
@@ -1155,6 +1427,7 @@ class DynamicDDSCache:
             # Data must reach disk before the DDM starts referencing it.
             records.flush()
             os.fsync(records.fileno())
+        DynamicDDSCache._count_write("rows", len(header) + len(data), fsyncs=1)
 
     def _new_partial_ddm(self, tile, max_zoom: int) -> dict:
         dds_format, compressor = self._get_format_and_compressor()
@@ -1350,6 +1623,9 @@ class DynamicDDSCache:
             pending["rows"][row_index] = {
                 "data": row_data, "total": total, "manifest": manifest,
                 "completion_callback": completion_callback,
+                # When the row was first built: until it is persisted, no
+                # file can serve it (a newer revision keeps the first time).
+                "queued": old["queued"] if old is not None else time.monotonic(),
             }
             self._partial_row_queue_bytes = queued_bytes + len(row_data)
             self._partial_row_condition.notify()
@@ -1366,23 +1642,61 @@ class DynamicDDSCache:
                 self._partial_row_queue_bytes -= sum(
                     len(item["data"]) for item in pending["rows"].values())
                 self._partial_row_active = True
-            for row_index, item in pending["rows"].items():
-                success = self.append_partial_row(
-                        _key[0], _key[1], pending["tile"], row_index,
-                        item["data"], item["total"],
-                        manifest=item["manifest"])
-                if success:
+            try:
+                for row_index, item in pending["rows"].items():
+                    success = self._persist_queued_row(
+                        _key, pending["tile"], row_index, item)
                     with self._partial_row_condition:
-                        self._partial_row_persisted += 1
-                callback = item.get("completion_callback")
-                if callback is not None:
-                    try:
-                        callback(bool(success), row_index)
-                    except Exception:
-                        log.exception("Partial-row completion callback failed")
+                        if success:
+                            self._partial_row_persisted += 1
+                        else:
+                            self._partial_row_not_persisted += 1
+                    if success and item.get("queued") is not None:
+                        # Row built to servable from the file (prediction
+                        # plan, "P0 in detail").
+                        waited_ms = int((time.monotonic() - item["queued"]) * 1000)
+                        self._bump("row_servable_ms_total", waited_ms)
+                        self._bump("row_servable_count")
+                        if waited_ms > 1000:
+                            self._bump("row_servable_over_1s")
+                    callback = item.get("completion_callback")
+                    if callback is not None:
+                        try:
+                            callback(success, row_index)
+                        except Exception:
+                            log.exception("Partial-row completion callback failed")
+            finally:
+                # Left set, flush_partial_rows() and close() would wait on a
+                # batch that is no longer running.
+                with self._partial_row_condition:
+                    self._partial_row_active = False
+                    self._partial_row_condition.notify_all()
+
+    @profiled_stage("cache.dds_store_row", tile_arg=1)
+    def _persist_queued_row(self, key, tile, row_index: int, item: dict) -> bool:
+        """Persist one queued row; an unexpected error fails only that row.
+
+        ``append_partial_row()`` handles I/O errors itself. Anything else
+        (a .ddm with missing or mistyped fields, say) used to end the worker
+        thread: every later row then sat in the queue until it was dropped
+        and no completion callback ran again for the rest of the session.
+        """
+        try:
+            return bool(self.append_partial_row(
+                key[0], key[1], tile, row_index,
+                item["data"], item["total"],
+                manifest=item["manifest"]))
+        except Exception:
             with self._partial_row_condition:
-                self._partial_row_active = False
-                self._partial_row_condition.notify_all()
+                self._partial_row_worker_exceptions += 1
+                failures = self._partial_row_worker_exceptions
+            # The first one and every hundredth: a tile whose metadata is
+            # broken fails once per row.
+            if failures == 1 or failures % 100 == 0:
+                log.exception(
+                    "DDS partial-row persistence failed unexpectedly "
+                    "(%d so far)", failures)
+            return False
 
     def flush_partial_rows(self, timeout: Optional[float] = None) -> bool:
         """Wait for queued rows to persist, stopping after ``timeout`` seconds."""
@@ -1410,16 +1724,48 @@ class DynamicDDSCache:
             return value.strip().lower() in ("true", "1", "yes", "on")
         return bool(value)
 
+    @staticmethod
+    def _finest_populated_run(meta: dict, mm_count: int) -> Optional[int]:
+        """The finest level from which every level to the last is populated.
+
+        None when the entry does not say (a v2 entry) or holds no level.
+        """
+        populated = meta.get("populated_mipmaps")
+        if populated is None or mm_count <= 0:
+            return None
+        levels = set(int(level) for level in populated)
+        finest = None
+        for level in range(mm_count - 1, -1, -1):
+            if level not in levels:
+                break
+            finest = level
+        return finest
+
     def open_direct(self, row: int, col: int, maptype: str,
                     tilename_zoom: int, max_zoom: int,
-                    expected_size: int) -> Optional[dict]:
+                    expected_size: int,
+                    min_level: Optional[int] = None,
+                    any_level: bool = False) -> Optional[dict]:
         """The cache entry of a texture that can be served as a plain file.
 
         Returns ``None`` unless the entry is at ``max_zoom``, not stale,
-        uncompressed, complete and exact in mipmap 0, populated at every
-        level and exactly ``expected_size`` bytes. A compressed entry that is
-        otherwise servable is rewritten uncompressed in the background, so a
-        later open can be direct.
+        uncompressed, exactly ``expected_size`` bytes, and either
+
+        * complete and exact in mipmap 0 and populated at every level
+          (``finest_level`` 0), or
+        * when ``min_level`` is given (the level the paging model says
+          X-Plane wants now), populated from some level ``k <= min_level``
+          to the last (``finest_level`` k). A far texture is read at 512 px:
+          its mipmap 0 is never downloaded, but the coarse levels
+          ``store_incremental`` wrote into the sparse file are enough
+          (performance plan, item 4). A read finer than ``finest_level``
+          falls back to a live tile.
+        * when ``any_level`` is set and ``min_level`` is None, populated
+          from any level to the last (ready share plan, K3 and K4): what
+          the mount asks for, on the loading screen and in flight.
+
+        A compressed entry that is otherwise servable is rewritten
+        uncompressed in the background, so a later open can be direct.
 
         The returned entry is pinned (skipped by eviction) until
         :meth:`unpin` is called with its ``key``.
@@ -1431,27 +1777,60 @@ class DynamicDDSCache:
             dds_path, ddm_path = self._paths_for(
                 row, col, maptype, tilename_zoom, max_zoom
             )
-            meta = self._read_ddm(ddm_path)
-            if meta is None or meta.get("max_zl") != max_zoom:
+            info = self._direct_info(tile_id, dds_path, ddm_path)
+            # Why an open is not direct, counted per reason (STATS): what a
+            # flight's ready share is made of.
+            if info is None:
+                self._bump("dds_direct_skip_no_entry")
                 return None
-            shim = _SizeShim(max_zoom, expected_size)
-            if self._is_stale(meta, shim, dds_path):
+            if info.max_zl != max_zoom:
+                self._bump("dds_direct_skip_zoom")
                 return None
-            if not self._mm0_cache_complete(meta):
+            if self._direct_info_stale(info, expected_size):
+                self._bump("dds_direct_skip_stale")
                 return None
-            mm_count = int(meta.get("mm", 0) or 0)
-            populated = meta.get("populated_mipmaps")
-            if populated is not None and not set(range(mm_count)) <= set(populated):
-                return None
-            if meta.get("disk_compression", "none") != "none":
+            full = info.full
+            finest_level = 0
+            if not full:
+                if info.needs_healing:
+                    self._bump("dds_direct_skip_healing")
+                    return None
+                finest = info.finest_run
+                if min_level is None and any_level:
+                    # Served from whatever the entry holds; a read of a
+                    # finer level moves that open to a live tile.
+                    if finest is None:
+                        self._bump("dds_direct_skip_partial_coarse")
+                        return None
+                elif min_level is None or min_level <= 0:
+                    # Partial entry, and the paging model has no level for
+                    # it or wants mipmap 0.
+                    self._bump("dds_direct_skip_partial_no_level")
+                    return None
+                elif finest is None or finest > int(min_level):
+                    self._bump("dds_direct_skip_partial_coarse")
+                    return None
+                # Mipmap 0 without its exact row manifest is never served
+                # from the file: level 1 is the finest a partial entry gives.
+                finest_level = max(1, finest)
+                if min_level is not None and finest_level > int(min_level):
+                    return None
+            if info.disk_compression != "none":
                 self._schedule_promote(tile_id, max_zoom, dds_path, ddm_path,
                                        expected_size)
                 self._bump("dds_direct_compressed_skip")
                 return None
-            stat = os.stat(dds_path)
-            if stat.st_size != expected_size:
+            if info.dds_size != expected_size:
+                self._bump("dds_direct_skip_size")
                 return None
-            manifests = manifests_from_dict(meta["mm0_manifest"], tile_id=tile_id)
+            # Loaded only if a read needs a row checked: rows found good stay
+            # good for the life of the file (disk_texture._verified).
+            manifests = (
+                functools.partial(
+                    self._direct_manifests, tile_id, ddm_path, info.sig
+                )
+                if full else {}
+            )
         except (OSError, KeyError, TypeError, ValueError):
             return None
         except Exception as exc:
@@ -1476,12 +1855,214 @@ class DynamicDDSCache:
             "max_zoom": max_zoom,
             "dds_path": dds_path,
             "size": expected_size,
-            "mtime_ns": stat.st_mtime_ns,
-            "width": int(meta.get("w", 0) or 0),
-            "height": int(meta.get("h", 0) or 0),
-            "fmt": meta.get("fmt"),
+            "mtime_ns": info.dds_mtime_ns,
+            "width": info.width,
+            "height": info.height,
+            "fmt": info.fmt,
             "manifests": manifests,
+            "finest_level": finest_level,
+            "no_imagery_chunks": info.no_imagery_chunks,
         }
+
+    _DIRECT_MEMO_MAX = 8192
+
+    @staticmethod
+    def _remember_rows_checked(dds_path: str, manifests, size: int) -> None:
+        """Tell direct reads that this file's mipmap-0 rows were checked."""
+        try:
+            if __package__ and __package__.startswith("autoortho"):
+                from autoortho import disk_texture
+            else:
+                import disk_texture  # type: ignore[no-redef]
+            disk_texture.remember_verified(dds_path, list(dict(manifests)), size)
+        except Exception as exc:
+            log.debug(f"Could not remember checked rows of {dds_path}: {exc}")
+
+    def _direct_info(self, tile_id: str, dds_path: str,
+                     ddm_path: str) -> Optional["_DirectInfo"]:
+        """What :meth:`open_direct` needs from an entry, or None.
+
+        Parsed from the .ddm once and kept while both files keep their size
+        and modification time: any rewrite (a rebuild, healing, a promotion,
+        another process storing the texture) changes one of them. Two
+        ``stat`` calls instead of reading and parsing the sidecar.
+        """
+        try:
+            ddm_stat = os.stat(ddm_path)
+            dds_stat = os.stat(dds_path)
+        except OSError:
+            self._forget_direct_info(ddm_path)
+            return None
+        sig = (ddm_stat.st_size, ddm_stat.st_mtime_ns,
+               dds_stat.st_size, dds_stat.st_mtime_ns)
+        with self._direct_memo_lock:
+            info = self._direct_memo.get(ddm_path)
+            if info is not None and info.sig == sig:
+                self._direct_memo.move_to_end(ddm_path)
+                return info
+        meta = self._read_ddm(ddm_path)
+        if meta is None:
+            self._forget_direct_info(ddm_path)
+            return None
+        info = self._parse_direct_info(tile_id, meta, sig, dds_stat)
+        with self._direct_memo_lock:
+            self._direct_memo[ddm_path] = info
+            self._direct_memo.move_to_end(ddm_path)
+            while len(self._direct_memo) > self._DIRECT_MEMO_MAX:
+                self._direct_memo.popitem(last=False)
+        return info
+
+    def _forget_direct_info(self, ddm_path: str) -> None:
+        with self._direct_memo_lock:
+            self._direct_memo.pop(ddm_path, None)
+
+    def _parse_direct_info(self, tile_id, meta, sig, dds_stat) -> "_DirectInfo":
+        mm_count = int(meta.get("mm", 0) or 0)
+        populated = meta.get("populated_mipmaps")
+        all_levels = populated is None or set(range(mm_count)) <= set(populated)
+        full = all_levels and self._mm0_cache_complete(meta)
+        no_imagery = 0
+        if all_levels and not full:
+            holes = self._no_imagery_holes(meta)
+            if holes:
+                full = True
+                no_imagery = holes
+                self._bump("dds_direct_no_imagery_entries")
+        return _DirectInfo(
+            sig=sig,
+            max_zl=meta.get("max_zl"),
+            fmt=meta.get("fmt"),
+            comp=meta.get("comp"),
+            disk_compression=meta.get("disk_compression", "none"),
+            width=int(meta.get("w", 0) or 0),
+            height=int(meta.get("h", 0) or 0),
+            full=bool(full),
+            finest_run=self._finest_populated_run(meta, mm_count),
+            needs_healing=bool(meta.get("needs_healing")),
+            dds_size=dds_stat.st_size,
+            dds_mtime_ns=dds_stat.st_mtime_ns,
+            no_imagery_chunks=no_imagery,
+        )
+
+    @staticmethod
+    def _direct_info_stale(info: "_DirectInfo", expected_size: int) -> bool:
+        """:meth:`_is_stale` on a parsed entry, without touching the disk."""
+        try:
+            from autoortho.aoconfig import CFG
+        except ImportError:
+            from aoconfig import CFG  # type: ignore[no-redef]
+        current_fmt = CFG.pydds.format.upper()
+        if current_fmt in ("DXT1",):
+            current_fmt = "BC1"
+        elif current_fmt in ("DXT5",):
+            current_fmt = "BC3"
+        if info.fmt != current_fmt:
+            return True
+        if info.comp != CFG.pydds.compressor.upper():
+            return True
+        if info.disk_compression == "none" and info.dds_size != expected_size:
+            return True
+        return False
+
+    def _direct_manifests(self, tile_id: str, ddm_path: str, sig: tuple) -> dict:
+        """The row manifests of an entry opened for direct reads.
+
+        Raises :class:`disk_texture.DiskTextureStale` when the .ddm was
+        rewritten since the open: its manifests may describe other bytes.
+        """
+        try:
+            from autoortho.disk_texture import DiskTextureStale
+        except ImportError:
+            from disk_texture import DiskTextureStale  # type: ignore[no-redef]
+        try:
+            st = os.stat(ddm_path)
+        except OSError as exc:
+            raise DiskTextureStale(f"{tile_id}: {exc}") from exc
+        if (st.st_size, st.st_mtime_ns) != sig[:2]:
+            raise DiskTextureStale(f"{tile_id}: entry rewritten since open")
+        meta = self._read_ddm(ddm_path)
+        if meta is None:
+            raise DiskTextureStale(f"{tile_id}: entry unreadable")
+        return manifests_from_dict(meta["mm0_manifest"], tile_id=tile_id)
+
+    def _no_imagery_holes(self, meta: dict) -> int:
+        """How many mipmap-0 chunks of an entry are filled from a lower zoom
+        because the provider has no imagery there; 0 when any is not (or
+        none are). See :meth:`_no_imagery_holes_for`."""
+        if meta.get("missing_indices"):
+            return 0
+        fallback = meta.get("fallback_indices") or []
+        if not fallback:
+            return 0
+        try:
+            tile_id = (
+                f"{int(meta['tile_row'])}_{int(meta['tile_col'])}_"
+                f"{meta['map']}_{int(meta['zl'])}"
+            )
+            manifests = manifests_from_dict(meta["mm0_manifest"], tile_id=tile_id)
+            holes = self._no_imagery_holes_for(
+                manifests, int(meta["tile_row"]), int(meta["tile_col"]),
+                int(meta["zl"]), int(meta["max_zl"]), str(meta["map"]),
+                int(meta["w"]), int(meta["h"]),
+            )
+            recorded = set(int(i) for i in fallback)
+        except (KeyError, TypeError, ValueError):
+            return 0
+        if not holes or holes != recorded:
+            return 0
+        return len(holes)
+
+    def _no_imagery_holes_for(self, manifests, tile_row: int, tile_col: int,
+                              zoom: int, max_zoom: int, maptype: str,
+                              width: int, height: int) -> set:
+        """The mipmap-0 chunk indices filled from a lower zoom because the
+        provider has no imagery there, or an empty set when any non-target
+        chunk is not that (or there is none).
+
+        Such a texture is as good as it can get: the live path would build
+        the same fallbacks again at every open. A chunk counts only if the
+        chunk store remembers the provider answering "no imagery" for it; a
+        download that failed or timed out is never recorded so, and leaves
+        the texture live until it is healed. Missing-colour chunks (no
+        fallback either) keep it live too.
+        """
+        manifests = dict(manifests or {})
+        chunks_per_row = max(1, int(width) // 256)
+        rows = max(1, (int(height) + 255) // 256)
+        if set(manifests) != set(range(rows)):
+            return set()
+        target = int(MipmapSource.TARGET_PROVIDER)
+        non_target = set()
+        for row_index, manifest in manifests.items():
+            if len(manifest.sources) != chunks_per_row or manifest.missing_indices:
+                return set()
+            fallback_columns = set(manifest.fallback_indices)
+            base = row_index * chunks_per_row
+            for index, value in enumerate(manifest.sources):
+                if value == target:
+                    continue
+                if index not in fallback_columns:
+                    return set()  # unknown or unrated source
+                non_target.add(base + index)
+        if not non_target:
+            return set()
+        diff = int(zoom) - int(max_zoom)
+        col0 = tile_col >> diff if diff >= 0 else tile_col << (-diff)
+        row0 = tile_row >> diff if diff >= 0 else tile_row << (-diff)
+        paths = [
+            os.path.join(
+                self._cache_dir,
+                f"{col0 + idx % chunks_per_row}_{row0 + idx // chunks_per_row}"
+                f"_{max_zoom}_{maptype}.jpg",
+            )
+            for idx in sorted(non_target)
+        ]
+        try:
+            nothing_there = chunk_store.no_imagery_paths(paths)
+        except Exception as exc:
+            log.debug(f"No-imagery lookup failed: {exc}")
+            return set()
+        return non_target if len(nothing_there) == len(paths) else set()
 
     def unpin(self, key: str) -> None:
         """Release one direct-read pin taken by :meth:`open_direct`."""
@@ -1538,6 +2119,8 @@ class DynamicDDSCache:
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp, dds_path)
+                self._count_write("promote", len(raw), fsyncs=1)
+                self._remember_rows_checked(dds_path, manifests, len(raw))
                 meta["disk_compression"] = "none"
                 self._write_ddm(ddm_path, meta)
             self._record_store(key, dds_path, ddm_path, count_store=False)
@@ -1580,6 +2163,35 @@ class DynamicDDSCache:
             return self._mm0_cache_complete(meta)
         except Exception:
             return False
+
+    def finest_level(self, row: int, col: int, maptype: str,
+                     tilename_zoom: int, max_zoom: int) -> Optional[int]:
+        """The finest level an open could be served from the entry's file.
+
+        0 for a complete entry, k for one that holds level k and every
+        coarser one, None for nothing servable at this zoom and format. For
+        prefetch: two ``stat`` calls, and the entry is not touched.
+        """
+        if not self._enabled:
+            return None
+        try:
+            dds_path, ddm_path = self._paths_for(
+                row, col, maptype, tilename_zoom, max_zoom
+            )
+            tile_id = f"{row}_{col}_{maptype}_{tilename_zoom}"
+            info = self._direct_info(tile_id, dds_path, ddm_path)
+            if info is None or info.max_zl != max_zoom:
+                return None
+            if self._direct_info_stale(info, info.dds_size):
+                return None
+            if info.full:
+                return 0
+            if info.needs_healing or info.finest_run is None:
+                return None
+            return max(1, info.finest_run)
+        except Exception as exc:
+            log.debug(f"DDS cache level lookup failed: {exc}")
+            return None
 
     def get_staging_path(self, tile_id: str, max_zoom: int, tile) -> Optional[str]:
         """Get a temp file path for native direct-to-disk writes.
@@ -1697,6 +2309,7 @@ class DynamicDDSCache:
                 f.write(header_bytes)
                 _extend_sparse(f, total_size)
             os.replace(tmp, dds_path)
+            self._count_write("level", len(header_bytes))
             return True
         except Exception:
             try:
@@ -1717,6 +2330,25 @@ class DynamicDDSCache:
             i for i in missing_indices
             if i >= len(chunks) or not getattr(chunks[i], 'permanent_failure', False)
         ]
+
+    def _store_no_imagery_holes(self, tile, max_zoom, mm0_manifest) -> bool:
+        """Whether a mipmap 0 that is not all target imagery may be stored
+        all the same: its only holes are lower-zoom fallbacks for chunks the
+        provider has no imagery for (hybrid read path plan, N4). Built again
+        it would come out the same."""
+        try:
+            dds = tile.dds
+            holes = self._no_imagery_holes_for(
+                mm0_manifest, int(tile.row), int(tile.col),
+                int(tile.tilename_zoom), int(max_zoom), str(tile.maptype),
+                int(dds.width), int(dds.height),
+            )
+        except Exception:
+            return False
+        if holes:
+            self._bump("dds_cache_store_no_imagery")
+            return True
+        return False
 
     @profiled_stage("cache.dds_store", tile_arg=1)
     def store(self, tile_id: str, max_zoom: int, dds_bytes: bytes,
@@ -1765,7 +2397,7 @@ class DynamicDDSCache:
         if self.real_only and not all(
             getattr(manifest, "is_exact", False)
             for manifest in dict(mm0_manifest).values()
-        ):
+        ) and not self._store_no_imagery_holes(tile, max_zoom, mm0_manifest):
             # Only real imagery is persisted: mipmap 0 with fallback or
             # missing rows is rebuilt next time instead of cached and healed.
             # Its coarser levels are real and are kept.
@@ -1773,6 +2405,7 @@ class DynamicDDSCache:
             self._store_coarser_levels(tile, max_zoom, dds_bytes)
             return False
 
+        tmp_dds = None
         try:
             dds_path, ddm_path = self._paths_for(
                 tile.row, tile.col, tile.maptype,
@@ -1790,20 +2423,27 @@ class DynamicDDSCache:
             if disk_compression == "none":
                 disk_bytes = dds_bytes
 
-            # Write DDS atomically
-            tmp_dds = dds_path + f".tmp.{os.getpid()}"
-            with open(tmp_dds, "wb") as f:
-                f.write(disk_bytes)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_dds, dds_path)
-
-            # Build and write DDM metadata atomically
             meta = self._build_ddm(tile, max_zoom,
                                    dds_format, compressor,
                                    mm0_manifest=mm0_manifest,
                                    disk_compression=disk_compression)
-            with self._tile_file_lock(ddm_path):
+            # The file and its metadata change in one step under the
+            # texture's lock: a level store of the same texture between the
+            # two (store_incremental) could otherwise replace this file with
+            # its own copy and leave metadata naming levels the file lacks.
+            # The temp name is per thread: two threads storing one texture
+            # wrote the same temp file.
+            tmp_dds = dds_path + f".tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp_dds, "wb") as f:
+                f.write(disk_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            with self._put_in_place(tmp_dds, dds_path, ddm_path):
+                tmp_dds = None
+                self._count_write("complete", len(disk_bytes), fsyncs=1)
+                if disk_compression == "none":
+                    # The bytes were checked against their row manifests above.
+                    self._remember_rows_checked(dds_path, mm0_manifest, len(dds_bytes))
                 self._write_ddm(ddm_path, meta)
                 try:
                     os.remove(self._row_records_path(ddm_path))
@@ -1836,14 +2476,16 @@ class DynamicDDSCache:
 
         except Exception as e:
             log.debug(f"DDS cache store error for {tile_id}: {e}")
-            # Clean up temp files on failure
-            try:
-                os.remove(dds_path + f".tmp.{os.getpid()}")
-            except OSError:
-                pass
+            # Clean up this store's own temp file (not the per-process
+            # staging file a native build may be writing).
+            if tmp_dds is not None:
+                try:
+                    os.remove(tmp_dds)
+                except OSError:
+                    pass
             return False
 
-    @profiled_stage("cache.dds_store_incremental", tile_arg=1)
+    @profiled_stage("cache.dds_store_coarser", tile_arg=1)
     def _store_coarser_levels(self, tile, max_zoom, dds_bytes):
         """Persist mipmaps 1+ of a build whose mipmap 0 is not all real."""
         try:
@@ -1867,7 +2509,20 @@ class DynamicDDSCache:
             return False
 
     @staticmethod
-    def _bump(name):
+    def _bump(name, n=1):
+        """Count ``name`` in STATS; never fails the caller.
+
+        Through ``bump_stat`` when getortho has set it: its counts are
+        batched. Without it each count is a call to the parent's statistics
+        store, and ``open_direct`` counts on every open X-Plane makes.
+        """
+        hook = bump_stat
+        if hook is not None:
+            try:
+                hook(name, n)
+            except Exception:
+                pass
+            return
         try:
             from autoortho.aostats import inc_stat
         except ImportError:
@@ -1876,10 +2531,32 @@ class DynamicDDSCache:
             except ImportError:
                 return
         try:
-            inc_stat(name)
+            inc_stat(name, n)
         except Exception:
             pass
 
+    @staticmethod
+    def _count_write(kind, nbytes, fsyncs=0):
+        """Bytes this cache wrote to disk, by kind, counted where each write
+        is decided (in-place texture plan, gate W; prediction plan, "P0 in
+        detail"). STATS ``cache_write_bytes_<kind>`` and
+        ``cache_writes_<kind>``, and ``cache_fsyncs``. Kinds: ``complete``
+        (a whole texture put in place), ``staging`` (a built file written
+        once more on its way in: copied or compressed), ``level`` (single
+        levels, ``store_incremental``), ``rows`` (row records), ``sidecar``
+        (``.ddm`` metadata), ``promote`` (a compressed entry rewritten
+        plain), ``recompress`` (an entry compressed in the background) and
+        ``heal`` (chunks patched into an entry)."""
+        if nbytes:
+            DynamicDDSCache._bump(f"cache_write_bytes_{kind}", int(nbytes))
+        DynamicDDSCache._bump(f"cache_writes_{kind}")
+        if fsyncs:
+            DynamicDDSCache._bump("cache_fsyncs", int(fsyncs))
+
+    # The store paths timed (prediction plan, "P0 in detail"). Until
+    # 2026-12-02 "cache.dds_store_incremental" sat on _store_coarser_levels,
+    # which almost never runs, so level stores were never timed.
+    @profiled_stage("cache.dds_store_incremental", tile_arg=1)
     def store_incremental(self, tile_id: str, max_zoom: int,
                           row: int, col: int, maptype: str,
                           tilename_zoom: int,
@@ -1926,19 +2603,67 @@ class DynamicDDSCache:
             )
             os.makedirs(os.path.dirname(dds_path), exist_ok=True)
 
+            # The whole read-merge-write runs under the texture's lock. Done
+            # outside it, two stores of one texture (two levels completed by
+            # reads, or a whole-texture store) each merged into a copy of the
+            # old file and the last replace won, while the metadata, written
+            # under the lock, could name levels the file no longer held.
+            with self._tile_file_lock(ddm_path):
+                stored = self._store_incremental_locked(
+                    tile_id, max_zoom, row, col, maptype, tilename_zoom,
+                    header_bytes, total_size, width, height, mm_count,
+                    mipmap_data, mipmap_offsets, dds_path, ddm_path,
+                )
+            if stored is None:
+                return True  # every level was already saved
+            new_levels, merged_populated, disk_size, disk_compression = stored
+
+            # LRU tracking includes DDS metadata and partial-row records.
+            key = self._tile_key(tile_id, max_zoom)
+            self._record_store(key, dds_path, ddm_path)
+
+            log.debug(f"DDS cache STORE_INCR: {tile_id} z{max_zoom} "
+                      f"mipmaps={new_levels} "
+                      f"populated={merged_populated} "
+                      f"disk={disk_size} compression={disk_compression}")
+
+            return True
+
+        except Exception as e:
+            log.debug(f"DDS cache incremental store error for {tile_id}: {e}")
+            return False
+
+    def _store_incremental_locked(self, tile_id, max_zoom, row, col, maptype,
+                                  tilename_zoom, header_bytes, total_size,
+                                  width, height, mm_count, mipmap_data,
+                                  mipmap_offsets, dds_path, ddm_path):
+        """``store_incremental``'s work; the caller holds the texture's lock.
+
+        Returns ``None`` when every level was already saved, else
+        ``(new levels, populated levels, bytes on disk, compression)``.
+        """
+        tmp = None
+        try:
             # 1. Read existing DDM to find already-populated mipmaps
             existing_meta = self._read_ddm(ddm_path)
             already_populated = set()
             if existing_meta is not None:
                 already_populated = set(existing_meta.get("populated_mipmaps", []))
 
-            # 2. Filter out mipmaps that are already saved
-            new_mipmaps = {
-                idx: data for idx, data in mipmap_data.items()
-                if idx not in already_populated
-            }
+            # 2. Filter out mipmaps that are already saved, and any whose
+            # length does not match its place: those were skipped below but
+            # still named populated, so their zeros were served as real.
+            new_mipmaps = {}
+            for idx, data in mipmap_data.items():
+                if idx in already_populated:
+                    continue
+                if len(data) != mipmap_offsets[idx][1]:
+                    log.debug(f"Incremental save: mipmap {idx} size mismatch "
+                              f"({len(data)} vs {mipmap_offsets[idx][1]}), skipping")
+                    continue
+                new_mipmaps[idx] = data
             if not new_mipmaps:
-                return True
+                return None
 
             # 3. Build the DDS content with new mipmaps, then compress
             use_compression = self._compression == "zstd" and _HAS_ZSTD
@@ -1971,10 +2696,6 @@ class DynamicDDSCache:
 
                 for idx, data in new_mipmaps.items():
                     startpos, length = mipmap_offsets[idx]
-                    if len(data) != length:
-                        log.debug(f"Incremental save: mipmap {idx} size mismatch "
-                                  f"({len(data)} vs {length}), skipping")
-                        continue
                     dds_data[startpos:startpos + length] = data
 
                 compressed = self._compress_dds(bytes(dds_data))
@@ -1985,11 +2706,14 @@ class DynamicDDSCache:
                     disk_compression = "none"
                     disk_bytes = bytes(dds_data)
 
-                tmp = dds_path + f".tmp.{os.getpid()}"
+                tmp = dds_path + f".tmp.{os.getpid()}.{threading.get_ident()}"
                 with open(tmp, "wb") as f:
                     f.write(disk_bytes)
                 os.replace(tmp, dds_path)
+                tmp = None
                 disk_size = len(disk_bytes)
+                # Compressed: the whole file is written for its new levels.
+                self._count_write("level", len(disk_bytes))
             else:
                 # Uncompressed path: seek-write in place (original behavior)
                 if not os.path.isfile(dds_path):
@@ -1997,13 +2721,12 @@ class DynamicDDSCache:
 
                 with open(dds_path, "r+b") as f:
                     for idx, data in new_mipmaps.items():
-                        startpos, length = mipmap_offsets[idx]
-                        if len(data) != length:
-                            log.debug(f"Incremental save: mipmap {idx} size mismatch "
-                                      f"({len(data)} vs {length}), skipping")
-                            continue
+                        startpos, _length = mipmap_offsets[idx]
                         f.seek(startpos)
                         f.write(data)
+                self._count_write(
+                    "level", sum(len(data) for data in new_mipmaps.values())
+                )
 
                 disk_compression = "none"
                 try:
@@ -2011,7 +2734,8 @@ class DynamicDDSCache:
                 except OSError:
                     disk_size = total_size
 
-            # 4. Update DDM *after* data writes (crash-safe ordering)
+            # 4. Update DDM *after* data writes (crash-safe ordering). The
+            # metadata read in step 1 is the latest: the lock is held.
             dds_format, compressor = self._get_format_and_compressor()
             partial_mipmaps = {}
             mm0_manifest = None
@@ -2027,48 +2751,26 @@ class DynamicDDSCache:
                 partial_mipmaps=partial_mipmaps,
                 mm0_manifest=mm0_manifest,
             )
-            with self._tile_file_lock(ddm_path):
-                latest_meta = self._read_ddm(ddm_path)
-                if (
-                    latest_meta is not None
-                    and latest_meta.get("v") == DDM_VERSION
-                    and 0 not in new_mipmaps
-                ):
-                    meta["partial_mipmaps"] = latest_meta.get(
-                        "partial_mipmaps",
-                        {},
+            self._write_ddm(ddm_path, meta)
+            if 0 in merged_populated:
+                try:
+                    os.remove(self._row_records_path(ddm_path))
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    log.debug(
+                        "Could not remove promoted partial rows for %s",
+                        tile_id,
                     )
-                    meta["mm0_manifest"] = latest_meta.get(
-                        "mm0_manifest",
-                        meta["mm0_manifest"],
-                    )
-                self._write_ddm(ddm_path, meta)
-                if 0 in merged_populated:
-                    try:
-                        os.remove(self._row_records_path(ddm_path))
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        log.debug(
-                            "Could not remove promoted partial rows for %s",
-                            tile_id,
-                        )
+            return sorted(new_mipmaps.keys()), merged_populated, disk_size, disk_compression
+        finally:
+            if tmp is not None:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
-            # 5. LRU tracking includes DDS metadata and partial-row records.
-            key = self._tile_key(tile_id, max_zoom)
-            self._record_store(key, dds_path, ddm_path)
-
-            log.debug(f"DDS cache STORE_INCR: {tile_id} z{max_zoom} "
-                      f"mipmaps={sorted(new_mipmaps.keys())} "
-                      f"populated={merged_populated} "
-                      f"disk={disk_size} compression={disk_compression}")
-
-            return True
-
-        except Exception as e:
-            log.debug(f"DDS cache incremental store error for {tile_id}: {e}")
-            return False
-
+    @profiled_stage("cache.dds_store_from_file", tile_arg=1)
     def store_from_file(self, tile_id: str, max_zoom: int,
                         source_path: str, tile,
                         mm0_missing_indices: Optional[List[int]] = None,
@@ -2098,7 +2800,82 @@ class DynamicDDSCache:
         """
         if not self._enabled:
             return False
+        stored = False
+        try:
+            stored = self._store_from_file(
+                tile_id, max_zoom, source_path, tile,
+                mm0_missing_indices, mm0_fallback_indices, mm0_manifest)
+            return stored
+        finally:
+            if not stored and self._is_staging_path(source_path, max_zoom, tile):
+                # The staging file is this cache's own temp file: a build
+                # that was not stored must not leave it behind.
+                try:
+                    os.remove(source_path)
+                except OSError:
+                    pass
 
+    def _is_staging_path(self, source_path: str, max_zoom: int, tile) -> bool:
+        """``source_path`` is the file ``get_staging_path()`` hands out."""
+        try:
+            dds_path, _ = self._paths_for(
+                tile.row, tile.col, tile.maptype,
+                tile.tilename_zoom, max_zoom)
+        except Exception:
+            return False
+        return self._same_path(source_path, dds_path + f".tmp.{os.getpid()}")
+
+    @staticmethod
+    def _same_path(first: str, second: str) -> bool:
+        return (
+            os.path.normcase(os.path.abspath(first))
+            == os.path.normcase(os.path.abspath(second))
+        )
+
+    @staticmethod
+    def _complete_mip_chain(tile, source_bytes) -> Optional[Tuple[bytes, bytes]]:
+        """``(header, tail)`` that finish a native build's file, or None.
+
+        The native builder (aodds.c) stops at the 4x4 level: 11 levels for a
+        4096 px texture, its header saying so. The tile, and X-Plane, count
+        levels to 1x1, and a live tile serves the levels below 4x4 as copies
+        of the 4x4 one (``replace_mipmap_dense`` with the smallest level).
+        Stored as it came, such a file is 16 bytes (BC1) short of the size an
+        open expects and is never served from disk. Finished with the tile's
+        own header and those copies, it holds the bytes the live tile serves.
+        """
+        dds = getattr(tile, "dds", None)
+        mipmaps = getattr(dds, "mipmap_list", None)
+        total = getattr(dds, "total_size", None)
+        header_io = getattr(dds, "header", None)
+        if not mipmaps or not total or header_io is None:
+            return None
+        size = len(source_bytes)
+        if size >= total or size < 128 or bytes(source_bytes[:4]) != b"DDS ":
+            return None
+        try:
+            count = struct.unpack_from("<I", source_bytes, 28)[0]
+            header = bytes(header_io.getvalue())
+        except Exception:
+            return None
+        if not 0 < count < len(mipmaps) or len(header) != 128:
+            return None
+        last = mipmaps[count - 1]
+        if size != last.endpos or last.endpos > len(source_bytes):
+            return None
+        missing = mipmaps[count:]
+        if not missing or any(m.length != last.length for m in missing):
+            return None
+        if missing[-1].endpos != total:
+            return None
+        block = bytes(source_bytes[last.startpos:last.endpos])
+        return header, block * len(missing)
+
+    def _store_from_file(self, tile_id: str, max_zoom: int,
+                         source_path: str, tile,
+                         mm0_missing_indices: Optional[List[int]] = None,
+                         mm0_fallback_indices: Optional[List[int]] = None,
+                         mm0_manifest=None) -> bool:
         try:
             source_size = os.path.getsize(source_path)
         except OSError:
@@ -2124,6 +2901,7 @@ class DynamicDDSCache:
         ):
             log.debug("DDS cache file store rejected a mismatched row manifest")
             return False
+        completed = self._complete_mip_chain(tile, source_bytes)
 
         try:
             dds_path, ddm_path = self._paths_for(
@@ -2136,7 +2914,24 @@ class DynamicDDSCache:
 
             # Atomic placement: create at a temp name, then os.replace().
             tmp_dds = dds_path + f".tmp.{os.getpid()}"
+            # get_staging_path() hands out this same temp name, so a build
+            # staged there is already in place. Removing it to make room for
+            # a link, as for a source elsewhere, deleted the build itself and
+            # every uncompressed store failed with "file not found".
+            staged_in_place = self._same_path(source_path, tmp_dds)
 
+            linked = False
+            if completed is not None:
+                header, tail = completed
+                if staged_in_place:
+                    # The cache's own temp file: finish it where it is.
+                    with open(tmp_dds, "r+b") as staged:
+                        staged.write(header)
+                        staged.seek(0, os.SEEK_END)
+                        staged.write(tail)
+                source_bytes = header + source_bytes[len(header):] + tail
+                source_size = len(source_bytes)
+                self._bump("dds_cache_store_mip_chain_completed")
             if self._compression == "zstd" and _HAS_ZSTD:
                 # Read source, compress, write compressed version
                 raw_bytes = source_bytes
@@ -2149,40 +2944,58 @@ class DynamicDDSCache:
                     f.flush()
                     os.fsync(f.fileno())
                 disk_size = len(disk_bytes)
+                # The build wrote the raw file first; this is its second write.
+                self._count_write("staging", source_size)
+                self._count_write("complete", disk_size, fsyncs=1)
             else:
                 disk_compression = "none"
-                # Try hard-link first -- zero-copy, instant, works when source
-                # and destination are on the same filesystem.
-                linked = False
-                try:
+                if completed is not None and not staged_in_place:
+                    # A link would share the source's bytes: write the
+                    # completed file instead.
+                    with open(tmp_dds, "wb") as f:
+                        f.write(source_bytes)
+                elif not staged_in_place:
+                    # Try hard-link first -- zero-copy, instant, works when
+                    # source and destination are on the same filesystem.
                     try:
-                        os.remove(tmp_dds)
+                        try:
+                            os.remove(tmp_dds)
+                        except OSError:
+                            pass
+                        os.link(source_path, tmp_dds)
+                        linked = True
                     except OSError:
                         pass
-                    os.link(source_path, tmp_dds)
-                    linked = True
-                except OSError:
-                    pass
 
-                if not linked:
-                    import shutil
-                    shutil.copy2(source_path, tmp_dds)
+                    if not linked:
+                        import shutil
+                        shutil.copy2(source_path, tmp_dds)
                 disk_size = source_size
 
                 # Windows requires a writable handle for fsync/_commit.
                 # The compression branch already synced its writable handle.
                 with open(tmp_dds, "r+b") as committed_dds:
                     os.fsync(committed_dds.fileno())
+                # The build's own write is the texture's; a copy (not a link,
+                # not the staged file itself) writes it a second time.
+                copied = not staged_in_place and not linked
+                if copied:
+                    self._count_write("staging", source_size)
+                self._count_write("complete", disk_size, fsyncs=1)
 
-            os.replace(tmp_dds, dds_path)
-
-            # Write DDM metadata and retire any superseded partial rows.
+            # Write DDM metadata and retire any superseded partial rows. The
+            # file is put in place under the same lock as its metadata (see
+            # store()).
             dds_format, compressor = self._get_format_and_compressor()
             meta = self._build_ddm(tile, max_zoom,
                                    dds_format, compressor,
                                    mm0_manifest=mm0_manifest,
                                    disk_compression=disk_compression)
-            with self._tile_file_lock(ddm_path):
+            with self._put_in_place(tmp_dds, dds_path, ddm_path):
+                if disk_compression == "none" and (staged_in_place or linked):
+                    # The same file whose bytes were checked above (a copy is
+                    # checked again at its first read).
+                    self._remember_rows_checked(dds_path, mm0_manifest, source_size)
                 self._write_ddm(ddm_path, meta)
                 try:
                     os.remove(self._row_records_path(ddm_path))
@@ -2509,7 +3322,11 @@ class DynamicDDSCache:
     def evict_lru(self, bytes_to_free: int) -> int:
         """
         Evict oldest entries until ``bytes_to_free`` bytes are reclaimed.
-        
+
+        Entries under ``_EVICT_SMALL_BYTES`` go last: they are evicted only
+        when every larger entry that may be evicted is gone and space is
+        still short.
+
         Args:
             bytes_to_free: Number of bytes to free up
         
@@ -2520,29 +3337,38 @@ class DynamicDDSCache:
         to_delete = []
 
         with self._lock:
-            # Entries open for direct reads are kept: on Windows their delete
-            # would fail and orphan the file, elsewhere it wastes the work.
-            skipped = []
-            while freed < bytes_to_free and self._entries:
-                key, entry = self._entries.popitem(last=False)
-                if key in self._pins or (
-                    protect_dds is not None and protect_dds(entry[0])
-                ):
-                    skipped.append((key, entry))
-                    continue
-                dds_path, ddm_path, size, _ = entry
-                self._current_size -= size
-                freed += size
-                self._evictions += 1
-                to_delete.append((dds_path, ddm_path))
-            for key, entry in skipped:
-                self._entries[key] = entry
+            # Oldest first, in two passes: entries that free something, then,
+            # only if that was not enough, the small ones (see
+            # _EVICT_SMALL_BYTES). Entries open for direct reads are kept: on
+            # Windows their delete would fail and orphan the file, elsewhere
+            # it wastes the work. So are textures of tiles whose imagery is
+            # kept.
+            for small_too in (False, True):
+                if freed >= bytes_to_free:
+                    break
+                for key in list(self._entries):
+                    if freed >= bytes_to_free:
+                        break
+                    dds_path, ddm_path, size, _ = self._entries[key]
+                    if not small_too and size < _EVICT_SMALL_BYTES:
+                        continue
+                    if key in self._pins or (
+                        protect_dds is not None and protect_dds(dds_path)
+                    ):
+                        continue
+                    del self._entries[key]
+                    self._current_size -= size
+                    freed += size
+                    self._evictions += 1
+                    to_delete.append((key, dds_path, ddm_path))
 
         # Delete files outside the lock
-        for dds_path, ddm_path in to_delete:
+        for key, dds_path, ddm_path in to_delete:
+            self._tell("entry_gone", key)
             self._delete_pair(dds_path, ddm_path)
 
         if freed > 0:
+            self._bump("dds_cache_evicted", len(to_delete))
             log.debug(f"DDS cache evicted {len(to_delete)} entries, freed {freed / (1024*1024):.1f}MB")
             if self._budget_manager is not None:
                 self._budget_manager.account_dds(-freed)
@@ -2568,6 +3394,8 @@ class DynamicDDSCache:
             partial_coalesced = self._partial_row_coalesced
             partial_dropped = self._partial_row_dropped
             partial_persisted = self._partial_row_persisted
+            partial_not_persisted = self._partial_row_not_persisted
+            partial_worker_exceptions = self._partial_row_worker_exceptions
         return {
             "hits": self._hits,
             "misses": self._misses,
@@ -2583,6 +3411,8 @@ class DynamicDDSCache:
             "partial_row_coalesced": partial_coalesced,
             "partial_row_dropped": partial_dropped,
             "partial_row_persisted": partial_persisted,
+            "partial_row_not_persisted": partial_not_persisted,
+            "partial_row_worker_exceptions": partial_worker_exceptions,
         }
 
     # ------------------------------------------------------------------
@@ -2592,10 +3422,21 @@ class DynamicDDSCache:
     def scan_existing(self) -> int:
         """
         Scan the DDS cache directory and populate the LRU tracking dict.
-        
+
         Called once at startup in a background thread. Discovers entries
-        written by previous sessions so they can be served immediately.
-        
+        written by previous sessions so they can be counted and evicted.
+
+        An entry's key, size and age come from the directory listing and
+        its path: the name gives row, column and target zoom, the folder
+        the map type and the 1 degree cell, and the cell with the row and
+        column gives the zoom of the tile's name. The ``.ddm`` is read only
+        for an entry with row records, or whose path does not say enough.
+        Reading every ``.ddm`` took 3 ms an entry: a minute for 20,000
+        entries, and a cache that counts disk space really used holds
+        tens of thousands (ready share plan, R12). A ``.ddm`` that cannot
+        be parsed is therefore no longer deleted here; whoever opens the
+        entry finds it unusable and stores over it.
+
         Returns:
             Number of entries discovered
         """
@@ -2604,78 +3445,72 @@ class DynamicDDSCache:
             return 0
 
         count = 0
+        read_meta = 0
+        started = time.monotonic()
         try:
-            for dirpath, _dirnames, filenames in os.walk(self._dds_root):
-                filename_set = set(filenames)
-                for fname in filenames:
+            for dirpath, files in self._scan_directories(self._dds_root):
+                for fname, entry in files.items():
+                    orphan_of = None
                     if fname.endswith(".dds"):
-                        ddm_name = fname[:-4] + ".ddm"
-                        if ddm_name not in filename_set:
-                            try:
-                                os.remove(os.path.join(dirpath, fname))
-                            except OSError:
-                                pass
+                        orphan_of = fname[:-4] + ".ddm"
                     elif fname.endswith(".ddm.rows"):
-                        ddm_name = fname[:-5]
-                        if ddm_name not in filename_set:
-                            try:
-                                os.remove(os.path.join(dirpath, fname))
-                            except OSError:
-                                pass
+                        orphan_of = fname[:-5]
+                    if orphan_of is not None and orphan_of not in files:
+                        if self._written_just_now(entry):
+                            # A store writes the texture before its
+                            # metadata: this one may be on its way. The
+                            # scan runs while reads and stores already do.
+                            continue
+                        try:
+                            os.remove(entry.path)
+                        except OSError:
+                            pass
 
-                for fname in filenames:
+                maptype = os.path.basename(dirpath)
+                cell = os.path.basename(os.path.dirname(dirpath))
+                for fname, ddm_entry in files.items():
                     if not fname.endswith(".ddm"):
                         continue
 
-                    ddm_path = os.path.join(dirpath, fname)
+                    ddm_path = ddm_entry.path
                     dds_path = ddm_path[:-4] + ".dds"
-                    rows_path = self._row_records_path(ddm_path)
-                    meta = self._read_ddm(ddm_path)
-                    if meta is None:
-                        self._delete_pair(dds_path, ddm_path)
-                        continue
+                    dds_entry = files.get(fname[:-4] + ".dds")
+                    rows_entry = files.get(fname + ".rows")
 
-                    has_dds = os.path.isfile(dds_path)
-                    if (
-                        os.path.isfile(rows_path)
-                        and not meta.get("partial_mipmaps")
-                    ):
+                    key = None
+                    if rows_entry is None:
+                        if dds_entry is None:
+                            # Metadata with nothing behind it.
+                            self._delete_pair(dds_path, ddm_path)
+                            continue
+                        key = self._key_from_path(fname, maptype, cell)
+                    if key is None:
+                        read_meta += 1
+                        key = self._scan_key_from_meta(
+                            dds_path, ddm_path, dds_entry is not None,
+                            rows_entry is not None,
+                        )
+                        if key is None:
+                            continue
+                        # The row records may have been removed just now.
+                        if rows_entry is not None and not os.path.isfile(rows_entry.path):
+                            rows_entry = None
+
+                    size = 0
+                    mtimes = []
+                    for path, listed in ((dds_path, dds_entry), (ddm_path, ddm_entry),
+                                         (self._row_records_path(ddm_path), rows_entry)):
+                        if listed is None:
+                            continue
                         try:
-                            os.remove(rows_path)
+                            st = listed.stat()
+                            size += allocated_size(path, st)
+                            mtimes.append(st.st_mtime)
                         except OSError:
                             pass
-                    has_partial_rows = (
-                        os.path.isfile(rows_path)
-                        and bool(meta.get("partial_mipmaps"))
-                    )
-                    if not has_dds and not has_partial_rows:
-                        self._delete_pair(dds_path, ddm_path)
-                        continue
-
-                    # Reconstruct the tile key from metadata
-                    row = meta.get("tile_row")
-                    col = meta.get("tile_col")
-                    maptype = meta.get("map", "")
-                    zl = meta.get("zl", 0)
-                    max_zl = meta.get("max_zl", 0)
-
-                    if row is None or col is None:
-                        continue
-
-                    tile_id = f"{row}_{col}_{maptype}_{zl}"
-                    key = self._tile_key(tile_id, max_zl)
-
-                    size = self._entry_disk_size(dds_path, ddm_path)
                     if size <= 0:
                         continue
-
                     # Use file mtime as access time for initial ordering
-                    mtimes = []
-                    for path in (dds_path, ddm_path, rows_path):
-                        try:
-                            mtimes.append(os.path.getmtime(path))
-                        except OSError:
-                            pass
                     atime = max(mtimes) if mtimes else time.time()
 
                     with self._lock:
@@ -2706,9 +3541,114 @@ class DynamicDDSCache:
                     self._entries[k] = v
 
             log.info(f"DDS cache scan: found {count} entries "
-                     f"({self._current_size / (1024*1024):.1f}MB)")
+                     f"({self._current_size / (1024*1024):.1f}MB) in "
+                     f"{time.monotonic() - started:.1f} s, "
+                     f"{read_meta} metadata files read")
 
         return count
+
+    @staticmethod
+    def _written_just_now(entry, age_s: float = ORPHAN_MIN_AGE_S) -> bool:
+        """Whether a listed file changed in the last ``age_s`` seconds (or its
+        time cannot be read: then it is left alone too)."""
+        try:
+            return time.time() - entry.stat(follow_symlinks=False).st_mtime < age_s
+        except OSError:
+            return True
+
+    @staticmethod
+    def _scan_directories(root: str):
+        """Yield ``(directory, {file name: DirEntry})`` for every directory
+        under ``root`` that has files. Linked directories are not entered.
+
+        A ``DirEntry`` carries the file's size, attributes and time from the
+        listing on Windows, so sizing an entry costs no call per file.
+        """
+        stack = [root]
+        while stack:
+            dirpath = stack.pop()
+            files = {}
+            try:
+                listing = os.scandir(dirpath)
+            except OSError:
+                continue
+            with listing:
+                for entry in listing:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            is_junction = getattr(entry, "is_junction", None)
+                            if not (is_junction is not None and is_junction()):
+                                stack.append(entry.path)
+                        else:
+                            files[entry.name] = entry
+                    except OSError:
+                        continue
+            if files:
+                yield dirpath, files
+
+    def _key_from_path(self, ddm_name: str, maptype: str, cell: str) -> Optional[str]:
+        """The tracking key of the entry ``<row>_<col>_z<max zoom>.ddm`` in
+        the folder ``<1 degree cell>/<maptype>``, or None when the path does
+        not settle it.
+
+        The key needs the zoom of the tile's name, which the path does not
+        spell out but does fix: the cell was computed from row, column and
+        that zoom (cache_paths.get_dds_cache_dir), and the same row and
+        column at any other zoom lie in another cell. None unless exactly
+        one zoom fits.
+        """
+        match = _ENTRY_FILE.match(ddm_name)
+        if match is None or not maptype:
+            return None
+        try:
+            from autoortho.utils.cache_paths import format_dsf_name, tile_to_dsf_coords
+        except ImportError:
+            from utils.cache_paths import format_dsf_name, tile_to_dsf_coords
+        row, col, max_zoom = (int(part) for part in match.groups())
+        fits = None
+        for zoom in range(max(row, col).bit_length(), _MAX_TILE_ZOOM + 1):
+            try:
+                name = format_dsf_name(*tile_to_dsf_coords(row, col, zoom))
+            except (ValueError, OverflowError):
+                continue
+            if name == cell:
+                if fits is not None:
+                    return None
+                fits = zoom
+        if fits is None:
+            return None
+        return self._tile_key(f"{row}_{col}_{maptype}_{fits}", max_zoom)
+
+    def _scan_key_from_meta(self, dds_path: str, ddm_path: str,
+                            has_dds: bool, has_rows: bool) -> Optional[str]:
+        """The tracking key of an entry, from its ``.ddm``; None when the
+        entry is not to be tracked. Removes what the metadata shows to be
+        left over: an entry whose ``.ddm`` cannot be read, row records
+        without partial levels, metadata with nothing behind it.
+        """
+        meta = self._read_ddm(ddm_path)
+        if meta is None:
+            self._delete_pair(dds_path, ddm_path)
+            return None
+
+        rows_path = self._row_records_path(ddm_path)
+        if has_rows and not meta.get("partial_mipmaps"):
+            try:
+                os.remove(rows_path)
+            except OSError:
+                pass
+            has_rows = False
+        if not has_dds and not has_rows:
+            self._delete_pair(dds_path, ddm_path)
+            return None
+
+        # Reconstruct the tile key from metadata
+        row = meta.get("tile_row")
+        col = meta.get("tile_col")
+        if row is None or col is None:
+            return None
+        tile_id = f"{row}_{col}_{meta.get('map', '')}_{meta.get('zl', 0)}"
+        return self._tile_key(tile_id, meta.get("max_zl", 0))
 
     def migrate_uncompressed(self) -> int:
         """Re-compress existing uncompressed DDS files in-place.
@@ -2758,6 +3698,7 @@ class DynamicDDSCache:
                         with open(tmp, "wb") as f:
                             f.write(compressed)
                         os.replace(tmp, dds_path)
+                        self._count_write("recompress", len(compressed))
 
                         meta["disk_compression"] = self._compression
                         self._write_ddm(ddm_path, meta)
@@ -2969,9 +3910,11 @@ class DynamicDDSCache:
                 with open(tmp, "wb") as f:
                     f.write(compressed)
                 os.replace(tmp, dds_path)
+                self._count_write("heal", len(compressed))
 
             else:
                 # Uncompressed: seek-write in place (original path)
+                healed_bytes = 0
                 with open(dds_path, "r+b") as f:
                     for idx, jpeg_data in chunk_jpegs.items():
                         cx = idx % chunks_per_row
@@ -3016,6 +3959,7 @@ class DynamicDDSCache:
 
                                 f.seek(file_offset)
                                 f.write(stripe)
+                                healed_bytes += len(stripe)
 
                                 if mm.buffer is not None:
                                     mem_offset = file_offset - mm.startpos
@@ -3029,6 +3973,7 @@ class DynamicDDSCache:
                         patched_ok.add(idx)
 
                     f.flush()
+                    self._count_write("heal", healed_bytes)
                     with open(dds_path, "rb") as patched_file:
                         row_data = {}
                         for start, length in self._patched_row_ranges(
@@ -3239,7 +4184,7 @@ class DynamicDDSCache:
         jpeg_path = os.path.join(
             cache_dir,
             f"{col}_{row}_{max_zoom}_{tile.maptype}.jpg")
-        return os.path.exists(jpeg_path)
+        return chunk_store.chunk_path_exists(jpeg_path)
 
     def _try_heal_from_disk_cache(self, tile_id: str, max_zoom: int, tile) -> List[int]:
         """Check if healable chunk JPEGs exist on disk and dispatch healing.
@@ -3348,12 +4293,11 @@ class DynamicDDSCache:
             jpeg_path = os.path.join(
                 tile.cache_dir,
                 f"{col}_{row}_{max_zoom}_{tile.maptype}.jpg")
-            try:
-                with open(jpeg_path, "rb") as f:
-                    chunk_jpegs[idx] = f.read()
-            except (FileNotFoundError, OSError):
+            data = chunk_store.read_chunk_path(jpeg_path)
+            if not data:
                 log.debug(f"Healing: JPEG missing for chunk {idx} of {tile_id}")
                 return
+            chunk_jpegs[idx] = data
 
         self.patch_missing_chunks(tile_id, max_zoom, tile, chunk_jpegs)
 

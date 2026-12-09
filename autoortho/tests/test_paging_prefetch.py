@@ -5,7 +5,7 @@ import types
 
 import pytest
 
-from autoortho import getortho, paging_model
+from autoortho import getortho, paging_model, prefetch_ledger
 
 
 # ---------------------------------------------------------------- the model
@@ -37,14 +37,61 @@ def test_fit_recovers_k_from_reads():
     assert result.low <= k <= result.high
 
 
-def test_model_adopts_fitted_k_after_enough_reads():
+def _fly(model, true_k, textures=60, size_m=2400.0, start=0):
+    """X-Plane asks for each level as the aircraft crosses its ring."""
+    for i in range(start, start + textures):
+        for level in (3, 2, 1, 0):
+            model.note_read(i, level, paging_model.ring_m(true_k, size_m, level) * 0.998, size_m)
+
+
+def test_model_adopts_the_rings_it_sees():
     model = paging_model.PagingModel()
-    true_k, size_m, px = 5000.0, 2400.0, 4096
-    for i in range(paging_model.MIN_FIT_SAMPLES):
-        d = 1500 + i * 120.0
-        model.note_read(paging_model.mip_for_k(true_k, d, size_m, px), d, size_m, px)
+    _fly(model, 3700.0)
     assert model.fitted is not None
-    assert abs(model.k - true_k) / true_k < 0.25
+    assert model.k == pytest.approx(3700.0, rel=0.02)
+    # A texture's level counts from the top of the file, whatever its width.
+    size_m = 2400.0
+    assert model.mip_for(paging_model.ring_m(3700.0, size_m, 0) * 0.95, size_m) == 0
+    assert model.mip_for(paging_model.ring_m(3700.0, size_m, 0) * 1.05, size_m) == 1
+
+
+def test_only_the_first_ask_of_a_level_on_a_ring_is_evidence():
+    model = paging_model.PagingModel()
+    for _ in range(500):
+        model.note_read("same", 1, 9000.0, 2400.0)       # asked again
+    for i in range(500):
+        model.note_read(i, paging_model.BASE_LEVEL, 90_000.0, 2400.0)  # no ring
+        model.note_read(i, 0, 100.0, 2400.0)             # over the texture
+    assert model.fitted is None and model.k == paging_model.DEFAULT_RING_K
+
+
+def test_a_screen_keeps_its_measurement_for_the_next_flight(tmp_path):
+    store = paging_model.RingStore(str(tmp_path / "data" / "rings.json"))
+    model = paging_model.PagingModel(store=store)
+    model.use_screen(2560, 62)
+    guess = model.k
+    assert 3400 < guess < 4200
+    _fly(model, 3000.0)
+    assert model.k == pytest.approx(3000.0, rel=0.02)
+
+    later = paging_model.PagingModel(store=store)
+    later.use_screen(2560, 62.2)
+    assert later.k == pytest.approx(3000.0, rel=0.02)
+    # Another window: its own guess, and what was measured does not count.
+    model.use_screen(3840, 62)
+    assert model.k == pytest.approx(guess * 1.5, rel=0.01) and model.fitted is None
+    # And back again.
+    model.use_screen(2560, 62)
+    assert model.k == pytest.approx(3000.0, rel=0.02)
+
+
+def test_an_unreadable_ring_file_is_no_measurement(tmp_path):
+    path = tmp_path / "rings.json"
+    path.write_text("[not json", encoding="utf-8")
+    store = paging_model.RingStore(str(path))
+    assert store.get("2560px-62deg") is None
+    path.write_text('{"2560px-62deg": {"k": 5}}', encoding="utf-8")
+    assert store.get("2560px-62deg") is None  # no such ring constant
 
 
 def test_user_k_is_never_replaced():
@@ -85,12 +132,15 @@ class _Cacher:
 
 @pytest.fixture
 def prefetcher(monkeypatch):
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", None)
+    monkeypatch.setattr(getortho, "tile_ledger", prefetch_ledger.PrefetchLedger())
+    monkeypatch.setattr(getortho, "_paging_model_instance", paging_model.PagingModel())
     p = getortho.SpatialPrefetcher()
     p._tile_cacher = _Cacher()
     calls = []
 
     def fake_prefetch_tile(row, col, zoom, maptype=None, max_chunks=None, first_mip=0,
-                           source="velocity"):
+                           source="velocity", due_s=None, imminent=False):
         calls.append((row, col, first_mip))
         p.sources.append(source)
         return 1, True

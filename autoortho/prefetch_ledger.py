@@ -16,6 +16,10 @@ The governor sums these per kind (``near_miss_*`` counters) and tunes the
 lever that fits the dominant cause (see
 ``docs/developer/governor-behind-detection-plan.md``).
 
+It also counts waste: the chunks prefetch queued of levels X-Plane then never
+read (:meth:`PrefetchLedger.settle`), and remembers the finest level X-Plane
+read of each texture, which prefetch need not fetch again.
+
 The module is pure: no getortho import, and every method takes the time, so
 tests run without a tile cacher.
 """
@@ -26,7 +30,7 @@ import math
 import threading
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Deque, FrozenSet, Hashable, Optional, Tuple
+from typing import Deque, Dict, FrozenSet, Hashable, Mapping, Optional, Tuple
 
 # A queue this soon before the read reacted to X-Plane; it was not foresight.
 MIN_LEAD_S = 2.0
@@ -36,6 +40,10 @@ WIDE_SHARE = 0.8
 # A track change of more than TURN_DEG within TURN_WINDOW_S is a turn.
 TURN_DEG = 30.0
 TURN_WINDOW_S = 60.0
+# Queued chunks are judged read or unread this long after the queueing, and
+# not before X-Plane had this long after the moment it was expected to read.
+SETTLE_AFTER_S = 300.0
+SETTLE_PAST_DUE_S = 180.0
 # A prefetch pause this recent can explain a tile that was never queued.
 PAUSE_LOOKBACK_S = 60.0
 
@@ -50,6 +58,14 @@ MISS_KINDS = (
     "done",
 )
 PAUSE_REASONS = ("ram", "live", "gate")
+# What the read found when the ledger said ``done`` but the imagery served
+# was not at the wanted level (``near_miss_done_<reason>`` counters).
+DONE_REASONS = (
+    "mm0_inexact_bytes",   # the read's mipmap-0 rows held stand-in imagery
+    "mm0_unobserved",      # mipmap 0 wanted; this read's rows were not checked
+    "coarser_tile_state",  # the tile's finest real level is coarser than wanted
+    "other",
+)
 
 Key = Tuple[int, int, int]
 
@@ -72,6 +88,9 @@ class LedgerEntry:
     done_mip: Optional[int] = None      # finest level known complete
     evicted_at: Optional[float] = None
     last_seen: float = 0.0              # for the TTL
+    # Chunks queued per level and not judged yet, and when to judge them.
+    queued_chunks: Dict[int, int] = field(default_factory=dict)
+    settle_at: float = 0.0
 
 
 def _angle_diff(a, b) -> float:
@@ -94,6 +113,8 @@ class PrefetchLedger:
         self.ttl_s = float(ttl_s if ttl_s is not None else self.TTL_S)
         self._lock = threading.Lock()
         self._entries: "OrderedDict[Hashable, LedgerEntry]" = OrderedDict()
+        # The finest level X-Plane read of each texture, and when it last read.
+        self._reads: "OrderedDict[Hashable, Tuple[int, float]]" = OrderedDict()
         self._track: Deque[Tuple[float, float]] = deque(maxlen=int(TURN_WINDOW_S) + 5)
         self._paused_at: Optional[float] = None
         self._paused_reason: str = ""
@@ -119,6 +140,46 @@ class PrefetchLedger:
                 entry.sources = entry.sources | {str(source)}
             entry.last_seen = now
             self._entries.move_to_end(key)
+
+    def note_chunks(self, key, chunks: Mapping[int, int], now,
+                    due_s: Optional[float] = None) -> None:
+        """Prefetch queued ``chunks`` (level: how many) of a noted ``key``.
+
+        ``due_s``: in how many seconds X-Plane is expected to read them.
+        """
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return
+            for level, count in chunks.items():
+                if count > 0:
+                    level = max(0, int(level))
+                    entry.queued_chunks[level] = entry.queued_chunks.get(level, 0) + int(count)
+            due = float(due_s) if due_s is not None and math.isfinite(due_s) else 0.0
+            # Judged before the entry expires.
+            wait = min(max(SETTLE_AFTER_S, due + SETTLE_PAST_DUE_S), 0.9 * self.ttl_s)
+            entry.settle_at = max(entry.settle_at, now + wait)
+
+    def settle(self, now) -> Tuple[int, int]:
+        """(read, unread) chunks of the textures whose time to be read is up.
+
+        X-Plane reads a level and every coarser one, so a chunk was read when
+        its level is no finer than the finest level X-Plane read.
+        """
+        read = unread = 0
+        with self._lock:
+            for key, entry in self._entries.items():
+                if not entry.queued_chunks or now < entry.settle_at:
+                    continue
+                finest = self._reads.get(key, (None, 0.0))[0]
+                for level, count in entry.queued_chunks.items():
+                    if finest is not None and level >= finest:
+                        read += count
+                    else:
+                        unread += count
+                entry.queued_chunks = {}
+                entry.settle_at = 0.0
+        return read, unread
 
     def note_done(self, key, mip, now) -> None:
         """Level ``mip`` and the coarser ones of ``key`` are complete."""
@@ -186,6 +247,25 @@ class PrefetchLedger:
 
     # -- read side --------------------------------------------------------
 
+    def note_read(self, key, mip, now) -> None:
+        """X-Plane read level ``mip`` of ``key``."""
+        mip = max(0, int(mip))
+        with self._lock:
+            before = self._reads.pop(key, None)
+            if before is not None and now - before[1] <= self.ttl_s:
+                mip = min(mip, before[0])
+            self._reads[key] = (mip, now)
+            while len(self._reads) > self.max_entries:
+                self._reads.popitem(last=False)
+
+    def read_level(self, key, now) -> Optional[int]:
+        """The finest level X-Plane read of ``key`` lately, or None."""
+        with self._lock:
+            found = self._reads.get(key)
+        if found is None or now - found[1] > self.ttl_s:
+            return None
+        return found[0]
+
     def get(self, key) -> Optional[LedgerEntry]:
         with self._lock:
             entry = self._entries.get(key)
@@ -249,6 +329,7 @@ class PrefetchLedger:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._reads.clear()
             self._track.clear()
             self._paused_at = None
             self._paused_reason = ""

@@ -760,6 +760,71 @@ class TestDynamicDDSCache:
             assert source.read() == sample_dds_bytes
         assert not os.path.exists(tmp_dds)
 
+    @pytest.mark.parametrize("placement", ["staged", "hardlink", "copy", "zstd"])
+    def test_store_from_file_completes_a_native_mip_chain(
+        self, dds_cache, mock_tile, sample_dds_bytes, cache_dir,
+        monkeypatch, placement,
+    ):
+        """The native builder stops at 4x4 (11 levels at 4096 px, 16 bytes
+        short in BC1). The stored file is finished with the tile's header and
+        the 4x4 block copied into 2x2 and 1x1, as a live tile serves them, so
+        its size is the one an open expects."""
+        import errno
+        import struct
+        from autoortho.aopipeline import dynamic_dds_cache as module
+
+        monkeypatch.setattr(dds_cache, "_max_size", 32 * 1024 * 1024)
+        if placement == "zstd" and not module._HAS_ZSTD:
+            pytest.skip("zstandard unavailable")
+        monkeypatch.setattr(
+            dds_cache, "_compression", "zstd" if placement == "zstd" else "none"
+        )
+        if placement == "copy":
+            def no_hardlinks(*args):
+                raise OSError(errno.EXDEV, "Cross-device link")
+            monkeypatch.setattr(module.os, "link", no_hardlinks)
+
+        mipmaps = mock_tile.dds.mipmap_list
+        smallest = len(mipmaps) - 3  # the 4x4 level
+        native = bytearray(sample_dds_bytes[:mipmaps[smallest].endpos])
+        native[0:4] = b"DDS "
+        struct.pack_into("<I", native, 28, smallest + 1)
+        struct.pack_into("<I", native, 108, 0x401008)
+        block = bytes(native[mipmaps[smallest].startpos:mipmaps[smallest].endpos])
+        expected = (
+            mock_tile.dds.header.getvalue() + bytes(native[128:]) + block * 2
+        )
+        assert len(expected) == mock_tile.dds.total_size
+
+        dds_path, _ = dds_cache._paths_for(
+            mock_tile.row, mock_tile.col, mock_tile.maptype,
+            mock_tile.tilename_zoom, mock_tile.max_zoom,
+        )
+        if placement == "staged":
+            os.makedirs(os.path.dirname(dds_path), exist_ok=True)
+            source_path = dds_path + f".tmp.{os.getpid()}"
+        else:
+            source_path = os.path.join(cache_dir, "native_tile.dds")
+        with open(source_path, "wb") as source:
+            source.write(native)
+
+        assert dds_cache.store_from_file(
+            mock_tile.id, mock_tile.max_zoom, source_path, mock_tile
+        )
+        assert dds_cache.load(mock_tile.id, mock_tile.max_zoom, mock_tile) == expected
+        if placement != "staged":
+            with open(source_path, "rb") as source:
+                assert source.read() == bytes(native)  # the source is untouched
+        if placement != "zstd":
+            assert os.path.getsize(dds_path) == mock_tile.dds.total_size
+
+    def test_store_from_file_keeps_a_whole_file_as_it_is(
+        self, dds_cache, mock_tile, sample_dds_bytes, cache_dir,
+    ):
+        assert dds_cache._complete_mip_chain(mock_tile, sample_dds_bytes) is None
+        truncated = sample_dds_bytes[:-5]  # not a level boundary
+        assert dds_cache._complete_mip_chain(mock_tile, truncated) is None
+
     def test_store_from_file_flush_failure_preserves_sources(
         self, dds_cache, mock_tile, sample_dds_bytes, cache_dir, monkeypatch,
     ):
@@ -1632,6 +1697,73 @@ class TestGetStagingPath:
         parent = os.path.dirname(path)
         assert os.path.isdir(parent)
 
+    @pytest.mark.parametrize("compression", ["none", "zstd"])
+    def test_build_staged_in_place_is_stored(
+        self, dds_cache, mock_tile, sample_dds_bytes, monkeypatch, compression,
+    ):
+        """A build written to the staging path reaches the cache.
+
+        The staging path is the store's own temp name. Stored uncompressed
+        (direct reads on, the default), the store removed that temp file to
+        make room for a link to the source, which was the same file: every
+        background build failed with "file not found".
+        """
+        from autoortho.aopipeline import dynamic_dds_cache as module
+
+        if compression == "zstd" and not module._HAS_ZSTD:
+            pytest.skip("zstandard unavailable")
+        monkeypatch.setattr(dds_cache, "_max_size", 32 * 1024 * 1024)
+        monkeypatch.setattr(dds_cache, "_compression", compression)
+        staging = dds_cache.get_staging_path(
+            mock_tile.id, mock_tile.max_zoom, mock_tile)
+        with open(staging, "wb") as staged:
+            staged.write(sample_dds_bytes)
+
+        assert dds_cache.store_from_file(
+            mock_tile.id, mock_tile.max_zoom, staging, mock_tile
+        ) is True
+
+        assert not os.path.exists(staging)
+        assert dds_cache.contains(mock_tile.id, mock_tile.max_zoom, mock_tile)
+        assert dds_cache.load(
+            mock_tile.id, mock_tile.max_zoom, mock_tile
+        ) == sample_dds_bytes
+
+    def test_rejected_staged_build_leaves_no_temp_file(
+        self, dds_cache, mock_tile, sample_dds_bytes, monkeypatch,
+    ):
+        """A staged build the cache does not take is not left on disk."""
+        monkeypatch.setattr(dds_cache, "_compression", "none")
+        staging = dds_cache.get_staging_path(
+            mock_tile.id, mock_tile.max_zoom, mock_tile)
+        with open(staging, "wb") as staged:
+            staged.write(sample_dds_bytes)
+
+        # No row manifest: the store is refused.
+        assert dds_cache.store_from_file(
+            mock_tile.id, mock_tile.max_zoom, staging, mock_tile,
+            mm0_manifest={},
+        ) is False
+
+        assert not os.path.exists(staging)
+        assert not dds_cache.contains(
+            mock_tile.id, mock_tile.max_zoom, mock_tile)
+
+    def test_rejected_source_elsewhere_is_kept(
+        self, dds_cache, mock_tile, sample_dds_bytes, cache_dir,
+    ):
+        """Only the cache's own staging file is removed on a failed store."""
+        source_path = os.path.join(cache_dir, "ephemeral_tile.dds")
+        with open(source_path, "wb") as source:
+            source.write(sample_dds_bytes)
+
+        assert dds_cache.store_from_file(
+            mock_tile.id, mock_tile.max_zoom, source_path, mock_tile,
+            mm0_manifest={},
+        ) is False
+
+        assert os.path.exists(source_path)
+
 
 # ============================================================================
 # Zstd Compression Tests
@@ -2303,6 +2435,40 @@ class TestDDMv5PartialRows:
         assert sorted(persisted) == [(0, b"a"), (1, b"cc")]
         cache.close()
 
+    def test_partial_row_worker_survives_an_unexpected_error(
+        self, cache_dir, mock_tile,
+    ):
+        from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
+
+        cache = DynamicDDSCache(cache_dir, max_size_mb=10)
+        completed = []
+
+        def append(tile_id, max_zoom, tile, row_index, data, total, **kwargs):
+            if row_index == 0:
+                raise KeyError("row_revisions")
+            return row_index == 2
+
+        cache.append_partial_row = append
+        try:
+            for row in range(3):
+                assert cache.enqueue_partial_row(
+                    mock_tile.id, mock_tile.max_zoom, mock_tile, row, b"r", 3,
+                    completion_callback=lambda ok, index: completed.append(
+                        (index, ok)),
+                )
+                # One batch per row: the failing row must not take the
+                # worker down for the batches that follow.
+                assert cache.flush_partial_rows(2)
+
+            assert completed == [(0, False), (1, False), (2, True)]
+            assert cache._partial_row_worker.is_alive()
+            stats = cache.stats
+            assert stats["partial_row_worker_exceptions"] == 1
+            assert stats["partial_row_not_persisted"] == 2
+            assert stats["partial_row_persisted"] == 1
+        finally:
+            cache.close()
+
 
 class TestHealingRestoresServableEntries:
     """Healing must update the row manifests that gate serving."""
@@ -2473,8 +2639,10 @@ class TestDirectReads:
             texture.close()
 
     def test_corrupt_row_fails_and_invalidates(self, direct_cache, mock_tile, sample_dds_bytes):
-        from autoortho.disk_texture import DiskTextureFailed
+        from autoortho.disk_texture import DiskTextureFailed, forget_verified
         direct_cache.store(mock_tile.id, mock_tile.max_zoom, sample_dds_bytes, mock_tile)
+        # A later session: this process did not write the file.
+        forget_verified()
         entry = self._open(direct_cache, mock_tile)
         # Same size, same mtime: only the row checksum can tell.
         stat = os.stat(entry["dds_path"])
@@ -2549,3 +2717,711 @@ def test_lru_eviction_skips_kept_tiles(cache_dir, monkeypatch):
     assert freed == 1004
     assert os.path.exists(kept) and not os.path.exists(other)
     assert list(cache._entries) == ["kept"]
+
+
+# ============================================================================
+# The budget counts disk space really used (ready share plan, K1)
+# ============================================================================
+
+MB = 1024 * 1024
+
+
+def _sparse_files_here(folder):
+    """Whether a file in ``folder`` can be sparse (NTFS, ext4, APFS: yes;
+    FAT32, exFAT: no)."""
+    from autoortho.aopipeline.disk_usage import allocated_size
+    from autoortho.aopipeline.dynamic_dds_cache import _extend_sparse
+    probe = os.path.join(str(folder), "sparse.probe")
+    with open(probe, "wb") as f:
+        _extend_sparse(f, 4 * MB)
+    try:
+        return allocated_size(probe) < 4 * MB
+    finally:
+        os.remove(probe)
+
+
+def _uncompressed_cache(cache_dir, monkeypatch, max_size_mb=100):
+    """A cache that stores textures as they are served (direct reads on)."""
+    from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
+    monkeypatch.setattr(_mock_cfg_module.CFG.pydds, 'serve_from_disk', True)
+    return DynamicDDSCache(cache_dir=cache_dir, max_size_mb=max_size_mb, enabled=True)
+
+
+def _store_coarse_levels(cache, tile, first_level=3):
+    """A partial entry: levels ``first_level`` to the last, as a far texture
+    gets them. Returns the bytes written."""
+    levels = tile.dds.mipmap_list[first_level:]
+    data = {mm.idx: bytes([mm.idx + 1]) * mm.length for mm in levels}
+    offsets = {mm.idx: (mm.startpos, mm.length) for mm in levels}
+    assert cache.store_incremental(
+        tile.id, tile.max_zoom, tile.row, tile.col, tile.maptype,
+        tile.tilename_zoom, b"DDS " + b"\x00" * 124, tile.dds.total_size,
+        tile.dds.width, tile.dds.height, tile.dds.mipMapCount, data, offsets,
+    )
+    return sum(len(d) for d in data.values())
+
+
+def _tile_at(cache_dir, i):
+    tile = MockTile(row=21728 + 16 * i)
+    tile.cache_dir = cache_dir
+    return tile
+
+
+def _settle(cache):
+    """What a few seconds do in a flight: the textures' data leaves the
+    system's write cache, and the cache measures its recent entries again."""
+    for dirpath, _dirs, files in os.walk(cache._dds_root):
+        for name in files:
+            if name.endswith(".dds"):
+                with open(os.path.join(dirpath, name), "r+b") as f:
+                    os.fsync(f.fileno())
+    return cache.remeasure_recent()
+
+
+def test_finest_level_says_what_the_file_can_serve(
+        cache_dir, mock_tile, sample_dds_bytes, monkeypatch):
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    far = _tile_at(cache_dir, 40)
+
+    def finest(tile, zoom=None):
+        return cache.finest_level(tile.row, tile.col, tile.maptype, tile.tilename_zoom,
+                                  tile.max_zoom if zoom is None else zoom)
+
+    try:
+        assert finest(mock_tile) is None
+        _store_coarse_levels(cache, far, first_level=3)
+        assert finest(far) == 3
+        assert cache.store(mock_tile.id, mock_tile.max_zoom, sample_dds_bytes, mock_tile)
+        assert finest(mock_tile) == 0
+        assert finest(mock_tile, mock_tile.max_zoom + 1) is None
+        # Another texture format: the entry would be built again.
+        monkeypatch.setattr(_mock_cfg_module.CFG.pydds, "format", "BC3")
+        assert finest(mock_tile) is None
+    finally:
+        cache.close()
+
+
+def test_allocated_size_of_a_plain_file_is_its_size(tmp_path):
+    from autoortho.aopipeline.disk_usage import allocated_size
+    path = str(tmp_path / "plain.dds")
+    with open(path, "wb") as f:
+        f.write(b"x" * 1000)
+
+    assert allocated_size(path) == 1000
+    assert allocated_size(path, os.stat(path)) == 1000
+    entry = next(e for e in os.scandir(str(tmp_path)) if e.name == "plain.dds")
+    assert allocated_size(entry.path, entry.stat()) == 1000
+    with pytest.raises(OSError):
+        allocated_size(str(tmp_path / "missing.dds"))
+
+
+def test_allocated_size_of_a_sparse_file_is_what_was_written(tmp_path):
+    from autoortho.aopipeline.disk_usage import allocated_size
+    from autoortho.aopipeline.dynamic_dds_cache import _extend_sparse
+    if not _sparse_files_here(tmp_path):
+        pytest.skip("no sparse files on this volume")
+    path = str(tmp_path / "partial.dds")
+    with open(path, "wb") as f:
+        _extend_sparse(f, 44 * MB)
+        f.seek(30 * MB)
+        f.write(b"\xab" * 100_000)
+        f.flush()
+        os.fsync(f.fileno())  # NTFS counts the data once it is on disk
+
+    assert os.path.getsize(path) == 44 * MB
+    assert 100_000 <= allocated_size(path) <= MB
+    entry = next(e for e in os.scandir(str(tmp_path)) if e.name == "partial.dds")
+    assert allocated_size(entry.path, entry.stat()) == allocated_size(path)
+
+
+def test_partial_entry_counts_what_it_uses(cache_dir, monkeypatch):
+    if not _sparse_files_here(cache_dir):
+        pytest.skip("no sparse files on this volume")
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    try:
+        tile = _tile_at(cache_dir, 0)
+        written = _store_coarse_levels(cache, tile)
+        dds_path, _ddm = cache._paths_for(
+            tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom)
+
+        assert os.path.getsize(dds_path) == tile.dds.total_size > 10 * MB
+        assert cache.get_disk_usage() < MB
+        _settle(cache)
+        assert written <= cache.get_disk_usage() < MB
+    finally:
+        cache.close()
+
+
+def test_recent_entries_are_measured_again(cache_dir, monkeypatch):
+    """The size taken at the store may miss what was just written; the count
+    and the budget manager's follow once the file system reports it."""
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    if not _sparse_files_here(cache_dir):
+        pytest.skip("no sparse files on this volume")
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    accounted = []
+    cache._budget_manager = types.SimpleNamespace(account_dds=accounted.append)
+    try:
+        tile = _tile_at(cache_dir, 0)
+        key = cache._tile_key(tile.id, tile.max_zoom)
+        written = _store_coarse_levels(cache, tile)
+        # As NTFS answers right after a write: nothing allocated yet.
+        with cache._lock:
+            path, ddm, _size, used = cache._entries[key]
+            cache._current_size -= _size
+            cache._entries[key] = (path, ddm, 0, used)
+        accounted.clear()
+
+        changed = _settle(cache)
+
+        assert changed == cache.get_disk_usage() >= written
+        assert sum(accounted) == changed
+        assert list(cache._entries) == [key]
+        # Nothing new to count: the second look changes nothing, and after
+        # a minute the entry is no longer looked at.
+        assert cache.remeasure_recent() == 0
+        assert key in cache._recent_stores
+        monkeypatch.setattr(ddc, "_REMEASURE_SECONDS", 0.0)
+        assert cache.remeasure_recent() == 0
+        assert cache._recent_stores == {}
+    finally:
+        cache.close()
+
+
+def test_entry_is_measured_again_when_levels_are_added(cache_dir, monkeypatch):
+    if not _sparse_files_here(cache_dir):
+        pytest.skip("no sparse files on this volume")
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    try:
+        tile = _tile_at(cache_dir, 0)
+        _store_coarse_levels(cache, tile, first_level=4)
+        _settle(cache)
+        coarse = cache.get_disk_usage()
+        _store_coarse_levels(cache, tile, first_level=2)
+        _settle(cache)
+
+        # Level 2 of a 4096 px BC1 texture is 512 KB.
+        assert cache.get_disk_usage() >= coarse + 512 * 1024
+        assert cache.stats["entries"] == 1
+    finally:
+        cache.close()
+
+
+def test_partial_entries_do_not_fill_the_budget(cache_dir, monkeypatch):
+    """Thirty partial textures are 336 MB by their sizes and about 6 MB on
+    disk: a 64 MB budget holds them all."""
+    if not _sparse_files_here(cache_dir):
+        pytest.skip("no sparse files on this volume")
+    cache = _uncompressed_cache(cache_dir, monkeypatch, max_size_mb=64)
+    try:
+        written = 0
+        for i in range(30):
+            written += _store_coarse_levels(cache, _tile_at(cache_dir, i))
+        _settle(cache)
+
+        stats = cache.stats
+        assert stats["entries"] == 30
+        assert stats["evictions"] == 0
+        assert written / MB <= stats["disk_usage_mb"] < 10
+    finally:
+        cache.close()
+
+
+def test_complete_entry_counts_in_full(cache_dir, monkeypatch, sample_dds_bytes):
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    try:
+        tile = _tile_at(cache_dir, 0)
+        assert cache.store(tile.id, tile.max_zoom, sample_dds_bytes, tile)
+
+        assert cache.get_disk_usage() >= len(sample_dds_bytes)
+    finally:
+        cache.close()
+
+
+def test_budget_scan_agrees_with_the_cache(cache_dir, monkeypatch, sample_dds_bytes):
+    from autoortho.aopipeline.disk_budget_manager import DiskBudgetManager
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    try:
+        whole = _tile_at(cache_dir, 0)
+        assert cache.store(whole.id, whole.max_zoom, sample_dds_bytes, whole)
+        _store_coarse_levels(cache, _tile_at(cache_dir, 1))
+        _settle(cache)
+
+        scanned = DiskBudgetManager._scan_dir_size(
+            cache._dds_root, (".dds", ".ddm", ".ddm.rows"))
+        assert scanned == cache.get_disk_usage()
+    finally:
+        cache.close()
+
+
+def test_eviction_takes_small_entries_last(cache_dir):
+    """A partial entry frees nothing: it goes only when no larger entry is
+    left to evict, however old it is."""
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    cache = ddc.DynamicDDSCache(cache_dir=cache_dir, max_size_mb=10, enabled=True)
+    root = os.path.join(cache_dir, "dds_cache", "+40-130", "+47-123", "BI")
+    os.makedirs(root)
+    sizes = {"old_small": 1000, "big": 2 * MB, "new_small": 1000, "newest_big": 3 * MB}
+    with cache._lock:
+        for age, (name, size) in enumerate(sizes.items()):
+            path = os.path.join(root, name + ".dds")
+            with open(path, "wb") as fh:
+                fh.write(b"DDS ")
+            cache._entries[name] = (path, path[:-4] + ".ddm", size, age)
+            cache._current_size += size
+    try:
+        assert cache.evict_lru(1) == 2 * MB
+        assert list(cache._entries) == ["old_small", "new_small", "newest_big"]
+        assert not os.path.exists(os.path.join(root, "big.dds"))
+
+        # More than the large entries hold: they go first, then the oldest
+        # small one.
+        assert cache.evict_lru(3 * MB + 1) == 3 * MB + 1000
+        assert list(cache._entries) == ["new_small"]
+        assert cache.get_disk_usage() == 1000
+    finally:
+        cache.close()
+
+
+def _mexico_tile(cache_dir, i):
+    """A tile whose row and column are real at its zoom (central Mexico)."""
+    tile = MockTile(row=28720 + 16 * i, col=14256, tilename_zoom=16, max_zoom=17)
+    tile.cache_dir = cache_dir
+    return tile
+
+
+def test_start_scan_takes_keys_from_paths(cache_dir, monkeypatch, sample_dds_bytes):
+    """The scan finds every entry under the key it was stored with, and reads
+    a .ddm only where the path does not settle the key."""
+    from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    whole, part = _mexico_tile(cache_dir, 0), _mexico_tile(cache_dir, 1)
+    odd = _tile_at(cache_dir, 0)  # row and column that fit no zoom
+    assert cache.store(whole.id, whole.max_zoom, sample_dds_bytes, whole)
+    _store_coarse_levels(cache, part)
+    _store_coarse_levels(cache, odd)
+    _settle(cache)
+    stored = {key: entry[:3] for key, entry in cache._entries.items()}
+    cache.close()
+    assert len(stored) == 3
+
+    read = []
+    real_read = DynamicDDSCache._read_ddm
+    monkeypatch.setattr(
+        DynamicDDSCache, "_read_ddm",
+        staticmethod(lambda path: read.append(path) or real_read(path)),
+    )
+    fresh = DynamicDDSCache(cache_dir=cache_dir, max_size_mb=100, enabled=True)
+    try:
+        assert fresh.scan_existing() == 3
+        assert {key: entry[:3] for key, entry in fresh._entries.items()} == stored
+        assert fresh.get_disk_usage() == sum(entry[2] for entry in stored.values())
+        assert [os.path.basename(path) for path in read] == [
+            f"{odd.row}_{odd.col}_z{odd.max_zoom}.ddm"
+        ]
+    finally:
+        fresh.close()
+
+
+def test_key_from_path_needs_one_zoom_to_fit(dds_cache):
+    # 28720_14256 lies in +21-102 at zoom 16 and nowhere near it at any other.
+    assert dds_cache._key_from_path("28720_14256_z17.ddm", "BI", "+21-102") == (
+        "28720_14256_BI_16_z17"
+    )
+    assert dds_cache._key_from_path("28720_14256_z17.ddm", "BI", "+47-123") is None
+    assert dds_cache._key_from_path("28720_14256_z17.ddm", "", "+21-102") is None
+    assert dds_cache._key_from_path("notes.ddm", "BI", "+21-102") is None
+    # Near the corner of the map the same row and column fit several zooms.
+    assert dds_cache._key_from_path("0_0_z17.ddm", "BI", "+85-180") is None
+
+
+def test_start_scan_removes_what_is_left_over(cache_dir, monkeypatch):
+    from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    tile = _mexico_tile(cache_dir, 0)
+    _store_coarse_levels(cache, tile)
+    dds_path, ddm_path = cache._paths_for(
+        tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom)
+    cache.close()
+    folder = os.path.dirname(dds_path)
+    an_hour_ago = time.time() - 3600  # left over from an earlier session
+    for name in ("1_2_z17.dds", "3_4_z17.ddm.rows", "5_6_z17.ddm"):
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(b"left over")
+        os.utime(os.path.join(folder, name), (an_hour_ago, an_hour_ago))
+
+    fresh = DynamicDDSCache(cache_dir=cache_dir, max_size_mb=100, enabled=True)
+    try:
+        assert fresh.scan_existing() == 1
+        assert sorted(os.listdir(folder)) == sorted(
+            name for name in os.listdir(folder)
+            if name.startswith(f"{tile.row}_{tile.col}_"))
+        assert os.path.exists(dds_path) and os.path.exists(ddm_path)
+    finally:
+        fresh.close()
+
+
+def test_cache_counts_go_through_the_batched_counter(cache_dir, monkeypatch):
+    """open_direct counts on every texture open: with getortho's counter set,
+    none of those is a call to the parent's statistics store."""
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    counted = []
+    monkeypatch.setattr(ddc, "bump_stat", lambda name, n=1: counted.append((name, n)))
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    try:
+        tile = _tile_at(cache_dir, 0)
+        assert cache.open_direct(
+            tile.row, tile.col, tile.maptype, tile.tilename_zoom,
+            tile.max_zoom, tile.dds.total_size) is None
+
+        assert counted == [("dds_direct_skip_no_entry", 1)]
+    finally:
+        cache.close()
+
+
+# ---------------------------------------------------------------------------
+# Review of 2026-12-01 (ready share plan, R15)
+# ---------------------------------------------------------------------------
+
+def _pattern_dds(tile, base=0):
+    """A whole texture whose every level holds its own byte."""
+    data = bytearray(tile.dds.total_size)
+    data[:4] = b"DDS "
+    for mm in tile.dds.mipmap_list:
+        data[mm.startpos:mm.endpos] = bytes([(base + mm.idx) & 0xFF]) * mm.length
+    return bytes(data)
+
+
+def _store_levels(cache, tile, levels, fill=0xEE, store=None):
+    store = store or cache.store_incremental
+    data = {i: bytes([fill]) * tile.dds.mipmap_list[i].length for i in levels}
+    offsets = {i: (tile.dds.mipmap_list[i].startpos, tile.dds.mipmap_list[i].length)
+               for i in levels}
+    return store(
+        tile.id, tile.max_zoom, tile.row, tile.col, tile.maptype,
+        tile.tilename_zoom, b"DDS " + b"\x00" * 124, tile.dds.total_size,
+        tile.dds.width, tile.dds.height, tile.dds.mipMapCount, data, offsets,
+    )
+
+
+def _entry(cache, tile):
+    dds_path, ddm_path = cache._paths_for(
+        tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom)
+    with open(ddm_path, "r") as f:
+        meta = json.load(f)
+    with open(dds_path, "rb") as f:
+        raw = f.read()
+    if meta.get("disk_compression") == "zstd":
+        raw = cache._decompress_dds(raw, meta)
+    return meta, raw
+
+
+def test_level_store_and_whole_store_of_one_texture_do_not_mix(dds_cache, cache_dir,
+                                                               monkeypatch):
+    """A level store merges into the texture file it read. Run outside the
+    texture's lock, a whole-texture store landing in between was replaced by
+    the level store's older copy, under metadata naming levels the file no
+    longer held. Under the lock the two run one after the other."""
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    if not ddc._HAS_ZSTD:
+        pytest.skip("zstandard not installed")
+    tile = MockTile(dds_width=1024, dds_height=1024)
+    tile.cache_dir = cache_dir
+    whole = _pattern_dds(tile)
+    levels = range(1, tile.dds.mipMapCount)
+
+    inside, go = threading.Event(), threading.Event()
+    compress = dds_cache._compress_dds
+    level_thread = {}
+
+    def paused_compress(data):
+        if threading.current_thread() is level_thread.get("t"):
+            inside.set()
+            assert go.wait(10)
+        return compress(data)
+
+    monkeypatch.setattr(dds_cache, "_compress_dds", paused_compress)
+    results = {}
+    level_thread["t"] = threading.Thread(
+        target=lambda: results.setdefault("level", _store_levels(dds_cache, tile, levels)))
+    whole_thread = threading.Thread(
+        target=lambda: results.setdefault("whole", dds_cache.store(
+            tile.id, tile.max_zoom, whole, tile)))
+
+    level_thread["t"].start()
+    assert inside.wait(10), "the level store never reached its merge"
+    whole_thread.start()
+    whole_thread.join(1.0)
+    still_waiting = whole_thread.is_alive()
+    go.set()
+    level_thread["t"].join(10)
+    whole_thread.join(10)
+
+    assert still_waiting, "the whole store ran while a level store held the texture"
+    assert results == {"level": True, "whole": True}
+    meta, raw = _entry(dds_cache, tile)
+    assert meta["populated_mipmaps"] == list(range(tile.dds.mipMapCount))
+    assert raw == whole
+
+
+def test_whole_store_then_level_store_keeps_the_whole_texture(dds_cache, cache_dir):
+    tile = MockTile(dds_width=1024, dds_height=1024)
+    tile.cache_dir = cache_dir
+    whole = _pattern_dds(tile)
+    assert dds_cache.store(tile.id, tile.max_zoom, whole, tile)
+
+    assert _store_levels(dds_cache, tile, range(1, tile.dds.mipMapCount))
+
+    meta, raw = _entry(dds_cache, tile)
+    assert meta["populated_mipmaps"] == list(range(tile.dds.mipMapCount))
+    assert raw == whole
+
+
+def test_level_with_wrong_length_is_not_named_populated(dds_cache, mock_tile):
+    """A level whose bytes do not fit its place is skipped; it used to be
+    named populated anyway, so its zeros were served as real."""
+    mm1, mm2 = mock_tile.dds.mipmap_list[1], mock_tile.dds.mipmap_list[2]
+    assert dds_cache.store_incremental(
+        mock_tile.id, mock_tile.max_zoom, mock_tile.row, mock_tile.col,
+        mock_tile.maptype, mock_tile.tilename_zoom, b"DDS " + b"\x00" * 124,
+        mock_tile.dds.total_size, mock_tile.dds.width, mock_tile.dds.height,
+        mock_tile.dds.mipMapCount,
+        {1: b"\x11" * mm1.length, 2: b"\x22" * (mm2.length - 8)},
+        {1: (mm1.startpos, mm1.length), 2: (mm2.startpos, mm2.length)},
+    )
+    meta, raw = _entry(dds_cache, mock_tile)
+    assert 1 in meta["populated_mipmaps"]
+    assert 2 not in meta["populated_mipmaps"]
+    assert raw[mm1.startpos:mm1.endpos] == b"\x11" * mm1.length
+
+
+def test_level_store_on_the_pool_lands_by_close(dds_cache, mock_tile):
+    """The level store leaves the read that completed the level; closing the
+    cache waits for it."""
+    levels = range(3, mock_tile.dds.mipMapCount)
+    assert _store_levels(dds_cache, mock_tile, levels, store=dds_cache.enqueue_incremental)
+    dds_cache.close()
+
+    meta, raw = _entry(dds_cache, mock_tile)
+    assert set(levels) <= set(meta["populated_mipmaps"])
+    mm = mock_tile.dds.mipmap_list[3]
+    assert raw[mm.startpos:mm.endpos] == b"\xEE" * mm.length
+    assert dds_cache._incremental_pending_bytes == 0
+
+
+def test_level_store_runs_here_past_the_pending_limit(dds_cache, mock_tile, monkeypatch):
+    """With too many level bytes already waiting, the store runs on the
+    caller's thread: the level is kept, and memory stays bounded."""
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    monkeypatch.setattr(ddc, "INCREMENTAL_PENDING_LIMIT", 0)
+    levels = range(3, mock_tile.dds.mipMapCount)
+
+    assert _store_levels(dds_cache, mock_tile, levels, store=dds_cache.enqueue_incremental)
+
+    meta, _raw = _entry(dds_cache, mock_tile)  # already there, no close needed
+    assert set(levels) <= set(meta["populated_mipmaps"])
+
+
+def test_start_scan_keeps_a_texture_a_store_is_still_writing(cache_dir, monkeypatch):
+    """A store writes the texture, then its metadata. The scan runs while
+    stores already do, so a texture without metadata that is a few seconds
+    old is left for its store to finish."""
+    from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    tile = _mexico_tile(cache_dir, 0)
+    _store_coarse_levels(cache, tile)
+    dds_path, _ddm_path = cache._paths_for(
+        tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom)
+    cache.close()
+    in_progress = os.path.join(os.path.dirname(dds_path), "1_2_z17.dds")
+    with open(in_progress, "wb") as f:
+        f.write(b"being stored")
+
+    fresh = DynamicDDSCache(cache_dir=cache_dir, max_size_mb=100, enabled=True)
+    try:
+        fresh.scan_existing()
+        assert os.path.exists(in_progress)
+    finally:
+        fresh.close()
+
+
+# ---------------------------------------------------------------------------
+# Prediction plan, P0 (the in-place texture plan's gate W): writes by kind
+# ---------------------------------------------------------------------------
+
+def _counting(monkeypatch):
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    counted = {}
+
+    def bump(name, n=1):
+        counted[name] = counted.get(name, 0) + n
+
+    monkeypatch.setattr(ddc, "bump_stat", bump)
+    return counted
+
+
+def test_stores_count_their_writes_by_kind(cache_dir, monkeypatch, sample_dds_bytes):
+    counted = _counting(monkeypatch)
+    cache = _uncompressed_cache(cache_dir, monkeypatch)
+    try:
+        partial = _tile_at(cache_dir, 0)
+        written = _store_coarse_levels(cache, partial)
+        # The levels, and the new file's header.
+        assert counted["cache_write_bytes_level"] == written + 128
+        assert counted["cache_write_bytes_sidecar"] > 0
+        assert counted["cache_writes_sidecar"] >= 1
+
+        whole = _tile_at(cache_dir, 1)
+        assert cache.store(whole.id, whole.max_zoom, sample_dds_bytes, whole)
+        assert counted["cache_write_bytes_complete"] == len(sample_dds_bytes)
+        assert counted["cache_writes_complete"] == 1
+        assert "cache_write_bytes_staging" not in counted
+        # The texture and its metadata each reach the disk with an fsync.
+        assert counted["cache_fsyncs"] >= 2
+    finally:
+        cache.close()
+
+
+def test_rows_are_timed_from_built_to_servable(dds_cache, mock_tile, monkeypatch):
+    counted = _counting(monkeypatch)
+    assert dds_cache.enqueue_partial_row(
+        mock_tile.id, mock_tile.max_zoom, mock_tile, 0, b"row", 2,
+        provenance=bytes([1, 1]),
+    )
+    assert dds_cache.flush_partial_rows(timeout=2)
+    assert counted["row_servable_count"] == 1
+    assert counted["row_servable_ms_total"] >= 0
+    assert counted["cache_write_bytes_rows"] > 0
+
+
+# ---------------------------------------------------------------------------
+# A finished texture whose older file is open (ready share plan, R21)
+# ---------------------------------------------------------------------------
+
+def _refuse_replace(monkeypatch, suffix, times):
+    """``os.replace`` onto ``*suffix`` fails ``times`` times, as on Windows
+    while the file is open. Returns the attempts made."""
+    real, attempts = os.replace, []
+
+    def replace(src, dst):
+        if str(dst).endswith(suffix):
+            attempts.append(dst)
+            if len(attempts) <= times:
+                raise PermissionError(13, "Access is denied", str(src), None, str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    return attempts
+
+
+def _temp_files(cache_dir):
+    return [name for _root, _dirs, names in os.walk(cache_dir)
+            for name in names if ".tmp." in name]
+
+
+def _whole_store(cache, cache_dir, tile, data, kind):
+    if kind == "store":
+        return cache.store(tile.id, tile.max_zoom, data, tile)
+    staging = cache.get_staging_path(tile.id, tile.max_zoom, tile)
+    with open(staging, "wb") as f:
+        f.write(data)
+    return cache.store_from_file(tile.id, tile.max_zoom, staging, tile)
+
+
+@pytest.mark.parametrize("kind", ["store", "store_from_file"])
+def test_whole_store_lands_once_the_older_file_is_closed(
+    dds_cache, cache_dir, mock_tile, monkeypatch, kind
+):
+    """With a real open file: Windows refuses the move until it is closed
+    (elsewhere the store just succeeds)."""
+    counted = _counting(monkeypatch)
+    assert _store_levels(dds_cache, mock_tile, range(3, mock_tile.dds.mipMapCount))
+    dds_path, _ = dds_cache._paths_for(
+        mock_tile.row, mock_tile.col, mock_tile.maptype,
+        mock_tile.tilename_zoom, mock_tile.max_zoom)
+    reader = open(dds_path, "rb")
+    closer = threading.Timer(0.3, reader.close)
+    closer.start()
+    try:
+        data = _pattern_dds(mock_tile)
+        assert _whole_store(dds_cache, cache_dir, mock_tile, data, kind)
+    finally:
+        closer.join()
+
+    meta, raw = _entry(dds_cache, mock_tile)
+    assert raw == data
+    assert 0 in meta["populated_mipmaps"]
+    assert _temp_files(cache_dir) == []
+    if os.name == "nt":
+        assert counted["dds_cache_replace_retried"] == 1
+
+
+@pytest.mark.parametrize("kind", ["store", "store_from_file"])
+def test_whole_store_gives_up_and_leaves_the_older_texture(
+    dds_cache, cache_dir, mock_tile, monkeypatch, kind
+):
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    counted = _counting(monkeypatch)
+    levels = range(3, mock_tile.dds.mipMapCount)
+    assert _store_levels(dds_cache, mock_tile, levels)
+    before = _entry(dds_cache, mock_tile)
+    monkeypatch.setattr(ddc, "REPLACE_WAIT_S", 0.12)
+    attempts = _refuse_replace(monkeypatch, ".dds", times=10 ** 6)
+
+    assert not _whole_store(
+        dds_cache, cache_dir, mock_tile, _pattern_dds(mock_tile), kind)
+
+    assert len(attempts) >= 2
+    assert counted["dds_cache_replace_refused"] == 1
+    assert _entry(dds_cache, mock_tile) == before
+    assert _temp_files(cache_dir) == []
+
+
+def test_waiting_store_leaves_the_texture_lock_free(dds_cache, mock_tile, monkeypatch):
+    """Rows and levels of the same texture are stored while a whole store
+    waits for the older file."""
+    from autoortho.aopipeline import dynamic_dds_cache as ddc
+    monkeypatch.setattr(ddc, "REPLACE_WAIT_S", 30.0)
+    _, ddm_path = dds_cache._paths_for(
+        mock_tile.row, mock_tile.col, mock_tile.maptype,
+        mock_tile.tilename_zoom, mock_tile.max_zoom)
+    waiting, go_on = threading.Event(), threading.Event()
+    real_sleep = time.sleep
+
+    def sleep(seconds):
+        if seconds == ddc.REPLACE_RETRY_S:
+            waiting.set()
+            assert go_on.wait(10)
+        else:
+            real_sleep(seconds)
+
+    _refuse_replace(monkeypatch, ".dds", times=1)
+    monkeypatch.setattr(ddc.time, "sleep", sleep)
+    result = []
+    store = threading.Thread(target=lambda: result.append(dds_cache.store(
+        mock_tile.id, mock_tile.max_zoom, _pattern_dds(mock_tile), mock_tile)))
+    store.start()
+    try:
+        assert waiting.wait(10)
+        entered = threading.Event()
+
+        def take_lock():
+            with dds_cache._tile_file_lock(ddm_path):
+                entered.set()
+
+        other = threading.Thread(target=take_lock, daemon=True)
+        other.start()
+        assert entered.wait(5)
+    finally:
+        go_on.set()
+        store.join()
+    assert result == [True]
+
+
+def test_metadata_is_written_when_a_reader_closes_it(dds_cache, mock_tile, monkeypatch):
+    attempts = _refuse_replace(monkeypatch, ".ddm", times=2)
+    assert dds_cache.store(
+        mock_tile.id, mock_tile.max_zoom, _pattern_dds(mock_tile), mock_tile)
+    assert len(attempts) == 3
+    meta, _raw = _entry(dds_cache, mock_tile)
+    assert 0 in meta["populated_mipmaps"]

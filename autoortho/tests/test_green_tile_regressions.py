@@ -699,6 +699,8 @@ class _RecordingCache:
     def store_incremental(self, *args):
         self.incremental.append(args)
 
+    enqueue_incremental = store_incremental
+
 
 def test_green_lower_mipmap_blocks_complete_dds_persistence(
     tmp_path, monkeypatch
@@ -728,6 +730,33 @@ def test_incremental_store_skips_green_lower_mipmaps(tmp_path, monkeypatch):
     stored = cache.incremental[0][-2]
     assert 1 in stored and 3 in stored
     assert 2 not in stored
+
+
+def test_level_completed_by_row_reads_is_kept(tmp_path, monkeypatch):
+    """X-Plane reads a level in pieces. Once the pieces make the whole level
+    it is stored like one built in one go, so the next pass over the route
+    finds it in the cache (ready share plan, K4)."""
+    cache = _RecordingCache()
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", cache)
+    monkeypatch.setattr(getortho, "_persist_partial_dds", True)
+    tile = _tile(tmp_path, 18, 17)  # 2048 px: level 2 is two rows of 64 KB
+    mipmap, row_bytes = 2, 65536
+    mm = tile.dds.mipmap_list[mipmap]
+    assert mm.length == 2 * row_bytes
+    img = AoImage.new(
+        "RGBA", (tile.dds.width >> mipmap, tile.dds.height >> mipmap), (10, 200, 10)
+    )
+    with tile._lock:
+        assert tile._cache_image(mipmap, (img, 0, 0, 17 - mipmap))
+
+    assert tile.get_bytes(mm.startpos, row_bytes)
+    assert cache.incremental == []  # half a level is not kept
+
+    assert tile.get_bytes(mm.startpos + row_bytes, row_bytes)
+    assert mm.retrieved
+    assert len(cache.incremental) == 1
+    stored = cache.incremental[0][-2]
+    assert stored[mipmap] == tile.dds.read_at(mm.startpos, mm.length)
 
 
 def test_clean_rebuild_clears_green_mark(tmp_path):
@@ -816,3 +845,102 @@ def test_network_fallback_needs_full_level_and_budget(
 
     assert submitted == []
     assert missing == [3]
+
+
+# ---------------------------------------------------------------------------
+# Which reads count as sharp (ready share plan, R22)
+# ---------------------------------------------------------------------------
+
+READ = 65536
+
+
+def _write_level_jpegs(tile, tmp_path, zoom, colour=(90, 120, 60)):
+    col, row, width, height, _zoom, _diff = tile._get_quick_zoom(zoom)
+    _write_parent_jpegs(
+        tmp_path, range(col, col + width), range(row, row + height), zoom, colour
+    )
+
+
+def _counted_read(tile, monkeypatch, level, budget=0.3):
+    """X-Plane's first read of ``level``; returns what it counted as."""
+    bumps = []
+    monkeypatch.setattr(getortho, "bump", lambda key, n=1: bumps.append(key))
+    monkeypatch.setattr(getortho, "current_camera", lambda: None)
+    start = tile.dds.mipmap_list[level].startpos // READ * READ
+    tile.read_dds_bytes(0, READ)
+    bumps.clear()
+    tile._read_dds_bytes_budgeted(start, READ, getortho.TimeBudget(budget))
+    return [key for key in bumps if key.startswith("reads_wanted_")]
+
+
+@pytest.fixture
+def no_downloads(monkeypatch):
+    monkeypatch.setattr(
+        getortho.chunk_getter, "submit", lambda *args, **kwargs: False
+    )
+
+
+def test_read_counts_as_sharp_before_the_coarser_levels_are_built(
+    no_dynamic_cache, no_downloads, tmp_path, monkeypatch
+):
+    tile = _tile(tmp_path, 16, 16)
+    _write_level_jpegs(tile, tmp_path, 15)  # level 1's own images, no others
+
+    assert _counted_read(tile, monkeypatch, 1) == ["reads_wanted_real"]
+
+    assert tile.real_from() > 1  # the levels below it are not all there
+
+
+def test_stretched_level_does_not_count_as_sharp(
+    no_dynamic_cache, no_downloads, tmp_path, monkeypatch
+):
+    tile = _tile(tmp_path, 16, 16)
+    _write_level_jpegs(tile, tmp_path, 14)  # level 2's images only
+
+    assert _counted_read(tile, monkeypatch, 1) == ["reads_wanted_standin"]
+
+    assert 1 in tile._standin_mipmaps
+    assert 1 not in tile._green_mipmaps  # stretched, not missing
+
+
+def test_level_without_imagery_does_not_count_as_sharp(
+    no_dynamic_cache, no_downloads, tmp_path, monkeypatch
+):
+    tile = _tile(tmp_path, 16, 16)
+    assert _counted_read(tile, monkeypatch, 1) == ["reads_wanted_standin"]
+
+
+def test_stretched_image_keeps_its_mark_in_memory(
+    no_dynamic_cache, no_downloads, tmp_path
+):
+    tile = _tile(tmp_path, 16, 16)
+    _write_level_jpegs(tile, tmp_path, 13)
+    first, again = [], []
+    budget = getortho.TimeBudget(0.01)
+    getortho.time.sleep(0.02)
+
+    tile.get_img(2, time_budget=budget, standin_out=first)
+    assert 2 in tile.imgs
+    tile.get_img(2, time_budget=budget, standin_out=again)
+
+    assert first == again == [True]
+
+
+def test_only_the_rows_of_a_level_that_were_read_decide(tmp_path):
+    tile = _tile(tmp_path, 16, 16)
+    mm = tile.dds.mipmap_list[1]
+    row = mm.length // (tile.chunks_per_col // 2)
+    tile.dds.ensure_sparse_mipmap(1, row, tile.chunks_per_col // 2)
+    tile.dds.write_mipmap_at(1, 0, b"" * row)
+    assert not mm.retrieved
+
+    assert tile._served_level_is_real(1, mm.startpos, mm.startpos + row)
+    assert not tile._served_level_is_real(1, mm.startpos, mm.startpos + row + 1)
+    assert not tile._served_level_is_real(1, mm.endpos, mm.endpos + row)
+
+
+def test_clean_rebuild_clears_the_stretched_mark(tmp_path):
+    tile = _tile(tmp_path, 16, 16)
+    tile._note_mipmaps_built([2, 3], set(), standin=True)
+    tile._note_mipmaps_built([2], set())
+    assert tile._standin_mipmaps == {3}

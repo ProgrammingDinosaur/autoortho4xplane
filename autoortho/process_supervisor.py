@@ -20,7 +20,8 @@ log = logging.getLogger(__name__)
 
 
 DEFAULT_WORKER_STOP_TIMEOUT = 8.0
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+_PACKAGE_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _PACKAGE_DIR.parent
 
 
 @dataclass
@@ -37,6 +38,8 @@ class WorkerHandle:
     # Every (root, mountpoint, volname) this process serves; one entry unless
     # it is a shared worker.
     mounts: Tuple[Tuple[str, str, str], ...] = ()
+    log_path: Optional[Path] = None
+    log_start_offset: int = 0
 
     @property
     def pid(self) -> int:
@@ -44,6 +47,79 @@ class WorkerHandle:
 
     def poll(self):
         return self.process.poll()
+
+    def read_log_tail(self, max_bytes: int = 4096) -> str:
+        """Read output written to this worker's log since launch (up to max_bytes)."""
+        if not self.log_path:
+            return ""
+        try:
+            with open(self.log_path, "rb") as fp:
+                fp.seek(0, os.SEEK_END)
+                end = fp.tell()
+                start = max(self.log_start_offset, end - max_bytes)
+                if start >= end:
+                    return ""
+                fp.seek(start)
+                data = fp.read(end - start)
+            return data.decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+
+
+def _resolve_dir_key(path_value) -> Optional[str]:
+    try:
+        return os.path.normcase(os.path.realpath(os.fspath(path_value)))
+    except OSError:
+        return None
+
+
+def sanitize_worker_pythonpath(
+    env,
+    package_dir: Optional[Path] = None,
+    cwd: Optional[Path] = None,
+):
+    """Remove the package directory itself from PYTHONPATH for ``-m autoortho``.
+
+    ``autoortho/`` has no ``__init__.py`` (PEP 420 namespace package). If
+    ``PYTHONPATH`` contains ``<repo>/autoortho``, Python resolves
+    ``python -m autoortho`` to ``autoortho/autoortho.py`` instead of
+    ``autoortho/__main__.py``, skipping worker dispatch and failing in
+    ``autoortho.py``'s CLI parser with exit code 2.
+    """
+    raw = env.get("PYTHONPATH")
+    if not raw:
+        return env
+
+    pkg_dir = Path(package_dir) if package_dir is not None else _PACKAGE_DIR
+    base_cwd = Path(cwd) if cwd is not None else pkg_dir.parent
+    pkg_key = _resolve_dir_key(pkg_dir)
+    if not pkg_key:
+        return env
+
+    kept = []
+    removed = False
+    for entry in raw.split(os.pathsep):
+        if not entry:
+            kept.append(entry)
+            continue
+        candidates = {_resolve_dir_key(entry)}
+        if not os.path.isabs(entry):
+            candidates.add(_resolve_dir_key(base_cwd / entry))
+        if pkg_key in candidates:
+            removed = True
+            continue
+        kept.append(entry)
+
+    if removed:
+        if any(kept):
+            env["PYTHONPATH"] = os.pathsep.join(kept)
+        else:
+            env.pop("PYTHONPATH", None)
+        log.debug(
+            "Removed %s from worker PYTHONPATH to avoid shadowing the autoortho package",
+            pkg_dir,
+        )
+    return env
 
 
 def apply_openmp_budget(env):
@@ -128,6 +204,7 @@ class AOProcessSupervisor:
         else:
             cmd = [sys.executable, "-m", "autoortho"]
             cwd = str(_REPO_ROOT)
+            sanitize_worker_pythonpath(env, package_dir=_PACKAGE_DIR, cwd=_REPO_ROOT)
 
         cmd += [
             "--root",
@@ -154,7 +231,12 @@ class AOProcessSupervisor:
         safe_name = "shared" if shared else _safe_worker_log_name(
             volname or Path(mountpoint).name or "mount"
         )
-        std_file = open(log_dir / f"worker-{safe_name}.log", "ab", buffering=0)
+        log_path = log_dir / f"worker-{safe_name}.log"
+        std_file = open(log_path, "ab", buffering=0)
+        try:
+            log_start_offset = std_file.tell()
+        except OSError:
+            log_start_offset = 0
 
         collector = None
         if os.name == "nt":
@@ -231,6 +313,8 @@ class AOProcessSupervisor:
             control_stream=control_stream,
             crash_collector=collector,
             mounts=mount_list,
+            log_path=log_path,
+            log_start_offset=log_start_offset,
         )
 
         if os.name == "nt":

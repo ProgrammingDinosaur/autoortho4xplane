@@ -196,6 +196,7 @@ _ESSENTIAL = {
     "limits.bandwidth_mbps",
     "limits.cpu_cores",
     "limits.protect_sim_fps",
+    "streaming.texture_wait_policy",
 }
 
 # Settings whose value is "auto" or a number in their range.
@@ -227,6 +228,7 @@ _TUNING = {
     "streaming.band_max_wait_seconds",
     "streaming.paging_k",
     "streaming.paging_lead_seconds",
+    "streaming.prefetch_live_share",
     "guards.xplane_vram_reserve_gb",
     "governor.allow_texture_cap",
     "governor.texture_cap_px",
@@ -293,6 +295,7 @@ _USER_SECTIONS = (
     "tuning", "governor", "windows",
 )
 _USER = {
+    "streaming.texture_wait_policy",
     "autoortho.maptype_override",
     "general.hide",
     "general.update_check",
@@ -303,10 +306,12 @@ _USER = {
 # write buffer, per-tile image cache for new tiles) or resized through
 # live_settings (phase 4 of the settings refactor).
 _LIVE = {
+    "streaming.texture_wait_policy",
     "streaming.near_wait_seconds",
     "streaming.band_max_wait_seconds",
     "streaming.paging_k",
     "streaming.paging_lead_seconds",
+    "streaming.prefetch_live_share",
     "autoortho.live_tile_admission",
     "autoortho.background_builder_workers",
     "autoortho.live_builder_concurrency",

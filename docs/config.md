@@ -350,7 +350,7 @@ not set yourself (`[tuning] hardware_baseline`, on by default):
 | Predictive build memory | One texture of the target per background builder, within a quarter of the RAM limit (only raised) |
 | Parallel downloads ceiling | What the line (or the download limit) carries, with the connection test's speed per download, and half again to spare |
 | Prefetch radius | 30 nm scaled by how much room the line has over the need: 15 nm on a tight line, up to 60 nm with plenty |
-| Prefetch lookahead, prefetch lead time | 10 min and 60 s with room to spare; up to twice (lead 2.5x) as long as the line gets tight, so prefetch starts earlier |
+| Prefetch lookahead, prefetch lead time | 10 min and 90 s with room to spare; longer (up to 20 min and 120 s) as the line gets tight, so prefetch starts earlier |
 | Wait for near imagery | 1.5x the time one full near texture of the target takes on the line, 6 to 12 s (only raised) |
 | Wait while starting | 1.2x the time to load a new area, 60 to 120 s (only raised) |
 
@@ -394,7 +394,7 @@ jump), AutoOrtho records why:
 | Never queued it, though it lay ahead | *Prefetch corridor too short* | Prefetch lookahead |
 | Never queued it, while prefetch was paused | *Prefetch paused* | Nothing; Home names the pause (low memory, X-Plane's own downloads) when it keeps happening |
 | Never queued it, in a turn | — | Nothing (SimBrief routes cover planned turns) |
-| Queued only a coarser level than X-Plane wanted | *Prefetch asks for too little detail* | Prefetch lead time (`[streaming] paging_lead_seconds`, 30-180 s) |
+| Queued only a coarser level than X-Plane wanted | *Prefetch asks for too little detail* | Prefetch lead time (`[streaming] paging_lead_seconds`, 30-120 s) |
 | Queued it, but it was not ready in time | *Prefetch starts too late* | Prefetch lead time, then prefetch chunks per cycle (not while the line is full) |
 | It was ready, then left memory | *Memory cache too small* | Memory cache (only while AutoOrtho uses under 80 % of its RAM limit) |
 | It was ready and in memory | — | Nothing (a failed download, for example) |
@@ -494,12 +494,47 @@ rules against real flights.
 AutoOrtho includes advanced performance settings that allow you to balance image quality against loading times and stuttering. These settings are available under **Settings → Streaming**.
 
 Key settings include:
+- **When scenery is not ready** - What X-Plane gets in flight when it reads scenery that is not built yet (see below; also on the Essentials page)
 - **Wait for nearby imagery / Wait while a flight loads** - How long X-Plane's reads of nearby textures wait for real imagery (the wait bands; distant textures never wait)
 - **Fallback Level** - How aggressively to find replacement imagery for failed chunks
 - **Spatial Prefetching** - Proactively download tiles ahead of your aircraft
 - **Dynamic Zoom Levels** - Automatically adjust imagery quality based on altitude
 
 For detailed configuration options and recommended settings for different use cases, see the [Performance Tuning Guide](performance.md).
+
+### When scenery is not ready (`texture_wait_policy`)
+- **Type:** `quality`, `balanced` or `smooth`
+- **Default:** `balanced`
+- **Config file:** `[streaming]` `texture_wait_policy = balanced`
+- **UI:** Essentials → "When Scenery Is Not Ready", and Settings → Streaming
+
+One choice for what happens when X-Plane, in flight, reads a texture that is
+not built yet. It sets the existing wait settings together:
+
+| Choice | In flight | While a flight loads | Nearby scenery may be blurry |
+|---|---|---|---|
+| **Wait for full quality** (`quality`) | waits up to `strict_target_deadline_sec` (120 s) | waits `near_wait_seconds` (60 s) | no (`prefetch_quality_mode = strict_target`) |
+| **Balanced** (`balanced`) | nearby reads wait `band_max_wait_seconds` (6 s), far ones `far_wait_seconds` (0.5 s) | waits `near_wait_seconds` | yes, after the wait |
+| **Never wait in flight** (`smooth`) | no wait | waits `near_wait_seconds` | yes, at once |
+
+- *Wait for full quality* keeps a deadline, so a provider that stops answering
+  cannot freeze X-Plane for good. X-Plane may pause on a slow connection.
+  Where the provider has no imagery at your zoom at all (often open sea), the
+  lower-zoom fallbacks of `fallback_level` fill it, as under the other choices;
+  waiting would never bring anything there.
+- *Never wait in flight* answers at once with the best imagery at hand (built
+  levels, unbuilt ones upscaled from coarser ones); the downloads go on behind
+  it. X-Plane keeps what it read until it loads that area again, so a blurry
+  texture stays blurry until then, even after the sharp one is built.
+- Under every choice, a new texture's lowest-resolution image (one low-zoom
+  tile, which every coarser level and every blurry stand-in is made from)
+  waits up to `far_wait_seconds` (0.5 s), unless it is already downloaded.
+  Without it there is nothing to show but `missing_color`, and X-Plane would
+  keep that dark texture in the distance until it loads the area again.
+- Every choice waits on the loading screen: X-Plane is not drawing then.
+- Wait settings you set by hand (`band_max_wait_seconds`, `far_wait_seconds`,
+  and `prefetch_quality_mode` under *Wait for full quality*) keep their own
+  value. Auto-tuning's changes to the waits do not count as set by hand.
 
 ### Provider transport and working memory
 
@@ -531,6 +566,12 @@ partial_cache_promote_startup_max_tiles = 0
   multiple requests over each connection.
 - `download_dispatch_workers` applies completed responses; it does not limit
   network concurrency.
+- `provider_broker_processes` is the most download broker processes that run
+  (0: one per 4 CPU threads, 1 to 4). With `provider_broker_autoscale = True`
+  (the default) one broker starts; another starts when the running ones hold
+  more than 64 requests or answer late for two seconds (a flight loading), and
+  extra ones stop after five calm minutes. One broker handles a flight in
+  cruise. `False` starts them all at once.
 - Adaptive concurrency raises a provider's limit after sustained successes and
   reduces it after overload responses or timeouts. Windowed v2 additionally
   requires utilized, backlogged windows before latency-based adjustments.
@@ -566,7 +607,24 @@ strict_target_deadline_sec = 120
 partial_cache_promote_startup_max_tiles = 0
 ```
 
-`prefetch_max_chunks` bounds work published per producer cycle, while
+In flight AutoOrtho looks every few seconds at a corridor along the aircraft's
+true track: every texture in it, the detail level X-Plane will ask for within
+the next `[streaming] paging_lead_seconds` (90), and when. What X-Plane needs
+soonest is downloaded first. X-Plane asks for a texture's levels at distances
+that depend on its window and field of view; AutoOrtho measures them in flight
+and keeps them per window in `~/.autoortho-data/paging_rings.json`. The
+corridor always reaches as far to the side as X-Plane reads (about 30 to
+40 nm); `prefetch_radius_nm` can only widen it. Prefetch runs from about 10 kt,
+so helicopters and slow aircraft have it too.
+
+While X-Plane's own downloads run, prefetch of textures needed soon keeps
+`[streaming] prefetch_live_share` (0.25) of the download slots, after
+X-Plane's. The counters `prefetch_ledger_read_chunks` and
+`prefetch_ledger_unread_chunks` in the log's STATS lines say how much of what
+was prefetched X-Plane then read.
+
+`prefetch_max_chunks` bounds work published per producer cycle (at least 512
+chunks for the corridor's coarse levels, which cost little), while
 `prefetch_admission_burst` bounds one candidate's coordinator pass. Queue,
 candidate, tile, JPEG, and predictive-build limits are derived independently
 from provider and memory capacity. A lookahead of `0` permits unlimited route
@@ -650,6 +708,76 @@ AutoOrtho uses disk-only caching (no dedicated RAM cache) because:
 - OS file cache keeps hot files in RAM automatically
 
 **Recommendation:** Leave at 0 so the shared disk budget controls retention.
+
+### Packed chunk store (`chunk_store`)
+- **Type:** Boolean
+- **Default:** True
+- **Config file:** `[cache]` `chunk_store = True`
+
+Downloaded imagery chunks (256 px JPEGs) are kept in a few SQLite files under
+`cache_dir/chunks/`, one per 10 degree square, instead of one file per chunk.
+Measured on 100,000 real chunks on Windows, writing them cost 14 times less CPU
+(29 times counting Microsoft Defender, which scans every new file), and reading
+a texture's chunks was about four times faster. The files also take less disk
+space than a million small files do.
+
+A cache folder of the old layout keeps working: a chunk the store does not have
+is read from its old file and moved over, and the remaining files are moved in
+the background while no flight is mounted (Home shows the progress). Going back
+to an older AutoOrtho finds an empty chunk cache; the built-texture cache
+(`dds_cache`) is untouched. The long-term cache (`long_term_cache_dir`) stays one
+file per chunk, because SQLite should not be used on network shares.
+
+The store also remembers where the imagery provider has nothing (open sea), for
+30 days, so those chunks are not requested again in the next session.
+
+Set to `False` to keep one file per chunk.
+
+### Partial direct reads (`partial_direct_reads`)
+- **Type:** Boolean
+- **Default:** True
+- **Config file:** `[streaming]` `partial_direct_reads = True`
+
+A texture whose finished DDS is in the cache is served straight from the file,
+without building it in memory (`[pydds] serve_from_disk`). Most textures X-Plane
+loads are far away and read at 512 px or less, so their full resolution is never
+downloaded; their coarse levels are in the cache all the same. With this on, such
+a texture is also served from its file, from the finest level the file holds and
+every coarser one. If X-Plane comes closer and reads a finer level, that open
+switches to a live tile, which costs what it would have cost without direct
+reads.
+
+### Native direct reads (`native_direct_reads`)
+- **Type:** Boolean
+- **Default:** True
+- **Config file:** `[streaming]` `native_direct_reads = True`
+
+With this on, reads of a texture served from its cache file are answered by
+native code in the mount (part of the aopipeline library) instead of Python:
+complete files, partial files of far textures, and textures with season
+colours (applied in native code). A ready texture then costs X-Plane little
+more than a plain file, and stays fast when X-Plane reads many textures at
+once or AutoOrtho is busy building others. Native code answers only what
+Python declared when the texture was opened; a read of a level a partial file
+lacks, a row not yet checked, and any read it has a doubt about go through
+Python as before. Off, or with a library built before this feature, the mount reads
+through Python only. Takes effect at the next start.
+
+It has been flown on Windows only. If textures misbehave on Linux or macOS, set
+it to False: that also turns the native open off.
+
+### Native open (`native_open`)
+- **Type:** Boolean
+- **Default:** True
+- **Config file:** `[streaming]` `native_open = True`
+
+X-Plane opens a texture about seven times for each time it reads
+it. With this on, native code also answers those opens for textures that are
+ready in the cache, and AutoOrtho's Python side hears only of an open that
+reads. Needs `native_direct_reads` and the fixed maximum zoom
+(`max_zoom_mode = fixed`); with dynamic zoom it stays inactive. If a texture is
+no longer in the cache when X-Plane reads it, it is built as usual. Set it to
+False if you have problems with textures. Takes effect at the next start.
 
 ### Apple Maps Caveat
 

@@ -264,7 +264,9 @@ prefetch_max_chunks = 64
 # Maximum chunks materialized by one candidate admission pass.
 prefetch_admission_burst = 64
 # Prefetch radius in nautical miles (10-150)
-# Tiles within this radius of the flight path are prefetched
+# Tiles within this radius of the flight path are prefetched. Along the
+# current path it can only widen the corridor: X-Plane reads tiles out to a
+# distance of its own (about 30 to 40 nm), and that is always covered.
 # Used by both velocity-based and SimBrief prefetching
 prefetch_radius_nm = 30
 # Live imagery quality policy:
@@ -438,8 +440,11 @@ provider_max_connections = 160
 download_dispatch_workers = 4
 # Download broker processes. One broker is one Python event loop and tops out
 # near one CPU core (about 200 tiles a second); requests are spread over them
-# by URL. 0 picks one per 4 CPU threads, 1 to 4.
+# by URL. 0 picks one per 4 CPU threads, 1 to 4. With provider_broker_autoscale
+# this is the most that run: one starts, more start while requests pile up (a
+# flight loading) and stop again after five calm minutes.
 provider_broker_processes = 0
+provider_broker_autoscale = True
 # HTTP client of the download brokers: auto (curl when installed, else httpx),
 # curl (libcurl through curl_cffi: HTTP/2 in C, several times the requests per
 # CPU core) or httpx.
@@ -501,14 +506,16 @@ low_zoom_base_max_zoom = 12
 # Prefetch each tile only to the mipmap X-Plane will want at its distance,
 # instead of every mipmap. Far tiles then cost one low-zoom chunk.
 paging_prefetch = True
-# Paging constant k: X-Plane wants mipmap n while the distance to the tile's
-# near edge, in the tile's own pixels, is below 2^n * k. 0 guesses it from
-# X-Plane's window and field of view, then measures it in flight.
+# Paging constant k: X-Plane wants mipmap n while the distance over the ground
+# to the tile's near edge, in pixels of a 4096 px texture, is below 2^n * k.
+# 0 guesses it from X-Plane's window and field of view, measures it in flight,
+# and keeps what it measured for the next flight with that window.
 paging_k = 0
 # Fetch the level the aircraft will need this many seconds from now.
-# Auto-tuning may raise it (30-180 s) when blurry tiles were prefetched only
-# at a coarser level or too late; a value set here is never changed.
-paging_lead_seconds = 60
+# Auto-tuning may change it (30-120 s) when blurry tiles were prefetched only
+# at a coarser level or too late; a value set here is never changed. A longer
+# lead fetches more that X-Plane never reads.
+paging_lead_seconds = 90
 # X-Plane opens all terrain (.ter) files of a scenery tile 20-45 s before it
 # reads their textures. Queue those textures as soon as their .ter is opened.
 ter_load_ahead = True
@@ -531,6 +538,9 @@ band_priorities = True
 # Keep prefetch running (at lower priority) while X-Plane reads tiles,
 # instead of pausing it. False restores the pause.
 prefetch_during_live_reads = True
+# Share of the download slots that prefetch of textures needed soon may use
+# while X-Plane's own downloads run (0.1 to 0.5). X-Plane's go first.
+prefetch_live_share = 0.25
 # Apply season colors when bytes are served, by recoloring the DXT block
 # endpoints, instead of baking them into built and cached textures. Changing
 # season settings then never invalidates the cache.
@@ -538,6 +548,28 @@ read_time_colours = True
 # Track one number per tile: the finest mipmap with real imagery. Only real
 # imagery is persisted, and a level implies every coarser one.
 real_from_index = True
+# Serve a far texture straight from its cache file when the file holds the
+# level X-Plane wants now and every coarser one, though its full resolution was
+# never downloaded. A read of a finer level switches that open to a live tile.
+partial_direct_reads = True
+# When X-Plane reads scenery that is not built yet, in flight:
+# quality = wait for full quality (up to strict_target_deadline_sec);
+# balanced = near reads wait band_max_wait_seconds, far reads far_wait_seconds,
+# then lower-resolution imagery; smooth = never wait, show the best imagery at
+# hand at once (it stays until X-Plane loads that area again). Every policy
+# waits near_wait_seconds while a flight loads, and lets a new texture's
+# lowest-resolution image wait far_wait_seconds. Wait settings set by hand keep
+# their own value.
+texture_wait_policy = balanced
+# Answer reads of complete textures served from their cache file in native
+# code, without Python (aopipeline/aofast.c): faster when X-Plane reads many
+# textures at once. Off, or a library without it: reads go through Python.
+native_direct_reads = True
+# Answer X-Plane's opens of ready textures in native code too. X-Plane opens a
+# texture about seven times for each time it reads it; with this on only an
+# open that reads calls Python. Needs native_direct_reads and
+# max_zoom_mode = fixed. Takes effect at the next start.
+native_open = True
 
 [pydds]
 # ISPC or STB for dds file compression
@@ -594,6 +626,10 @@ file_cache_size = 30
 cache_mem_limit = 4
 # Auto clean cache on AutoOrtho exit
 auto_clean_cache = False
+# Keep downloaded imagery chunks packed in a few SQLite files (cache_dir/chunks)
+# instead of one file per chunk. Far less CPU, antivirus work and disk space.
+# A cache of the old layout is converted in the background while no flight runs.
+chunk_store = True
 
 [diagnostics]
 # Record per-stage tile latency and per-process memory/CPU usage for each mounted
@@ -752,6 +788,13 @@ route_prefetch_radius_nm = 40
         return settings_registry()
 
     def load(self):
+        self._loading = True
+        try:
+            return self._load()
+        finally:
+            self._loading = False
+
+    def _load(self):
         self._baseline = {}
         self.config.read_string(self._defaults)
         file_exists = os.path.isfile(self.conf_file)
@@ -1163,7 +1206,10 @@ route_prefetch_radius_nm = 40
         # If we patched any values during load, persist them now so next run is stable.
         # Only save in the main process - workers must not write config files.
         if getattr(self, "_patched_during_load", False):
-            if not is_mount_worker_mode():
+            # Not from load(): the values are not final there (the hardware
+            # baseline comes after), so that save wrote one text and the
+            # constructor's save right after wrote another, at every start.
+            if not is_mount_worker_mode() and not getattr(self, "_loading", False):
                 try:
                     self.save()
                 except Exception as e:
@@ -1214,12 +1260,20 @@ route_prefetch_radius_nm = 40
                 log.warning(f"Could not create scenery dir {self.ao_scenery_path}: {e}")
 
     def save(self):
-        log.info("Saving config ... ")
         self.set_config()
 
         text = self.render_config_text()
-        with open(self.conf_file, 'w', encoding='utf-8') as h:
-            h.write(text)
+        if self._text_on_disk() == text:
+            # Every process that loads the config saves it, to add new
+            # defaults: the window, the tests, any tool that imports this
+            # module. When nothing changed the file is left alone, so those
+            # do not rewrite the user's file.
+            log.debug(f"Config file unchanged: {self.conf_file}")
+        else:
+            log.info("Saving config ... ")
+            with open(self.conf_file, 'w', encoding='utf-8') as h:
+                h.write(text)
+            log.info(f"Wrote config file: {self.conf_file}")
         # What was written is now the user's explicit choice.
         self._loaded_explicit = {
             (spec.section, spec.key): _normalized(
@@ -1230,7 +1284,14 @@ route_prefetch_radius_nm = 40
             if spec.tier is not Tier.RETIRED
             and self.is_custom(spec.section, spec.key)
         }
-        log.info(f"Wrote config file: {self.conf_file}")
+
+    def _text_on_disk(self):
+        """The config file's text as ``save`` would compare it, or None."""
+        try:
+            with open(self.conf_file, 'r', encoding='utf-8') as h:
+                return h.read()
+        except (OSError, UnicodeError):
+            return None
 
     def render_config_text(self):
         """Render the config using the packaged template's layout.
@@ -1386,6 +1447,11 @@ PROVIDER_SETTINGS = {
     },
     # Adaptive per-origin concurrency (enforced by the broker server).
     "provider_adaptive_concurrency": {
+        "type": bool,
+        "default": True,
+        "legacy": None,
+    },
+    "provider_broker_autoscale": {
         "type": bool,
         "default": True,
         "legacy": None,

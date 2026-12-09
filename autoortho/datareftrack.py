@@ -19,6 +19,7 @@ import struct
 import socket
 import threading
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional, Dict, List
 
@@ -209,6 +210,73 @@ class FlightDataAverager:
         return vertical_speed_fpm
 
 
+class PathEstimator:
+    """The true ground track and turn rate, from successive positions.
+
+    X-Plane's ``mag_psi`` is where the nose points, from magnetic north: it
+    differs from the path by the magnetic variation and the wind drift. Two
+    positions a few seconds apart give the path itself, and work in a replay
+    too. They are 32-bit floats over UDP (about a metre), so a slow aircraft
+    needs a longer baseline.
+    """
+
+    BASELINE_S = 5.0
+    MIN_BASELINE_M = 40.0
+    MAX_BASELINE_S = 20.0
+    # A gap or a jump (a new flight, a moved aircraft) starts the path again.
+    MAX_GAP_S = 10.0
+    MAX_SPEED_MPS = 700.0
+
+    def __init__(self):
+        self._points = deque()  # (t, lat, lon, track or None)
+        self.track = None       # degrees from true north; None: not known
+        self.turn_rate = 0.0    # degrees per second, right is positive
+
+    def clear(self):
+        self._points.clear()
+        self.track = None
+        self.turn_rate = 0.0
+
+    @staticmethod
+    def _offset(a, b):
+        """Metres (east, north) from point ``a`` to point ``b``."""
+        d_lon = (b[2] - a[2] + 180.0) % 360.0 - 180.0
+        middle = math.radians((a[1] + b[1]) / 2.0)
+        return d_lon * 111320.0 * math.cos(middle), (b[1] - a[1]) * 111320.0
+
+    def add(self, t, lat, lon):
+        point = (float(t), float(lat), float(lon))
+        if self._points:
+            last = self._points[-1]
+            gap = point[0] - last[0]
+            if gap <= 0.0:
+                return
+            if gap > self.MAX_GAP_S or (
+                math.hypot(*self._offset(last, point)) > self.MAX_SPEED_MPS * max(1.0, gap)
+            ):
+                self.clear()
+        track = None
+        for old in reversed(self._points):
+            if point[0] - old[0] < self.BASELINE_S:
+                continue
+            east, north = self._offset(old, point)
+            if math.hypot(east, north) >= self.MIN_BASELINE_M:
+                track = math.degrees(math.atan2(east, north)) % 360.0
+                break
+        self._points.append((*point, track))
+        while self._points and point[0] - self._points[0][0] > self.MAX_BASELINE_S:
+            self._points.popleft()
+        self.turn_rate = 0.0
+        if track is not None:
+            self.track = track
+            for old in reversed(self._points):
+                if point[0] - old[0] >= self.BASELINE_S:
+                    if old[3] is not None:
+                        turned = (track - old[3] + 180.0) % 360.0 - 180.0
+                        self.turn_rate = turned / (point[0] - old[0])
+                    break
+
+
 class DatarefTracker(object):
     """Thread-safe tracker for X-Plane flight data via UDP."""
 
@@ -255,6 +323,11 @@ class DatarefTracker(object):
          "Time per frame (smoothed by X-Plane)", 4),
         ("sim/time/paused", "",
          "1 while the simulator is paused", 0),
+        # Inputs of prefetch (prediction plan, P1).
+        ("sim/flightmodel/position/vh_ind", "m/s",
+         "Vertical speed", 1),
+        ("sim/graphics/scenery/async_scenery_load_in_progress", "",
+         "1 while X-Plane loads scenery in flight", 0),
     ]
     # fmt:on
 
@@ -283,6 +356,13 @@ class DatarefTracker(object):
         self.fov_deg = 0.0  # horizontal field of view (0 = unknown)
         self.frame_period = 0.0  # seconds per frame (0 = unknown)
         self.paused = False
+        self.vertical_speed = 0.0  # m/s, up is positive
+        self.scenery_loading = False
+        # True ground track in degrees (None: not known yet, or standing
+        # still since the start) and turn rate in degrees per second.
+        self.track = None
+        self.turn_rate = 0.0
+        self._path = PathEstimator()
         self.connected = False
         self.data_valid = False
         self.has_ever_connected = False  # True once first connection established
@@ -321,9 +401,20 @@ class DatarefTracker(object):
             # self.alt is in meters, convert to feet
             return self.alt * 3.28084
 
+    def path_track(self) -> float:
+        """Where the aircraft is going, in degrees from true north.
+
+        The magnetic heading until the aircraft has moved enough to tell.
+        """
+        track = self.track
+        return float(self.hdg if track is None else track)
+
     def get_flight_averages(self) -> Optional[Dict]:
         """
         Get averaged flight data for stable predictions.
+
+        The heading is the true track once it is known: every user of it
+        extrapolates the path.
         
         Returns:
             dict: Averaged flight data with 'heading', 'ground_speed_mps',
@@ -577,6 +668,9 @@ class DatarefTracker(object):
                         log.info("Flight has stopped.")
                         # Clear flight averages when connection is lost
                         self.flight_averager.clear()
+                        self._path.clear()
+                        self.track = None
+                        self.turn_rate = 0.0
                     self.connected = False
                     self.data_valid = False
 
@@ -635,6 +729,8 @@ class DatarefTracker(object):
                     fov_deg = values[9] if len(values) >= 10 else None
                     frame_period = values[10] if len(values) >= 11 else None
                     paused = values[11] if len(values) >= 12 else None
+                    vertical_speed = values[12] if len(values) >= 13 else None
+                    scenery_loading = values[13] if len(values) >= 14 else None
 
                     # Validate position data
                     if self._validate_position(lat, lon, alt):
@@ -661,6 +757,13 @@ class DatarefTracker(object):
                             self.frame_period = frame_period
                         if paused is not None and paused >= 0:
                             self.paused = paused > 0.5
+                        if vertical_speed is not None and abs(vertical_speed) < 500:
+                            self.vertical_speed = vertical_speed
+                        if scenery_loading is not None:
+                            self.scenery_loading = scenery_loading > 0.5
+                        self._path.add(time.monotonic(), lat, lon)
+                        self.track = self._path.track
+                        self.turn_rate = self._path.turn_rate
                         self.data_valid = True
                         
                         # Feed the flight averager (alt is in meters, convert to feet)
@@ -668,7 +771,7 @@ class DatarefTracker(object):
                             lat=lat,
                             lon=lon,
                             alt_ft=alt * 3.28084,  # Convert meters to feet
-                            hdg=hdg,
+                            hdg=self.path_track(),
                             spd=spd
                         )
                     else:
