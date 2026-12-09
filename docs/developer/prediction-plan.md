@@ -1263,6 +1263,117 @@ section 0 (two rounds, B1 at `balanced`). The warm baseline is the third replay
 (2026-12-05). Gates W,
 R and M are read on ref1 (the in-place plan, T0).
 
+### P3 design (proposal, 2026-12-09)
+
+A proposal, with no code yet. It is step 6 of the roadmap and the main change of
+3.6.0. It was written from the code of 3.5.0 (`80ad4717`).
+
+**What happens today.**
+
+- The corridor (levels 1 and coarser) and the load-ahead (the level a texture needs
+  when X-Plane loads its scenery) both go through `SpatialPrefetcher._prefetch_tile`.
+  It downloads the level's imagery and that of the coarser levels into the chunk
+  store, and stops. The level is built when X-Plane reads it.
+- Level 0 has its own path: the prefetch coordinator downloads it and
+  `BackgroundDDSBuilder` builds it, but only while no read of X-Plane is building.
+- What a build needs is already there. `Tile._try_native_mipmap_build` builds a level
+  and every coarser one from their own imagery in one call, and
+  `_try_incremental_dds_store` writes them into the texture's cache file, in place.
+  An open is then served from the levels the file holds (ready share plan, R17), by
+  native code when it is in the ready table (step 1c).
+- On ref1's cold replay of PF, 8,192 opens that read were not ready. 5,233 of them
+  wanted level 4, the load level, and 2,508 wanted levels 0 to 3 of a texture whose
+  file held only coarser levels. So the load level is the larger part, and it is
+  built by the same hook.
+
+**The design.**
+
+1. **A level job.** When `_prefetch_tile` has queued or found every chunk of a level
+   from 1 up and of the levels coarser than it, it registers a job: the texture, the level, and when X-Plane is due to
+   read it. The chunks' ready callbacks count down, and when the last one settles the
+   job is queued. Nothing polls. The ledger notes that moment, which today's `late`
+   cannot tell from "still downloading" (PF's replay of ref1).
+2. **One queue per worker, ordered by when the level is due.** Jobs of the load-ahead
+   are due now. The queue is bounded, and when it is full the job due last is dropped.
+   A job is also dropped, and counted by its reason, when:
+   - X-Plane holds the texture (the live path owns it),
+   - the cache file already holds the level,
+   - a chunk of these levels has no data (no imagery, or a failed download): the
+     level is left to the live read and its stand-in rules, and no coarser level is
+     made by halving, which the live build does when their imagery is missing,
+   - the zoom the texture is built to has changed.
+3. **The build is the live read's own.** The job calls a new
+   `Tile.build_level_in_background(level)`, which checks that every chunk has data
+   and then runs `_try_native_mipmap_build` and `_try_incremental_dds_store`. It never
+   downloads, never waits, and never takes the Python path that paints missing
+   imagery. The bytes are therefore the live build's bytes, and a level with missing
+   imagery is never saved (as today).
+4. **Hand-over.** A level has one build at a time (`MipmapBuildCoordinator`). A read of
+   X-Plane that wants a level being built joins that build, and a job whose level a
+   read is building is dropped.
+5. **After the save the tile is let go** when X-Plane does not hold it, so its imagery
+   and level buffers leave memory and the next open is served from the file. A job
+   holds its tile with a mark that eviction respects and that does not count as
+   X-Plane's open: `refs` stays X-Plane's, because the prefetcher and the reopen
+   logic read it that way.
+6. **It keeps building while X-Plane reads.** The builder has its own threads and does
+   not wait for a moment without live reads, which is the other half of F6. To start:
+   one job at a time, at most two native threads, and live builds first when both ask
+   for native threads. Level 0's builder stays as it is in the first cut.
+7. **Counted.** Jobs queued, built, saved and dropped by reason, build time and bytes
+   written go to the STATS lines and the scorecard; the ledger gets `arrived` and
+   `built` beside `queued` and `done`. Gate W is read on these writes.
+8. **One setting, in the window.** "Build textures ahead of the aircraft", on by
+   default, under Settings > Streaming with the prefetch options
+   (`[streaming] build_ahead`). New options go into the settings window (the user,
+   2026-12-08).
+
+**What it costs.** The builds are not new work: X-Plane's reads do them today, and
+they move earlier. What is added is the share of prefetched levels X-Plane never
+reads (12 % flown, up to 23 % on heli1's replay) and one write per level. A save is
+the level's bytes written in place and the sidecar rewritten; the cache stores
+uncompressed whenever direct reads are on, which is the default. What the build
+costs in CPU beside X-Plane is not known and is the first thing the replays measure.
+
+**Stages.**
+
+| Stage | Content | Size | Exit |
+|---|---|---|---|
+| 6a | The level job, the queue, `build_level_in_background`, the hold, the counters and ledger notes, the setting | M | Tests: the same bytes as a live build for every level from 1 up; no build and no save with a chunk missing; a read joins a running build; each drop reason. Cold replays of ref1 and heli1: `done` under 5 % of the blurry near reads; the bytes served compared with a replay without it |
+| 6b | Level 0's builder keeps a share while X-Plane reads | S to M | Built only if 6a's replays still show level 0 late. Gate B |
+| 6c | Gates W and M read again on 6a's replays; the notes for 3.6.0 | S | Decides steps 4, 5, 7 and 9 |
+
+**Gate B** (prediction plan): at least 80 % of the opens ready on a cold reference
+flight, with CPU not above PF's replay of the same flight. Then one flight by the user
+over new ground.
+
+**Risks.**
+
+- **CPU beside X-Plane while it loads.** The cap on threads and the order behind live
+  builds limit it; the replays have no X-Plane, so the flight decides.
+- **More writes** (gate W). Counted from the first replay on.
+- **A wrong level saved.** It would be served for as long as the file lives. The build
+  and the test for missing imagery are the live path's, and the byte comparison of the
+  replays checks it over a whole flight.
+- **Holds that are not released** would keep tiles in memory. A hold ends in a
+  `finally`, and the count of held tiles is a gauge in the STATS lines.
+
+**Left out, on purpose.**
+
+- Coarser levels by halving the level above instead of downloading them: about a
+  quarter fewer chunks for a coarse level, but other bytes than a live build. After
+  3.6.0, with its own comparison.
+- A builder that reads the chunk store without a `Tile`: less memory, but a second
+  copy of the build's rules. It is what the in-place plan's T4 would do, if gate M
+  still asks for it after 6a.
+- The governor's levers for the builder (P6) and the route's textures (P7).
+
+**To decide (the user).**
+
+1. Is Gate B's 80 % the bar for 3.6.0, or is 6a released once `done` is under 5 % and
+   CPU is not above today's?
+2. The setting's place and text (point 8).
+
 ---
 
 ## Risks
