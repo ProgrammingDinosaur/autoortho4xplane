@@ -79,19 +79,15 @@ and step 6 is 3.6.0. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.m
 **What is left for 3.5.0** (2026-12-08), in this order. Each push, merge and
 publication is the user's decision.
 
-1. The native libraries in the repository rebuilt, and pull request 533's tests run again. The run
-   of 2026-12-08 failed `test_classify_matches_python` on Windows and Linux: those jobs load the library
-   in the repository, last built 2026-12-02, without R20's fix. Releases compile their own. The same run
-   failed 7 tests of `test_base_level_wait.py` on Windows. Creating the chunk store's database probably took over
-   1 s on that machine and used up the wait they measure: a delay of 1.1 s there fails the same 7 of 12 here.
-   The tests now create it first (2026-12-08).
-2. One screenshot for the notes (Home while the imagery cache is being moved). The
+1. This branch into `develop`, as a pull request. It also brings in 537 (below). The merge
+   starts the "Unstable Release" workflow, which puts new Linux files on the public `unstable` release. Its
+   last four runs (November) failed; on 2026-11-29 the Windows and Mac builds stopped at "Invalid application
+   release version: 'unstable'". 534 was only a demonstration for 533 and is to be closed.
+2. `release/3.5.0` to `main`, as under "How it is cut".
+3. If wanted, one more screenshot for the notes (Home while the imagery cache is being moved). The
    chart and the other screenshot are in since 2026-12-08. The chart's two sides are the
    code before this work and a build of 2026-12-05; they are not replayed again with
    3.4.3 and the final 3.5.0 (decided 2026-12-08: the tests done are enough).
-3. Pull request 533 merged into this branch, this branch into `develop`, which also
-   brings in 537 (below). 534 was only a demonstration for 533 and is to be closed.
-4. `release/3.5.0` to `main`, as under "How it is cut".
 
 **The checks for 3.5.0:**
 
@@ -108,7 +104,7 @@ publication is the user's decision.
 | One short flight at the packaged settings (`balanced`); proposed 2026-12-07 | without an rc, 3.5.0 goes to everyone at once at these settings; ref1 and heli1 were flown under `smooth` | the user | **flown 2026-12-08** ("The flight on Balanced" below): no crash, no failed read; found R20, and that the memory figure in the notes was too low |
 | Pull request 537 merged in (issue 531: a leftover AutoOrtho process blocks a self-update on Windows), and tried with packaged builds | it had only run on Linux, and the bug is on Windows. Its change to the stats process is left out: that process is gone here | | **done 2026-12-08** ("The self-update test" below) |
 | `main` merged in: `f6828223` (mount workers and `PYTHONPATH`, in 3.4.3) was on neither `develop` nor this branch | a 3.4.3 fix would be lost | | **done 2026-12-07** |
-| The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: one Windows test needs a FUSE library, which the test machine had not, and four Linux tests failed. (The "library without native reads" errors in its log are its own check that a broken library fails the tests.) | idle PC; CI | per file done 2026-12-07 with step 1c merged (`90c93b4d`): all 151 files, the same 91 tests that fail or cannot run on this PC as on `b189b34a` and no new one. Again the same day with both native settings on and R19's fix: 152 files, the same 91. CI: the causes are fixed, and the run of 2026-12-07 passed every Windows and Linux job. GitHub had no Mac for the macOS job then. Run again the same day with the new defaults: all seven jobs passed. `test-macos` needed a second try, because `test_get_best_chunk` downloads from Bing and once got nothing in 5 s. 533 is to be merged |
+| The full tests per file against the known failures, and the read path tests in CI (pull request 533) | 533's last run (2026-12-02) failed: one Windows test needs a FUSE library, which the test machine had not, and four Linux tests failed. (The "library without native reads" errors in its log are its own check that a broken library fails the tests.) | idle PC; CI | per file done 2026-12-07 with step 1c merged (`90c93b4d`): all 151 files, the same 91 tests that fail or cannot run on this PC as on `b189b34a` and no new one. Again the same day with both native settings on and R19's fix: 152 files, the same 91. CI: the causes are fixed, and the run of 2026-12-07 passed every Windows and Linux job. GitHub had no Mac for the macOS job then. Run again the same day with the new defaults: all seven jobs passed. `test-macos` needed a second try, because `test_get_best_chunk` downloads from Bing and once got nothing in 5 s. The run of 2026-12-08 (`df027a5a`) failed two files. `test_native_reads.py` on Windows and Linux: those jobs load the library in the repository, built 2026-12-02 without R20's fix. `test_base_level_wait.py` on Windows: creating the chunk store's database probably took over 1 s there and used up the wait the tests measure; a delay of 1.1 s fails the same 7 of 12 here, and the tests now create it first. With the three libraries rebuilt (`4a18956f`, `60f235da`) every Windows and Linux job passed, and so did both Mac jobs at the second try (GitHub had no Mac machine for the first). **533 merged 2026-12-08** (`a6fcfa22`). A change to the native sources needs the workflow "Build aopipeline libraries" run by hand before these tests can pass |
 
 Definition of done 5 and 8 of the performance plan do not hold 3.5.0 back.
 8 misses its targets but is better than B0. 5 misses them too: on new
