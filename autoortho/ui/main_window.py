@@ -317,6 +317,11 @@ class ConfigUI(QMainWindow):
         "mem_cache_slider",
         "file_cache_slider",
         "auto_clean_cache_check",
+        "chunk_store_check",
+        "native_direct_reads_check",
+        "native_open_check",
+        "partial_direct_reads_check",
+        "provider_broker_autoscale_check",
         "min_zoom_slider",
         "max_zoom_mode_combo",
         "max_zoom_slider",
@@ -405,6 +410,11 @@ class ConfigUI(QMainWindow):
         "fallback_extends_budget_check",
         "fallback_timeout_slider",
         "native_partial_allow_incomplete_check",
+        "chunk_store_check",
+        "native_direct_reads_check",
+        "native_open_check",
+        "partial_direct_reads_check",
+        "provider_broker_autoscale_check",
         "persist_partial_dds_cache_check",
         "prefetch_enabled_check",
         "prefetch_quality_mode_combo",
@@ -503,6 +513,11 @@ class ConfigUI(QMainWindow):
         "autoortho.tile_image_cache_mb",
         "autoortho.using_custom_tiles",
         "cache.auto_clean_cache",
+        "cache.chunk_store",
+        "streaming.native_direct_reads",
+        "streaming.native_open",
+        "streaming.partial_direct_reads",
+        "autoortho.provider_broker_autoscale",
         "cache.cache_mem_limit",
         "cache.file_cache_size",
         "diagnostics.checkpoint_interval_seconds",
@@ -978,6 +993,15 @@ class ConfigUI(QMainWindow):
             "maptype_combo": "Imagery source",
             "simbrief_userid_edit": "SimBrief pilot ID",
             "max_zoom_mode_combo": "Maximum detail mode",
+            "chunk_store_check": "Pack downloaded imagery into a few files",
+            "native_direct_reads_check": "Read cached textures in native code",
+            "native_open_check": "Also answer texture opens in native code",
+            "partial_direct_reads_check": (
+                "Serve distant textures from partly filled cache files"
+            ),
+            "provider_broker_autoscale_check": (
+                "Start extra download processes only when needed"
+            ),
             "webui_port_edit": "Web interface port",
             "xplane_udp_port_edit": "X-Plane UDP port",
         }
@@ -1358,6 +1382,7 @@ class ConfigUI(QMainWindow):
         self.categorized_settings_page.add_category(
             "Advanced",
             [
+                self.cached_textures_group,
                 self.dds_settings_group,
                 self.partial_dds_settings_group,
                 self.pipeline_settings_group,
@@ -2762,6 +2787,10 @@ class ConfigUI(QMainWindow):
                 "fetch_threads_spinbox": 32,
                 "threading_check": True,
                 "winfsp_check": True,
+                "native_direct_reads_check": True,
+                "native_open_check": True,
+                "partial_direct_reads_check": True,
+                "provider_broker_autoscale_check": True,
             },
         }
         if category == "Imagery":
@@ -3161,6 +3190,7 @@ class ConfigUI(QMainWindow):
                 "_update_prefetch_controls",
                 "_update_predictive_dds_controls",
                 "_update_fallback_extends_control",
+                "_update_cached_texture_controls",
                 "_update_pipeline_controls",
                 "_update_builder_concurrency_labels",
                 "_update_buffer_pool_label",
@@ -4790,6 +4820,30 @@ class ConfigUI(QMainWindow):
         file_cache_layout.addWidget(self.file_cache_label)
         cache_layout.addLayout(file_cache_layout)
 
+        # Packed imagery ([cache] chunk_store)
+        self.chunk_store_check = QCheckBox(
+            "Pack downloaded imagery into a few files (recommended)"
+        )
+        self.chunk_store_check.setChecked(
+            self._config_flag(self.cfg.cache, "chunk_store", True)
+        )
+        self.chunk_store_check.setObjectName("chunk_store")
+        self.chunk_store_check.setToolTip(
+            "Keeps downloaded imagery in one database file per 10 degree\n"
+            "square of the map instead of one file per image: far less CPU,\n"
+            "antivirus work and disk space. An older cache is moved over in\n"
+            "the background while you are not flying."
+        )
+        cache_layout.addWidget(self.chunk_store_check)
+        chunk_store_note = QLabel(
+            "Off: one file per image, as in AutoOrtho 3.4 and older. Imagery "
+            "that is already packed is not used while this is off, so it is "
+            "downloaded again."
+        )
+        chunk_store_note.setWordWrap(True)
+        chunk_store_note.setProperty("textRole", "secondary")
+        cache_layout.addWidget(chunk_store_note)
+
         # Auto clean checkbox row
         auto_clean_layout = QHBoxLayout()
         self.auto_clean_cache_check = QCheckBox("Auto clean file cache on AutoOrtho exit")
@@ -5292,6 +5346,75 @@ class ConfigUI(QMainWindow):
         partial_dds_layout.addLayout(partial_cache_layout)
 
         self.settings_layout.addWidget(partial_dds_group)
+
+        # Cached Textures: native reads and opens, and serving distant
+        # textures from partly filled files ([streaming]).
+        cached_group = QGroupBox("Cached Textures")
+        self.cached_textures_group = cached_group
+        cached_layout = QVBoxLayout(cached_group)
+        cached_intro = QLabel(
+            "Textures that are ready in the cache are handed to X-Plane "
+            "straight from their file. If cached textures look missing or "
+            "broken, turn off the second option first, then the first, and "
+            "please open an issue. Changes apply when streaming starts."
+        )
+        cached_intro.setWordWrap(True)
+        cached_intro.setProperty("textRole", "secondary")
+        cached_layout.addWidget(cached_intro)
+
+        self.native_direct_reads_check = QCheckBox(
+            "Read cached textures in native code (faster)"
+        )
+        self.native_direct_reads_check.setChecked(
+            self._config_flag(self.cfg.streaming, "native_direct_reads", True)
+        )
+        self.native_direct_reads_check.setObjectName("native_direct_reads")
+        self.native_direct_reads_check.setToolTip(
+            "X-Plane's reads of textures that are complete in the cache are\n"
+            "answered without Python. Faster when X-Plane loads many\n"
+            "textures at once.\n\n"
+            "Recommended: On."
+        )
+        cached_layout.addWidget(self.native_direct_reads_check)
+
+        native_open_row = QHBoxLayout()
+        native_open_row.addSpacing(24)
+        self.native_open_check = QCheckBox(
+            "Also answer texture opens in native code"
+        )
+        self.native_open_check.setChecked(
+            self._config_flag(self.cfg.streaming, "native_open", True)
+        )
+        self.native_open_check.setObjectName("native_open")
+        self.native_open_check.setToolTip(
+            "X-Plane opens a texture about seven times for each time it reads\n"
+            "it. With this on, only the opens that read reach Python.\n"
+            "Needs the option above and the Fixed maximum zoom mode.\n\n"
+            "Recommended: On."
+        )
+        native_open_row.addWidget(self.native_open_check)
+        native_open_row.addStretch()
+        cached_layout.addLayout(native_open_row)
+        self.native_direct_reads_check.toggled.connect(
+            self._update_cached_texture_controls
+        )
+        self._update_cached_texture_controls()
+
+        self.partial_direct_reads_check = QCheckBox(
+            "Serve distant textures from partly filled cache files"
+        )
+        self.partial_direct_reads_check.setChecked(
+            self._config_flag(self.cfg.streaming, "partial_direct_reads", True)
+        )
+        self.partial_direct_reads_check.setObjectName("partial_direct_reads")
+        self.partial_direct_reads_check.setToolTip(
+            "A distant texture is served straight from its cache file when\n"
+            "the file holds the detail X-Plane asks for, even though its full\n"
+            "resolution was never downloaded.\n\n"
+            "Recommended: On."
+        )
+        cached_layout.addWidget(self.partial_direct_reads_check)
+        self.settings_layout.addWidget(cached_group)
 
         # Prefetch Settings Sub-section
         prefetch_header = QLabel("Prefetching")
@@ -5939,6 +6062,25 @@ class ConfigUI(QMainWindow):
         queue_timeout_layout.addWidget(self.provider_queue_timeout_spinbox)
         queue_timeout_layout.addStretch()
         autoortho_layout.addLayout(queue_timeout_layout)
+
+        self.provider_broker_autoscale_check = QCheckBox(
+            "Start extra download processes only when needed"
+        )
+        self.provider_broker_autoscale_check.setChecked(
+            self._config_flag(
+                self.cfg.autoortho, "provider_broker_autoscale", True
+            )
+        )
+        self.provider_broker_autoscale_check.setObjectName(
+            "provider_broker_autoscale"
+        )
+        self.provider_broker_autoscale_check.setToolTip(
+            "One download process runs in cruise. More start while X-Plane\n"
+            "loads a lot of scenery, and stop again after five calm minutes.\n"
+            "Off: every download process runs all the time.\n\n"
+            "Recommended: On. Applies when streaming starts."
+        )
+        autoortho_layout.addWidget(self.provider_broker_autoscale_check)
 
         self.provider_adaptive_check = QCheckBox(
             "Adapt concurrency to each imagery provider"
@@ -8914,6 +9056,13 @@ class ConfigUI(QMainWindow):
             )
             self.dynamic_zoom_summary.setText(text)
 
+    def _update_cached_texture_controls(self, *_):
+        """Native opens need native reads: grey the option out without them."""
+        if hasattr(self, "native_open_check"):
+            self.native_open_check.setEnabled(
+                self.native_direct_reads_check.isChecked()
+            )
+
     def _update_fallback_extends_control(self):
         """Update enabled state of fallback_extends_budget and timeout based on fallback level.
         
@@ -10787,6 +10936,33 @@ class ConfigUI(QMainWindow):
         self.show_error.emit(f"Failed to install {region_id}:\n{error_msg}")
         self.on_download_finished(region_id, False)
 
+    @staticmethod
+    def _config_flag(section, key, default):
+        """A boolean setting, whether the config holds it as text or bool."""
+        value = getattr(section, key, default)
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes", "on")
+        return bool(value)
+
+    def _chunk_store_setting_changed(self):
+        """Packed imagery turned on or off: stop or start the conversion.
+
+        While a flight runs the conversion is paused anyway, and it is
+        configured again after the flight. Otherwise a conversion must not
+        go on moving files into a store that is no longer used.
+        """
+        if getattr(self, "running", False):
+            return
+        stop = getattr(self, "_stop_chunk_converter", None)
+        start = getattr(self, "_start_chunk_converter", None)
+        if stop is None or start is None:
+            return
+        try:
+            stop()
+            start()
+        except Exception as exc:
+            log.warning("Could not apply the packed imagery setting: %s", exc)
+
     def save_config(self, persist=True, refresh_scenery=True):
         """Copy UI values to config, optionally persisting them to disk."""
         self.ready.clear()
@@ -10807,6 +10983,11 @@ class ConfigUI(QMainWindow):
             self.simheaven_config_changed_session = True
 
         self.cfg.cache.auto_clean_cache = self.auto_clean_cache_check.isChecked()
+        if hasattr(self, "chunk_store_check"):
+            chunk_store_was = self._config_flag(self.cfg.cache, "chunk_store", True)
+            self.cfg.cache.chunk_store = self.chunk_store_check.isChecked()
+            if chunk_store_was != self.cfg.cache.chunk_store:
+                self._chunk_store_setting_changed()
         self.cfg.autoortho.using_custom_tiles = self.using_custom_tiles_check.isChecked()
 
         # Windows specific
@@ -10893,6 +11074,16 @@ class ConfigUI(QMainWindow):
             )
             self.cfg.autoortho.persist_partial_dds_cache = (
                 self.persist_partial_dds_cache_check.isChecked()
+            )
+            self.cfg.streaming.native_direct_reads = (
+                self.native_direct_reads_check.isChecked()
+            )
+            self.cfg.streaming.native_open = self.native_open_check.isChecked()
+            self.cfg.streaming.partial_direct_reads = (
+                self.partial_direct_reads_check.isChecked()
+            )
+            self.cfg.autoortho.provider_broker_autoscale = (
+                self.provider_broker_autoscale_check.isChecked()
             )
             
             # Prefetch settings

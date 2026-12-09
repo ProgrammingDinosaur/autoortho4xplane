@@ -59,6 +59,7 @@ jobs:
           autoortho/tests/test_home_page.py \
           autoortho/tests/test_flight_plan_page.py \
           autoortho/tests/test_settings_page.py \
+          autoortho/tests/test_settings_new_options.py \
           autoortho/tests/test_setup_wizard.py \
           autoortho/tests/test_quality_steps_dialog.py \
           autoortho/tests/test_accessibility.py \
