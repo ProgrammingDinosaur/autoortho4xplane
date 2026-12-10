@@ -128,12 +128,20 @@ def test_commits_count_rows_bytes_and_touches(store, clock):
     assert store.stats["rows_written"] == 3
 
 
+def _pending(store, writes):
+    """Writes as the writer meets them: each the pending entry of its key (a
+    write that is no longer one is skipped, B1)."""
+    for write in writes:
+        store._pending[write.key] = write
+    return writes
+
+
 def test_a_batch_over_two_bands_is_two_commits(store):
     far = 1 << 14  # another ZL12 band at ZL16
-    store._commit([
+    store._commit(_pending(store, [
         chunk_store._Write(("BI", 16, 0, 0), chunk_store.STATUS_DATA, _jpeg("a", 50), 1),
         chunk_store._Write(("BI", 16, far, far), chunk_store.STATUS_DATA, _jpeg("b", 60), 1),
-    ])
+    ]))
     assert chunk_store.band_for(0, 0, 16) != chunk_store.band_for(far, far, 16)
     assert store.stats["commits"] == 2
     assert store.stats["batches"] == 1
@@ -142,9 +150,9 @@ def test_a_batch_over_two_bands_is_two_commits(store):
 
 def test_a_failed_commit_counts_nothing(store, monkeypatch):
     monkeypatch.setattr(chunk_store._Band, "run", lambda self, function, default=None: default)
-    store._commit([
+    store._commit(_pending(store, [
         chunk_store._Write(("BI", 16, 0, 0), chunk_store.STATUS_DATA, _jpeg("a", 50), 1),
-    ])
+    ]))
     assert store.stats["commits"] == 0
     assert store.stats["data_bytes_written"] == 0
     assert store.stats["batches"] == 1

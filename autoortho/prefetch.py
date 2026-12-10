@@ -2122,8 +2122,10 @@ class PrefetchCoordinator:
                 )
                 chunk.prefetch = True
                 chunk.prefetch_imminent = candidate.imminent
-            # For download accounting (download_ledger.py).
-            chunk.fetch_purpose = "sharp"
+            # For download accounting (download_ledger.py); a download a read
+            # already queued keeps the read's label.
+            if not (getattr(chunk, "in_queue", False) or getattr(chunk, "in_flight", False)):
+                chunk.fetch_purpose = "sharp"
             status = self.chunk_getter.submit_prefetch(
                 chunk,
                 timeout=(5, 10),
@@ -2265,7 +2267,12 @@ class PrefetchCoordinator:
             self._metric("prefetch_candidates_already_cached")
             self._finish_candidate(candidate, CandidateState.COMPLETE)
             return None
-        tile = self.tile_cacher._open_tile(
+        # An open of ours, not X-Plane's (a tile kept after a level build
+        # stays counted as kept).
+        opener = getattr(self.tile_cacher, "_open_tile_background", None)
+        if not callable(opener):
+            opener = self.tile_cacher._open_tile
+        tile = opener(
             key.tile_row,
             key.tile_col,
             key.resolved_maptype,

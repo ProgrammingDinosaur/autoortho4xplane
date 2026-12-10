@@ -79,7 +79,7 @@ from autoortho import paging_model, read_pattern, read_trace  # noqa: E402
 TEXTURE_RE = re.compile(r".*/(\d+)[-_](\d+)[-_]((?!ZL)\S*?)(\d{2})\.dds$", re.IGNORECASE)
 HEADER = 128
 READY_TIERS = {"direct", "partial", "native"}
-FALLBACK_TIERS = {"direct_to_live", "partial_to_live"}
+FALLBACK_TIERS = {"direct_to_live", "partial_to_live", "standin"}
 # A position older than this says nothing about where the aircraft is.
 POSITION_MAX_AGE_S = 5.0
 # The width X-Plane counts in if it counts levels from the top of the file.

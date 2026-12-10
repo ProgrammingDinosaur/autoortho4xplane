@@ -483,7 +483,9 @@ class ProcessTreeSampler:
                 "other_bytes": 0, "page_faults": 0, "ctx_switches": 0})
             cell["processes"] += 1
             for name in cell:
-                if name != "processes":
+                # Only the numbers (not the census added below for an earlier
+                # process of this role).
+                if name not in ("processes", "threads_by_group"):
                     cell[name] += p[name]
             for group, values in (p.get("threads_by_group") or {}).items():
                 into = cell.setdefault("threads_by_group", {}).setdefault(

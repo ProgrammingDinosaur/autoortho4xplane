@@ -236,7 +236,7 @@ def test_a_native_level_build_stops_waiting_without_counting_a_fallback(
     tmp_path, monkeypatch, before_flight, bumps
 ):
     """The base wait (R18) and every whole-level build wait here; the Python
-    pass that follows serves the stand-in and counts it."""
+    pass that follows serves the stand-in and counts it, its cut wait too."""
     monkeypatch.setattr(getortho, "dynamic_dds_cache", None)
     tile = getortho.Tile(0, 0, "BI", 16, cache_dir=str(tmp_path), max_zoom=16)
     chunks = [_chunk(tmp_path, col=i % 2, row=i // 2, zoom=12) for i in range(1)]
@@ -255,8 +255,8 @@ def test_a_native_level_build_stops_waiting_without_counting_a_fallback(
     start = time.monotonic()
     assert tile._try_native_mipmap_build(level, time_budget=budget, maxwait=60.0) is False
     assert time.monotonic() - start < 1.0
-    assert "read_stall_cut_ms" in bumps and "native_mipmap_threshold_miss" in bumps
-    assert "read_stall_fallbacks" not in bumps
+    assert "native_mipmap_threshold_miss" in bumps
+    assert "read_stall_fallbacks" not in bumps and "read_stall_cut_ms" not in bumps
     assert chunks[0]._stall_kept and not chunks[0].cancelled
     tile.close()
 

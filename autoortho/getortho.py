@@ -7968,7 +7968,10 @@ class SpatialPrefetcher:
         try:
             # Use _open_tile() to properly increment refs (balanced with _close_tile below)
             # This ensures prefetched tiles don't accumulate refs and block eviction.
-            tile = self._tile_cacher._open_tile(row, col, maptype, zoom)
+            opener = getattr(self._tile_cacher, "_open_tile_background", None)
+            if not callable(opener):
+                opener = self._tile_cacher._open_tile
+            tile = opener(row, col, maptype, zoom)
             if not tile:
                 return 0, True
             
@@ -11840,8 +11843,11 @@ def _stalled_wait_ends(chunks, deadline, count_read=True):
     try:
         cut_ms = max(0, int((deadline - now) * 1000))
         if count_read:
+            # Only the pass that serves the read counts it: a native level
+            # build's cut (count_read False) is followed by the Python pass,
+            # which cuts the same images again.
             bump("read_stall_fallbacks")
-        bump("read_stall_cut_ms", cut_ms)
+            bump("read_stall_cut_ms", cut_ms)
         log.info(
             f"Read stopped waiting for {len(pending)} stalled image(s) "
             f"({pending[0]}), {cut_ms} ms before its deadline; served from "
@@ -12908,6 +12914,9 @@ class Chunk(object):
         self.retry_count = 0
         self.broker_timeout_count = 0
         self._broker_request_id = None
+        # The stall cap's marks are for one download cycle.
+        self._stall_kept = False
+        self._read_wait_since = None
         self.ready.clear()
         self.download_started.clear()
         with self._settled_callbacks_lock:
@@ -17802,8 +17811,24 @@ class Tile(object):
                     chunk.priority = _calculate_spatial_priority(
                         chunk.row, chunk.col, chunk.zoom, base_priority
                     )
-                
+
+                want = chunk.priority
                 chunk_getter.submit(chunk)
+                if self._is_live and (
+                    getattr(chunk, "in_queue", False) or getattr(chunk, "in_flight", False)
+                ) and (
+                    getattr(chunk, "prefetch", False)
+                    or getattr(chunk, "priority", want) > want
+                ):
+                    # A prefetch of this texture (the ter warm, the start
+                    # ring) queued it at the same moment: this read waits
+                    # for it now.
+                    promote = getattr(chunk_getter, "promote", None)
+                    if promote is not None:
+                        try:
+                            promote(chunk, want)
+                        except Exception:
+                            pass
                 data_updated = True
             else:
                 if TRACE_READS:
@@ -19587,17 +19612,42 @@ class Tile(object):
         if ready_count < total_chunks * min_ratio and need_cache_read:
             # Check if we have time budget for downloads
             if time_budget and not time_budget.exhausted:
-                # Submit download requests for missing chunks
+                # Submit download requests for missing chunks. A live read
+                # (whole small levels go here since IN-2) queues them at its
+                # band's priority, as get_img does, and raises the ones a
+                # prefetch already queued, as the row path does.
+                live_build = build_priority == PRIORITY_LIVE
+                band = getattr(self, "_read_band", None) if live_build else None
+                use_band = band is not None and streaming_options.flag("band_priorities")
+                promote = getattr(chunk_getter, "promote", None) if live_build else None
                 missing_chunks_indices = []
                 for i in need_cache_read:
                     chunk = chunks[i]
                     if jpeg_datas[i] is None and self._is_live:
                         _revive_for_request(chunk)
                     if jpeg_datas[i] is None and not chunk.ready.is_set():
+                        want = 0  # High priority
+                        if use_band:
+                            try:
+                                want = wait_bands.chunk_priority(
+                                    band, mipmap
+                                ) + _calculate_spatial_priority(
+                                    chunk.row, chunk.col, chunk.zoom, 0
+                                ) / 20.0
+                            except Exception:
+                                want = 0
                         # Submit for download if not already in queue
                         if not getattr(chunk, 'in_queue', False) and not getattr(chunk, 'in_flight', False):
-                            chunk.priority = 0  # High priority
+                            chunk.priority = want
+                            if live_build:
+                                chunk.prefetch = False
                             chunk_getter.submit(chunk)
+                        elif promote is not None:
+                            # Queued ahead of need: this read waits for it now.
+                            try:
+                                promote(chunk, want)
+                            except Exception:
+                                pass
                         missing_chunks_indices.append(i)
                 
                 if missing_chunks_indices:
@@ -22011,7 +22061,12 @@ class TileCacher(object):
                 self._touch_tile(idx, tile)
         return tile
 
-    def _open_tile(self, row, col, map_type, zoom):
+    def _open_tile_background(self, row, col, map_type, zoom):
+        """``_open_tile`` for our own prefetchers: not an open by X-Plane, so a
+        tile kept after a level build stays counted as kept."""
+        return self._open_tile(row, col, map_type, zoom, by_xplane=False)
+
+    def _open_tile(self, row, col, map_type, zoom, by_xplane=True):
         map_type = self._resolve_maptype(row, col, map_type, zoom)
         idx = self._to_tile_id(row, col, map_type, zoom)
 
@@ -22061,7 +22116,8 @@ class TileCacher(object):
                 reopened = True
 
             tile.refs += 1
-            _kept_tile_opened(tile)
+            if by_xplane:
+                _kept_tile_opened(tile)
         if reopened:
             # Outside tc_lock: takes tile-level locks. The ref taken above
             # keeps the tile from being evicted meanwhile.

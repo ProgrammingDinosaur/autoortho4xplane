@@ -1911,13 +1911,19 @@ class DynamicDDSCache:
                     if success:
                         self._bump(f"partial_rows_persisted_{reason}")
                     if success and item.get("queued") is not None:
-                        # Row built to servable from the file (prediction
-                        # plan, "P0 in detail").
                         waited_ms = int((time.monotonic() - item["queued"]) * 1000)
-                        self._bump("row_servable_ms_total", waited_ms)
-                        self._bump("row_servable_count")
-                        if waited_ms > 1000:
-                            self._bump("row_servable_over_1s")
+                        # Queue to file, by why the row was written.
+                        self._bump(f"row_file_ms_total_{reason}", waited_ms)
+                        self._bump(f"row_file_count_{reason}")
+                        if reason != "after_grace":
+                            # Row built to servable from the file (prediction
+                            # plan, "P0 in detail"). A row held for its grace
+                            # was servable from the queue all along, so its
+                            # wait is not counted here.
+                            self._bump("row_servable_ms_total", waited_ms)
+                            self._bump("row_servable_count")
+                            if waited_ms > 1000:
+                                self._bump("row_servable_over_1s")
                     self._call_row_callback(
                         item.get("completion_callback"), success, row_index)
             finally:
@@ -2888,16 +2894,18 @@ class DynamicDDSCache:
         populated = existing.get("populated_mipmaps") or []
         if not populated or 0 in populated:
             return False
-        dds = tile.dds
-        if (existing.get("w"), existing.get("h"), existing.get("mm")) != (
-                dds.width, dds.height, dds.mipMapCount):
-            return False
         try:
+            dds = tile.dds
+            if (existing.get("w"), existing.get("h"), existing.get("mm")) != (
+                    dds.width, dds.height, dds.mipMapCount):
+                return False
             if os.path.getsize(dds_path) != size:
                 return False
-        except OSError:
+            return not self._is_stale(existing, tile, dds_path)
+        except (AttributeError, TypeError, OSError):
+            # The tile closed meanwhile, or the file went: the whole-file
+            # path stores it instead.
             return False
-        return not self._is_stale(existing, tile, dds_path)
 
     @profiled_stage("cache.dds_store_coarser", tile_arg=1)
     def _store_coarser_levels(self, tile, max_zoom, dds_bytes):

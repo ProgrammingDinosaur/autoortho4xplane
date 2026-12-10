@@ -2643,7 +2643,10 @@ class AutoOrtho(Operations):
             return self._read(path, length, offset, fh)
         direct = self._direct.get(fh) if fh else None
         tier = "live"
-        if direct is not None and not direct.live:
+        if direct is not None and direct.standin_size:
+            # A stand-in of the size X-Plane was told: not the cache's bytes.
+            tier = "standin"
+        elif direct is not None and not direct.live:
             tier = "partial" if getattr(direct.texture, "finest_level", 0) else "direct"
         started = time.monotonic()
         # A live read leaves what it served on this thread (read_outcome_pop):

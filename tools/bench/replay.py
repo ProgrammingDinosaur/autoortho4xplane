@@ -913,6 +913,20 @@ def launch_worker(root: str, mountpoint: str, home: str | None, log_file: str) -
     )
 
 
+def safe_resources(sampler: ProcessTreeSampler, replayer: Replayer) -> dict:
+    """:func:`phase_resources`, or the plain summary with the error: an add-on
+    must never cost a two-hour run its result."""
+    try:
+        return phase_resources(sampler, replayer)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            summary = sampler.summary()
+        except Exception as inner:  # noqa: BLE001
+            summary = {"summary_error": repr(inner)}
+        summary["phase_resources_error"] = repr(exc)
+        return summary
+
+
 def phase_resources(sampler: ProcessTreeSampler, replayer: Replayer) -> dict:
     """The sampler's summary of the run, with the loading screen and the
     flight apart (``by_phase``, at the trace's first position on the
@@ -1039,7 +1053,11 @@ def main(argv=None) -> int:
         negative = sorted(name for name, value in counters.items() if value < 0)
         if negative:
             failures.append(f"counters went down: {', '.join(negative)}")
-    reads = replayer.summary()
+    try:
+        reads = replayer.summary()
+    except Exception as exc:  # noqa: BLE001  (keep the run's counters and resources)
+        reads = {"errors": 0, "summary_error": repr(exc)}
+        failures.append(f"read summary failed: {exc!r}")
     reads["native_put_back"] = native  # None: replayed as recorded (--no-native-reads)
     if reads["errors"]:
         failures.append(f"{reads['errors']} texture opens or reads failed")
@@ -1059,7 +1077,7 @@ def main(argv=None) -> int:
         # of the PC's other load during the run must leave out.
         "harness_cpu_s": round(time.process_time(), 2),
         "reads": reads,
-        "resources": phase_resources(sampler, replayer),
+        "resources": safe_resources(sampler, replayer),
         "counters": counters,
         # Every counter, and the app's STATS as they were at both ends.
         "counters_all": (all_counter_deltas(stats_before, stats_after)
