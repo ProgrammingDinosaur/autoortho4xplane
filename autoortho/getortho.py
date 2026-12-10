@@ -12343,6 +12343,36 @@ class Chunk(object):
         bump('chunk_cancelled')
 
 
+# A level of this many images or fewer is built whole on its first partial
+# read (Tile._whole_level_first_read; OrthoStreamXP gap plan, IN-2).
+SMALL_LEVEL_MAX_IMAGES = 16
+# Live reads at least this long count as waits by level and by what the
+# prefetch ledger knew of the tile (Tile._note_live_wait).
+LIVE_WAIT_MIN_US = 50_000
+# Upper bounds, in seconds, of the buckets of a level-0 open's read time
+# (``mm0_open_read_ms_b0`` .. ``_b5``; the last holds longer ones).
+MM0_OPEN_READ_BUCKETS_S = (0.1, 0.3, 1.0, 3.0, 10.0)
+
+# What the last live read on this thread was served as, for the read trace:
+# ``(served, built, band)``, set by Tile._read_dds_bytes_budgeted and taken
+# by autoortho_fuse's read() with read_outcome_pop(). ``served`` is
+# ``real``, ``standin`` or ``flat`` (Tile._served_kind), ``header`` for a
+# header chunk, None for a read of no level; ``built`` whether its bytes were
+# all built when it arrived; ``band`` its wait band (None: none).
+_read_outcome = threading.local()
+
+
+def read_outcome_pop():
+    """This thread's last live read outcome (see ``_read_outcome``), or None.
+
+    Clears it, so a read answered elsewhere (a cache file, a fallback) never
+    carries an older read's outcome.
+    """
+    outcome = getattr(_read_outcome, "v", None)
+    _read_outcome.v = None
+    return outcome
+
+
 class MipmapBuildCoordinator:
     """Coordinate full and row-scoped mipmap builds without holding I/O locks."""
 
@@ -15477,7 +15507,9 @@ class Tile(object):
             return True
 
         mm = self.dds.mipmap_list[mipmap]
-        if length >= mm.length:
+        if length >= mm.length or self._whole_level_first_read(mipmap):
+            if length < mm.length:
+                bump(f"small_level_whole_build_l{mipmap}")
             self.get_mipmap(mipmap, time_budget=time_budget)
             return True
 
@@ -15832,6 +15864,7 @@ class Tile(object):
         # read could have been answered from a file (in-place texture plan,
         # gate R). Counted with its time at the end.
         built_at_arrival = self._needed_range_built(offset, request_end, first_needed)
+        self._note_read_arrival(wanted, header_chunk, built_at_arrival)
         if streaming_options.flag("wait_bands") and not header_chunk:
             # The finest level this read builds (the loop below builds every
             # level from here on that the read overlaps).
@@ -15906,6 +15939,7 @@ class Tile(object):
                 # once every row is exact; this read's own rows may be.
                 real = real_from_level == 0 or bool(mm0_served_exact)
             bump("reads_wanted_real" if real else "reads_wanted_standin")
+            bump(f"reads_wanted_{'real' if real else 'standin'}_mm{min(wanted, 5)}")
             if not real and wanted <= 1:
                 # Near reads answered with coarser imagery, by wait policy.
                 bump(f"wait_policy_{wait_policy.current()}_near_standins")
@@ -15954,6 +15988,10 @@ class Tile(object):
             kind = "built" if built_at_arrival else "waited"
         bump(f"live_reads_{kind}")
         bump(f"live_read_us_{kind}_total", int((time.monotonic() - read_started) * 1e6))
+        self._note_read_outcome(
+            kind, offset, offset + len(data), needed_start, first_needed,
+            wanted, built_at_arrival, read_band, read_starting, read_started,
+        )
         return self._recolour(data, offset)
 
     def _needed_range_built(self, offset, end, first_needed):
@@ -15973,6 +16011,282 @@ class Tile(object):
             except Exception:
                 return False
         return True
+
+    def _whole_level_first_read(self, mipmap):
+        """Whether a partial read of ``mipmap`` builds the whole level
+        (OrthoStreamXP gap plan, IN-2).
+
+        A level of ``SMALL_LEVEL_MAX_IMAGES`` images or fewer that is not
+        built yet is built whole on its first partial read, as OrthoStreamXP
+        does. X-Plane reads on to the end of the file, so a build of the
+        read's own rows left the open's next read of the level to fetch the
+        rest: two or three network round trips, one after another, per open
+        of a level that was not ready. Levels 1 to the base level only:
+        mipmap 0 streams row by row. Internal flag
+        ``small_level_whole_build`` (on); off restores the row path.
+        """
+        if not streaming_options.flag("small_level_whole_build"):
+            return False
+        dds = self.dds
+        if (
+            dds is None
+            or not 1 <= mipmap <= self.max_mipmap
+            or mipmap >= len(dds.mipmap_list)
+            or dds.mipmap_list[mipmap].retrieved
+        ):
+            return False
+        try:
+            _col, _row, width, height, _zoom, _diff = self._get_quick_zoom(
+                self.max_zoom - mipmap
+            )
+        except Exception:
+            return False
+        return width * height <= SMALL_LEVEL_MAX_IMAGES
+
+    def _served_kind(self, start, end, first_needed):
+        """What the needed bytes ``start .. end`` of a read were served as
+        (OrthoStreamXP gap plan, IN-3): ``real``, ``standin`` (stretched
+        from a coarser zoom or level) or ``flat`` (missing colour), the worst
+        over the levels from ``first_needed`` on that the range covers. None
+        when it covers none.
+
+        Mipmap 0 by its rows' provenance (missing colour is flat, the
+        fallback sources stand-ins); a level above it is flat when it holds
+        missing colour, a stand-in when it was stretched or the range is not
+        built (see ``_served_level_is_real``).
+        """
+        dds = self.dds
+        if dds is None or not dds.mipmap_list or start >= end:
+            return None
+        with self._lock:
+            green = frozenset(self._green_mipmaps)
+        rank = {"real": 0, "standin": 1, "flat": 2}
+        worst = None
+        for mm in dds.mipmap_list:
+            if mm.idx < first_needed:
+                continue
+            s, e = max(start, mm.startpos), min(end, mm.endpos)
+            if s >= e:
+                continue
+            if mm.idx == 0:
+                sources = self._mm0_provenance.summarize_bytes(
+                    s - mm.startpos, e - s, max(1, mm.length // self.chunks_per_col)
+                )
+                if sources.get(pydds.MipmapProvenance.MISSING_COLOR, 0):
+                    kind = "flat"
+                elif any(
+                    sources.get(source, 0)
+                    for source in (
+                        pydds.MipmapProvenance.LOWER_ZL_CACHE,
+                        pydds.MipmapProvenance.LOWER_MIPMAP_MEMORY,
+                        pydds.MipmapProvenance.CASCADE_NETWORK_FALLBACK,
+                    )
+                ):
+                    kind = "standin"
+                else:
+                    kind = "real"
+            elif mm.idx in green:
+                kind = "flat"
+            elif not self._served_level_is_real(mm.idx, s, e):
+                kind = "standin"
+            else:
+                kind = "real"
+            if worst is None or rank[kind] > rank[worst]:
+                worst = kind
+            if worst == "flat":
+                break
+        return worst
+
+    def _note_read_arrival(self, wanted, header_chunk, built_at_arrival):
+        """Statistics of a live read as it arrives, before it builds:
+
+        * at the tile's first read of mipmap 0, how many of its images are
+          at hand (IN-5, ``_note_mm0_presence``);
+        * when the read must build the level it wants (1 or coarser), how
+          far the level builder had got with it (IN-4):
+          ``level_read_job_<state>_l<level>``, ``none`` without a job.
+        """
+        if header_chunk or wanted is None:
+            return
+        try:
+            if wanted == 0:
+                self._note_mm0_presence()
+            elif not built_at_arrival:
+                queue = level_build_queue
+                # state_of comes with the level builder's own counters: an
+                # older builder has none, and every read counts as ``none``.
+                state_of = getattr(queue, "state_of", None)
+                state = None
+                if state_of is not None:
+                    state = state_of(
+                        (int(self.row), int(self.col), self.maptype,
+                         int(self.tilename_zoom)),
+                        int(wanted),
+                    )
+                bump(f"level_read_job_{state or 'none'}_l{int(wanted)}")
+        except Exception as exc:  # statistics only
+            log.debug(f"Read arrival statistics for {self.id} failed: {exc}")
+
+    def _note_mm0_presence(self):
+        """Level-0 images at hand at the tile's first read of mipmap 0
+        (IN-5): ``mm0_first_read_present_b<0..10>``, tenths of the images
+        (b10: all of them). Once per tile.
+
+        Images in the tile's memory, then the chunk store's index for the
+        rest (about 2 ms for 1,024 images): no image is read; old-layout
+        files still being moved into the store are checked by name.
+        ``mm0_first_read_built`` when mipmap 0 is already built,
+        ``mm0_first_read_present_unknown`` without the chunk store (one file
+        check per image would be needed).
+        """
+        if getattr(self, "_mm0_presence_noted", False):
+            return
+        self._mm0_presence_noted = True
+        dds = self.dds
+        if dds is None or not dds.mipmap_list:
+            return
+        if dds.mipmap_list[0].retrieved:
+            bump("mm0_first_read_built")
+            return
+        col, row, width, height, zoom, _diff = self._get_quick_zoom()
+        total = width * height
+        if total <= 0:
+            return
+        grid = self.chunks.get(zoom)
+        held = {}
+        if grid is not None and grid.width == width:
+            held = dict(grid.materialized_items())
+        present = 0
+        keys = []
+        for index in range(total):
+            chunk = held.get(index)
+            if chunk is not None and chunk.ready.is_set() and chunk.data:
+                present += 1
+            else:
+                keys.append((col + index % width, row + index // width))
+        if keys:
+            store = chunk_store.store_for(self.cache_dir) if chunk_store.enabled() else None
+            if store is None:
+                bump("mm0_first_read_present_unknown")
+                return
+            if store.legacy_pending():
+                present += len(chunk_store.chunk_paths_present(
+                    os.path.join(self.cache_dir, f"{c}_{r}_{zoom}_{self.maptype}.jpg")
+                    for c, r in keys
+                ))
+            else:
+                present += len(store.contains_many(self.maptype, zoom, keys))
+        bump(f"mm0_first_read_present_b{min(10, present * 10 // total)}")
+
+    def _note_read_outcome(self, kind, offset, end, needed_start, first_needed,
+                           wanted, built_at_arrival, read_band, read_starting,
+                           read_started):
+        """Statistics of a live read once it is answered (``kind``: header,
+        built or waited; ``end``: the end of the bytes served).
+
+        * Its served kind (``_served_kind``) as ``read_served_<kind>`` and
+          ``read_served_<kind>_<band>`` for every read but a header chunk,
+          and for the read trace (``read_outcome_pop``) (IN-3).
+        * Its time by phase, ``live_reads_<kind>_<phase>`` and
+          ``live_read_us_<kind>_<phase>`` (phase ``start`` while a flight
+          starts, else ``flight``); a read of ``LIVE_WAIT_MIN_US`` or more
+          that waited, by level and in flight by ledger cause
+          (``_note_live_wait``).
+        * The read time of a level-0 open (``_note_mm0_open_time``).
+        """
+        header_chunk = kind == "header"
+        served = "header" if header_chunk else None
+        try:
+            if not header_chunk:
+                served = self._served_kind(needed_start, end, first_needed)
+                if served is not None:
+                    bump(f"read_served_{served}")
+                    bump(f"read_served_{served}_{read_band or 'none'}")
+        except Exception as exc:  # statistics only
+            log.debug(f"Served kind of a read of {self.id} failed: {exc}")
+        _read_outcome.v = (served, bool(built_at_arrival), read_band)
+        try:
+            now = time.monotonic()
+            us = int((now - read_started) * 1e6)
+            starting = read_starting or (read_band is None and flight_is_starting())
+            phase = "start" if starting else "flight"
+            bump(f"live_reads_{kind}_{phase}")
+            bump(f"live_read_us_{kind}_{phase}", us)
+            if kind != "built" and us >= LIVE_WAIT_MIN_US:
+                self._note_live_wait(phase, us, header_chunk, wanted, offset,
+                                     first_needed, now)
+            self._note_mm0_open_time(us, wanted, header_chunk, first_needed,
+                                     offset, end)
+        except Exception as exc:  # statistics only
+            log.debug(f"Live read statistics for {self.id} failed: {exc}")
+
+    def _note_live_wait(self, phase, us, header_chunk, wanted, offset,
+                        first_needed, now):
+        """A live read that waited ``us`` (``LIVE_WAIT_MIN_US`` or more):
+        ``live_wait_us_<phase>_<level>`` and ``live_waits_<phase>_<level>``
+        (level ``hdr`` for a header chunk, ``mm0`` .. ``mm5``, coarser ones
+        in ``mm5``), and in flight what the prefetch ledger had done for the
+        tile (``prefetch_ledger.PrefetchLedger.classify_miss``):
+        ``live_wait_us_flight_<cause>`` and ``live_waits_flight_<cause>``."""
+        if header_chunk:
+            name = "hdr"
+            level = None
+        else:
+            mipmaps = self.dds.mipmap_list
+            level = wanted
+            if level is None:
+                level = max(first_needed, read_pattern.mip_at(mipmaps, offset))
+            level = min(int(level), len(mipmaps) - 1)
+            name = f"mm{min(level, 5)}"
+        bump(f"live_wait_us_{phase}_{name}", us)
+        bump(f"live_waits_{phase}_{name}")
+        if phase == "flight" and level is not None:
+            cause = tile_ledger.classify_miss(
+                prefetch_ledger.ledger_key(self.row, self.col, self.tilename_zoom),
+                level,
+                now,
+            )
+            bump(f"live_wait_us_flight_{cause}", us)
+            bump(f"live_waits_flight_{cause}")
+
+    def _note_mm0_open_time(self, us, wanted, header_chunk, first_needed,
+                            offset, end):
+        """The read time of a level-0 open (IN-5): from the read that wants
+        mipmap 0 to the one that reaches its end, the time of the reads of
+        it, as ``mm0_open_read_ms_b<0..5>`` (bounds
+        ``MM0_OPEN_READ_BUCKETS_S``), ``mm0_open_read_opens`` and
+        ``mm0_open_read_ms_total``. An open that wants mipmap 0 again before
+        the last one reached its end counts ``mm0_open_read_unfinished``."""
+        if wanted != 0 and getattr(self, "_mm0_open_us", None) is None:
+            return  # no level-0 open under way: most reads
+        mm0 = self.dds.mipmap_list[0]
+        unfinished = False
+        with self._lock:
+            total = getattr(self, "_mm0_open_us", None)
+            if wanted == 0:
+                unfinished = total is not None
+                total = 0
+            if (
+                total is None
+                or header_chunk
+                or first_needed != 0
+                or end <= mm0.startpos
+                or offset >= mm0.endpos
+            ):
+                self._mm0_open_us = total
+                total = None
+            else:
+                total += us
+                self._mm0_open_us = total if end < mm0.endpos else None
+        if unfinished:
+            bump("mm0_open_read_unfinished")
+        if total is None or end < mm0.endpos:
+            return
+        seconds = total / 1e6
+        bucket = sum(1 for bound in MM0_OPEN_READ_BUCKETS_S if seconds >= bound)
+        bump(f"mm0_open_read_ms_b{bucket}")
+        bump("mm0_open_read_opens")
+        bump("mm0_open_read_ms_total", int(total / 1000))
 
     def _recolour(self, data, offset):
         """The season's colours applied to served bytes (see colour_table.py)."""

@@ -2343,6 +2343,12 @@ def test_get_bytes_mid_mipmap_read_maps_clamped_source_rows(
         "_maybe_persist_complete_dds",
         lambda: None,
     )
+    # The row path: levels of 16 images or fewer are otherwise built whole on
+    # their first partial read (tests/test_small_level_whole_build.py).
+    monkeypatch.setattr(
+        getortho.streaming_options.CFG.streaming, "small_level_whole_build", False,
+        raising=False,
+    )
 
     expected = {
         2: ((2, 3), (512, 256)),

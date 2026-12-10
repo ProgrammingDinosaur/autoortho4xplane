@@ -48,6 +48,17 @@ path that answered it: ``direct`` or ``partial`` (the cache file),
 the file could not answer and the open switched. ``tid`` is the file system's
 thread; reads in flight on different threads at once show how many X-Plane
 overlaps. ``got`` is the bytes returned.
+A read a live tile answered also carries what it served (from 2026-12-09,
+OrthoStreamXP gap plan, IN-3): ``served`` is ``real``, ``standin`` (stretched
+from a coarser zoom or level) or ``flat`` (missing colour), the worst over
+the levels the read needed, or ``header`` for X-Plane's header chunk, which
+is answered from the base level by design; ``built`` is 1 when all its
+bytes were built when it arrived (a read the cache file could have
+answered, or a tile kept in memory), else 0; ``band`` its wait band
+(``near``, ``middle``, ``far``). None of the three on a read answered by the
+cache file, by native code (real by construction: cache files hold real
+levels only) or by a fallback; no ``served`` on a read of the DDS header
+alone, and no ``band`` on a header chunk.
 
 Lines are written by a background thread ten times a second: the FUSE
 threads only append to a deque. A queue woke that thread for every event, and
