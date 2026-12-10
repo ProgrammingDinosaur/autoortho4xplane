@@ -21,6 +21,20 @@ from .disk_usage import allocated_size
 log = logging.getLogger(__name__)
 
 
+def _count_jpeg_eviction(freed: int) -> None:
+    """STATS ``jpeg_evictions`` and ``jpeg_evicted_bytes`` (OrthoStreamXP gap
+    plan: images evicted by the budget, beside those a saved texture used).
+    Through the DDS cache's counter, which getortho batches; never raises."""
+    if not freed:
+        return
+    try:
+        from .dynamic_dds_cache import DynamicDDSCache
+        DynamicDDSCache._bump("jpeg_evictions")
+        DynamicDDSCache._bump("jpeg_evicted_bytes", int(freed))
+    except Exception:
+        pass
+
+
 def _iter_file_entries(root: str, skip_dirs_containing: Optional[str] = None):
     """Yield an ``os.DirEntry`` for every file under ``root``.
 
@@ -386,7 +400,9 @@ class DiskBudgetManager:
     def _evict_oldest_jpegs(self, bytes_to_free: int) -> int:
         store = self._chunk_store()
         if store is None:
-            return self._evict_oldest_jpeg_files(bytes_to_free)
+            freed = self._evict_oldest_jpeg_files(bytes_to_free)
+            _count_jpeg_eviction(freed)
+            return freed
         freed = 0
         if store.legacy_pending():
             # Old files first: they are the oldest imagery there is.
@@ -396,6 +412,7 @@ class DiskBudgetManager:
                 bytes_to_free - freed,
                 protect=self._protect_chunk if self.protect_jpeg is not None else None,
             )
+        _count_jpeg_eviction(freed)
         return freed
 
     def _evict_oldest_jpeg_files(self, bytes_to_free: int) -> int:
