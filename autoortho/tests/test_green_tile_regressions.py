@@ -944,3 +944,125 @@ def test_clean_rebuild_clears_the_stretched_mark(tmp_path):
     tile._note_mipmaps_built([2, 3], set(), standin=True)
     tile._note_mipmaps_built([2], set())
     assert tile._standin_mipmaps == {3}
+
+
+# ---------------------------------------------------------------------------
+# Stretched levels are not saved as real ones (ready share plan, R23)
+# ---------------------------------------------------------------------------
+
+def _built_with_stretched(tmp_path, level=2):
+    """A tile with every level above 0 built, ``level`` stretched."""
+    tile = _tile(tmp_path, 16, 16)
+    for mm in tile.dds.mipmap_list[1:]:
+        tile.dds.replace_mipmap_dense(mm.idx, b"\x01" * mm.length)
+    tile._note_mipmaps_built([level], set(), standin=True)
+    return tile
+
+
+def _level_chunks(tile, level):
+    grid = tile._get_chunk_grid(tile.max_zoom - level)
+    return grid, grid.ensure_all()
+
+
+def _recording(monkeypatch):
+    cache = _RecordingCache()
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", cache)
+    monkeypatch.setattr(getortho, "_persist_partial_dds", True)
+    bumps = []
+    monkeypatch.setattr(getortho, "bump", lambda key, n=1: bumps.append(key))
+    return cache, bumps
+
+
+def test_level_stretched_while_its_images_were_late_is_left_out(tmp_path, monkeypatch):
+    cache, bumps = _recording(monkeypatch)
+    tile = _built_with_stretched(tmp_path)
+
+    tile._try_incremental_dds_store(1)
+
+    stored = cache.incremental[0][-2]
+    assert 1 in stored and 3 in stored
+    assert 2 not in stored
+    assert "dds_cache_stretched_level_left_out" in bumps
+
+
+def test_level_stretched_where_the_provider_has_nothing_is_kept(tmp_path, monkeypatch):
+    """Where the provider has no imagery at a zoom, the stretched level is
+    the best there will be: leaving it out would rebuild it on every open."""
+    cache, _bumps = _recording(monkeypatch)
+    tile = _built_with_stretched(tmp_path)
+    _grid, chunks = _level_chunks(tile, 2)
+    chunks[0].data = b"jpeg"  # one image came
+    for chunk in chunks[1:]:
+        chunk.permanent_failure = True
+        chunk.failure_reason = "no_imagery"
+
+    tile._try_incremental_dds_store(1)
+
+    assert 2 in cache.incremental[0][-2]
+
+
+def test_not_found_counts_as_nothing_there_and_a_refused_request_does_not(tmp_path, monkeypatch):
+    _recording(monkeypatch)
+    tile = _built_with_stretched(tmp_path)
+    _grid, chunks = _level_chunks(tile, 2)
+    for chunk in chunks:
+        chunk.permanent_failure = True
+        chunk.failure_reason = "404"
+    assert tile._stretched_level_is_final(2)
+
+    chunks[0].failure_reason = "max_total_attempts"  # the network, not the provider
+    assert not tile._stretched_level_is_final(2)
+
+
+def test_chunk_store_record_of_no_imagery_keeps_the_level(tmp_path, monkeypatch):
+    """The images of an open that was served from records were never
+    fetched: the chunk store's record of "no imagery" decides, as for
+    mipmap 0's holes."""
+    cache, _bumps = _recording(monkeypatch)
+    tile = _built_with_stretched(tmp_path)
+    asked = []
+    monkeypatch.setattr(getortho.chunk_store, "enabled", lambda: True)
+
+    def no_imagery_paths(paths):
+        asked.extend(paths)
+        return set(paths)
+
+    monkeypatch.setattr(getortho.chunk_store, "no_imagery_paths", no_imagery_paths)
+
+    tile._try_incremental_dds_store(1)
+
+    assert 2 in cache.incremental[0][-2]
+    grid = tile.chunks[tile.max_zoom - 2]
+    assert len(asked) == grid.logical_length
+    assert asked[0].endswith(f"{grid.col}_{grid.row}_{grid.zoom}_BI.jpg")
+
+
+def test_late_stretched_level_blocks_the_whole_texture_save(tmp_path, monkeypatch):
+    cache, bumps = _recording(monkeypatch)
+    tile = _built_with_stretched(tmp_path, level=3)
+    for mm in tile.dds.mipmap_list:
+        mm.retrieved = True
+
+    assert not tile._maybe_persist_complete_dds()
+    assert cache.stores == []
+    assert "dds_persist_skipped_stretched_lower_mipmap" in bumps
+
+
+def test_level_stretched_by_a_real_read_is_not_saved(
+    no_dynamic_cache, no_downloads, tmp_path, monkeypatch
+):
+    """The whole way: X-Plane reads level 1 before its images came, it is
+    stretched from level 2's, and the file does not get it."""
+    tile = _tile(tmp_path, 16, 16)
+    _write_level_jpegs(tile, tmp_path, 14)  # level 2's images only
+    assert _counted_read(tile, monkeypatch, 1) == ["reads_wanted_standin"]
+    cache, _bumps = _recording(monkeypatch)
+    for mm in tile.dds.mipmap_list[1:]:
+        if not mm.retrieved:
+            tile.dds.replace_mipmap_dense(mm.idx, b"\x01" * mm.length)
+
+    tile._try_incremental_dds_store(1)
+
+    stored = cache.incremental[0][-2]
+    assert 1 not in stored
+    assert 2 in stored

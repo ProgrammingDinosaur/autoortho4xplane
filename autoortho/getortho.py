@@ -10511,6 +10511,9 @@ def stop_predictive_dds() -> None:
 
 # HTTP status codes that indicate permanent failure (no retry)
 PERMANENT_FAILURE_CODES = {400, 401, 404, 405, 406, 410, 451}
+# A chunk's failure_reason when the provider has nothing there (Bing's
+# no-tile answer, or not found), as opposed to a refused or broken request.
+_PROVIDER_LACKS = frozenset({"no_imagery", "404", "410"})
 
 # HTTP status codes that need special handling
 TRANSIENT_FAILURE_CODES = {408, 429, 500, 502, 503, 504}
@@ -12952,6 +12955,12 @@ class Tile(object):
             # sessions; they are rebuilt on the next open instead.
             bump("dds_persist_skipped_green_lower_mipmap")
             return False
+        if self._standin_mipmaps and self._stretched_levels_to_leave_out():
+            # A level stretched because its images were late would stay
+            # blurry in later sessions (R23); the levels that are right are
+            # saved one by one (_try_incremental_dds_store).
+            bump("dds_persist_skipped_stretched_lower_mipmap")
+            return False
         dds_bytes = self.dds.read_at(0, self.dds.total_size)
         if len(dds_bytes) != self.dds.total_size:
             return False
@@ -12998,6 +13007,58 @@ class Tile(object):
             ok = False
         self._no_imagery_check = (fallback, ok, now)
         return ok
+
+    def _stretched_level_is_final(self, level):
+        """Whether ``level``, stretched from a coarser one, is the best there
+        will be (ready share plan, R23).
+
+        It is when every image of its own zoom that it lacks is one the
+        provider has nothing for: the chunk says so, or the chunk store
+        remembers it. A level stretched because its images were late is not:
+        saved, it would stay blurry on every later flight, so it is left out
+        of the file and built again from its images next time.
+        """
+        zoom = self.max_zoom - level
+        with self._lock:
+            grid = self.chunks.get(zoom)
+        if grid is None:
+            # None of its images was asked for in this session (an open
+            # served from records): only the chunk store can tell.
+            if not chunk_store.enabled():
+                return False
+            grid = self._get_chunk_grid(zoom)
+        slots = dict(grid.materialized_items())
+        paths = []
+        for index in range(grid.logical_length):
+            chunk = slots.get(index)
+            if chunk is not None and chunk.data:
+                continue
+            if (
+                chunk is not None
+                and chunk.permanent_failure
+                and str(getattr(chunk, "failure_reason", "")) in _PROVIDER_LACKS
+            ):
+                continue
+            row_offset, col_offset = divmod(index, grid.width)
+            paths.append(os.path.join(
+                self.cache_dir,
+                f"{grid.col + col_offset}_{grid.row + row_offset}_{zoom}_{self.maptype}.jpg",
+            ))
+        if not paths:
+            return True
+        if not chunk_store.enabled():
+            return False
+        try:
+            return len(chunk_store.no_imagery_paths(paths)) == len(paths)
+        except Exception as exc:
+            log.debug(f"No-imagery check for {self.id} mm{level} failed: {exc}")
+            return False
+
+    def _stretched_levels_to_leave_out(self):
+        """The stretched levels that are not final (see above)."""
+        with self._lock:
+            stretched = sorted(self._standin_mipmaps)
+        return {level for level in stretched if not self._stretched_level_is_final(level)}
 
     def _enqueue_dds_persistence(
         self,
@@ -17784,9 +17845,15 @@ class Tile(object):
             mm_offsets = {}
             with self._lock:
                 green = set(self._green_mipmaps)
+                stretched = set(self._standin_mipmaps)
+            leave_out = self._stretched_levels_to_leave_out() if stretched else set()
             for i in range(mipmap, len(self.dds.mipmap_list)):
                 mm = self.dds.mipmap_list[i]
                 if i in green:
+                    continue
+                if i in leave_out:
+                    # Stretched because its images were late (R23).
+                    bump("dds_cache_stretched_level_left_out")
                     continue
                 if mm.retrieved and mm.buffer is not None:
                     data = mm.buffer.read_at(0, mm.length)
