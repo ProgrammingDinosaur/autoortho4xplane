@@ -2249,7 +2249,8 @@ class _native_build_context:
             _active_native_builds -= 1
             _active_native_thread_count -= self._threads
             _native_build_condition.notify_all()
-        _settle_native_team(self._threads)
+        released = _settle_native_team(self._threads)
+        _count_native_build(self._threads, self._priority, released)
         return False
 
 
@@ -2274,19 +2275,21 @@ def _settle_native_team(threads):
     The cap keeps one wide build from taking the whole share. A keeper's
     share is handed on only when its team is freed: the teams of keepers
     that exit are not freed on Windows.
+
+    Returns how many worker threads the freed team had (0: none freed).
     """
     global _native_team_kept
     workers = max(0, int(threads or 1) - 1)
     budget = _native_cpu_budget()
     kept = getattr(_native_team_mine, "workers", None)
     if kept is not None and workers <= kept:
-        return
+        return 0
     with _native_team_lock:
         grow = workers - (kept or 0)
         if workers <= max(1, budget // 4) and _native_team_kept + grow <= budget:
             _native_team_mine.workers = workers
             _native_team_kept += grow
-            return
+            return 0
         if kept is not None:
             # Freed below, so its share can go to another thread.
             del _native_team_mine.workers
@@ -2296,8 +2299,58 @@ def _settle_native_team(threads):
     try:
         if release is not None and release():
             bump("native_teams_released")
+            bump("native_team_workers_released", workers)
+            return workers
     except Exception as exc:
         log.debug(f"Releasing this thread's OpenMP team failed: {exc}")
+    return 0
+
+
+# Native builds get no more threads than the images they build (the CPU row
+# of the OrthoStreamXP gap plan). AO_NATIVE_THREADS_BY_WORK=0: off.
+NATIVE_THREADS_BY_WORK = os.environ.get("AO_NATIVE_THREADS_BY_WORK", "1").strip() != "0"
+
+
+def _threads_for_work(cap, chunk_count):
+    """The thread cap of a native build of ``chunk_count`` images.
+
+    ``cap``: the caller's own cap (None or 0: none). A thread decodes whole
+    images, so threads beyond the image count only cost a team: on ref1
+    7,046 builds of 16 images or fewer ran on 14 threads, 5,685 of them
+    single-image builds, and many teams were freed and made again.
+    """
+    if not NATIVE_THREADS_BY_WORK:
+        return cap
+    try:
+        work = max(1, int(chunk_count))
+    except (TypeError, ValueError):
+        return cap
+    limit = int(cap) if cap else _native_cpu_budget()
+    if work >= limit:
+        return cap
+    try:
+        bump("native_threads_capped_by_work")
+    except Exception:  # statistics only
+        pass
+    return work
+
+
+def _count_native_build(threads, priority, released):
+    """Native builds and their threads (the average team size), and the
+    teams freed after them by the build's priority: live (X-Plane waits for
+    it, read-ahead included) or background (prefetch, the level builder,
+    repairs)."""
+    try:
+        counts = {
+            "native_builds": 1,
+            "native_build_threads_total": max(1, int(threads or 1)),
+        }
+        if released:
+            lane = "live" if priority < PRIORITY_PREFETCH else "background"
+            counts[f"native_teams_released_{lane}"] = 1
+        bump_many(counts)
+    except Exception as exc:  # statistics only
+        log.debug(f"Native build count failed: {exc}")
 
 
 def _defer_background_build_if_live(tile=None):
@@ -6353,6 +6406,10 @@ def _publish_tile_buffers(tiles):
         pid = os.getpid()
         set_stat(f"tile_buffer_bytes_open:{pid}", open_bytes)
         set_stat(f"tile_buffer_bytes_closed:{pid}", closed_bytes)
+        # Tiles left in memory after a level build (the guard on fix 2).
+        kept_bytes, kept_count = _kept_built_buffers(tiles)
+        set_stat(f"tile_buffer_bytes_kept_built:{pid}", kept_bytes)
+        set_stat(f"tile_count_kept_built:{pid}", kept_count)
     except Exception as exc:
         log.debug(f"Tile buffer gauge failed: {exc}")
 
@@ -9964,7 +10021,8 @@ def _run_level_job(tile_cacher, job):
     counting as an open. After a build it stays in memory, as X-Plane often
     opens it soon after, unless memory is tight; it was let go after every
     job before, and 721 tiles just loaded left memory at once on ref1
-    (2026-12-09).
+    (2026-12-09). It stays only after a job of a load level, or while the
+    kept tiles' bytes are within their budget (``kept_built_tiles``).
     """
     cache = dynamic_dds_cache
     if cache is None or not _persist_partial_dds or is_shutdown_requested():
@@ -9994,10 +10052,80 @@ def _run_level_job(tile_cacher, job):
         tight = getattr(tile_cacher, "memory_tight", None)
         tile_cacher._release_build_hold(
             tile,
-            evict=built and tight is not None and tight() and not (
+            evict=built and not (
                 queue is not None and queue.has_other_jobs(job)
+            ) and (
+                (tight is not None and tight())
+                or not _may_keep_built_tile(job, tile)
             ),
+            built=built,
         )
+
+
+# Tiles left in memory after a level build (see level_builder.KeptTiles).
+kept_built_tiles = level_builder.KeptTiles()
+
+
+def _level_jobs_before_flight():
+    """For the level builder: X-Plane has not entered the flight yet."""
+    return not is_flight_runtime_allowed()
+
+
+def _tile_level_bytes(tile):
+    """Texture bytes held in the buffers of this tile's levels."""
+    dds = getattr(tile, "dds", None)
+    levels = getattr(dds, "mipmap_list", None) if dds is not None else None
+    total = 0
+    for level in levels or ():
+        try:
+            total += int(level.allocated_bytes())
+        except Exception:
+            pass
+    return total
+
+
+def _may_keep_built_tile(job, tile):
+    """The guard on fix 2: a tile stays after a build of a load level, or
+    while the kept tiles' bytes stay within their budget."""
+    try:
+        kept = kept_built_tiles
+        if job.level >= kept.keep_level_min:
+            return True
+        if kept.may_keep(job.level, tile, _tile_level_bytes(tile)):
+            return True
+        bump("level_build_kept_over_budget")
+        return False
+    except Exception as exc:  # the guard only: keep, as before it
+        log.debug(f"Kept-tile budget check failed: {exc}")
+        return True
+
+
+def _kept_tile_opened(tile):
+    """Something opened a tile kept after a build (``_open_tile``)."""
+    try:
+        if kept_built_tiles.release(tile):
+            bump("level_build_kept_opened")
+    except Exception as exc:  # statistics only
+        log.debug(f"Kept-tile open count failed: {exc}")
+
+
+def _kept_tile_evicted(tile):
+    """A tile kept after a build left memory without an open."""
+    try:
+        if kept_built_tiles.release(tile):
+            bump("level_build_kept_evicted_unopened")
+    except Exception as exc:  # statistics only
+        log.debug(f"Kept-tile eviction count failed: {exc}")
+
+
+def _kept_built_buffers(tiles):
+    """(bytes, count) of these tiles that are kept after a build."""
+    held, count = 0, 0
+    for tile in tiles:
+        if level_builder.KeptTiles.is_kept(tile):
+            held += _tile_level_bytes(tile)
+            count += 1
+    return held, count
 
 
 def _collect_healing_jpegs(tile, missing_indices):
@@ -10497,6 +10625,7 @@ def start_predictive_dds(tile_cacher=None) -> None:
             lambda job: _run_level_job(tile_cacher, job),
             count=bump,
             on_arrived=_level_job_arrived,
+            before_flight=_level_jobs_before_flight,
         )
         level_build_queue.start()
         log.info("Level builder started: prefetched levels are built ahead")
@@ -18312,7 +18441,8 @@ class Tile(object):
                 self._mm0_rows.mark_building(range(self.chunks_per_col))
             with self._source_lease(lease_sources):
                 with _native_build_context(
-                    priority=build_priority, cap=thread_cap
+                    priority=build_priority,
+                    cap=_threads_for_work(thread_cap, total_chunks),
                 ) as threads:
                     result = build_fn(
                         *build_args,
@@ -20188,6 +20318,7 @@ class TileCacher(object):
                     except Exception:
                         pass
                 _ledger_evicted(t)
+                _kept_tile_evicted(t)
                 t.close()
             except Exception:
                 pass
@@ -20632,6 +20763,7 @@ class TileCacher(object):
                 reopened = True
 
             tile.refs += 1
+            _kept_tile_opened(tile)
         if reopened:
             # Outside tc_lock: takes tile-level locks. The ref taken above
             # keeps the tile from being evicted meanwhile.
@@ -20734,13 +20866,16 @@ class TileCacher(object):
         RAM brake halved it: what makes the clean thread poll fast."""
         return self._memory_tight
 
-    def _release_build_hold(self, tile, evict=False):
+    def _release_build_hold(self, tile, evict=False, built=False):
         """End a level build's hold. ``evict``: the build's result is in the
         cache file, so the tile leaves memory unless something else needs it
-        (an open, another hold, or downloads under way)."""
+        (an open, another hold, or downloads under way). ``built``: the hold
+        built a level; a tile that stays is counted as kept after a build."""
         idx = f"{tile.row}_{tile.col}_{tile.maptype}_{tile.tilename_zoom}"
         # Outside tc_lock: takes tile-level locks.
         wanted = (evict or not self.enable_cache) and not tile._has_downloads_under_way()
+        kept_bytes = _tile_level_bytes(tile) if built else 0
+        kept = False
         gone = None
         with self.tc_lock:
             tile._build_holds = max(0, tile._build_holds - 1)
@@ -20751,6 +20886,10 @@ class TileCacher(object):
                 and self.tiles.get(idx) is tile
             ):
                 gone = self.tiles.pop(idx)
+            elif built:
+                kept = self._keep_built_tile(tile, idx, kept_bytes)
+        if kept:
+            bump("level_build_tiles_kept")
         if gone is None:
             return False
         bump("level_build_tiles_released")
@@ -20758,6 +20897,20 @@ class TileCacher(object):
         if prefetch_coordinator is not None:
             prefetch_coordinator.release_live_tile(gone)
         return True
+
+    def _keep_built_tile(self, tile, idx, nbytes):
+        """Under tc_lock: mark a tile that stays after its build, unopened
+        and unheld, as kept (``kept_built_tiles``). True when newly kept."""
+        try:
+            if (
+                tile._build_holds <= 0
+                and tile.refs <= 0
+                and self.tiles.get(idx) is tile
+            ):
+                return kept_built_tiles.keep(tile, nbytes)
+        except Exception as exc:  # statistics only
+            log.debug(f"Kept-tile note failed: {exc}")
+        return False
 
     def _close_prefetch_tile(self, row, col, map_type, zoom):
         """Release a background lease and evict it unless live code owns it."""
