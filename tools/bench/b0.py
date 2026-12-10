@@ -114,6 +114,9 @@ class Run:
     overrides: dict = field(default_factory=dict)
     profile: bool = False
     section: int = 0
+    # Environment variables the app runs with in this run alone (such as
+    # AO_DOWNLOADER), on top of the bench's environment.
+    env: dict = field(default_factory=dict)
 
     @property
     def trace(self) -> str:
@@ -161,8 +164,10 @@ def protocol(rounds: int = 3) -> list:
 
 
 def settings_of(run: Run) -> list:
-    """The settings a run changes, as recorded in ``state.json``."""
-    return sorted(f"{section}.{key}={value}" for (section, key), value in run.overrides.items())
+    """The settings a run changes, as recorded in ``state.json``, and its
+    own environment variables as ``env.NAME=value``."""
+    return sorted([f"{section}.{key}={value}" for (section, key), value in run.overrides.items()]
+                  + [f"env.{name}={value}" for name, value in run.env.items()])
 
 
 def is_done(entry: Optional[dict], run: Optional[Run]) -> bool:
@@ -301,6 +306,32 @@ def other_cores(result_path: str, busy_s: float, wall_s: float):
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return round(max(0.0, busy_s - app - harness) / max(1.0, wall_s), 2)
+
+
+CACHE_PARTS = ("chunks", "dds_cache", "terrain_index")
+
+
+def cache_bytes(cache: str) -> dict:
+    """The bytes a run's cache folder holds: the image store
+    (``chunks/*.sqlite*``), the texture cache (``dds_cache``), the terrain
+    index copied in at the start, everything else, and the total."""
+    out = dict.fromkeys(CACHE_PARTS + ("other",), 0)
+    for folder, _dirs, files in os.walk(cache):
+        rel = os.path.relpath(folder, cache)
+        top = "" if rel == "." else rel.split(os.sep, 1)[0]
+        for name in files:
+            try:
+                size = os.path.getsize(os.path.join(folder, name))
+            except OSError:
+                continue
+            if top == "chunks" and ".sqlite" in name:
+                out["chunks"] += size
+            elif top in ("dds_cache", "terrain_index"):
+                out[top] += size
+            else:
+                out["other"] += size
+    out["total"] = sum(out.values())
+    return out
 
 
 def mounted(mountpoint: str) -> bool:
@@ -456,7 +487,8 @@ class Bench:
         with open(os.path.join(run_dir, "app.out"), "w", encoding="utf-8") as out:
             app = subprocess.Popen(
                 [settings["python"], "-m", "autoortho", settings["root"], mountpoint],
-                cwd=checkout, env=env_for(settings, home), stdout=out, stderr=subprocess.STDOUT,
+                cwd=checkout, env=dict(env_for(settings, home), **run.env), stdout=out,
+                stderr=subprocess.STDOUT,
             )
         if not wait_until(lambda: mounted(mountpoint) or app.poll() is not None, 300.0):
             self.stop_app(app)
@@ -487,12 +519,18 @@ class Bench:
                 proc.kill()
         clean = self.stop_app(app)
         match = re.search(r"^Wrote (.+\.json)$", replay.stdout, re.MULTILINE)
+        try:
+            # What the run left on disk (the writes row's end state).
+            kept = cache_bytes(os.path.join(self.bench, "caches", run.cache))
+        except OSError:
+            kept = None
         result = {
             "side": run.side, "scenario": run.scenario, "label": run.label,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(started)),
             "minutes": round((time.time() - started) / 60.0, 1),
             "replay_rc": replay.returncode, "clean_stop": clean,
             "result": match.group(1) if match else None,
+            "cache_bytes": kept,
         }
         if match:
             result["other_cores"] = other_cores(match.group(1), busy_s, wall_s)
@@ -549,12 +587,15 @@ class Bench:
         self.log("sequence finished")
         return 0
 
-    def smoke(self, side: str) -> int:
+    def smoke(self, side: str, overrides: Optional[dict] = None, env: Optional[dict] = None) -> int:
+        """One short replay of ``side``, with the run settings and
+        environment of the runs it checks when given."""
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        run = Run(f"smoke-{side}-{stamp}", side, "smoke", f"smoke-{side}", f"smoke-{side}-{stamp}")
+        run = Run(f"smoke-{side}-{stamp}", side, "smoke", f"smoke-{side}", f"smoke-{side}-{stamp}",
+                  overrides=dict(overrides or {}), env=dict(env or {}))
         result = self.run_one(run)
         state = self.state()
-        state.setdefault("smoke", []).append(dict(result, id=run.id))
+        state.setdefault("smoke", []).append(dict(result, id=run.id, settings=settings_of(run)))
         self.save_state(state)
         self.log(f"{run.id}: {result['status']}"
                  + (f" ({result.get('why')})" if result.get("why") else ""))

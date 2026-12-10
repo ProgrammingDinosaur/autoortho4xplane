@@ -28,13 +28,32 @@ default is DEBUG).
     python tools/bench/replay.py --attach --mountpoint "X:/.../z_ao_eur" \\
         --trace tools/bench/scenarios/cruise-cold.trace --label B0 --out runs/
 
-Output: one JSON per run, read by ``compare.py``.
+Output: one JSON per run, read by ``compare.py``, and beside it one gzipped
+CSV with every open, read and close as this program saw it
+(``<json base>.ops.csv.gz``, ``OPS_COLUMNS``; ``scorecard.py --ops`` joins it
+to the app's own trace).
+
+The same instrument for any program (OrthoStreamXP gap plan, 2026-12-09):
+reads, waits, percentiles and opens are split at the trace's first aircraft
+position into the loading screen and the flight (``by_phase``, 138.9 s on
+ref1), and by the level each read falls in (``by_level``); the harness's own
+lag behind the trace is measured on every operation. The JSON keeps the
+app's whole STATS dict before and after, the change of every counter
+(``counters_all``), the settings the app ran with (``app_settings``, read
+from the app's home, which the ``--log`` path names) and its ``AO_*``
+environment, and the sampler's CPU, I/O and memory per phase, its 10 s
+timeline and its thread census.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import bisect
+import configparser
+import csv
+import gzip
+import itertools
 import json
 import os
 import queue
@@ -219,6 +238,226 @@ def is_texture(path: str) -> bool:
     return str(path).lower().endswith(".dds")
 
 
+def all_counter_deltas(before: dict, after: dict) -> dict:
+    """The change of every numeric STATS counter without a ``:`` (the per
+    process gauges have one), not only ``COUNTERS``."""
+    out = {}
+    for name, value in after.items():
+        if ":" in name or isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        old = before.get(name, 0)
+        if isinstance(old, bool) or not isinstance(old, (int, float)):
+            old = 0
+        out[name] = value - old
+    return dict(sorted(out.items()))
+
+
+def storable_stats(stats: dict) -> dict:
+    """A STATS dict as the result keeps it: without the broker routing,
+    which carries the IPC tokens of the app's processes."""
+    return {name: value for name, value in stats.items()
+            if "token" not in name.lower() and not (isinstance(value, dict) and "tokens" in value)}
+
+
+# ------------------------------------------------------ phases and levels
+
+# The loading screen runs to the trace's first aircraft position, the flight
+# after it (scorecard.py's rule): the same boundary for every program.
+PHASES = ("loading", "flight")
+WAIT_THRESHOLDS_MS = (("10ms", 10.0), ("100ms", 100.0), ("1s", 1000.0), ("6s", 6000.0))
+# The per-operation file: ``kind`` open, read or close; ``t`` the trace time
+# the operation was due; ``start`` the replay clock when it started and
+# ``lag_ms`` how late that was; ``ms`` how long it took this program;
+# ``open_id`` pairs an open with its reads and close (empty for a read on a
+# handle opened for it alone); ``read`` on a close: whether that open read;
+# ``err`` 1 when the operation failed.
+OPS_COLUMNS = ("kind", "t", "start", "lag_ms", "ms", "path", "offset", "length", "got",
+               "open_id", "read", "err")
+
+
+def phase_boundary(events) -> float | None:
+    """The trace time of the first aircraft position (``pos``), where the
+    loading screen ends; None when the trace has none (all loading)."""
+    for event in events:
+        if event.get("op") == "pos":
+            try:
+                return float(event.get("t", 0.0))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _at(values: list, p: float):
+    """The ``p`` percentile of sorted ``values``, as the run's totals take it."""
+    return values[min(len(values) - 1, int(len(values) * p))] if values else None
+
+
+def _rounded(value, digits):
+    return None if value is None else round(value, digits)
+
+
+def read_stats(ms_values) -> dict:
+    """Count, total, p50/p95/p99/max and the reads over 10 ms, 100 ms, 1 s
+    and 6 s of some read times."""
+    values = sorted(ms_values)
+    row = {"reads": len(values), "read_ms_total": round(sum(values), 1)}
+    for name, p in (("p50", 0.50), ("p95", 0.95), ("p99", 0.99)):
+        row[f"read_ms_{name}"] = _rounded(_at(values, p), 2)
+    row["read_ms_max"] = _rounded(values[-1] if values else None, 2)
+    for name, limit in WAIT_THRESHOLDS_MS:
+        row[f"over_{name}"] = len(values) - bisect.bisect_right(values, limit)
+    return row
+
+
+def lag_stats(lags_ms) -> dict:
+    """How far behind the trace's timeline operations started."""
+    values = sorted(lags_ms)
+    return {
+        "ops": len(values),
+        "lag_ms_p50": _rounded(_at(values, 0.50), 2),
+        "lag_ms_p95": _rounded(_at(values, 0.95), 2),
+        "lag_ms_p99": _rounded(_at(values, 0.99), 2),
+        "lag_ms_max": _rounded(values[-1] if values else None, 2),
+        "lag_s_total": round(sum(values) / 1000.0, 2),
+        "late_over_100ms": len(values) - bisect.bisect_right(values, 100.0),
+        "late_over_1s": len(values) - bisect.bisect_right(values, 1000.0),
+    }
+
+
+def _level_order(name: str):
+    return (0, -1) if name == "hdr" else (2, 0) if name == "None" else (1, int(name))
+
+
+# --------------------------------------------------- the app's settings
+
+# What the app ran with, for every run's JSON: the settings run_p4.py pins
+# to stage 6a's and the builder switch.
+APP_SETTING_KEYS = (
+    ("streaming", "texture_wait_policy"), ("autoortho", "max_zoom"),
+    ("autoortho", "max_zoom_near_airports"), ("autoortho", "max_zoom_mode"),
+    ("cache", "cache_mem_limit"), ("cache", "file_cache_size"),
+    ("streaming", "native_direct_reads"), ("streaming", "native_open"),
+    ("general", "file_log_level"), ("diagnostics", "performance_profiling"),
+    ("autoortho", "prefetch_enabled"), ("streaming", "build_ahead_levels"),
+)
+# Sections and keys of the config the result never copies.
+_PRIVATE_SECTIONS = {"simbrief"}
+_PRIVATE_KEY = re.compile(r"token|secret|password|passwd|api_?key|user(name|_?id)?$", re.I)
+
+
+def app_home_from_log(log_path: str | None) -> str | None:
+    """The app's home when ``log_path`` is ``<home>/.autoortho-data/logs/<file>``."""
+    if not log_path:
+        return None
+    logs = os.path.dirname(os.path.abspath(log_path))
+    data = os.path.dirname(logs)
+    if os.path.basename(logs) != "logs" or os.path.basename(data) != ".autoortho-data":
+        return None
+    return os.path.dirname(data)
+
+
+def _config_parser():
+    # As aoconfig.py reads it: '#' lines come through as keys and are dropped.
+    return configparser.ConfigParser(strict=False, allow_no_value=True, comment_prefixes="/",
+                                     interpolation=None)
+
+
+def packaged_defaults(repo: str = REPO) -> dict:
+    """``{(section, key): text}`` of the packaged defaults
+    (``AOConfig._defaults`` in autoortho/aoconfig.py, read without importing
+    it: the import reads and saves the config of the home it runs in). The
+    f-string's fields (paths, the config revision) are left as ``{...}``."""
+    try:
+        with open(os.path.join(repo, "autoortho", "aoconfig.py"), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+    except (OSError, SyntaxError):
+        return {}
+    text = None
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.ClassDef) and node.name == "AOConfig"):
+            continue
+        for item in node.body:
+            if not (isinstance(item, ast.Assign)
+                    and any(getattr(target, "id", None) == "_defaults" for target in item.targets)):
+                continue
+            if isinstance(item.value, ast.Constant):
+                text = item.value.value
+            elif isinstance(item.value, ast.JoinedStr):
+                text = "".join(
+                    part.value if isinstance(part, ast.Constant)
+                    else "{" + ast.unparse(getattr(part, "value", part)) + "}"
+                    for part in item.value.values)
+    if not isinstance(text, str):
+        return {}
+    parser = _config_parser()
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return {}
+    return {(section, key): value for section in parser.sections()
+            for key, value in parser.items(section, raw=True) if not key.startswith("#")}
+
+
+def hardware_sized_keys(repo: str = REPO) -> set:
+    """``(section, key)`` the app sizes from the PC when the config leaves
+    them (``hardware.baseline_values``): their value is not known here."""
+    try:
+        with open(os.path.join(repo, "autoortho", "hardware.py"), encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return set()
+    return {tuple(name.split(".", 1)) for name in re.findall(r'values\["([a-z_]+\.[a-z_]+)"\]', text)}
+
+
+def read_app_settings(home: str | None, repo: str = REPO):
+    """``(settings, detail)``: the ``APP_SETTING_KEYS`` the app at ``home``
+    runs with (its config's value, else the packaged default; None for one
+    the app sizes from the PC), and where each came from with every setting
+    its config sets (private sections and keys left out)."""
+    if not home:
+        return None, None
+    path = os.path.join(home, ".autoortho")
+    parser = _config_parser()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            parser.read_file(handle)
+    except (OSError, configparser.Error) as exc:
+        return None, {"home": home, "error": str(exc)}
+    explicit = {}
+    for section in parser.sections():
+        if section.lower() in _PRIVATE_SECTIONS:
+            continue
+        for key, value in parser.items(section, raw=True):
+            if key.startswith("#") or _PRIVATE_KEY.search(key):
+                continue
+            explicit[f"{section}.{key}"] = value
+    defaults = packaged_defaults(repo)
+    sized = hardware_sized_keys(repo)
+    settings, source = {}, {}
+    for section, key in APP_SETTING_KEYS:
+        name = f"{section}.{key}"
+        if name in explicit:
+            settings[name], source[name] = explicit[name], "config"
+        elif (section, key) in sized:
+            settings[name], source[name] = None, "sized from the PC at start"
+        else:
+            settings[name] = defaults.get((section, key))
+            source[name] = "default" if (section, key) in defaults else "unknown"
+    return settings, {"home": home, "source": source, "explicit": explicit}
+
+
+def app_environment(pid: int | None) -> dict | None:
+    """The ``AO_*`` variables the app's parent runs with (the per-run
+    switches, such as ``AO_DOWNLOADER``)."""
+    if not pid:
+        return None
+    try:
+        environ = psutil.Process(pid).environ()
+    except (psutil.Error, OSError):
+        return None
+    return {name: value for name, value in sorted(environ.items()) if name.startswith("AO_")}
+
+
 # ------------------------------------------------- reads native code answered
 
 STANDIN_CHUNK = read_pattern.XPLANE_CHUNK
@@ -354,6 +593,8 @@ def with_native_reads(events: list) -> tuple:
 class Replayer:
     def __init__(self, mountpoint: str, events: list, speed: float = 1.0, threads: int = 16):
         self.mountpoint = mountpoint
+        # Where the loading screen ends: the first position of the trace.
+        self.boundary = phase_boundary(events)
         self.events = [e for e in events if e.get("op") in ("open", "read", "release")]
         self.speed = max(0.01, float(speed))
         self.started = None
@@ -362,10 +603,22 @@ class Replayer:
         self.errors = 0  # texture opens and reads that failed: the run fails
         self.scenery_errors = 0  # .ter and .dsf opens the root may not have
         self.bytes_read = 0
+        # Each texture's size, for the level of a read (by_level).
+        self.sizes = scorecard.sizes_from_reads(self.events)
+        for event in self.events:
+            if event["op"] == "open" and event.get("size"):
+                try:
+                    self.sizes[event["path"]] = int(event["size"])
+                except (TypeError, ValueError):
+                    pass
+        # Every open, read and close as this program saw it (OPS_COLUMNS).
+        self.ops = []
+        self._ids = {}  # open file -> its open's id
+        self._next_id = itertools.count(1)
         # What X-Plane waits for around its reads: one (read?, open ms,
-        # close ms) per texture open, with the file system's own share.
+        # close ms, trace t) per texture open, with the file system's own share.
         self.opens = []
-        self._opening = {}  # open file -> [read?, open ms]
+        self._opening = {}  # open file -> [read?, open ms, trace t]
         self._lanes = defaultdict(queue.Queue)
         self._handles = {}
         self._pool = queue.Queue()
@@ -384,24 +637,49 @@ class Replayer:
             return 0.0
         return (time.monotonic() - self.started) * self.speed
 
+    def phase(self, t: float) -> str:
+        """``loading`` up to the trace's first position, ``flight`` after."""
+        return "flight" if self.boundary is not None and t > self.boundary else "loading"
+
+    def read_level(self, path: str, offset: int, length: int) -> str:
+        """``hdr`` for X-Plane's header chunk, else the level the read starts
+        in, ``None`` when the file's size is not known."""
+        levels = scorecard.dds_levels(self.sizes.get(path))
+        if not levels:
+            return "None"
+        if read_pattern.is_header_chunk(levels, offset, offset + length):
+            return "hdr"
+        return str(read_pattern.mip_at(levels, offset))
+
     def _run_event(self, event: dict) -> None:
         path = self._path(event["path"])
         op = event["op"]
         # The recorded handle pairs an open with its reads and release when
         # the trace has one (2026-12-02 on); otherwise the path does.
         key = event.get("fh") or event["path"]
+        due = float(event.get("t", 0.0))
+        begun = self.clock()
+        lag = max(0.0, (begun - due) / self.speed * 1000.0)  # behind the timeline
         if op == "open":
+            open_id = next(self._next_id)
+            failed = 0
             started = time.perf_counter()
             try:
                 fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                ms = (time.perf_counter() - started) * 1000.0
                 if is_texture(event["path"]):
-                    self._opening[fd] = [False, (time.perf_counter() - started) * 1000.0]
+                    self._opening[fd] = [False, ms, due]
+                self._ids[fd] = open_id
                 self._handles.setdefault(key, []).append(fd)
             except OSError:
+                ms = (time.perf_counter() - started) * 1000.0
+                failed = 1
                 if is_texture(event["path"]):
                     self.errors += 1
                 else:
                     self.scenery_errors += 1
+            self.ops.append(("open", due, begun, lag, ms, event["path"], None, None, None,
+                             open_id, None, failed))
         elif op == "read":
             fds = self._handles.get(key)
             fd = fds[-1] if fds else None
@@ -412,10 +690,13 @@ class Replayer:
                     opened_here = True
                 except OSError:
                     self.errors += 1
+                    self.ops.append(("read", due, begun, lag, 0.0, event["path"],
+                                     event.get("offset"), event.get("length"), 0, None, None, 1))
                     return
             opening = self._opening.get(fd)
             if opening is not None and not opened_here:
                 opening[0] = True
+            failed = 0
             started = time.monotonic()
             try:
                 os.lseek(fd, int(event["offset"]), os.SEEK_SET)
@@ -423,6 +704,7 @@ class Replayer:
                 self.bytes_read += len(data)
             except OSError:
                 self.errors += 1
+                failed = 1
                 data = b""
             ms = (time.monotonic() - started) * 1000.0
             with self._lock:
@@ -431,6 +713,9 @@ class Replayer:
                 if len(self.slowest) > 400:
                     self.slowest.sort(reverse=True)
                     del self.slowest[100:]
+            self.ops.append(("read", due, begun, lag, ms, event["path"], int(event["offset"]),
+                             int(event["length"]), len(data),
+                             None if opened_here else self._ids.get(fd), None, failed))
             if opened_here:
                 os.close(fd)
         elif op == "release":
@@ -439,14 +724,18 @@ class Replayer:
                 fd = fds.pop()
                 # Before the close: the number may be another open's after it.
                 opening = self._opening.pop(fd, None)
+                open_id = self._ids.pop(fd, None)
                 started = time.perf_counter()
                 try:
                     os.close(fd)
                 except OSError:
                     pass
+                closing = (time.perf_counter() - started) * 1000.0
                 if opening is not None:
-                    closing = (time.perf_counter() - started) * 1000.0
-                    self.opens.append((opening[0], opening[1], closing))
+                    self.opens.append((opening[0], opening[1], closing, opening[2]))
+                self.ops.append(("close", due, begun, lag, closing, event["path"], None, None,
+                                 None, open_id,
+                                 None if opening is None else int(bool(opening[0])), 0))
 
     def _work(self) -> None:
         while True:
@@ -498,23 +787,81 @@ class Replayer:
                     pass
         return time.monotonic() - self.started
 
-    def open_times(self) -> dict:
-        """Texture opens and closes as a program sees them, the ones that
-        read nothing apart (ready share plan, K2 and step 1c)."""
+    @staticmethod
+    def _open_rows(opens) -> dict:
         out = {}
         for name, wanted in (("unread", False), ("read", True)):
-            pairs = [(o, c) for read, o, c in self.opens if read == wanted]
+            pairs = [(o, c) for read, o, c, *_t in opens if read == wanted]
             row = {"count": len(pairs)}
             for part, values in (
                 ("open", sorted(o for o, _c in pairs)), ("close", sorted(c for _o, c in pairs)),
             ):
-                at = lambda p, v=values: round(v[min(len(v) - 1, int(len(v) * p))], 3) if v else None
                 row.update({
-                    f"{part}_ms_p50": at(0.50), f"{part}_ms_p95": at(0.95),
+                    f"{part}_ms_p50": _rounded(_at(values, 0.50), 3),
+                    f"{part}_ms_p95": _rounded(_at(values, 0.95), 3),
+                    f"{part}_ms_p99": _rounded(_at(values, 0.99), 3),
+                    f"{part}_ms_max": _rounded(values[-1] if values else None, 3),
                     f"{part}_ms_total": round(sum(values), 1),
                 })
             out[name] = row
         return out
+
+    def open_times(self) -> dict:
+        """Texture opens and closes as a program sees them, the ones that
+        read nothing apart (ready share plan, K2 and step 1c)."""
+        return self._open_rows(self.opens)
+
+    def open_times_by_phase(self) -> dict:
+        """``open_times`` of the loading screen and of the flight."""
+        return {phase: self._open_rows([o for o in self.opens if self.phase(o[3]) == phase])
+                for phase in PHASES}
+
+    def phase_tables(self) -> tuple:
+        """``(by_phase, by_level, lag)``: reads and their waits per phase,
+        per phase and level, and the harness's lag over all operations."""
+        reads = {phase: [] for phase in PHASES}
+        levels = {phase: defaultdict(list) for phase in PHASES}
+        lags = {phase: [] for phase in PHASES}
+        read_bytes = dict.fromkeys(PHASES, 0)
+        for kind, due, _begun, lag, ms, path, offset, length, got, *_rest in self.ops:
+            phase = self.phase(due)
+            lags[phase].append(lag)
+            if kind != "read":
+                continue
+            reads[phase].append(ms)
+            read_bytes[phase] += got or 0
+            level = self.read_level(path, int(offset or 0), int(length or 0))
+            levels[phase][level].append(ms)
+        by_phase = {}
+        for phase in PHASES:
+            lag = lag_stats(lags[phase])
+            by_phase[phase] = {**read_stats(reads[phase]), "bytes_read": read_bytes[phase],
+                               "ops": lag.pop("ops"), **lag}
+        by_level = {
+            phase: {level: read_stats(levels[phase][level])
+                    for level in sorted(levels[phase], key=_level_order)}
+            for phase in PHASES
+        }
+        return by_phase, by_level, lag_stats(lag for phase in PHASES for lag in lags[phase])
+
+    def write_ops(self, path: str) -> int:
+        """Write every operation to ``path`` (gzipped CSV, ``OPS_COLUMNS``),
+        in the order they started; the number of rows."""
+        rows = sorted(self.ops, key=lambda op: op[2])
+
+        def cell(value, digits=None):
+            if value is None:
+                return ""
+            return f"{value:.{digits}f}" if digits is not None else value
+
+        with gzip.open(path, "wt", encoding="utf-8", newline="", compresslevel=6) as handle:
+            writer = csv.writer(handle)
+            writer.writerow(OPS_COLUMNS)
+            for kind, due, begun, lag, ms, name, offset, length, got, open_id, read, err in rows:
+                writer.writerow([kind, cell(due, 4), cell(begun, 4), cell(lag, 2), cell(ms, 3),
+                                 name, cell(offset), cell(length), cell(got), cell(open_id),
+                                 cell(read), err])
+        return len(rows)
 
     def summary(self) -> dict:
         lat = sorted(self.latencies) or [0.0]
@@ -523,6 +870,7 @@ class Replayer:
             return round(lat[min(len(lat) - 1, int(len(lat) * p))], 2)
 
         self.slowest.sort(reverse=True)
+        by_phase, by_level, lag = self.phase_tables()
         return {
             "opens": sum(1 for e in self.events if e["op"] == "open" and is_texture(e["path"])),
             "scenery_opens": sum(
@@ -538,6 +886,13 @@ class Replayer:
             "read_ms_max": round(lat[-1], 2),
             "read_ms_total": round(sum(self.latencies), 1),
             "open_times": self.open_times(),
+            # The same instrument for every program: split at the trace's
+            # first position (None: no position, all loading).
+            "boundary_s": self.boundary,
+            "by_phase": by_phase,
+            "by_level": by_level,
+            "open_times_by_phase": self.open_times_by_phase(),
+            "harness_lag": lag,
             "slowest_reads": [
                 {"ms": round(ms, 1), "path": path, "offset": offset, "t": t}
                 for ms, path, offset, t in self.slowest[:20]
@@ -556,6 +911,21 @@ def launch_worker(root: str, mountpoint: str, home: str | None, log_file: str) -
         [sys.executable, "-m", "autoortho", "--root", root, "--mountpoint", mountpoint],
         cwd=REPO, env=env, stdout=handle, stderr=subprocess.STDOUT,
     )
+
+
+def phase_resources(sampler: ProcessTreeSampler, replayer: Replayer) -> dict:
+    """The sampler's summary of the run, with the loading screen and the
+    flight apart (``by_phase``, at the trace's first position on the
+    sampler's clock) and the 10 s timeline."""
+    resources = sampler.summary()
+    resources["by_phase"] = None
+    if replayer.boundary is not None and replayer.started is not None:
+        at = (replayer.started - sampler.started) + replayer.boundary / replayer.speed
+        resources["phase_boundary_sampler_s"] = round(at, 3)
+        resources["by_phase"] = {"loading": sampler.summary(until=at),
+                                 "flight": sampler.summary(since=at)}
+    resources["timeline"] = sampler.timeline(10.0)
+    return resources
 
 
 def wait_for_mount(mountpoint: str, timeout: float = 120.0) -> bool:
@@ -623,8 +993,13 @@ def main(argv=None) -> int:
         tree |= {p.pid for p in psutil.Process(root_pid).children(recursive=True)}
     except psutil.Error:
         pass
+    # The app's home, from its log's path: its settings, not this harness's.
+    app_home = app_home_from_log(args.log) or args.home
+    log_level = config_log_level(app_home) if app_home else "unknown (no AutoOrtho home)"
+    app_settings, app_settings_detail = read_app_settings(app_home)
+    app_env = app_environment(root_pid)
     others = busy_cores(exclude=tree)
-    print(f"Other processes use {others:.2f} cores; mount log level: {config_log_level(args.home)}")
+    print(f"Other processes use {others:.2f} cores; mount log level: {log_level}")
     if others > 1.0 and not args.force:
         print("Refusing to time a busy PC (more than one core in use); --force overrides",
               file=sys.stderr)
@@ -677,14 +1052,24 @@ def main(argv=None) -> int:
         "wall_s": round(wall, 2),
         "speed": args.speed,
         "other_cores": round(others, 2),
-        "log_level": config_log_level(args.home),
+        "log_level": log_level,
+        "threads": args.threads,
         "feed_packets": fake.packets_sent if fake is not None else 0,
         # This harness's own CPU (reads, fake X-Plane, sampler): what a check
         # of the PC's other load during the run must leave out.
         "harness_cpu_s": round(time.process_time(), 2),
         "reads": reads,
-        "resources": sampler.summary(),
+        "resources": phase_resources(sampler, replayer),
         "counters": counters,
+        # Every counter, and the app's STATS as they were at both ends.
+        "counters_all": (all_counter_deltas(stats_before, stats_after)
+                         if counters is not None else None),
+        "stats_before": storable_stats(stats_before),
+        "stats_after": storable_stats(stats_after),
+        "app_home": app_home,
+        "app_settings": app_settings,
+        "app_settings_detail": app_settings_detail,
+        "app_env": app_env,
         # Not evidence when set: compare.py refuses such runs.
         "failed": "; ".join(failures) or None,
     }
@@ -692,6 +1077,13 @@ def main(argv=None) -> int:
     out = os.path.join(
         args.out, f"{result['scenario']}-{args.label}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     )
+    ops_path = out[: -len(".json")] + ".ops.csv.gz"
+    try:
+        result["ops_rows"] = replayer.write_ops(ops_path)
+        result["ops_file"] = ops_path
+    except OSError as exc:
+        result["ops_file"] = None
+        result["ops_error"] = str(exc)
     with open(out, "w", encoding="utf-8") as handle:
         json.dump(result, handle, indent=2)
     print(f"Wrote {out}")
@@ -700,6 +1092,12 @@ def main(argv=None) -> int:
         f"p95 {result['reads']['read_ms_p95']} ms  max {result['reads']['read_ms_max']} ms  "
         f"CPU {result['resources']['total_cpu_s']} s"
     )
+    for phase, row in reads["by_phase"].items():
+        print(
+            f"{phase}: reads {row['reads']}  wait {row['read_ms_total'] / 1000.0:.1f} s  "
+            f"p95 {row['read_ms_p95']} ms  p99 {row['read_ms_p99']} ms  max {row['read_ms_max']}"
+            f" ms  over 1 s {row['over_1s']}  harness lag p95 {row['lag_ms_p95']} ms"
+        )
     for name, row in reads["open_times"].items():
         print(
             f"{name} opens {row['count']}  open p50 {row['open_ms_p50']} ms "
