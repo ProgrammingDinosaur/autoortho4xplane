@@ -1,6 +1,7 @@
 # Ahead of OrthoStreamXP: the plan for 3.6.0, row by row
 
-Date: 2026-12-09. **Status: decided; the pieces for the next replay are being built.**
+Date: 2026-12-09. **Status: the first round of pieces was built and replayed on
+2026-12-10 ("The replay of 2026-12-10"); the second round is proposed there.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -313,7 +314,280 @@ Left for after the replay, by its counters:
 - **CPU:** the buffer pool and lanes.
 - **Downloads:** the ZL12 and level-1 changes; the margin and the lead.
 
+## The replay of 2026-12-10
+
+ref1, cold, replayed with the first round of pieces (`4ec9b278`, frozen copy
+`D:/ao-bench/autoortho-p4`), then OrthoStreamXP 2.1.1 again under the same harness,
+the same settings as 6a, on an idle PC. Both runs used the same loading/flight
+boundary (the first position, 138.9 s). Six read-only analysts each took one row,
+using the result files, the client-side ops files, the logs, our code and
+OrthoStreamXP's source. A critic then cross-checked them and spot-checked the main
+claims against the data. Their scripts are not kept; the numbers that matter are below.
+
+| Row | AutoOrtho, round 1 | OrthoStreamXP | 6a | |
+|---|---:|---:|---:|---|
+| Read wait, total | 459 s | 1,056 s | 1,932 s | ahead |
+| Read wait in flight | 309 s | 992 s | | ahead |
+| Read wait on the loading screen | 150 s | 64 s | 873 s (own log) | behind |
+| Read p50 / p99 / slowest | 0.13 / 89 ms / 3.2 s | 0.31 / 368 ms / 6.3 s | 0.61 / 227 ms / 39 s | ahead |
+| Read p95 (flight) | 19.8 (19.6) ms | 9.6 (10.0) ms | 102 ms | behind |
+| Reads over 10 ms / over 50 ms, flight | 11,567 / 542 | 3,310 / 2,632 | | mixed |
+| Reads over 1 s, flight | 1 | 21 | | ahead |
+| Unread opens p95 / total | 3.58 ms / 59.1 s | 0.82 ms / 16.7 s | 6.18 ms / 96.3 s | behind |
+| Opens that read, p95 | 1.23 ms | 0.59 ms | 2.04 ms | behind |
+| CPU (user / kernel) | 1,867 s (1,260 / 608) | 1,789 s (1,645 / 144) | 2,058 s | behind 4 % |
+| Memory median / peak, all processes | 2.16 / 2.53 GB | 2.17 / 4.05 GB | 1.85 / 2.35 GB | tie / ahead |
+| Written | 26.7 GiB | 20.1 GiB | 52.1 GiB | behind 33 % |
+| Read from disk | 21.9 GiB | 18.7 GiB | 55.1 GiB | behind 17 % |
+| Downloaded | 10.39 GB | 9.44 GB | 10.28 GB | behind 10 % |
+| Reads of a wanted level not real | 0 | 6 stand-ins | 0 | ahead |
+
+**Against 6a**, every row moved the right way: the loading wait fell 83 %, writes and
+disk reads halved, p95 went from 102 to 19.8 ms, CPU fell 191 s. Two rows reversed:
+waits in flight (now a third of OrthoStreamXP's) and p99 (a quarter of its). Not one
+read in either run was served flat. Each program ran once, and OrthoStreamXP's own
+figures moved between its two runs (CPU 1,865 against 1,789 s, own-log loading 19
+against 36 s). A row decided by less than about 10 % needs a second replay before it
+counts.
+
+### What is left, row by row
+
+**Loading screen (150 s against 64 s).** All of the gap is levels 0 to 2 of the
+textures around the start airport, read between 118.8 and 135 s: 135.5 s against
+24.2 s. We lead on everything coarser (level 3: 8.3 s against 20.2; level 4: 1.0 against
+9.5; headers: 5.0 against 10.2). Causes, overlapping:
+- **The start warm came late and in the wrong order.** The start focus waits for three
+  reads of level 1 or finer (119.96 s), and its ring was queued 14.5 s later (134.46 s).
+  It runs level 3 first and level 0 last, in the bounded prefetch lane. By 130.9 s it had
+  fetched no images for levels 0 to 2. The guess was 6.1 km off, against
+  OrthoStreamXP's 2.6 km. OrthoStreamXP places the aircraft on X-Plane's first level-0
+  read and plans again every 1.5 km. Its warm builds the nearest textures first, at the
+  level the paging model wants, with at most 8 heavy builds at once.
+- **Row-by-row serving spreads the burst.** About 20 textures are in progress at once,
+  each a row per read, with the rest of the level at read-ahead priority 50 behind
+  every live row. So every texture finishes near the end of the burst. Example:
+  texture 28896_14496, level 1, waited 5.17 s over 13 reads; OrthoStreamXP built the
+  whole level in one go and waited 1.04 s.
+- **Burst download rate is about half OrthoStreamXP's** (about 960 images per second
+  against about 1,600). We use one Bing host with 320 requests in flight; it uses 128
+  workers, rotates hosts and also uses Esri.
+- The wait cap never fired (the slowest loading read was 1.96 s). The small-level
+  whole build fired only for levels 3 and 4, since levels 0 to 2 are over its
+  16-image limit. The network then sat idle from 60 to 118 s in both programs.
+
+**Read p95 (19.6 ms against 10.0 in flight).** The reads that set p95 are not waits for
+images; those all sit above p99.
+- **Level 0 is built one 32-image row per X-Plane read.** That is 9,858 Python reads at
+  about 18 ms each, 220 s, and 71 % of the flight reads over 10 ms. Of each read's cost,
+  1.6 ms is the Python path; real image waits are 65.7 s, all above p99; the rest is the
+  row build.
+- **The read-ahead meant to build the next row never fires, here or in 6a.** Its check
+  wants each read to start on the row after the last one ended. X-Plane's 1 MB reads
+  overlap a row, because level 0 starts at byte 128. It also gives up whenever live work
+  is queued.
+- **Levels 1 and 2 are rebuilt inside level-0 opens:** 3,600 reads, 65 s, 28 % of the
+  reads over 10 ms. The critic checked that 96 % of them rebuild levels the cache file
+  already holds: once an open switches to the live tile, it stops reading the file.
+- **No single level fixes p95.** With level 0 fast, p95 is 14.5 ms; with only levels 1
+  and 2 fixed, 19.0. With both (modelled from the measured reads): flight p95 3 to
+  4 ms, p99 about 11 ms, flight wait about 115 s.
+- **OrthoStreamXP builds level 0 whole and mostly ahead:** 277 of its 313 level-0 builds
+  were ahead. Its p95 sits on a cliff: 30 or 40 more slow reads would move it from 10 to
+  over 16 ms. Its header reads cost 6.8 ms at p50 (ours 0.48).
+
+**Opens (unread p95 3.58 ms against 0.82; total 59.1 s against 16.7).**
+- **All of the time is spent before our first native callback.** Our callbacks take
+  0.001 ms; segment A, from the client's open to our first getattr, holds 100 % of the
+  tail.
+- **That segment queues:** each open waiting ahead adds about 0.45 ms. OrthoStreamXP
+  shows no queueing on the same driver, so the serial stage is in our process.
+- **The likely cause is one Python callback per open** (inferred; a 2-minute smoke run
+  with a counter will confirm it). We register `readlink`, so WinFsp-FUSE walks the path
+  for reparse points and asks Python for `getattr('/textures')` on every open. That
+  takes the interpreter lock, a Python lock and an `lstat`, against 16 dispatcher
+  threads and the worker's busy threads. The same walk hits `/terrain` on every `.ter`
+  open and the `Earth nav data` folders on every `.dsf` open.
+
+**CPU (1,867 s against 1,789).**
+- **Our user time is 385 s below OrthoStreamXP's; all of the deficit is kernel time**
+  (608 s against 144).
+- **Download path, about 500 s:** the broker process 363.5 s (0.66 ms per image, almost
+  all of it per request, not per byte) and the worker's client threads 138 s.
+- **Short-lived threads, 392 s:** mostly OpenMP team workers doing build work (65,141
+  threads exited), half of it kernel time.
+- **195 M page faults against 35 M:** probably the native build buffers allocated fresh
+  for every build, plus `_heapmin()` after tile drops (not measured per source: an ETW
+  trace would settle it).
+- **System calls:** the image store's SQLite pages make 3.65 M writes of 7.8 KB and
+  1.97 M reads, against 0.33 M and 0.05 M.
+- **Diagnostics on by default:** the profiler's psutil walk, about 19 s plus part of
+  the 95 s `clean` thread.
+- Loading-phase CPU is already lower than OrthoStreamXP's (125 against 147 s).
+
+**Memory (median tied, peak 38 % lower).**
+- **The tiles kept after a build go over their budget:** median 538 MB against 256 MB.
+  Only 169 of 7,268 were ever opened, and 4,786 were evicted unopened. That is a budget
+  bug, and the cheapest row win.
+- Held images (median 157 MB) and the row queue (median 0, peak 86 MB) are small and
+  do not track the working set.
+
+**Writes (26.7 GiB against 20.1) and disk reads (21.9 against 18.7).**
+- **B1 and B2 did what they apply to.** 6.42 GB of images (62 % of the download) were
+  never written, and P3's 55.9 GB of writes fell to 28.6 GB.
+- **The rest of the writes gap is images of partly built textures**, which B2 does not
+  consume. The image store still holds 2.85 GB of zoom 13 to 16 data, and each byte of
+  image data costs 2.46 bytes of writes (WAL frame, checkpoint, 4 KB pages). That is
+  about 6.5 GiB, 99 % of the gap.
+- **We write fewer texture bytes than OrthoStreamXP:** 16.9 GiB against its 21.1 GB of
+  chains. It rewrites the coarser levels on every finer build.
+- **It keeps no image database.** It stores only zoom-13 tiles (0.43 GB) and keeps
+  finer images in memory.
+- **Our disk-read excess is the image store** (checkpoints and 59,065 images read back)
+  plus the row files. On texture data we read less than OrthoStreamXP, which reads a
+  whole chain again on every reopen.
+
+**Downloads (10.39 GB against 9.44).**
+- **The bytes X-Plane used are equal:** 9.180 GB against 9.163.
+- **The whole gap is prefetch accuracy and one coarse level:**
+  - images finer than X-Plane read: 0.81 GB against its 0.28;
+  - ZL12, one image per ZL16 texture, never read: 0.18 GB;
+  - level 3 and 4 of the airport textures, labelled unread: 0.12 GB;
+  - smaller items.
+- There were no re-downloads, and B2 caused none.
+- **Cutting waste alone does not get below 9.44 GB:** even OrthoStreamXP's accuracy plus
+  dropping ZL12 leaves about 9.69 GB. **The only lever below its wanted bytes is not
+  fetching level 1 when level 0 is in hand or safely queued.** OrthoStreamXP pays those
+  level-1 images too (about 1.2 GB).
+- Picture quality is not lower: no stand-in on any read, no level 0 from a coarser zoom
+  (6a had 229 KB), and more level 0 at its own zoom (9.05 GB against 8.00).
+
+**Bugs found:**
+- The row read-ahead never fires (above).
+- The kept-after-build tiles go over their budget (above).
+- `_heapmin()` after tile drops undoes heap reuse.
+- The ledger labels the airport textures' coarse levels `unread`.
+- `mm0_first_read_present_*` misses opens that switched from a cache file.
+
+**Reading the counters:**
+- **Loading waits:** compare the harness figures only. OrthoStreamXP's own log counts
+  one wait per open; ours counts every read.
+- **Image writes:** the scorecard's `chunks` written kind and `cache_write_bytes_chunks`
+  count images handed to the store; what was written is `chunk_store_data_bytes_written`
+  times about 2.46. `cache_write_bytes_complete_kept` counts bytes **not** written.
+- **Wanted-level reads:** `reads_wanted_real` fell from 5,905 to 266 because almost every
+  read is native now (Python reads 31,168 to 14,864) and the counter sees only Python
+  level starts. Native reads need a wanted-level count by level to compare with
+  OrthoStreamXP's 13,320.
+- **Mislabelled counters:**
+  - `partial_dds_persistence_queue_bytes` is cumulative, not a queue;
+  - the `live` download latency lane includes prefetches a read promoted.
+
+### The second round, and why
+
+The order puts first the pieces that move the most rows per unit of work. It also
+respects one dependency: the opens fix comes before anything that adds Python work to
+the worker (the in-process downloader, parallel row builds).
+
+1. **The kept-after-build tiles held to their budget** (XS to S, bug).
+   - Memory median from a tie to about 13 % ahead (about 1.88 GB), with no CPU cost.
+   - Capping held images lower as well was rejected: it costs writes once item 4 lands.
+2. **No Python on the open path on Windows** (S).
+   - Stop registering `readlink` there and stat through links. Add a count of Python
+     getattrs by kind (folder, real file, texture), so the replay shows zero Python
+     calls per texture open.
+   - Expected about 17 to 25 s and p95 0.8 to 1.2 ms: parity, not a lead.
+   - **Rejected:** a native table of folder paths in aofast. It gives the same gain, but
+     needs a C change and three rebuilds; kept in reserve if links inside the root turn
+     out to matter.
+   - To be measured next for a lead: WinFsp's file-info timeout and more dispatcher
+     threads. OrthoStreamXP uses a 1 s timeout and 96 threads; real X-Plane opens with
+     more threads than the harness.
+3. **Level-0 rows built in parallel from the first level-0 read** (S to M).
+   - Fix both read-ahead traps. Add timers inside the row build: collect, store reads,
+     wait for a build slot, native call, commit. They show whether part of the 17 ms
+     is a fixed cost that can be removed.
+   - p95 about 14.5 ms alone; the pairing with item 4 is what passes 10 ms.
+   - **Rejected:**
+     - building level 0 whole on its first read gives up our p99 and slowest-read lead;
+     - building level 0 ahead (stage 6b) costs downloads and writes on rows we lose.
+       It stays for the image waits above p99.
+4. **The cache file's levels installed into live tiles, and level stores consuming
+   their images** (M to L). This single piece moves the most rows:
+   - **p95:** with item 3, about 3 to 4 ms;
+   - **writes:** about 19.5 to 20.1 GiB, with item 8's write-once rows about 18.6 to
+     19.2;
+   - **disk reads:** about 17.2 to 18.0 GiB;
+   - **CPU:** tens of seconds, since coarse levels are no longer re-decoded and
+     re-compressed.
+   - The level-0 fallbacks must read level 2 from the file too. Otherwise the zoom-15
+     images stay, and writes land around 22 GiB.
+   - **Rejected:** a pack file in place of SQLite. It is riskier, and still about
+     21.6 GiB on its own.
+   - **Also rejected:** dropping images at the end of their hold without this piece. It
+     turns 59,065 store reads into downloads on a row we already lose.
+5. **The start warm rebuilt along the lines that worked** (S to M). The start-time
+   whole-level build for levels 0 to 2 reuses item 3's scheduler.
+   - Set the focus on the first level-0 read, keep a running mean, and plan again when
+     it moves 1.5 km.
+   - Give each texture the level its distance asks for, finest and nearest first,
+     level 3 after.
+   - Queue in the live lane at a band priority, ahead of read-ahead.
+   - Prepare the texture list in the idle gap, so queueing takes under 1 s.
+   - During the start, build levels 0 to 2 whole on their first read, with at most
+     about 8 heavy textures at once.
+   - Expected about 50 to 75 s: parity. A lead needs a faster burst (host rotation,
+     which waits on the user's check that the hosts serve the same imagery) or the
+     idle-gap warm (which needs a second start place to trust its guess).
+6. **The in-process downloader replayed, then made the default if it holds** (S, built).
+   - About -300 to -400 s of CPU (inferred), so CPU goes clearly ahead.
+   - It runs after item 2, gated on open and read p95.
+7. **ZL12 dropped** (S, -0.18 GB, never read). The header chunk's base comes from the
+   zoom-13 images instead.
+   - In the same build, add the counters item 10 needs: images fetched while the finer
+     ones were in hand, and native wanted-level reads by level.
+8. **Smaller pieces:**
+   - **Diagnostics:** the profiler's psutil walk replaced by cheap memory reads (XS,
+     -20 to -40 s), without changing the default;
+   - **write-once rows:** no row files for textures whose level 0 is queued, and in-place
+     stores for the 27 that were not (S, about -0.9 GiB);
+   - **the hold cap:** raised during the start once item 4 lands.
+9. **After an ETW trace of the page faults:** the native build buffers pooled, or
+   mimalloc linked into the native library (S to M, -30 to -80 s).
+10. **After the counters of item 7:**
+    - level 1 not fetched when level 0 is present or safely queued (M, -0.3 to -0.6 GB);
+    - the paging margin and lead trimmed (an A/B replay gated on waits in flight);
+    - queued level-0 images dropped when a texture leaves the corridor;
+    - one ahead level for airport textures.
+
+Items 1, 2, 3 and 7 are small, and items 4 and 5 are the large ones. All of them can go
+into the next replay. The downloader run (item 6) needs its own run in the same session.
+
 ## Feasibility
+
+- **Today (2026-12-10):**
+  - **ahead:** total wait, wait in flight, p50, p99, the slowest read, reads over 1 s,
+    peak memory, quality;
+  - **tied:** memory median;
+  - **behind:** the loading screen, p95, opens, CPU (4 %), writes, disk reads,
+    downloads (10 %).
+- **After the second round** (inference from the analysis):
+  - **ahead:** p95, CPU (with the downloader), writes, disk reads, memory median;
+  - **level with OrthoStreamXP:** opens and the loading screen;
+  - **still behind:** downloads, about 10.2 GB with ZL12 dropped. With item 10's pieces
+    it would be about 9.4 GB, which depends on the level-1 skip delivering 0.4 GB or
+    more, so size it with its counter first.
+- **The odds:** ahead on every row in 3.6.0 depends on three extra pieces, each needing
+  a measurement or a decision first:
+  - a faster burst (host rotation, after the user's check) or the idle-gap warm;
+  - the level-1 skip;
+  - something beyond the readlink fix for opens (the file-info timeout, or fewer
+    callbacks per open).
+
+  Ahead on at least 16 of about 20 rows is likely, and on every row about 35 to 45 %. That
+  is up from 20 to 30 %, because the large rows (CPU, writes, disk reads, p95) now have
+  measured causes and pieces that cover them.
+
+### Before the replay of 2026-12-10
 
 - **Today:** ahead on p99, memory and close times.
 - **After the next replay** (inference): probably ahead on waits in flight, total wait, p99, the slowest read, unread-open p95 and memory. Still behind on:

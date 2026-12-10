@@ -312,6 +312,24 @@ or ahead, with level 4 at least 80 % ready, for p95 and p50; the start warm chec
 second airport. All of them landing in one release: about 20 to 30 %; ahead on at least
 15 of about 20 sub-rows: likely (the plan, "Feasibility").
 
+*Replayed 2026-12-10:* the first round of pieces against OrthoStreamXP 2.1.1 again, under
+the same harness and the same loading boundary. The causes, the options weighed and the
+second round are in the plan ("The replay of 2026-12-10"); this is the summary.
+
+| Row (ref1, cold) | OrthoStreamXP 2.1.1 | AutoOrtho, round 1 | Now | The next piece (plan item) | Outlook |
+|---|---:|---:|---|---|---|
+| Waits, total / in flight | 1,056 / 992 s | 459 / 309 s | ahead | | ahead |
+| Waits on the loading screen | 64 s | 150 s | behind | the start warm from the first level-0 read, finest and nearest first, in the live lane; levels 0 to 2 whole during the start (5) | level at 50 to 75 s; ahead needs host rotation or the idle-gap warm |
+| Read p50 / p99 / slowest | 0.31 / 368 ms / 6.3 s | 0.13 / 89 ms / 3.2 s | ahead | | ahead |
+| Read p95 | 9.6 ms | 19.8 ms | behind | level-0 rows built in parallel (3) and the cache file's levels in live tiles (4) | ahead, about 3 to 4 ms (modelled) |
+| Opens, unread p95 / total | 0.82 ms / 16.7 s | 3.58 ms / 59.1 s | behind | no Python callback per open on Windows (2) | level; a lead needs one more measured piece |
+| CPU | 1,789 s | 1,867 s | 4 % behind | the in-process downloader as the default (6), cheaper diagnostics, then pooled build buffers (8, 9) | ahead, about 1,350 to 1,570 s |
+| Memory median / peak | 2.17 / 4.05 GB | 2.16 / 2.53 GB | tied / ahead | the kept-after-build tiles held to their budget (1) | ahead, about 1.88 GB median |
+| Written | 20.1 GiB | 26.7 GiB | 33 % behind | the cache file's levels in live tiles, so level stores consume their images (4); rows written once (8) | ahead, about 18.6 to 19.2 GiB |
+| Read from disk | 18.7 GiB | 21.9 GiB | 17 % behind | the same (4, 8) | ahead, about 16.5 GiB |
+| Downloaded | 9.44 GB | 10.39 GB | 10 % behind | no ZL12 (7); then the level-1 skip, margin and lead, sized by new counters (10) | behind at 10.2 GB after round 2; about 9.4 GB with item 10 |
+| Quality | 6 stand-ins on wanted levels | 0 | ahead | | ahead |
+
 ## Next action
 
 *2026-12-08.* Steps 1 to 3a are done. Gate 0 is final (the slow
@@ -355,14 +373,22 @@ Next, in this order. Problems reported from 3.5.0 come before all of it. The bar
       next replay"), built 2026-12-09 with their tests and the harness's same-boundary
       splits, with B1 and B2 (decided by the user), reviewed and fixed (the plan's "Built
       and reviewed"); all on the local branch at `4ec9b278`, not pushed;
-   2. the session: started 2026-12-10 at 00:42 from the frozen copy
-      `D:/ao-bench/autoortho-p4` (`4ec9b278`), to end by 06:15: a smoke run (passed),
-      ref1 with the builder on, OrthoStreamXP's ref1 again with the same harness.
-      Another night: ref1 with the builder off, ref1 with the in-process downloader,
-      and a heli1 pair on both programs;
-   3. by the result: the pieces the plan leaves for after the replay (builder capacity,
-      host rotation, the idle-gap warm, level 0 whole or ahead, B1, the buffer pool, the
-      ZL12 and level-1 changes);
+   2. the session of 2026-12-10 (done, 00:42 to 04:55, from the frozen copy
+      `D:/ao-bench/autoortho-p4` at `4ec9b278`): a smoke run, ref1 with the builder on,
+      and OrthoStreamXP's ref1 again with the same harness. Ahead now on waits, p50,
+      p99, the slowest read, peak memory and quality. Behind on the loading screen, p95,
+      opens, CPU (4 %), writes, disk reads and downloads (the table above). The builder-off
+      and in-process downloader runs, and the heli1 pair, did not fit before 06:15;
+   3. the second round (the plan, "The second round, and why"), in this order:
+      - the kept tiles held to their budget;
+      - no Python callback per open on Windows;
+      - level-0 rows built in parallel, with the dead read-ahead fixed;
+      - the cache file's levels installed into live tiles, with level stores
+        consuming their images;
+      - the start warm rebuilt;
+      - the in-process downloader replayed for the default;
+      - ZL12 dropped, with the counters the level-1 skip needs.
+      Then a replay session: round 2 on ref1, the downloader run, and the heli1 pair;
    4. a flight by the user, then the pull request into `develop`.
 2. Steps 4 and 5 (T1, T2), in 3.6.0 (decided 2026-12-09). The plan found they are not
    what closes the writes: rows held and dropped (A1) and the complete store in place
