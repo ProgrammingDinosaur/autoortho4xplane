@@ -165,6 +165,7 @@ class _SharedConnectionStore:
         method = getattr(self._proxy, name)
 
         def call(*args):
+            _count_rpc(name)
             with self._lock:
                 try:
                     return method(*args)
@@ -174,6 +175,30 @@ class _SharedConnectionStore:
                     self._drop_connection()
                     raise
         return call
+
+
+# Calls this process made to the shared store, by method (``inc_many``, ``get``,
+# ``set``, ...): the parent serves each one. Counted here and handed to the
+# parent in the next batch StatsBatcher sends anyway, as
+# ``stats_rpc_calls:<method>``, so counting costs no call of its own.
+_rpc_calls = {}
+_rpc_lock = threading.Lock()
+
+
+def _count_rpc(method):
+    try:
+        with _rpc_lock:
+            _rpc_calls[method] = _rpc_calls.get(method, 0) + 1
+    except Exception:  # statistics only
+        pass
+
+
+def take_rpc_counts():
+    """The calls counted since the last take, as ``stats_rpc_calls:<method>``."""
+    global _rpc_calls
+    with _rpc_lock:
+        counts, _rpc_calls = _rpc_calls, {}
+    return {f"stats_rpc_calls:{method}": n for method, n in counts.items()}
 
 
 def _connect_manager_from_env():
@@ -800,6 +825,11 @@ class StatsBatcher:
             self._buf = {}
             return
         payload, self._buf = self._buf, {}
+        try:
+            for key, n in take_rpc_counts().items():
+                payload[key] = payload.get(key, 0) + n
+        except Exception:  # statistics only
+            pass
         try:
             inc_many(payload)
         except (ConnectionResetError, BrokenPipeError, EOFError, OSError):

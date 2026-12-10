@@ -4478,10 +4478,11 @@ class ChunkGetter(Getter):
         if getattr(obj, 'prefetch', False) and getattr(obj, 'priority', 0) < PRIORITY_PREFETCH:
             obj.prefetch = False
             became_foreground = True
+        revived = False
         if not getattr(obj, 'prefetch', False):
             # A live request for rows whose earlier download was cancelled
             # at a deadline: retry it instead of serving a permanent hole.
-            _revive_for_request(obj)
+            revived = _revive_for_request(obj)
         if (
             not obj.permanent_failure
             and not obj.ready.is_set()
@@ -4537,6 +4538,7 @@ class ChunkGetter(Getter):
                     self.reprioritize_queue()
                 return True
 
+        _begin_download_cycle(obj, revived)
         obj.in_queue = True
         
         # Add to queue
@@ -6622,6 +6624,7 @@ class SpatialPrefetcher:
         if now - self._waste_settled_at < self.SETTLE_WASTE_EVERY_S:
             return
         self._waste_settled_at = now
+        _settle_download_ledger(now)
         try:
             read, unread = tile_ledger.settle(now)
         except Exception as exc:  # statistics only
@@ -7681,6 +7684,7 @@ class SpatialPrefetcher:
                     chunk.prefetch = True
                     chunk.prefetch_imminent = imminent
                     chunk.prefetch_load_ahead = load_ahead
+                    chunk.fetch_purpose = source
 
                     # Submit to chunk getter with shorter prefetch timeouts
                     # Prefetch chunks should fail fast to keep the pipeline flowing;
@@ -7978,6 +7982,7 @@ def note_texture_wanted(tile_id, row, col, tilename_zoom, width, mip):
         )
     except Exception:  # statistics only
         pass
+    _note_download_wanted(row, col, tilename_zoom, width, mip)
     camera = current_camera()
     # A level asked for while parked was not asked for at its ring.
     if camera is None or float(camera[4] or 0.0) < prefetch_corridor.MIN_SPEED_MPS:
@@ -10143,6 +10148,7 @@ def _do_network_healing(tile, indices_to_heal):
                           cache_dir=tile.cache_dir,
                           tile_id=None)  # No completion tracking for healing chunks
             chunk.prefetch = True
+            chunk.fetch_purpose = "healing"
             heal_chunks[idx] = chunk
 
         # Submit chunks that aren't already cached
@@ -10892,6 +10898,220 @@ def wait_for_chunks_settled(chunks, deadline):
         woke.clear()
 
 
+# ----------------------------------------------------------------------------
+# Download accounting (download_ledger.py): statistics only, never raises.
+# ----------------------------------------------------------------------------
+try:
+    from autoortho import download_ledger
+except ImportError:
+    import download_ledger
+
+# One per worker, for the session: kept across flights so an image that comes
+# down again after a flight is still seen as a refetch.
+dl_ledger = download_ledger.DownloadLedger()
+# Each download's counters, summed and sent every 5 s (and at each settle).
+_dl_counts = download_ledger.CounterBuffer(every_s=5.0)
+# Purposes only a request that waits for the pixels sets: kept when such a
+# request revives a cancelled chunk (ChunkGetter.submit).
+_WAITING_PURPOSES = frozenset(("live", "read_ahead", "fallback"))
+_dl_pending_published = None
+
+
+def _download_phase():
+    """``load`` until X-Plane first connects (its first flight), then ``flight``."""
+    return "load" if _initial_load() else "flight"
+
+
+def _download_lane(chunk):
+    """The download lane of ``chunk`` now, as _BrokerDownloadStage sees it."""
+    if getattr(chunk, "prefetch", False):
+        return "prefetch"
+    priority = int(getattr(chunk, "priority", 0) or 0)
+    return "prefetch" if priority >= PRIORITY_PREFETCH else "live"
+
+
+def _default_fetch_purpose(chunk):
+    """The purpose of a download whose call site named none."""
+    if getattr(chunk, "prefetch_load_ahead", False) is True:
+        return "ter"
+    priority = int(getattr(chunk, "priority", 0) or 0)
+    if getattr(chunk, "prefetch", False):
+        if priority == PRIORITY_CACHE_REPAIR:
+            return "repair"
+        if priority == PRIORITY_NETWORK_HEALING:
+            return "healing"
+        return "prefetch"
+    if priority == PRIORITY_READ_AHEAD:
+        return "read_ahead"
+    return "live"
+
+
+def _begin_download_cycle(chunk, revived=False):
+    """``chunk`` is about to be queued for download (ChunkGetter.submit).
+
+    Names the path that queued it unless the call site did. A label left by
+    an earlier prefetch of a chunk that a waiting request now revives is
+    replaced: that request is what downloads it now. A chunk with no attempt
+    in this cycle yet but a start time (reset for a retry, or cancelled
+    before its first attempt) starts its clock again, so its latency is this
+    download's (``starttime`` is only read by statistics).
+    """
+    try:
+        purpose = getattr(chunk, "fetch_purpose", None)
+        if purpose is None or (revived and purpose not in _WAITING_PURPOSES):
+            chunk.fetch_purpose = _default_fetch_purpose(chunk)
+        if getattr(chunk, "attempt", 0) == 0 and getattr(chunk, "starttime", 0):
+            chunk.starttime = 0
+    except Exception:
+        pass
+
+
+def _account_download(chunk, request):
+    """Count one finished download (Chunk.finish_network_attempt).
+
+    * by purpose and zoom: ``dl_chunks:<purpose>:z<zoom>`` and
+      ``dl_bytes:<purpose>:z<zoom>``. The purpose is the path that queued
+      the download: a read that joined a queued prefetch counts as that
+      prefetch;
+    * refetches (download_ledger.py): ``dl_redownload_chunks``,
+      ``dl_redownload_bytes`` and ``dl_redownload_chunks:<purpose>:z<zoom>``;
+    * the chunk latency, from the first attempt of this download to its
+      bytes, retries and backoffs included (the local queue before the first
+      attempt is not): a histogram by lane, phase and zoom
+      (``dl_latency:<lane>:<phase>:z<zoom>:<bucket>``) and by host and phase
+      (``dl_latency_host:<host>:<phase>:<bucket>``), and the total in ms
+      (``dl_latency_ms:<lane>:<phase>``). The lane is the one at the end: a
+      prefetch a read promoted counts as live.
+
+    The counts are summed locally and sent every 5 s and at each settle.
+    """
+    if not download_ledger.ENABLED:
+        return
+    try:
+        data = chunk.data
+        if not data:
+            return
+        nbytes = len(data)
+        zoom = int(chunk.zoom)
+        purpose = getattr(chunk, "fetch_purpose", None) or "unknown"
+        counts = {
+            f"dl_chunks:{purpose}:z{zoom}": 1,
+            f"dl_bytes:{purpose}:z{zoom}": nbytes,
+        }
+        started = getattr(chunk, "starttime", 0)
+        if started:
+            ms = max(0.0, time.time() - started) * 1000.0
+            bucket = download_ledger.latency_bucket(ms)
+            lane = _download_lane(chunk)
+            phase = _download_phase()
+            host = download_ledger.url_host(
+                getattr(request, "url", None) or getattr(chunk, "url", None)
+            )
+            counts[f"dl_latency:{lane}:{phase}:z{zoom}:{bucket}"] = 1
+            counts[f"dl_latency_host:{host}:{phase}:{bucket}"] = 1
+            counts[f"dl_latency_ms:{lane}:{phase}"] = int(ms)
+        key = download_ledger.key_from_tile_id(getattr(chunk, "tile_id", None))
+        if key is None:
+            # No texture to count it under (network healing makes its chunks
+            # without one).
+            counts["dl_ledger_untracked_chunks"] = 1
+        else:
+            seen = dl_ledger.note_downloaded(
+                key, getattr(chunk, "top_zoom", None), zoom, chunk.col,
+                chunk.row, nbytes, purpose, time.monotonic(),
+            )
+            if seen is None:
+                counts["dl_ledger_out_of_grid"] = 1
+            elif seen:
+                counts["dl_redownload_chunks"] = 1
+                counts["dl_redownload_bytes"] = nbytes
+                counts[f"dl_redownload_chunks:{purpose}:z{zoom}"] = 1
+        due = _dl_counts.add(counts, time.monotonic())
+        if due:
+            bump_many(due)
+    except Exception as exc:
+        log.debug(f"Download accounting for {chunk} failed: {exc}")
+
+
+def _note_download_wanted(row, col, tilename_zoom, width, mip):
+    """X-Plane read level ``mip`` of a texture: for the classes at settle."""
+    if not download_ledger.ENABLED:
+        return
+    try:
+        if row is None or col is None or tilename_zoom is None:
+            return
+        dl_ledger.note_wanted(
+            (int(row), int(col), int(tilename_zoom)),
+            int(mip),
+            download_ledger.top_zoom_from_width(tilename_zoom, width),
+            time.monotonic(),
+        )
+    except Exception:
+        pass
+
+
+def _settle_download_ledger(now=None, final=False):
+    """Count the classes of the downloads of textures idle for 10 minutes
+    (of every texture when ``final``), send the download counters summed so
+    far, and publish how many downloads are not settled yet
+    (``dl_ledger_pending_chunks:<pid>``)."""
+    global _dl_pending_published
+    if not download_ledger.ENABLED:
+        return
+    try:
+        now = time.monotonic() if now is None else now
+        settled = dl_ledger.settle(now, final=final)
+        counts = _dl_counts.drain(now)
+        for name, n in settled.items():
+            counts[name] = counts.get(name, 0) + n
+        if counts and final:
+            # The mount worker stops the stats batcher before shutdown()
+            # (mount_worker._shutdown_getortho), which would drop these.
+            inc_many(counts)
+        elif counts:
+            bump_many(counts)
+        pending = dl_ledger.pending_chunks()
+        if pending != _dl_pending_published:
+            set_stat(f"dl_ledger_pending_chunks:{os.getpid()}", pending)
+            _dl_pending_published = pending
+    except Exception as exc:
+        log.debug(f"Download ledger settle failed: {exc}")
+
+
+def _note_broker_timeout(chunk, request, error):
+    """A provider request timed out in the broker: count it by phase and host,
+    and log the host.
+
+    ``chunk_broker_timeout:<phase>:<host>``, and
+    ``chunk_broker_timeout_exhausted:<phase>:<host>`` for a chunk's last one
+    (MAX_BROKER_TIMEOUT_ATTEMPTS). They size the host rotation left for after
+    the user's check (loading analyst, piece D); nothing rotates here.
+    Queue timeouts never reached the provider and are not counted.
+    """
+    try:
+        timeout = _broker_timeout_of(error)
+        if timeout is None or isinstance(timeout, BrokerQueueTimeoutError):
+            return
+        host = download_ledger.url_host(
+            getattr(request, "url", None) or getattr(chunk, "url", None)
+        )
+        phase = _download_phase()
+        count = int(getattr(chunk, "broker_timeout_count", 0) or 0)
+        counts = {f"chunk_broker_timeout:{phase}:{host}": 1}
+        if (
+            isinstance(error, BrokerTimeoutError)
+            and count >= MAX_BROKER_TIMEOUT_ATTEMPTS
+        ):
+            counts[f"chunk_broker_timeout_exhausted:{phase}:{host}"] = 1
+        bump_many(counts)
+        log.info(
+            "Broker timeout %d of %d for %s on %s (%s)",
+            count, MAX_BROKER_TIMEOUT_ATTEMPTS, chunk, host, phase,
+        )
+    except Exception:
+        pass
+
+
 class ChunkGrid:
     """Sparse canonical chunk grid with stable logical indices."""
 
@@ -10906,6 +11126,7 @@ class ChunkGrid:
         maptype,
         cache_dir,
         tile_id,
+        top_zoom=None,
     ):
         self.col = int(col)
         self.row = int(row)
@@ -10915,6 +11136,8 @@ class ChunkGrid:
         self.maptype = maptype
         self.cache_dir = cache_dir
         self.tile_id = tile_id
+        # The zoom of the tile's level 0, for download accounting.
+        self.top_zoom = top_zoom
         self.logical_length = self.width * self.height
         self._slots = {}
         self._closed = False
@@ -10923,7 +11146,7 @@ class ChunkGrid:
 
     def _new_chunk(self, index):
         row_offset, col_offset = divmod(index, self.width)
-        return Chunk(
+        chunk = Chunk(
             self.col + col_offset,
             self.row + row_offset,
             self.maptype,
@@ -10933,6 +11156,8 @@ class ChunkGrid:
             skip_cache_check=True,
             completion_condition=self._condition,
         )
+        chunk.top_zoom = self.top_zoom
+        return chunk
 
     @staticmethod
     def _probe_chunks(chunks):
@@ -11146,6 +11371,11 @@ class Chunk(object):
         self.prefetch_imminent = False
         # Queued by the .ter load-ahead, which may run before the flight.
         self.prefetch_load_ahead = False
+        # Download accounting (download_ledger.py): the path that queued the
+        # download (set by the call site, else by ChunkGetter.submit), and
+        # the zoom of its texture's level 0 (set by ChunkGrid).
+        self.fetch_purpose = None
+        self.top_zoom = None
         self._broker_request_id = None
         self._settled = False
         self._settled_callbacks = []
@@ -11596,8 +11826,10 @@ class Chunk(object):
             self.data = b''
 
         bump('bytes_dl', len(self.data))
+        _account_download(self, request)
 
-        self.fetchtime = time.monotonic() - self.starttime
+        # starttime is wall-clock time (begin_network_attempt).
+        self.fetchtime = time.time() - self.starttime if self.starttime else 0
 
         # Cache writers own an immutable bytes reference before consumers are
         # released, so completed tiles can safely drop Chunk.data immediately.
@@ -11731,6 +11963,7 @@ class Chunk(object):
                 isinstance(error, BrokerTimeoutError)
             ):
                 self.broker_timeout_count += 1
+            _note_broker_timeout(self, request, error)
             if (
                 isinstance(error, BrokerTimeoutError)
                 and self.broker_timeout_count
@@ -13535,6 +13768,7 @@ class Tile(object):
                     maptype=self.maptype,
                     cache_dir=self.cache_dir,
                     tile_id=self.id,
+                    top_zoom=getattr(self, "max_zoom", None),
                 )
                 self.chunks[zoom] = grid
                 bump("logical_chunks", grid.logical_length)
@@ -17095,6 +17329,7 @@ class Tile(object):
                 chunk.zoom,
                 self.max_mipmap - target_mipmap,
             )
+            chunk.fetch_purpose = "fallback"
             if chunk_getter.submit(chunk):
                 submitted += 1
         bump("fallback_mipmap_warm_chunks", submitted)
@@ -18641,6 +18876,7 @@ class Tile(object):
                 continue
             chunk.priority = PRIORITY_READ_AHEAD
             chunk.prefetch = False
+            chunk.fetch_purpose = "read_ahead"
             if chunk_getter.submit(chunk):
                 queued += 1
         if queued:
@@ -20848,6 +21084,9 @@ def shutdown():
         _close_http2_client()
     except Exception as _err:
         log.debug(f"HTTP/2 broker client stop error: {_err}")
+
+    # 3b. No download is left to finish: count the unsettled ones.
+    _settle_download_ledger(final=True)
 
     # 4. Shutdown cache writer executor
     try:
