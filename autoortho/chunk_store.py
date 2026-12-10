@@ -92,6 +92,19 @@ _TOUCH_AFTER_SECONDS = 6 * 3600
 NO_IMAGERY_TTL_SECONDS = 30 * 24 * 3600
 _IN_BATCH = 400
 _BAND_ZOOM = 12
+# Upper edges, in seconds, of the age buckets of reads served from the
+# database (since the row was written or last touched): ``hits_db_age_*``.
+_HIT_AGE_EDGES_S = (120, 600, 3600)
+_HIT_AGE_LABELS = tuple(f"lt{edge}s" for edge in _HIT_AGE_EDGES_S) + (
+    f"ge{_HIT_AGE_EDGES_S[-1]}s",
+)
+
+
+def _hit_age_label(age_s: float) -> str:
+    for edge, label in zip(_HIT_AGE_EDGES_S, _HIT_AGE_LABELS):
+        if age_s < edge:
+            return label
+    return _HIT_AGE_LABELS[-1]
 
 # Row id layout: | maptype number (10 bits) | zoom (5 bits) | Morton (48 bits) |
 _MORTON_BITS = 48
@@ -490,6 +503,20 @@ class ChunkStore:
             "reads": 0,
             "hits": 0,
             "legacy_imported": 0,
+            # OrthoStreamXP gap plan: what the store writes, what reads it
+            # serves from memory and from disk, and how old those are (they
+            # size a write-behind window, B1). Published as chunk_store_*.
+            "commits": 0,
+            "data_bytes_written": 0,
+            "touches_written": 0,
+            "hits_pending": 0,
+            "hit_pending_bytes": 0,
+            "hits_db": 0,
+            "hit_db_bytes": 0,
+            **{f"hits_db_age_{label}": 0 for label in _HIT_AGE_LABELS},
+            "evictions": 0,
+            "evicted_rows": 0,
+            "evicted_bytes": 0,
         }
         os.makedirs(self.directory, exist_ok=True)
 
@@ -584,6 +611,11 @@ class ChunkStore:
                     elif no_imagery is not None:
                         no_imagery.add((col, row))
                     wanted.discard((col, row))
+        if found:
+            self.stats["hits_pending"] += len(found)
+            self.stats["hit_pending_bytes"] += sum(len(data or b"") for data in found.values())
+        db_hits = db_bytes = 0
+        db_ages: dict[str, int] = {}
         by_band: dict[str, list[tuple[int, int]]] = {}
         for col, row in wanted:
             by_band.setdefault(band_for(col, row, zoom), []).append((col, row))
@@ -629,6 +661,10 @@ class ChunkStore:
                 kind = int(status) & _STATUS_KIND
                 if kind == STATUS_DATA and data:
                     found[position] = bytes(data)
+                    db_hits += 1
+                    db_bytes += len(data)
+                    label = _hit_age_label(now - int(fetched))
+                    db_ages[label] = db_ages.get(label, 0) + 1
                     if int(fetched) < stale_before:
                         to_touch.append(position)
                 elif (
@@ -638,6 +674,11 @@ class ChunkStore:
                 ):
                     no_imagery.add(position)
         self.stats["hits"] += len(found)
+        if db_hits:
+            self.stats["hits_db"] += db_hits
+            self.stats["hit_db_bytes"] += db_bytes
+            for label, count in db_ages.items():
+                self.stats[f"hits_db_age_{label}"] += count
         for col, row in to_touch:
             self._touch(col, row, zoom, maptype, now)
         return found
@@ -949,12 +990,16 @@ class ChunkStore:
                 if touches:
                     conn.executemany("UPDATE chunks SET fetched=? WHERE id=?", touches)
                 conn.execute("COMMIT")
-                return len(rows)
+                return len(rows), sum(len(r[2] or b"") for r in rows), len(touches)
 
-            written = band.run(apply, None)
-            if written is not None:
+            outcome = band.run(apply, None)
+            if outcome is not None:
+                written, data_bytes, touched = outcome
                 committed.extend(writes)
                 self.stats["rows_written"] += written
+                self.stats["data_bytes_written"] += data_bytes
+                self.stats["touches_written"] += touched
+                self.stats["commits"] += 1
         self.stats["batches"] += 1
         # Committed or not (a damaged band), the pending entries go: a write
         # that could not land is a cache miss later, never stale data.
@@ -1079,7 +1124,7 @@ class ChunkStore:
                     (batch,),
                 ).fetchall()
                 if not rows:
-                    return 0, 0
+                    return 0, 0, 0
                 band._load_maptypes(conn)
                 gained = 0
                 victims = []
@@ -1103,13 +1148,17 @@ class ChunkStore:
                 conn.execute("COMMIT")
                 if victims:
                     conn.execute("PRAGMA incremental_vacuum")
-                return gained, len(victims) + len(kept)
+                return gained, len(victims) + len(kept), len(victims)
 
-            gained, count = band.run(evict, (0, 0))
+            gained, count, deleted = band.run(evict, (0, 0, 0))
             if not count:
                 bands.remove(band)
                 continue
             freed += gained
+            self.stats["evicted_rows"] += deleted
+            self.stats["evicted_bytes"] += gained
+        if freed:
+            self.stats["evictions"] += 1
         return freed
 
     def clear(self) -> None:

@@ -6466,8 +6466,60 @@ def _publish_dds_cache():
         stats = cache.stats
         set_stat(f"dds_cache_entries:{pid}", int(stats["entries"]))
         set_stat(f"dds_cache_bytes:{pid}", int(stats["disk_usage_mb"] * 1024 * 1024))
+        # Rows waiting for their texture's complete store (A1): memory.
+        set_stat(f"partial_row_queue_bytes:{pid}",
+                 int(stats.get("partial_row_queue_bytes", 0)))
+        set_stat(f"partial_row_queue_peak_bytes:{pid}",
+                 int(stats.get("partial_row_queue_peak_bytes", 0)))
     except Exception as exc:  # statistics only
         log.debug(f"DDS cache gauges failed: {exc}")
+    _publish_chunk_store_stats()
+
+
+# What each image store's counters stood at when last published (by store).
+_chunk_store_published = {}
+
+
+def _publish_chunk_store_stats():
+    """The image store's own counters as STATS ``chunk_store_<name>``: bytes,
+    touches and commits written, hits from the pending map and from the
+    database by age, evictions (OrthoStreamXP gap plan: they size B1). Each
+    publication adds what the counters grew by since the last one."""
+    try:
+        try:
+            from autoortho import storage_stats
+        except ImportError:
+            import storage_stats
+        store = chunk_store.store_for(str(CFG.paths.cache_dir))
+        if store is None:
+            return
+        last = _chunk_store_published.setdefault(id(store), {})
+        deltas = storage_stats.chunk_store_deltas(store.stats, last)
+        if deltas:
+            bump_many(deltas)
+    except Exception as exc:  # statistics only
+        log.debug(f"Chunk store counters failed: {exc}")
+
+
+def _count_consumed_chunks(tile, zoom):
+    """How long ago the images a saved texture or level used were written
+    to the image store (storage_stats.consumption_counts): the window a
+    write-behind of image writes (B1) would need."""
+    try:
+        try:
+            from autoortho import storage_stats
+        except ImportError:
+            import storage_stats
+        with tile._lock:
+            grid = tile.chunks.get(zoom)
+            if grid is None:
+                return
+            chunks = list(grid.materialized() if isinstance(grid, ChunkGrid) else grid)
+        counts = storage_stats.consumption_counts(chunks, time.monotonic())
+        if counts:
+            bump_many(counts)
+    except Exception as exc:  # statistics only
+        log.debug(f"Image consumption counters failed: {exc}")
 
 
 def _initial_load():
@@ -10084,6 +10136,7 @@ def _run_level_job(tile_cacher, job):
             built = True
             bump(f"level_jobs_built_mm{job.level}")
             _ledger_built(row, col, zoom, job.level)
+            _count_consumed_chunks(tile, tile.max_zoom - job.level)
         return outcome
     finally:
         queue = level_build_queue
@@ -11721,6 +11774,7 @@ class Chunk(object):
                 ):
                     if disk_budget_manager is not None and not keep:
                         disk_budget_manager.account_jpeg(len(data))
+                    self.saved_at = time.monotonic()  # see save_cache
                 else:
                     bump("local_cache_write_backpressure")
                 return
@@ -11782,6 +11836,9 @@ class Chunk(object):
 
             if disk_budget_manager is not None and not self._is_base_chunk():
                 disk_budget_manager.account_jpeg(len(data))
+        # When the image was written: its age when a saved texture or level
+        # uses it sizes a write-behind window (storage_stats).
+        self.saved_at = time.monotonic()
         # Bytes written by kind, beside the DDS cache's (in-place texture
         # plan, gate W): the imagery chunks.
         bump("cache_write_bytes_chunks", len(data))
@@ -13380,26 +13437,58 @@ class Tile(object):
         referenced = {
             int(row) for row in (entry.get("row_revisions") or {})
         }
+        # Rows held exact in memory need no reload either, and a reload
+        # reads only the rows this tile lacks (OrthoStreamXP gap plan, A2).
+        held = {
+            row for row, manifest in self._mm0_rows.manifests().items()
+            if manifest.is_exact
+        }
         with self._exact_row_lock:
             already_held = bool(referenced) and referenced <= self._persisted_exact_rows
+            held_now = bool(referenced) and referenced <= (
+                self._persisted_exact_rows | held)
+            # The file holds these rows, and so does this tile.
+            self._persisted_exact_rows.update(referenced & held)
+            wanted = (
+                set(range(total_rows)) - self._persisted_exact_rows - held
+                if referenced else None
+            )
         if already_held:
             bump("partial_dds_reload_skipped")
             return False
+        if held_now:
+            bump("partial_dds_reload_skipped_held")
+            return False
         mm = self.dds.mipmap_list[0]
         bytes_per_chunk_row = mm.length // total_rows
-        rows = dynamic_dds_cache.load_partial_rows(
-            self.id,
-            self.max_zoom,
-            self,
-        )
+        # Rows still in the cache's persistence queue come with their
+        # manifests, which the file's metadata does not hold yet (A1).
+        queued_manifests = {}
+        try:
+            rows = dynamic_dds_cache.load_partial_rows(
+                self.id,
+                self.max_zoom,
+                self,
+                rows=wanted,
+                manifests_out=queued_manifests,
+            )
+        except TypeError:  # a cache without the row filter
+            rows = dynamic_dds_cache.load_partial_rows(
+                self.id,
+                self.max_zoom,
+                self,
+            )
+        manifests = self._loaded_mm0_manifests
+        if queued_manifests:
+            manifests = {**manifests, **queued_manifests}
         valid_rows = {
             int(row): data
             for row, data in rows.items()
             if 0 <= int(row) < total_rows
             and len(data) == bytes_per_chunk_row
-            and int(row) in self._loaded_mm0_manifests
-            and self._loaded_mm0_manifests[int(row)].is_exact
-            and self._loaded_mm0_manifests[int(row)].validate_data(data)
+            and int(row) in manifests
+            and manifests[int(row)].is_exact
+            and manifests[int(row)].validate_data(data)
         }
         if not valid_rows:
             return False
@@ -13407,7 +13496,7 @@ class Tile(object):
         for row, data in valid_rows.items():
             result = CompressedRowResult(
                 data,
-                self._loaded_mm0_manifests[row],
+                manifests[row],
             )
 
             def install_row(committed, row_index=row):
@@ -13542,6 +13631,8 @@ class Tile(object):
             manifests,
         )
         if self._dds_persistence_accepted:
+            # Before the images' bytes are let go.
+            _count_consumed_chunks(self, self.max_zoom)
             self._release_completed_sources()
         return self._dds_persistence_accepted
 
