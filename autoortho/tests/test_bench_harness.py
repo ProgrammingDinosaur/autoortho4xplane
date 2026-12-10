@@ -180,6 +180,13 @@ def test_the_app_environment_keeps_the_ao_variables(monkeypatch):
     assert replay.app_environment(None) is None
 
 
+def test_the_app_environment_does_not_keep_the_broker_token(monkeypatch):
+    monkeypatch.setenv("AO_HTTP2_BROKER_TOKEN", "not-to-be-kept")
+    env = replay.app_environment(os.getpid())
+    assert env["AO_HTTP2_BROKER_TOKEN"] == "(set)"
+    assert "not-to-be-kept" not in str(env)
+
+
 # ----------------------------------------------------------------- sampler
 
 

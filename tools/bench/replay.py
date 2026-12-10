@@ -448,14 +448,21 @@ def read_app_settings(home: str | None, repo: str = REPO):
 
 def app_environment(pid: int | None) -> dict | None:
     """The ``AO_*`` variables the app's parent runs with (the per-run
-    switches, such as ``AO_DOWNLOADER``)."""
+    switches, such as ``AO_DOWNLOADER``). Secrets, such as the download
+    broker's token, are recorded as present but not kept."""
     if not pid:
         return None
     try:
         environ = psutil.Process(pid).environ()
     except (psutil.Error, OSError):
         return None
-    return {name: value for name, value in sorted(environ.items()) if name.startswith("AO_")}
+    return {name: ("(set)" if _secret_name(name) else value)
+            for name, value in sorted(environ.items()) if name.startswith("AO_")}
+
+
+def _secret_name(name: str) -> bool:
+    upper = name.upper()
+    return any(word in upper for word in ("TOKEN", "SECRET", "PASSWORD", "KEY"))
 
 
 # ------------------------------------------------- reads native code answered
