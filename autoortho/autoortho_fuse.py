@@ -2157,6 +2157,10 @@ class AutoOrtho(Operations):
 
         ter_match = self.ter_tile_re.match(path)
         if ter_match:
+            # X-Plane opens the .ter files of a DSF 20 to 45 s before it asks
+            # for their textures: the load-ahead must be running by then, not
+            # start with the first texture open and miss them.
+            self._ensure_runtime_services()
             try:
                 row, col, maptype, zoom = ter_match.groups()
                 getortho.note_terrain_opened(

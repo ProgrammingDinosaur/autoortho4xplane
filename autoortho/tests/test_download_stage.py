@@ -270,6 +270,96 @@ def test_broker_timeouts_stop_retrying_and_use_fallback(chunk):
     assert chunk.ready.is_set()
 
 
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def unanswered(monkeypatch):
+    clock = _Clock()
+    registry = getortho.UnansweredChunks(hold_s=300.0, clock=clock)
+    monkeypatch.setattr(getortho, "unanswered_chunks", registry)
+    return registry, clock
+
+
+def _time_out_for_good(chunk):
+    request = _prepare(chunk)
+    for _ in range(getortho.MAX_BROKER_TIMEOUT_ATTEMPTS):
+        chunk.finish_network_attempt(
+            request, error=getortho.BrokerTimeoutError("provider request timed out")
+        )
+    assert chunk.failure_reason == "broker_timeout"
+
+
+def test_an_image_that_timed_out_for_good_is_not_waited_for_again(
+    chunk, unanswered, tmp_path
+):
+    """The same image asked for again by another open of the texture waited
+    another 39 s on the loading screen (ref1, 2026-12-09). Now it settles at
+    once and the lower-zoom fallbacks fill it."""
+    registry, _clock = unanswered
+    _time_out_for_good(chunk)
+    assert registry.holds(chunk)
+
+    again = getortho.Chunk(1, 2, "BI", 13, cache_dir=str(tmp_path), tile_id="tile-2")
+    getter = getortho.ChunkGetter.__new__(getortho.ChunkGetter)
+
+    assert getortho.ChunkGetter.submit(getter, again) is False
+
+    assert again.permanent_failure and again.failure_reason == "unanswered"
+    assert again.ready.is_set() and again.data == b""
+
+
+def test_a_prefetch_of_it_counts_as_failed_not_as_no_room(
+    chunk, unanswered, tmp_path, monkeypatch
+):
+    _time_out_for_good(chunk)
+    again = getortho.Chunk(1, 2, "BI", 13, cache_dir=str(tmp_path))
+    getter = getortho.ChunkGetter.__new__(getortho.ChunkGetter)
+    getter.WORKING = threading.Event()
+    getter.WORKING.set()
+    monkeypatch.setattr(getortho, "_prefetch_allowed_for", lambda obj: True)
+
+    status = getortho.ChunkGetter.submit_prefetch(getter, again)
+
+    assert status == getortho.PrefetchSubmitStatus.CANCELLED
+    assert again.failure_reason == "unanswered" and again.ready.is_set()
+
+
+def test_it_is_tried_again_once_the_hold_ends(chunk, unanswered, tmp_path):
+    registry, clock = unanswered
+    _time_out_for_good(chunk)
+    other = getortho.Chunk(2, 2, "BI", 13, cache_dir=str(tmp_path))
+    assert not registry.holds(other)  # only that image
+
+    clock.now += 301.0
+
+    assert not registry.holds(chunk)
+
+
+def test_an_unanswered_image_is_not_taken_for_one_the_provider_lacks(chunk, unanswered):
+    """A stretched level from it is not saved (R23): the provider may answer
+    on the next flight."""
+    _time_out_for_good(chunk)
+    assert chunk.failure_reason not in getortho._PROVIDER_LACKS
+    assert "unanswered" not in getortho._PROVIDER_LACKS
+
+
+def test_the_memory_of_unanswered_images_stays_bounded(tmp_path, monkeypatch):
+    clock = _Clock()
+    registry = getortho.UnansweredChunks(hold_s=300.0, clock=clock)
+    monkeypatch.setattr(getortho.UnansweredChunks, "MAX_ENTRIES", 3)
+    chunks = [getortho.Chunk(i, 0, "BI", 13, cache_dir=str(tmp_path)) for i in range(5)]
+    for c in chunks:
+        registry.note(c)
+    assert len(registry._until) == 3
+    assert registry.holds(chunks[-1])
+
+
 def test_unrelated_retries_do_not_consume_broker_timeout_budget(chunk):
     request = _prepare(chunk)
     chunk.attempt = 10

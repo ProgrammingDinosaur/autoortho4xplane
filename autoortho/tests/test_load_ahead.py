@@ -3,6 +3,8 @@
 import math
 import re
 
+import pytest
+
 from autoortho import getortho, load_ahead
 
 
@@ -99,7 +101,7 @@ def test_warm_uses_base_level_without_position(monkeypatch):
         def _get_target_zoom_level(self, zoom, row=None, col=None):
             return zoom
 
-    monkeypatch.setattr(getortho, "is_prefetch_runtime_allowed", lambda **_k: True)
+    monkeypatch.setattr(getortho, "is_load_ahead_allowed", lambda **_k: True)
     monkeypatch.setattr(getortho, "current_camera", lambda: None)
     monkeypatch.setattr(getortho.spatial_prefetcher, "_tile_cacher", Cacher())
     monkeypatch.setattr(
@@ -112,6 +114,32 @@ def test_warm_uses_base_level_without_position(monkeypatch):
     )
     assert getortho.load_ahead_warm(0, 0, "BI", 16)
     assert calls == [(4, "ter", True)]
+
+
+@pytest.mark.parametrize("paging_level, asked", [(6, 4), (5, 4), (4, 4), (2, 2)])
+def test_warm_never_asks_coarser_than_xplanes_first_read(monkeypatch, paging_level, asked):
+    """X-Plane's first read of a texture it loads is level 4 however far
+    away it is; level 5 of an 8192 px texture (one image) was built ahead
+    for nothing (4,190 of 8,503 level jobs on ref1, 2026-12-09)."""
+    calls = []
+
+    class Cacher:
+        def is_tile_opened_by_xplane(self, *a):
+            return False
+
+    monkeypatch.setattr(getortho, "is_load_ahead_allowed", lambda **_k: True)
+    monkeypatch.setattr(getortho, "paging_target_mip", lambda *a, **k: paging_level)
+    monkeypatch.setattr(getortho.spatial_prefetcher, "_tile_cacher", Cacher())
+    monkeypatch.setattr(
+        getortho.spatial_prefetcher,
+        "_prefetch_tile",
+        lambda row, col, zoom, maptype=None, max_chunks=None, first_mip=0, source="",
+        imminent=False: (
+            calls.append(first_mip) or (1, True)
+        ),
+    )
+    assert getortho.load_ahead_warm(0, 0, "BI", 16)
+    assert calls == [asked]
 
 
 def test_tile_index_follows_the_queue():
@@ -167,3 +195,47 @@ def test_grid_search_takes_the_nearest_like_a_full_scan():
         if i % 3 == 0:
             queue.requeue(entry)
     assert sum(len(keys) for keys in queue._cells.values()) == queue.waiting()
+
+
+def test_warm_runs_on_the_loading_screen(monkeypatch):
+    """X-Plane reads these textures 20 to 45 s after the .ter opens, on the
+    loading screen too: the warm does not wait for the flight (ref1 waited
+    873 s there with it held back, 2026-12-09)."""
+    calls, bumps = [], []
+
+    class Cacher:
+        def is_tile_opened_by_xplane(self, *a):
+            return False
+
+    monkeypatch.setattr(getortho, "is_flight_runtime_allowed", lambda: False)
+    monkeypatch.setattr(getortho, "_prefetch_switched_on", lambda: True)
+    monkeypatch.setattr(
+        getortho.live_pressure_controller, "is_under_pressure", lambda kind="network": False
+    )
+    monkeypatch.setattr(getortho, "current_camera", lambda: None)
+    monkeypatch.setattr(getortho, "bump", lambda key, n=1: bumps.append(key))
+    monkeypatch.setattr(getortho.spatial_prefetcher, "_tile_cacher", Cacher())
+    monkeypatch.setattr(
+        getortho.spatial_prefetcher,
+        "_prefetch_tile",
+        lambda row, col, zoom, maptype=None, max_chunks=None, first_mip=0, source="",
+        imminent=False: (
+            calls.append((first_mip, source)) or (1, True)
+        ),
+    )
+    assert getortho.is_prefetch_runtime_allowed(imminent=True) is False
+
+    assert getortho.load_ahead_warm(0, 0, "BI", 16)
+
+    assert calls == [(4, "ter")]
+    assert "ter_load_ahead_before_flight" in bumps
+
+
+def test_warm_waits_while_prefetch_is_switched_off(monkeypatch):
+    monkeypatch.setattr(getortho, "_prefetch_switched_on", lambda: False)
+    monkeypatch.setattr(
+        getortho.spatial_prefetcher,
+        "_prefetch_tile",
+        lambda *a, **k: pytest.fail("nothing is fetched"),
+    )
+    assert getortho.load_ahead_warm(0, 0, "BI", 16) is False

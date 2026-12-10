@@ -459,20 +459,45 @@ def cacher(world, tmp_path, monkeypatch):
         tile.close()
 
 
-def test_a_job_builds_saves_and_lets_the_tile_go(world, cacher):
+def test_a_job_builds_saves_and_keeps_the_tile(world, cacher):
+    """X-Plane often opens the texture soon after: the tile stays in memory
+    (it was let go after every job before, ref1 2026-12-09)."""
     cache = world.cache()
     assert getortho._run_level_job(cacher, _job(2)) == BUILT
     assert cache.finest_level(ROW, COL, "BI", ZOOM, ZOOM) == 2
-    assert not cacher.tiles, "the tile left memory: the file serves the level"
+    (tile,) = cacher.tiles.values()
+    assert tile._build_holds == 0 and tile.refs == 0
     entry_key = prefetch_ledger.ledger_key(ROW, COL, ZOOM)
     assert entry_key not in getortho.tile_ledger  # never queued by prefetch here
     # Again: the file has it, and nothing is built.
     assert getortho._run_level_job(cacher, _job(2)) == "in_file"
     assert getortho._run_level_job(cacher, _job(3)) == "in_file"
-    assert not cacher.tiles
     # A finer level is built on top of it.
     assert getortho._run_level_job(cacher, _job(1)) == BUILT
     assert cache.finest_level(ROW, COL, "BI", ZOOM, ZOOM) == 1
+
+
+def test_a_built_tile_leaves_memory_when_memory_is_tight(world, cacher):
+    world.cache()
+    cacher._memory_tight = True
+    assert cacher.memory_tight()
+    assert getortho._run_level_job(cacher, _job(2)) == BUILT
+    assert not cacher.tiles, "the file serves the level"
+
+
+def test_a_level_already_in_the_file_makes_no_tile(world, cacher):
+    """Most such jobs are for textures nobody opens now: answered from the
+    file before a tile is made, and nothing leaves memory for it."""
+    world.cache()
+    cacher._memory_tight = True
+    assert getortho._run_level_job(cacher, _job(2)) == BUILT and not cacher.tiles
+    made = []
+    real_hold = cacher._hold_tile_for_build
+    cacher._hold_tile_for_build = lambda *args: made.append(args) or real_hold(*args)
+
+    assert getortho._run_level_job(cacher, _job(3)) == "in_file"
+
+    assert made == [] and not cacher.tiles
 
 
 def test_a_tile_something_else_holds_is_left_alone(world, cacher):
@@ -580,6 +605,26 @@ def prefetcher(world, tmp_path, monkeypatch):
         tile.close()
 
 
+def test_the_load_ahead_prefetch_runs_before_the_flight(prefetcher, monkeypatch):
+    """The .ter load-ahead asks its own rule and marks its downloads, which
+    the chunk getter then lets through before the flight; other prefetch
+    still waits for it."""
+    monkeypatch.setattr(getortho, "is_prefetch_runtime_allowed", lambda *a, **k: False)
+    monkeypatch.setattr(getortho, "is_load_ahead_allowed", lambda **k: True)
+    seen = []
+    monkeypatch.setattr(
+        getortho.chunk_getter, "submit", lambda chunk, **kwargs: seen.append(chunk) or True
+    )
+    assert prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI", first_mip=4, source="paging") == (0, False)
+
+    submitted, _complete = prefetcher._prefetch_tile(
+        ROW, COL, ZOOM, "BI", first_mip=4, source="ter", imminent=True
+    )
+
+    assert submitted == len(seen) > 0
+    assert all(c.prefetch_load_ahead and c.prefetch_imminent for c in seen)
+
+
 def test_a_prefetched_level_is_handed_to_the_builder(prefetcher):
     before = time.monotonic()
     submitted, complete = prefetcher._prefetch_tile(
@@ -651,7 +696,8 @@ def test_the_whole_way_from_prefetch_to_file(world, prefetcher, monkeypatch):
     assert queue.run_one() == BUILT
     assert cache.finest_level(ROW, COL, "BI", ZOOM, ZOOM) == 3
     assert getortho.tile_ledger.get(key).built_mip == 3
-    assert not cacher.tiles
+    # Kept for X-Plane's open, with no hold: eviction may take it.
+    assert [(t.refs, t._build_holds) for t in cacher.tiles.values()] == [(0, 0)]
 
 
 class _Everything:

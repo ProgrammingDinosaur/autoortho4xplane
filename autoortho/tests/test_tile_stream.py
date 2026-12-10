@@ -574,6 +574,37 @@ def test_unfetchable_mask_is_served_as_a_blank_stand_in(tmp_path, release, fuse_
         pkg.shutdown()
 
 
+def test_a_terrain_open_starts_the_load_ahead_before_any_texture_open(
+    tmp_path, fuse_module, monkeypatch
+):
+    """X-Plane opens a DSF's .ter files 20 to 45 s before its textures; the
+    services (the load-ahead among them) used to start with the first texture
+    open, so those first .ter opens were lost."""
+    import re
+    ao = fuse_module.AutoOrtho.__new__(fuse_module.AutoOrtho)
+    never = re.compile(r"(?!)")
+    ao.root, ao.dsf_re, ao.dds_re = str(tmp_path), never, never
+    ao.ter_tile_re = re.compile(
+        r".*/(\d+)[-_](\d+)[-_](\S*?)(\d{2})(?:_(?:sea|water)_overlay)?\.ter$"
+    )
+    ao._stream = None
+    ao._resolve_dds_maptype = lambda maptype: maptype
+    events = []
+    ao._ensure_runtime_services = lambda: events.append("services")
+    monkeypatch.setattr(
+        fuse_module.getortho,
+        "note_terrain_opened",
+        lambda row, col, maptype, zoom: events.append((row, col, maptype, zoom)),
+    )
+    (tmp_path / "terrain").mkdir()
+    (tmp_path / "terrain" / "14336_28752_BI16.ter").write_bytes(b"A\n800\nTERRAIN\n")
+
+    fh = ao._open_path("/terrain/14336_28752_BI16.ter", os.O_RDONLY)
+    os.close(fh)
+
+    assert events == ["services", (14336, 28752, "BI", 16)]
+
+
 def test_placeholder_mask_is_a_blank_png_of_the_mask_size(tmp_path, release):
     import struct
     pkg, _, _, _ = make_package(tmp_path, release)

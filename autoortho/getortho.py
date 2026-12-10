@@ -2089,11 +2089,36 @@ class FlightRuntimeGate:
 flight_runtime_gate = FlightRuntimeGate(_sync_shared_flight_state)
 
 
-def is_flight_runtime_allowed() -> bool:
+def _prefetch_switched_on() -> bool:
     enabled = getattr(CFG.autoortho, "prefetch_enabled", True)
     if isinstance(enabled, str):
         enabled = enabled.lower().strip() in ("true", "1", "yes", "on")
-    return bool(enabled and flight_runtime_gate.is_allowed())
+    return bool(enabled)
+
+
+def is_flight_runtime_allowed() -> bool:
+    return bool(_prefetch_switched_on() and flight_runtime_gate.is_allowed())
+
+
+def is_load_ahead_allowed(consume_token=False) -> bool:
+    """The ``.ter`` load-ahead (``load_ahead_warm``), on the loading screen too.
+
+    Other prefetch guesses where the aircraft goes, so it waits for the
+    flight. This is not a guess: X-Plane opened the ``.ter`` files of the
+    scenery it is loading and reads their textures 20 to 45 s later. Held
+    back until the flight, its jobs on ref1 arrived after the loading screen,
+    when X-Plane had built those textures itself (873 s of waits there;
+    OrthoStreamXP, which builds them on the ``.ter`` open, 19 s; 2026-12-09).
+    Live reads still go first: under network pressure it takes the same
+    share as imminent prefetch in flight.
+    """
+    return bool(
+        _prefetch_switched_on()
+        and (
+            not live_pressure_controller.is_under_pressure("network")
+            or live_pressure_controller.allow_imminent(consume=consume_token)
+        )
+    )
 
 
 def is_prefetch_runtime_allowed(imminent=False, consume_token=False) -> bool:
@@ -2113,6 +2138,8 @@ def is_prefetch_runtime_allowed(imminent=False, consume_token=False) -> bool:
 
 
 def _prefetch_allowed_for(obj, *, consume_token=False):
+    if getattr(obj, "prefetch_load_ahead", False) is True and not is_flight_runtime_allowed():
+        return is_load_ahead_allowed(consume_token=consume_token)
     imminent = bool(getattr(obj, "prefetch_imminent", False))
     try:
         return is_prefetch_runtime_allowed(
@@ -4078,12 +4105,22 @@ class Getter(object):
     def _is_imminent_item(item):
         return bool(getattr(item[0], "prefetch_imminent", False))
 
+    @staticmethod
+    def _is_load_ahead_item(item):
+        return getattr(item[0], "prefetch_load_ahead", False) is True
+
     def _get_prefetch_nowait(self):
         if is_prefetch_runtime_allowed():
             return self.prefetch_queue.get_nowait()
-        imminent = self.prefetch_queue.peek(
-            predicate=self._is_imminent_item
+        # Before the flight only the .ter load-ahead may run
+        # (is_load_ahead_allowed); in flight, under live pressure, all
+        # imminent prefetch takes its share.
+        predicate = (
+            self._is_imminent_item
+            if is_flight_runtime_allowed()
+            else self._is_load_ahead_item
         )
+        imminent = self.prefetch_queue.peek(predicate=predicate)
         if (
             imminent is not None
             and _prefetch_allowed_for(imminent[0])
@@ -4094,7 +4131,7 @@ class Getter(object):
             ):
                 try:
                     return self.prefetch_queue.get_nowait(
-                        predicate=self._is_imminent_item
+                        predicate=predicate
                     )
                 except Empty:
                     live_pressure_controller.refund_imminent()
@@ -4445,6 +4482,12 @@ class ChunkGetter(Getter):
             # A live request for rows whose earlier download was cancelled
             # at a deadline: retry it instead of serving a permanent hole.
             _revive_for_request(obj)
+        if (
+            not obj.permanent_failure
+            and not obj.ready.is_set()
+            and unanswered_chunks.holds(obj)
+        ):
+            obj._settle_unanswered()
         if obj.permanent_failure:
             bump('submit_skip_permanent_failure')
             return False
@@ -4527,6 +4570,11 @@ class ChunkGetter(Getter):
             return PrefetchSubmitStatus.ALREADY_QUEUED
         if obj.in_flight:
             return PrefetchSubmitStatus.ALREADY_ACTIVE
+        if unanswered_chunks.holds(obj):
+            # As a failure, not as no capacity: the rest of the texture's
+            # images are still asked for.
+            obj._settle_unanswered()
+            return PrefetchSubmitStatus.CANCELLED
 
         chunk_id = getattr(obj, "chunk_id", None)
         queued_obj = None
@@ -7534,7 +7582,12 @@ class SpatialPrefetcher:
         If X-Plane has also opened this tile (refs > 1 after our open), we drop
         it and let the on-demand tile build logic handle it instead.
         """
-        if not is_prefetch_runtime_allowed(imminent=imminent):
+        load_ahead = source == "ter"
+        if not (
+            is_load_ahead_allowed()
+            if load_ahead
+            else is_prefetch_runtime_allowed(imminent=imminent)
+        ):
             return 0, False
 
         # Get maptype from parameter or config
@@ -7627,6 +7680,7 @@ class SpatialPrefetcher:
                     )
                     chunk.prefetch = True
                     chunk.prefetch_imminent = imminent
+                    chunk.prefetch_load_ahead = load_ahead
 
                     # Submit to chunk getter with shorter prefetch timeouts
                     # Prefetch chunks should fail fast to keep the pipeline flowing;
@@ -7809,6 +7863,11 @@ def prefetch_dsf(
                 # detail gets only its level and coarser, wherever it is.
                 mip = paging_target_mip(row, col, zoom, camera)
                 if mip is not None and mip > 0:
+                    # X-Plane's first read of a texture it loads is level 4
+                    # however far away it is: a coarser one would be built
+                    # ahead for nothing (the base only, 4,190 of 8,503 level
+                    # jobs on ref1, 2026-12-09).
+                    mip = min(mip, paging_model.BASE_LEVEL)
                     if not spatial_prefetcher._tile_cacher.is_tile_opened_by_xplane(
                         row, col, maptype, zoom
                     ):
@@ -7868,7 +7927,7 @@ def load_ahead_warm(row, col, maptype, zoom):
     Its paging level with a known aircraft position, else its base level
     (one low-zoom chunk). Returns False when nothing could be queued now.
     """
-    if not is_prefetch_runtime_allowed(imminent=True):
+    if not is_load_ahead_allowed():
         return False
     cacher = spatial_prefetcher._tile_cacher
     if cacher is None:
@@ -7877,11 +7936,16 @@ def load_ahead_warm(row, col, maptype, zoom):
         return True  # X-Plane is reading it: the live path owns it
     mip = paging_target_mip(row, col, zoom)
     if mip is None:
-        mip = 4  # no position yet: the base level of every texture
+        mip = paging_model.BASE_LEVEL  # no position yet: the base level of every texture
+    # Never coarser than the level X-Plane reads first when it loads a
+    # texture, however far away it is (see the DSF load-ahead above).
+    mip = min(mip, paging_model.BASE_LEVEL)
     submitted, complete = spatial_prefetcher._prefetch_tile(
         row, col, zoom, maptype, first_mip=mip, source="ter", imminent=True
     )
     bump("ter_load_ahead_chunks", submitted)
+    if not is_flight_runtime_allowed():
+        bump("ter_load_ahead_before_flight")
     return complete or submitted > 0
 
 
@@ -9897,36 +9961,40 @@ def _run_level_job(tile_cacher, job):
 
     The level builder's build function: returns ``level_builder.BUILT`` or
     the reason nothing was built. The tile is held against eviction without
-    counting as an open, and let go afterwards when nothing else needs it.
+    counting as an open. After a build it stays in memory, as X-Plane often
+    opens it soon after, unless memory is tight; it was let go after every
+    job before, and 721 tiles just loaded left memory at once on ref1
+    (2026-12-09).
     """
     cache = dynamic_dds_cache
     if cache is None or not _persist_partial_dds or is_shutdown_requested():
         return "disabled"
     row, col, maptype, zoom = job.key
+    # Asked before a tile is made for it: most of these are already there.
+    finest = cache.finest_level(row, col, maptype, zoom, job.target_zoom)
+    if finest is not None and finest <= job.level:
+        return "in_file"
     tile = tile_cacher._hold_tile_for_build(row, col, maptype, zoom)
     if tile is None:
         return "held"
-    in_file = False
+    built = False
     try:
         if tile.max_zoom != job.target_zoom:
             return "zoom_changed"
-        finest = cache.finest_level(row, col, tile.maptype, zoom, tile.max_zoom)
-        if finest is not None and finest <= job.level:
-            in_file = True
-            return "in_file"
         outcome = tile.build_level_in_background(
             job.level, thread_cap=LEVEL_BUILD_THREADS
         )
         if outcome == level_builder.BUILT:
-            in_file = True
+            built = True
             bump(f"level_jobs_built_mm{job.level}")
             _ledger_built(row, col, zoom, job.level)
         return outcome
     finally:
         queue = level_build_queue
+        tight = getattr(tile_cacher, "memory_tight", None)
         tile_cacher._release_build_hold(
             tile,
-            evict=in_file and not (
+            evict=built and tight is not None and tight() and not (
                 queue is not None and queue.has_other_jobs(job)
             ),
         )
@@ -10534,6 +10602,65 @@ MAX_TRANSIENT_RETRIES = {
 MAX_TOTAL_ATTEMPTS = 15
 MAX_BROKER_TIMEOUT_ATTEMPTS = 3
 
+
+class UnansweredChunks:
+    """Images the provider did not answer a moment ago, for the session.
+
+    A chunk fails for good after MAX_BROKER_TIMEOUT_ATTEMPTS timeouts of
+    12 s: about 39 s with the backoffs, which a read waits on X-Plane's
+    loading screen (up to near_wait_seconds). That ends only that chunk
+    object: the same image asked for again, by another open of the texture
+    or a prefetch, started from nothing and waited 39 s more (twice for one
+    texture in the ref1 replay of 2026-12-09). Now it settles at once and
+    the lower-zoom fallbacks fill it, until ``hold_s`` has passed; then it is
+    tried again, as the provider may answer by then.
+    """
+
+    MAX_ENTRIES = 20000
+
+    def __init__(self, hold_s=300.0, clock=time.monotonic):
+        self.hold_s = float(hold_s)
+        self._clock = clock
+        self._until = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(chunk):
+        # The image, whichever texture's chunk object asks for it.
+        return getattr(chunk, "chunk_id", None)
+
+    def note(self, chunk):
+        key = self._key(chunk)
+        if key is None:
+            return
+        now = self._clock()
+        with self._lock:
+            if len(self._until) >= self.MAX_ENTRIES:
+                self._until = {k: t for k, t in self._until.items() if t > now}
+                if len(self._until) >= self.MAX_ENTRIES:
+                    self._until.pop(next(iter(self._until)))
+            self._until[key] = now + self.hold_s
+
+    def holds(self, chunk):
+        key = self._key(chunk)
+        if key is None or not self._until:
+            return False
+        with self._lock:
+            until = self._until.get(key)
+            if until is None:
+                return False
+            if until <= self._clock():
+                del self._until[key]
+                return False
+            return True
+
+    def clear(self):
+        with self._lock:
+            self._until.clear()
+
+
+unanswered_chunks = UnansweredChunks()
+
 # Maptypes whose URL embeds a rotating server number; used only for logging.
 MAPTYPES_WITH_SERVER = ("YNDX", "EOX", "GO2")
 
@@ -11017,6 +11144,8 @@ class Chunk(object):
         self.cancelled = False
         self.prefetch = False
         self.prefetch_imminent = False
+        # Queued by the .ter load-ahead, which may run before the flight.
+        self.prefetch_load_ahead = False
         self._broker_request_id = None
         self._settled = False
         self._settled_callbacks = []
@@ -11148,6 +11277,21 @@ class Chunk(object):
                     self._save_to_dir(self.cache_dir, data)
                 return True
         return False
+
+    def _settle_unanswered(self):
+        """Settle as failed: the provider did not answer this image a moment
+        ago (UnansweredChunks). The lower-zoom fallbacks fill it, and nothing
+        is downloaded until the hold ends."""
+        if self.ready.is_set():
+            return
+        self.permanent_failure = True
+        self.failure_reason = "unanswered"
+        self.data = b''
+        self.download_started.set()
+        self.ready.set()
+        bump('chunk_unanswered_skipped')
+        self.mark_settled()
+        self._notify_ready()
 
     def _settle_no_imagery(self):
         """Settle as the provider answered before: no imagery here.
@@ -11596,6 +11740,7 @@ class Chunk(object):
                 self.failure_reason = "broker_timeout"
                 self.data = b''
                 self.ready.set()
+                unanswered_chunks.note(self)
                 self._notify_ready()
                 bump("chunk_broker_timeout_exhausted")
                 log.warning(
@@ -20416,7 +20561,10 @@ class TileCacher(object):
             mem_pressure = (
                 effective_mem / max(1, effective_limit)
             )
-            if mem_pressure > 0.7 or effective_limit < self.cache_mem_lim:
+            self._memory_tight = (
+                mem_pressure > 0.7 or effective_limit < self.cache_mem_lim
+            )
+            if self._memory_tight:
                 poll_interval = poll_interval_fast
             else:
                 poll_interval = poll_interval_normal
@@ -20577,6 +20725,14 @@ class TileCacher(object):
                 return None
             tile._build_holds += 1
         return tile
+
+    # The clean thread's last reading (False until it has one).
+    _memory_tight = False
+
+    def memory_tight(self):
+        """Whether the tiles in memory are above 70 % of the limit, or the
+        RAM brake halved it: what makes the clean thread poll fast."""
+        return self._memory_tight
 
     def _release_build_hold(self, tile, evict=False):
         """End a level build's hold. ``evict``: the build's result is in the

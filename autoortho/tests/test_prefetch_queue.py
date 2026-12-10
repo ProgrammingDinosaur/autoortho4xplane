@@ -66,6 +66,80 @@ def test_prefetch_is_rejected_until_flight_connection(monkeypatch):
     assert getter.queue_depths() == {"live": 1, "prefetch": 0}
 
 
+@pytest.fixture
+def loading_screen(monkeypatch):
+    """X-Plane is loading scenery: the flight gate is closed, prefetch is
+    switched on, and there is no live pressure unless a test sets it."""
+    state = {"flight": False, "pressure": False, "tokens": 0}
+    monkeypatch.setattr(getortho, "is_flight_runtime_allowed", lambda: state["flight"])
+    monkeypatch.setattr(getortho, "_prefetch_switched_on", lambda: True)
+    controller = getortho.live_pressure_controller
+    monkeypatch.setattr(
+        controller, "is_under_pressure", lambda kind="network": state["pressure"]
+    )
+
+    def allow_imminent(consume=False):
+        if state["tokens"] <= 0:
+            return False
+        if consume:
+            state["tokens"] -= 1
+        return True
+
+    monkeypatch.setattr(controller, "allow_imminent", allow_imminent)
+    monkeypatch.setattr(controller, "refund_imminent", lambda: None, raising=False)
+    return state
+
+
+def _load_ahead_chunk(chunk_id, priority=getortho.PRIORITY_PREFETCH + 50):
+    chunk = FakeChunk(chunk_id, prefetch=True, priority=priority)
+    chunk.prefetch_imminent = True
+    chunk.prefetch_load_ahead = True
+    return chunk
+
+
+def test_the_load_ahead_alone_may_run_before_the_flight(loading_screen):
+    assert getortho.is_load_ahead_allowed() is True
+    assert getortho.is_prefetch_runtime_allowed(imminent=True) is False
+    assert getortho._prefetch_allowed_for(_load_ahead_chunk("ter")) is True
+    guess = FakeChunk("corridor", prefetch=True)
+    guess.prefetch_imminent = True
+    assert getortho._prefetch_allowed_for(guess) is False
+
+
+def test_under_live_pressure_the_load_ahead_takes_the_imminent_share(loading_screen):
+    """Live reads go first on the loading screen too."""
+    loading_screen["pressure"] = True
+    assert getortho.is_load_ahead_allowed() is False
+    loading_screen["tokens"] = 1
+    assert getortho.is_load_ahead_allowed(consume_token=True) is True
+    assert getortho.is_load_ahead_allowed() is False
+
+
+def test_switching_prefetch_off_stops_the_load_ahead(loading_screen, monkeypatch):
+    monkeypatch.setattr(getortho, "_prefetch_switched_on", lambda: False)
+    assert getortho.is_load_ahead_allowed() is False
+
+
+def test_before_the_flight_only_load_ahead_downloads_are_queued_and_taken(loading_screen):
+    getter = getortho.ChunkGetter(0)
+    loading_screen["flight"] = True
+    guess = FakeChunk("corridor", prefetch=True, priority=getortho.PRIORITY_PREFETCH + 1)
+    guess.prefetch_imminent = True
+    assert getter.submit(guess)
+    loading_screen["flight"] = False  # back on a loading screen
+    later_guess = FakeChunk("corridor-2", prefetch=True, priority=getortho.PRIORITY_PREFETCH + 2)
+    later_guess.prefetch_imminent = True
+    assert getter.submit(later_guess) is False
+    ter = _load_ahead_chunk("ter")
+    assert getter.submit(ter)
+
+    work_queue, item = getter._get_next_work()
+
+    assert work_queue is getter.prefetch_queue and item[0] is ter
+    assert getter._get_next_work() == (None, None), "the guess waits for the flight"
+    assert getter.queue_depths()["prefetch"] == 1
+
+
 def test_prefetch_policy_requires_a_valid_connected_flight(monkeypatch):
     monkeypatch.setattr(
         getortho.datareftracker, "has_ever_connected", False
