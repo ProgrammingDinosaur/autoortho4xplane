@@ -37,7 +37,7 @@ changes state, change it here and in its plan's status line.
 | [performance-gap-plan.md](performance-gap-plan.md) | The gap to OrthoStudio XP Live | implemented in code; its baseline is measured (step 2, 2026-12-07): much cheaper on cached ground, no cheaper on new ground; definition of done 5 and 8 fail. Step 11 is left |
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c) and flown 2026-12-07, which closes K2; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged and flown 2026-12-07. R19 (the memory cleanup stopped all of Python) found on that flight, fixed the same day, replayed 2026-12-08; Python's own full collections are left |
-| [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6): design decided and stage 6a built 2026-12-09 ("P3 design"), its replays not run yet |
+| [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6): design decided and stage 6a built 2026-12-09 ("P3 design"), replayed cold the same day (levels 1 to 3 ready, level 4 not; four fixes followed), also against OrthoStreamXP; next replay later in the week |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour) |
 
 ## The sequence
@@ -56,7 +56,7 @@ that Gate 0 put in the planner's place), T in-place texture.
 | 3a | Today's prefetcher patched: a corridor around the path, looked at every cycle, ordered by ring crossing, along the true track, a share kept while X-Plane reads, from about 5 m/s, a lead of at most about 120 s | PF (F1, F2, F4, F8, F6, F9) | M | the simulator's numbers kept by the code; Gate B, read with step 6 | step 3 (true track, waste counted). B1 runs from a frozen checkout, so it does not wait for B0's rerun | added 2026-12-06 by Gate 0, in place of the planner; **built the same day**: the simulator with the code's rule and constants gives 100, 97.8 and 99.2 % in flight with 10 to 14 % waste. Cold replay of ref1 2026-12-06: passes its exit (causes other than `late` 3.4 % of the blurry near reads, 71 % as flown; waste 12.2 %); ready in flight 11.7 %, which waits for step 6. heli1 the same evening: 11 % (8 of 73) against the limit of 5 %, all 8 of them imagery that had arrived and was not built, which is step 6's work; none was planned wrong; waste 22.6 %. Decided 2026-12-06: those are judged at step 6, and 3a's exit is met. **Flown 2026-12-07** over new ground: causes other than `late` 4.0 %, waste 12.0 % (prediction plan, "PF flown"). Done |
 | 4 | The texture file's format and its writer, not wired in. (The planner in shadow, P2, was here: skipped, Gate 0, 2026-12-06) | T1 | M | state block at the end of the file or a sidecar | gate W | not started |
 | 5 | The cache stores through the one writer | T2 | L | | T1 | not started |
-| 6 | Background jobs build coarse levels as files | P3 | M | gate W read again on P3's writes, if it was closed; blurry near reads whose imagery was in but not built (`done`, from step 3a: 8 of 73 on heli1, 15 of 475 on ref1) | step 3a (what is fetched is what gets built). Not step 5: decided 2026-12-06, first, on today's storage | design decided 2026-12-09 (prediction plan, "P3 design"): a job per prefetched level, built by the live read's own function once its imagery is in, kept building while X-Plane reads; the load level comes with it. Stage 6a built the same day (`fdddfc01`), tests pass, **not measured**: its replays wait for an idle PC |
+| 6 | Background jobs build coarse levels as files | P3 | M | gate W read again on P3's writes, if it was closed; blurry near reads whose imagery was in but not built (`done`, from step 3a: 8 of 73 on heli1, 15 of 475 on ref1) | step 3a (what is fetched is what gets built). Not step 5: decided 2026-12-06, first, on today's storage | design decided 2026-12-09 (prediction plan, "P3 design"): a job per prefetched level, built by the live read's own function once its imagery is in, kept building while X-Plane reads; the load level comes with it. Stage 6a built the same day (`fdddfc01`), replayed cold on ref1 and heli1 the same day: 37.9 % and 8.6 % ready (PF 9.5 % and under 2 %); four fixes followed, to be replayed later in the week |
 | 7 | Native reads follow the file's live state | T3 | M | | T2, K5 closed, gate R | not started |
 | 8 | The load-level floor, with the texture table as the cache's index and level-0 eviction. (The planner on, P4, was here: skipped, Gate 0, 2026-12-06; Gate B moved to steps 3a and 6) | P5 and T5 | S, M | load-level reads ready: at least 95 % | steps 3a and 6; T2 for T5 | not started |
 | 9 | Tiles and the background builder build into the file | T4 | L | gate M, read again after step 8 | T3; steps 3a, 6 and 8 done | not started |
@@ -300,20 +300,25 @@ Next, in this order. Problems reported from 3.5.0 come before all of it.
 1. Step 6 (P3), for 3.6.0. Its design is decided (prediction plan, "P3 design":
    Gate B stays the bar) and stage 6a is built (2026-12-09, `fdddfc01` on
    `feature/build-ahead-levels`, pushed, no pull request yet), with its tests. It is
-   not measured. In order (the prediction plan, "Next steps for 6a", has the detail):
-   1. the cold replays of ref1 and heli1, when the user says the PC is free for about
-      3.5 hours (`D:/ao-bench/p3/run_p3.py`);
-   2. read them against PF's replays: does the builder keep up when scenery loads in
-      flight, ready share (Gate B: 80 %), `done` misses under 5 %, CPU and memory, the
-      bytes served, gates W and M;
-   3. by the result: a flight by the user, or more builder capacity for the load
+   replayed cold on ref1 and heli1 on 2026-12-09 (prediction plan, "The ref1 replay of
+   6a"): levels 1 to 3 ready for 81 to 100 % of reads in flight, level 4 not (half the
+   builder's jobs built level 5, which X-Plane never reads first). The same day ref1
+   was replayed against OrthoStreamXP 2.1.1: as long a wait in flight, less memory
+   for us, but 873 s of waits on the loading screen against its 19 s, 2.6 times its
+   writes and 10 % more CPU. Four fixes followed (level 4, eviction, unanswered images,
+   the `.ter` load-ahead on the loading screen), with R19's leftover and R23, on
+   `feature/rare-collections-stretched-levels`. In order:
+   1. ref1 with the builder on and off, same code, `balanced`, later in the week
+      (`D:/ao-bench/p4/run_p4.py`, about 4.5 hours): what the builder buys, the loading
+      screen against OrthoStreamXP, R19 and R23;
+   2. by the result: a flight by the user, or more builder capacity for the load
       level, or stage 6b (level 0), or less CPU for the builder;
-   4. the pull request into `develop` after the replays and the flight;
-   5. the notes for 3.6.0.
-2. Python's own full collections made rare in the mount worker, for 3.6.0: what is
-   left of R19 after its fix (2026-12-07) and its replay (2026-12-08). Small, but
-   it needs a run of some hours that shows memory does not grow. With it R23
-   (stretched levels saved as real ones).
+   3. the pull request into `develop` after the replay and the flight;
+   4. the notes for 3.6.0.
+2. Python's own full collections made rare in the mount worker (what is left of
+   R19) and R23 (stretched levels saved as real ones): written 2026-12-09
+   (`autoortho/collector.py`, `Tile._stretched_level_is_final`), measured by the
+   replay above.
 3. One comparison flight against OrthoStudio XP right after step 6, not at the end
    (proposed 2026-12-09): the performance plan's definition of done 1 to 4 has never
    been measured, and its result should decide whether steps 4, 5, 7 and 9 and the

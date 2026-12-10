@@ -1453,6 +1453,111 @@ builder thread has to keep up with that for Gate B to pass.
    the unstable build until it is measured.
 5. **The notes for 3.6.0** get the option and what it does once the flight is flown.
 
+**The ref1 replay of 6a (2026-12-09).** Cold, from `D:/ao-bench/autoortho-p3`
+(fdddfc01), 123.8 min. Against PF's replay of 2026-12-06:
+
+| | PF | 6a |
+|---|---:|---:|
+| ready share of what X-Plane read | 9.5 % | 37.9 % |
+| CPU, all processes | 2,181 s | 2,058 s |
+| mount worker working set, median | 7.06 GB | 1.66 GB |
+| written | 43.6 GB | 52.1 GB |
+| read time p50 / p95 / p99 | 5.5 / 49 / 95 ms | 0.6 / 102 / 227 ms |
+| time X-Plane waited on reads | 1,079 s | 1,932 s |
+
+Levels 1 to 3 were ready for 93 to 100 % of their reads, level 4 for 21 %. Gate B
+(80 % in flight) is not met.
+
+**heli1, the same day** (69.6 min; PF's replay in brackets): ready share 8.6 % (1.7 %);
+in flight levels 1 to 3 were 81 to 85 % ready, level 0 36 %, level 4 none of its 406
+reads. The builder built exactly 406 jobs of level 5, the base of those 8192 px
+textures, and none of level 4: fault 1 below, seen whole. CPU 439 s (448 s), working
+set median 1.49 GB (2.22 GB), written 7.5 GB (6.8 GB), X-Plane waited 505 s on reads
+(293 s), 254 s of them on the loading screen. Gate W open (1.23 GB an hour over what
+is kept), R closed, M open (tile buffers median 388 MB). The builder kept up when
+scenery loaded in flight (558 jobs in two minutes, none dropped). All 1,117 `queue_full`
+drops, and 855 of the 894 `in_file` ones, came in the minute after the loading screen:
+the `.ter` load-ahead waits for the flight, so its jobs arrive when X-Plane has built
+those textures live (see the comparison with OrthoStreamXP below).
+
+The comparison is not clean, and the plan said so too late: PF's replay ran with
+`texture_wait_policy = smooth` (stand-ins, no waits) and 6a's with `balanced`, the
+default since 3.5.0, and 48 commits lie between them. The longer waits are the
+policy's: the base level waits for its image (R18), and the start waits up to 60 s.
+The lower memory is the policy's too (the 4.5 GB of cold memory was `smooth`'s).
+What the builder alone buys needs the builder on and off with the same code and
+settings: the overnight replay below.
+
+Three faults of the builder and the reads showed in the logs, fixed on
+`feature/rare-collections-stretched-levels` with R19's leftover and R23:
+
+1. **The coarse prefetch built level 5 of 8192 px textures**, one image, which X-Plane
+   never reads first: its first read of a texture it loads is level 4 however far away
+   (first asked at a median of about 200 km for 8192 px textures in ref1's reads).
+   4,190 of 8,503 jobs were level 5. The scenery-load prefetch
+   (`prefetch_dsf`) and the `.ter` load-ahead (`load_ahead_warm`) took the paging
+   level unbounded; they now stop at `paging_model.BASE_LEVEL`, as the corridor and
+   the route split did already.
+2. **A level already in the file sent its tile out of memory.** `_run_level_job` let
+   the tile go on `in_file` as after a build, so 721 tiles the prefetch had just loaded
+   left memory at once. The file is now asked before a tile is made, and a built tile
+   stays (X-Plane often opens it soon after) unless memory is tight: above 70 % of the
+   limit, or the RAM brake on, as the clean thread reads it (`memory_tight`).
+3. **An image that timed out for good was waited for again.** After three broker
+   timeouts (about 39 s) only that chunk object fails; the same image asked for again
+   started from nothing, and one texture waited twice on the loading screen. The
+   session now remembers such images for 5 minutes (`UnansweredChunks`): a request in
+   that time settles at once (`chunk_unanswered_skipped`), and the fallbacks fill it.
+   A level stretched from one is not saved (R23): the provider may answer next time.
+
+**ref1 against OrthoStreamXP 2.1.1 (2026-12-09).** The same trace replayed against
+OrthoStreamXP at Ultra (our texture sizes), cold, from a copy of the release, with its
+waits at their defaults: up to 60 s while a flight starts and 6 s in flight, as our
+`balanced` (`D:/ao-bench/osxp`, see `run_osxp.py` and `compare.py`).
+
+| | 6a | OrthoStreamXP |
+|---|---:|---:|
+| CPU, all processes | 2,058 s | 1,865 s |
+| working set median / peak | 1.66 / 2.66 GB | 2.2 / 4.03 GB |
+| downloaded | 10.3 GB | 8.8 GB |
+| written / read from disk | 52.1 / 55.1 GB | 20.1 / 18.9 GB |
+| read time p50 / p95 / p99 / max | 0.6 / 102 / 227 ms / 39 s | 0.3 / 10 / 398 ms / 6.3 s |
+| open of a texture never read, p95 (55,632 opens) | 6.2 ms | 0.8 ms |
+| time X-Plane waited on reads | 1,932 s | 1,348 s |
+| waits on the loading screen / in flight (each side's own log) | 873 / 1,012 s | 19 / 1,028 s |
+
+Both served the real picture to nearly every read (OrthoStreamXP: 63,631 of 63,785 reads
+of levels; we served 8.0 GB of level 0 exact and 229 KB from a coarser zoom). So in
+flight the two wait about as long already, before fixes 1 and 3; the whole gap is the
+loading screen, plus the writes, the opens and 10 % of CPU.
+
+Why the loading screen: OrthoStreamXP builds level 4 of each texture when X-Plane opens
+its `.ter` file, from the first seconds (6,252 builds of level 4 from four ZL13 images,
+40 to 60 ms each, 8 build threads), and X-Plane's 5,979 reads of levels 3 and 4 there
+waited 0.0 s. Our `.ter` load-ahead waits for the flight (`load_ahead_warm` asks
+`is_prefetch_runtime_allowed`, closed until the first position), so on ref1 its 1,968
+jobs were registered in the minute after loading, when X-Plane had built them live:
+1,248 `queue_full` and 715 `in_file`. Level 4 alone was 1,084 s of our waits.
+
+4. **The `.ter` load-ahead now runs on the loading screen** (the user: "add the fix",
+   2026-12-09). It is not a guess, so it no longer waits for the flight:
+   `is_load_ahead_allowed` asks only that prefetch is switched on and, under live
+   network pressure, takes the imminent share as in flight. Its downloads carry
+   `prefetch_load_ahead`, which the chunk getter lets through before the flight (other
+   prefetch still waits; queued guesses stay queued). Counter
+   `ter_load_ahead_before_flight`. A second gap closed with it: the services, the
+   load-ahead among them, started with the first texture open, so the `.ter` opens
+   before it were dropped; a `.ter` open now starts them.
+
+**Next replay: ref1 with the builder on and off**, later in the week (the user,
+2026-12-09). `D:/ao-bench/p4/run_p4.py`, from a checkout to be frozen at the commit of
+these fixes (`D:/ao-bench/autoortho-p4`), both runs `balanced`, ref1 cold, on first (a
+second cold run downloads faster, which favours off), about 4.5 hours. What to read:
+the waits on the loading screen against OrthoStreamXP's 19 s and in flight against
+its 1,028 s; level 4 ready in flight; CPU; R19 (counters `gc_full_*`, memory over two
+hours) and R23 (`dds_cache_stretched_level_left_out`). `D:/ao-bench/p4/stats.py` reads
+the counters.
+
 ---
 
 ## Risks
