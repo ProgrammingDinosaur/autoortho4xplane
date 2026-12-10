@@ -273,6 +273,11 @@ class LevelBuildQueue:
         with self._cond:
             return self._per_key.get(job.key, 0) > 1
 
+    def has_jobs_for(self, key) -> bool:
+        """A job of this texture is waiting, queued or running."""
+        with self._cond:
+            return self._per_key.get(tuple(key), 0) > 0
+
     # -- the worker -------------------------------------------------------
 
     def start(self):

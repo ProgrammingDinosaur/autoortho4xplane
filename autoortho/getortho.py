@@ -5024,6 +5024,225 @@ def _submit_bounded_cache_write(
 
 _configure_chunk_store()
 
+
+# --------------------------------------------------- images of saved levels
+# The user's decision (2026-12-09; orthostreamxp-gap-plan.md, B1 and B2): once
+# a texture level is saved to its cache file, the downloaded images it was
+# built from are not kept on disk. Kept: the low-zoom base and kept imagery
+# (FLAG_KEEP), and the images of textures partly built. An image waits
+# SAVED_IMAGE_WINDOW_S in the chunk store's memory; a saved level consumes
+# it before it is ever written. AO_KEEP_SAVED_IMAGES=1 (read once) keeps
+# every image as before: no hold, nothing consumed, nothing dropped.
+
+
+def _env_switch(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+_forget_saved_images = not _env_switch("AO_KEEP_SAVED_IMAGES")
+SAVED_IMAGE_WINDOW_S = 180.0
+
+
+def _release_jpeg_budget(nbytes):
+    """Bytes charged to the JPEG budget at put that will not stay on disk:
+    forgotten, dropped, or deleted rows of saved levels."""
+    manager = disk_budget_manager
+    if manager is not None and nbytes > 0:
+        try:
+            manager.account_jpeg(-int(nbytes))
+        except Exception as exc:
+            log.debug(f"JPEG budget release failed: {exc}")
+
+
+def _chunk_store_counter(name, amount):
+    bump(f"chunk_store_{name}", amount)
+
+
+def _parse_tile_id(tile_id):
+    """``"{row}_{col}_{maptype}_{zoom}"`` -> ``(row, col, maptype, zoom)``, or None."""
+    try:
+        row, col, rest = str(tile_id).split("_", 2)
+        maptype, zoom = rest.rsplit("_", 1)
+        return int(row), int(col), maptype, int(zoom)
+    except (TypeError, ValueError):
+        return None
+
+
+def _texture_in_progress(tile_id):
+    """Whether a prefetched image nothing consumed is kept at the end of its
+    window: its texture has partial progress.
+
+    That is: X-Plane has the texture open now (the tile cache's ``refs``),
+    or read it in the last 20 minutes (the prefetch ledger's reads, which
+    outlive the tile in memory), or a build of it is still to come: a level
+    job, a whole-texture build waiting for its images (the completion
+    tracker) or queued (the background builder). A build reads the images
+    from the store once the tile has left memory. A texture with none of
+    these was fetched for a read that did not come: its images are dropped.
+    Plain lookups, no locks: a stale answer costs one image kept or fetched.
+    """
+    parsed = _parse_tile_id(tile_id)
+    if parsed is None:
+        return True
+    row, col, maptype, zoom = parsed
+    tiles = getattr(getattr(spatial_prefetcher, "_tile_cacher", None), "tiles", None)
+    if tiles is not None:
+        tile = tiles.get(tile_id)
+        if tile is not None and (getattr(tile, "refs", 0) or 0) > 0:
+            return True
+    for pending in (
+        getattr(tile_completion_tracker, "_tracked_tiles", None),
+        getattr(background_dds_builder, "_requests", None),
+    ):
+        if pending is not None and tile_id in pending:
+            return True
+    if tile_ledger.read_level(
+        prefetch_ledger.ledger_key(row, col, zoom), time.monotonic()
+    ) is not None:
+        return True
+    has_jobs = getattr(level_build_queue, "has_jobs_for", None)
+    return bool(has_jobs is not None and has_jobs((row, col, maptype, zoom)))
+
+
+def _configure_saved_image_policy():
+    """The chunk store holds downloaded images before writing them (B1)."""
+    if not _forget_saved_images:
+        return
+    chunk_store.configure_write_policy(
+        delay_s=SAVED_IMAGE_WINDOW_S,
+        max_pending_bytes=_cache_write_limit_bytes(),
+        keep_predicate=_texture_in_progress,
+        on_released=_release_jpeg_budget,
+        counter=_chunk_store_counter,
+    )
+
+
+def _is_base_zoom(zoom):
+    """A zoom of the low-zoom base: its images are kept for good (FLAG_KEEP)."""
+    return streaming_options.flag("low_zoom_base") and int(zoom) <= int(
+        streaming_options.number("low_zoom_base_max_zoom")
+    )
+
+
+def _level_chunk_keys(tile, zoom):
+    """The ``(col, row)`` of a texture's images at ``zoom``, or None when one
+    image covers more than this texture (neighbours use it too)."""
+    zoom = int(zoom)
+    diff = int(tile.tilename_zoom) - zoom
+    if diff >= 0:
+        width, height = int(tile.width) >> diff, int(tile.height) >> diff
+        if width < 1 or height < 1:
+            return None
+        col, row = int(tile.col) >> diff, int(tile.row) >> diff
+    else:
+        width, height = int(tile.width) << -diff, int(tile.height) << -diff
+        col, row = int(tile.col) << -diff, int(tile.row) << -diff
+    return [(c, r) for r in range(row, row + height) for c in range(col, col + width)]
+
+
+def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
+    """Levels of ``tile`` landed in its cache file: their images are not kept.
+
+    ``levels`` None means the whole texture (a complete store). Images of
+    level 0 go only where its row manifests say the file holds the
+    provider's image there; while any row of level 0 holds something else,
+    the texture is not finished and the coarser levels keep their images
+    (the lower-zoom fallbacks of its holes read them).
+    Base zooms (kept for good), zooms outside the store and images shared
+    with neighbouring textures are left alone. Returns the images handed to
+    the store. Never raises: a failure keeps the images.
+    """
+    if not _forget_saved_images:
+        return 0
+    try:
+        store = chunk_store.store_for(getattr(tile, "cache_dir", None))
+        if store is None:
+            return 0
+        max_zoom = int(tile.max_zoom)
+        max_mipmap = int(tile.max_mipmap)
+        min_zoom = max(int(getattr(tile, "min_zoom", 0) or 0), 0)
+        complete = levels is None
+        wanted = range(max_mipmap + 1) if complete else levels
+        # A level stretched from a coarser one was not built from its images.
+        stretched = set(getattr(tile, "_standin_mipmaps", None) or ())
+        wanted = sorted({
+            int(level) for level in wanted
+            if 0 <= int(level) <= max_mipmap and int(level) not in stretched
+        })
+        exact_mm0 = None
+        if 0 in wanted:
+            manifests = dict(mm0_manifest or {})
+            rows = int(getattr(tile, "chunks_per_col", 0) or 0)
+            if not manifests or set(manifests) != set(range(rows)):
+                if complete:
+                    return 0  # finished or not, it cannot tell: all kept
+                wanted.remove(0)
+            else:
+                exact_mm0 = {
+                    (row, column)
+                    for row, manifest in manifests.items()
+                    for column, source in enumerate(manifest.sources)
+                    if source == int(MipmapSource.TARGET_PROVIDER)
+                }
+                if complete and not all(m.is_exact for m in manifests.values()):
+                    wanted = [0]
+        handed = 0
+        for level in wanted:
+            zoom = max_zoom - level
+            if zoom < min_zoom or zoom > 24 or _is_base_zoom(zoom):
+                continue
+            keys = _level_chunk_keys(tile, zoom)
+            if not keys:
+                continue
+            if level == 0:
+                first_col, first_row = keys[0]
+                keys = [
+                    (c, r) for c, r in keys
+                    if (r - first_row, c - first_col) in exact_mm0
+                ]
+                if not keys:
+                    continue
+            store.consume(tile.maptype, zoom, keys)
+            handed += len(keys)
+        return handed
+    except Exception as exc:
+        log.debug(f"Images of saved levels of {getattr(tile, 'id', '?')} kept: {exc}")
+        return 0
+
+
+def _saved_levels_callback(tile, levels=None, mm0_manifest=None):
+    """For a store handed to the DDS cache: consume the images once it lands."""
+    if not _forget_saved_images:
+        return None
+    levels = None if levels is None else tuple(levels)
+    return lambda: _consume_saved_level_images(tile, levels, mm0_manifest)
+
+
+def _store_callback_kwargs(cache, callback):
+    """``on_stored`` for a DDS cache that runs it (fakes in tests may not)."""
+    # ``is True``: a mock's attribute is truthy too.
+    if callback is None or getattr(cache, "stored_callbacks", False) is not True:
+        return {}
+    return {"on_stored": callback}
+
+
+def _publish_chunk_store():
+    """The chunk store's bytes held in memory (B1), for the flight logs."""
+    try:
+        pending = delayed = 0
+        for store in chunk_store.open_stores():
+            pending += int(store.pending_bytes)
+            delayed += int(store.delayed_bytes)
+        pid = os.getpid()
+        set_stat(f"chunk_store_pending_bytes:{pid}", pending)
+        set_stat(f"chunk_store_delayed_bytes:{pid}", delayed)
+        profile_gauge("chunk_store.pending_bytes", pending)
+    except Exception as exc:  # statistics only
+        log.debug(f"Chunk store gauges failed: {exc}")
+
+
+_configure_saved_image_policy()
+
 _lt_cache_write_executor = concurrent.futures.ThreadPoolExecutor(
     max_workers=2,
     thread_name_prefix="lt_cache_writer"
@@ -7635,6 +7854,13 @@ class SpatialPrefetcher:
             #   mipmap 4 → max_zoom-4 (ZL12) → 1 chunk (lowest detail)
             # =========================================================================
 
+            # Levels the texture's cache file holds are not fetched again: their
+            # images were not kept once saved (B2). The base zooms still are.
+            held_from = (
+                self._cached_level(row, col, tile.maptype, zoom, tile.max_zoom)
+                if _forget_saved_images else None
+            )
+            levels_skipped = 0
             for mipmap in range(start_mip, tile.max_mipmap + 1):
                 if truncated:
                     break
@@ -7643,6 +7869,14 @@ class SpatialPrefetcher:
                 # Don't go below minimum zoom
                 if mipmap_zoom < tile.min_zoom:
                     break
+
+                if (
+                    held_from is not None
+                    and mipmap >= held_from
+                    and not _is_base_zoom(mipmap_zoom)
+                ):
+                    levels_skipped += 1
+                    continue
 
                 # Create chunks for this zoom level if they don't exist
                 tile._create_chunks(mipmap_zoom)
@@ -7690,9 +7924,12 @@ class SpatialPrefetcher:
                         queued_chunks[mipmap] = queued_chunks.get(mipmap, 0) + 1
                     else:
                         job_complete = False
+            if levels_skipped:
+                bump("prefetch_levels_skipped_cached", levels_skipped)
 
             if (
                 start_mip > 0
+                and (held_from is None or start_mip < held_from)  # else in the file
                 and job_complete
                 and not truncated
                 and job_chunks
@@ -9232,6 +9469,7 @@ class BackgroundDDSBuilder:
                         # sees the build as failed.
                         self._note_build_not_stored(tile_id, "Streaming")
                         return True
+                    _consume_saved_level_images(tile, None, manifests)
                     self._builds_completed += 1
                     log.debug(f"BackgroundDDSBuilder: Streaming built {tile_id} in {build_time:.0f}ms "
                               f"(decoded={status['chunks_decoded']}, fallback={status['chunks_fallback']}, "
@@ -9439,6 +9677,7 @@ class BackgroundDDSBuilder:
                                                 tile_id, "Direct-to-disk"
                                             )
                                             return
+                                        _consume_saved_level_images(tile, None, manifests)
                                         build_time = (time.monotonic() - build_start) * 1000
                                         self._builds_completed += 1
                                         log.debug(f"BackgroundDDSBuilder: Direct-to-disk built {tile_id} "
@@ -9482,9 +9721,10 @@ class BackgroundDDSBuilder:
                                             dds_bytes,
                                             hybrid_sources,
                                         )
-                                        self._dds_cache.store(
+                                        if self._dds_cache.store(
                                             tile_id, tile.max_zoom, dds_bytes, tile,
-                                            mm0_manifest=manifests)
+                                            mm0_manifest=manifests):
+                                            _consume_saved_level_images(tile, None, manifests)
                                     except Exception:
                                         pass
                                 build_time = (time.monotonic() - build_start) * 1000
@@ -9568,6 +9808,7 @@ class BackgroundDDSBuilder:
                                     tile_id, "Native direct-to-disk"
                                 )
                                 return
+                            _consume_saved_level_images(tile, None, manifests)
                             build_time = (time.monotonic() - build_start) * 1000
                             self._builds_completed += 1
                             log.debug(f"BackgroundDDSBuilder: Native direct-to-disk built {tile_id} "
@@ -9650,9 +9891,10 @@ class BackgroundDDSBuilder:
                                     dds_bytes,
                                     native_sources,
                                 )
-                                self._dds_cache.store(
+                                if self._dds_cache.store(
                                     tile_id, tile.max_zoom, dds_bytes, tile,
-                                    mm0_manifest=manifests)
+                                    mm0_manifest=manifests):
+                                    _consume_saved_level_images(tile, None, manifests)
                             except Exception:
                                 pass
                         build_time = (time.monotonic() - build_start) * 1000
@@ -9844,13 +10086,14 @@ class BackgroundDDSBuilder:
                         dds_bytes,
                         mm0_sources,
                     )
-                    self._dds_cache.store(
+                    if self._dds_cache.store(
                         tile_id,
                         tile.max_zoom,
                         dds_bytes,
                         tile,
                         mm0_manifest=manifests,
-                    )
+                    ):
+                        _consume_saved_level_images(tile, None, manifests)
                 except Exception:
                     pass
             
@@ -11325,7 +11568,8 @@ class Chunk(object):
             if store is not None:
                 keep = self._is_base_chunk()
                 if store.put(
-                    self.col, self.row, self.zoom, self.maptype, data, keep=keep
+                    self.col, self.row, self.zoom, self.maptype, data, keep=keep,
+                    hold=self._store_hold(), owner=self.tile_id,
                 ):
                     if disk_budget_manager is not None and not keep:
                         disk_budget_manager.account_jpeg(len(data))
@@ -11359,6 +11603,18 @@ class Chunk(object):
             streaming_options.number("low_zoom_base_max_zoom")
         )
 
+    def _store_hold(self):
+        """How the chunk store holds this image until a saved level consumes
+        it (B2): fetched for a read, written at its window's end; fetched by
+        the prefetcher, dropped then unless its texture is in progress
+        (``_texture_in_progress``). None, written at once: the switch is off.
+        Kept images (the base) are written at once whatever this says."""
+        if not _forget_saved_images:
+            return None
+        if getattr(self, "prefetch", False) and getattr(self, "tile_id", None):
+            return chunk_store.HOLD_DROP
+        return chunk_store.HOLD_PERSIST
+
     def save_cache(self, data=None):
         data = self.data if data is None else data
         if not data:
@@ -11373,7 +11629,8 @@ class Chunk(object):
                 return
             keep = self._is_base_chunk()
             if not store.put(
-                self.col, self.row, self.zoom, self.maptype, data, keep=keep
+                self.col, self.row, self.zoom, self.maptype, data, keep=keep,
+                hold=self._store_hold(), owner=self.tile_id,
             ):
                 bump("local_cache_write_backpressure")
                 return
@@ -13214,6 +13471,8 @@ class Tile(object):
             return False
         if not mipmap_zero_manifest:
             return False
+        # Once the whole texture is in its file, its images are not kept (B2).
+        on_stored = _saved_levels_callback(self, None, dict(mipmap_zero_manifest))
         try:
             if hasattr(dynamic_dds_cache, "enqueue_store"):
                 accepted = dynamic_dds_cache.enqueue_store(
@@ -13222,6 +13481,7 @@ class Tile(object):
                     dds_bytes,
                     self,
                     mm0_manifest=mipmap_zero_manifest,
+                    **_store_callback_kwargs(dynamic_dds_cache, on_stored),
                 )
             else:
                 accepted = dynamic_dds_cache.store(
@@ -13231,6 +13491,8 @@ class Tile(object):
                     self,
                     mm0_manifest=mipmap_zero_manifest,
                 )
+                if accepted and on_stored is not None:
+                    on_stored()
         except Exception:
             accepted = False
         self._dds_persistence_accepted = bool(accepted)
@@ -17932,9 +18194,15 @@ class Tile(object):
             return "build_failed"
         if dds.mipmap_list[level].retrieved:
             return "in_memory"
+        # Coarser levels the cache file holds need no images: those were not
+        # kept once saved (B2), the build halves them in memory, and the
+        # store skips levels the file holds, so no saved level is halved.
+        held_from = self._file_holds_from() if _forget_saved_images else None
         for coarser in range(level, self.max_mipmap + 1):
             zoom = self.max_zoom - coarser
             if zoom < self.min_zoom:
+                break
+            if coarser > level and held_from is not None and coarser >= held_from:
                 break
             datas = self._collect_chunks_for_zoom(zoom)
             if not datas or any(not data for data in datas):
@@ -17971,6 +18239,19 @@ class Tile(object):
             return level_builder.BUILT
         finally:
             coordinator.finish_full(revision, success)
+
+    def _file_holds_from(self):
+        """The finest level this texture's cache file holds with every coarser
+        one (0: complete), or None."""
+        cache = dynamic_dds_cache
+        if cache is None:
+            return None
+        try:
+            return cache.finest_level(
+                self.row, self.col, self.maptype, self.tilename_zoom, self.max_zoom
+            )
+        except Exception:
+            return None
 
     def _try_incremental_dds_store(self, mipmap):
         """Persist intermediate mipmaps (1+) incrementally to DDS cache.
@@ -18018,7 +18299,17 @@ class Tile(object):
                     self.dds.total_size,
                     self.dds.width, self.dds.height,
                     self.dds.mipMapCount,
-                    mm_data, mm_offsets
+                    mm_data, mm_offsets,
+                    # Once these levels are in the file, their images are
+                    # not kept (B2).
+                    **_store_callback_kwargs(
+                        dynamic_dds_cache,
+                        _saved_levels_callback(self, tuple(
+                            i for i in mm_data
+                            if i not in stretched
+                            and len(mm_data[i]) == mm_offsets[i][1]
+                        )),
+                    ),
                 ))
         except Exception as e:
             log.warning(f"Incremental DDS cache store failed for {self.id} mm{mipmap}: {e}")
@@ -20335,6 +20626,7 @@ class TileCacher(object):
                 pass
             _publish_graphics_memory()
             _publish_dds_cache()
+            _publish_chunk_store()
             self._publish_radar()
 
             self.show_stats()

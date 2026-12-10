@@ -656,14 +656,17 @@ class DynamicDDSCache:
         mm0_missing_indices=None,
         mm0_fallback_indices=None,
         mm0_manifest=None,
+        on_stored=None,
     ) -> bool:
-        """Transfer a DDS snapshot to the maintenance pool without blocking."""
+        """Transfer a DDS snapshot to the maintenance pool without blocking.
+
+        ``on_stored()`` runs on the pool once the store has landed, never
+        after a failed one (see ``stored_callbacks``)."""
         try:
             snapshot = bytes(dds_bytes)
         except (TypeError, ValueError):
             return False
-        return self._submit_maintenance(
-            self.store,
+        args = (
             tile_id,
             max_zoom,
             snapshot,
@@ -672,6 +675,24 @@ class DynamicDDSCache:
             mm0_fallback_indices,
             mm0_manifest,
         )
+        if on_stored is None:
+            return self._submit_maintenance(self.store, *args)
+
+        def run():
+            if self.store(*args):
+                self._run_stored_callback(on_stored, tile_id)
+
+        return self._submit_maintenance(run)
+
+    # The stores below take ``on_stored``: callers may pass it.
+    stored_callbacks = True
+
+    @staticmethod
+    def _run_stored_callback(on_stored, tile_id) -> None:
+        try:
+            on_stored()
+        except Exception as exc:
+            log.debug(f"DDS cache store callback for {tile_id} failed: {exc}")
 
     def enqueue_incremental(self, tile_id: str, max_zoom: int,
                             row: int, col: int, maptype: str,
@@ -679,8 +700,12 @@ class DynamicDDSCache:
                             header_bytes: bytes, total_size: int,
                             width: int, height: int, mm_count: int,
                             mipmap_data: dict,
-                            mipmap_offsets: dict) -> bool:
+                            mipmap_offsets: dict,
+                            on_stored=None) -> bool:
         """``store_incremental`` on the maintenance pool.
+
+        ``on_stored()`` runs once the levels have landed (or were saved
+        already), never after a failed store.
 
         The level store reads, merges and compresses the whole texture
         file; on the read that completed the level that was time X-Plane
@@ -706,10 +731,12 @@ class DynamicDDSCache:
         if queued:
             def run():
                 try:
-                    self.store_incremental(*args)
+                    stored = self.store_incremental(*args)
                 finally:
                     with self._incremental_pending_lock:
                         self._incremental_pending_bytes -= size
+                if stored and on_stored is not None:
+                    self._run_stored_callback(on_stored, tile_id)
 
             if self._submit_maintenance(run):
                 self._bump("dds_cache_incremental_queued")
@@ -717,7 +744,10 @@ class DynamicDDSCache:
             with self._incremental_pending_lock:
                 self._incremental_pending_bytes -= size
         self._bump("dds_cache_incremental_inline")
-        return self.store_incremental(*args)
+        stored = self.store_incremental(*args)
+        if stored and on_stored is not None:
+            self._run_stored_callback(on_stored, tile_id)
+        return stored
 
     # ------------------------------------------------------------------
     # Path helpers
