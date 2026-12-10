@@ -35,6 +35,18 @@ from a read trace (``AO_READ_TRACE``, autoortho/read_trace.py):
   kept, live reads of bytes already built, texture bytes in tile buffers;
   and the time from a row built to servable from the file.
 
+* **Live waits by phase and level** (OrthoStreamXP gap plan, 2026-12-09):
+  the time reads waited on a live tile, by phase and the open's wanted
+  level, split into the header chunk, the read that first asked for a level
+  and the reads that continue one.
+* **Open times by phase**, answered by native code or by Python, of opens
+  that read and that did not, as the file system's callbacks timed them.
+* **The client's side** (``--ops``, the replay's per-operation file): each
+  open and read the harness timed joined to the trace's event for it, so the
+  cost outside the callback (``transit``) shows, opens by who answered them
+  (``native-row``, ``native-cold``, ``python-cache``, ``python-live``) and
+  reads with no event (native reads) apart.
+
 The level of a read needs the file's size: traces record it on texture
 opens from 2026-12-02 (opens without it count under level ``None``). Reads
 answered by native code reach the trace only as the levels they wanted, on
@@ -46,11 +58,15 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import csv
 import functools
+import gzip
 import json
 import os
 import re
+import statistics
 import sys
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, NamedTuple, Optional
 
@@ -73,6 +89,13 @@ TOP_OF_FILE_PX = 4096
 LOAD_LEVEL = 4
 # Ring samples (levels 0 to 3) each width needs before F7 is judged.
 F7_MIN_SAMPLES = 10
+
+
+def _float(value) -> Optional[float]:
+    try:
+        return None if value is None or value == "" else float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 class Level(NamedTuple):
@@ -142,6 +165,12 @@ class TextureOpen:
     reads: int = 0
     native_reads: Optional[int] = None
     released: Optional[float] = None
+    # The open's own callback time, and whether native code answered it.
+    open_ms: Optional[float] = None
+    native_open: bool = False
+    # Each read that waited on a live tile: (t, ms, kind), kind header,
+    # first (it first asked for a level) or cont (it continued one).
+    live_reads: list = field(default_factory=list)
 
     @property
     def level(self) -> Optional[int]:
@@ -225,6 +254,8 @@ def texture_opens(events: list) -> List[TextureOpen]:
                 size=int(event["size"]) if event.get("size") else sizes.get(path),
                 tier=str(event.get("tier", "")),
                 native=bool(event.get("native")) and event.get("tier") in ("direct", "partial"),
+                open_ms=_float(event.get("ms")),
+                native_open=bool(event.get("native_open")),
             ))
             current[fh if fh else path] = index
             by_path[path] = index
@@ -237,22 +268,26 @@ def texture_opens(events: list) -> List[TextureOpen]:
             record.reads += 1
             tier = str(event.get("tier", "unknown"))
             record.tiers.add(tier)
-            if tier == "live" or tier.endswith("_to_live"):
-                try:
-                    record.live_ms += float(event.get("ms", 0.0))
-                except (TypeError, ValueError):
-                    pass
+            live = tier == "live" or tier.endswith("_to_live")
+            live_ms = _float(event.get("ms")) if live else None
+            if live_ms is not None:
+                record.live_ms += live_ms
             levels = dds_levels(record.size) if record.size else None
+            header, wanted = False, None
             if levels:
                 cursor = cursors.setdefault(index, read_pattern.ReadCursor())
                 try:
-                    _header, wanted, _first = read_pattern.classify(
+                    header, wanted, _first = read_pattern.classify(
                         levels, cursor, int(event.get("offset", 0)), int(event.get("length", 0))
                     )
                 except (TypeError, ValueError):
                     wanted = None
                 if wanted is not None:
                     record.wanted.add(int(wanted))
+            if live_ms is not None:
+                kind = ("unknown" if not levels else "header" if header
+                        else "first" if wanted is not None else "cont")
+                record.live_reads.append((float(event.get("t", 0.0)), live_ms, kind))
         else:  # release
             current.pop(fh if fh else path, None)
             if by_path.get(path) == index:
@@ -540,6 +575,226 @@ def ring_analysis(samples: List[dict]) -> dict:
             "boundary_k": boundary_k, "f7": f7}
 
 
+def _phase(t: float, boundary: Optional[float]) -> str:
+    return "flight" if boundary is not None and t > boundary else "loading"
+
+
+def ms_stats(values) -> dict:
+    """Count, p50, p95, p99, max and total of some times in ms (the
+    percentiles taken as the replay takes them)."""
+    values = sorted(v for v in values if v is not None)
+
+    def at(p):
+        return round(values[min(len(values) - 1, int(len(values) * p))], 3) if values else None
+
+    return {"count": len(values), "ms_p50": at(0.50), "ms_p95": at(0.95), "ms_p99": at(0.99),
+            "ms_max": round(values[-1], 3) if values else None,
+            "ms_total": round(sum(values), 1)}
+
+
+def live_wait_by_phase_level(opens: List[TextureOpen], boundary: Optional[float]) -> dict:
+    """Seconds reads waited on a live tile: ``{phase: {level: {header_s,
+    first_s, cont_s, total_s, reads}}}``, the level the open's sharpest
+    wanted one (``None`` unknown), the phase that of the read."""
+    table: Dict[str, Dict[str, dict]] = {}
+    for record in opens:
+        level = str(record.level)
+        for t, ms, kind in record.live_reads:
+            cell = table.setdefault(_phase(t, boundary), {}).setdefault(level, {
+                "header_s": 0.0, "first_s": 0.0, "cont_s": 0.0, "unknown_s": 0.0,
+                "total_s": 0.0, "reads": 0})
+            cell[f"{kind}_s"] += ms / 1000.0
+            cell["total_s"] += ms / 1000.0
+            cell["reads"] += 1
+    return {
+        phase: {level: {k: round(v, 3) if isinstance(v, float) else v for k, v in cell.items()}
+                for level, cell in sorted(levels.items(), key=lambda kv: (kv[0] == "None", kv[0]))}
+        for phase, levels in sorted(table.items(), key=lambda kv: kv[0] != "loading")
+    }
+
+
+def open_ms_by_phase(opens: List[TextureOpen], boundary: Optional[float]) -> dict:
+    """The callback time of texture opens: ``{phase: {native|python:
+    {read|unread: ms_stats}}}``, native when native code answered the open
+    (the native open), read when the open read anything."""
+    groups: Dict[tuple, list] = defaultdict(list)
+    for record in opens:
+        side = "native" if record.native_open else "python"
+        read = "read" if record.read_something else "unread"
+        groups[(_phase(record.t, boundary), side, read)].append(record.open_ms)
+    out: Dict[str, dict] = {}
+    for (phase, side, read), values in sorted(groups.items()):
+        out.setdefault(phase, {}).setdefault(side, {})[read] = ms_stats(values)
+    return out
+
+
+# ------------------------------------------------- the client's side (--ops)
+
+
+def read_ops(path: str) -> List[dict]:
+    """The replay's per-operation file (``replay.OPS_COLUMNS``)."""
+    def number(text, kind=float):
+        return kind(text) if text not in (None, "") else None
+
+    rows = []
+    with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            rows.append({
+                "kind": row["kind"], "t": float(row["t"]), "start": float(row["start"]),
+                "lag_ms": number(row.get("lag_ms")), "ms": float(row["ms"]), "path": row["path"],
+                "offset": number(row.get("offset"), int), "length": number(row.get("length"), int),
+                "open_id": number(row.get("open_id"), int), "read": number(row.get("read"), int),
+                "err": number(row.get("err"), int) or 0,
+            })
+    return rows
+
+
+def _is_texture(path) -> bool:
+    return str(path).lower().endswith(".dds")
+
+
+def _open_class(event: Optional[dict]) -> str:
+    if event is None:
+        return "unmatched"
+    tier = str(event.get("tier", ""))
+    cached = tier in ("direct", "partial", "native")
+    if event.get("native_open"):
+        return "native-row" if cached else "native-cold"
+    return "python-cache" if cached else "python-live"
+
+
+def join_ops(events: list, ops: List[dict], boundary: Optional[float] = None,
+             speed: float = 1.0, window_s: float = 0.5) -> dict:
+    """Join the harness's texture opens and reads to the trace's events.
+
+    The two clocks differ by a constant: it is the median, over the first
+    500 texture paths both opened, of the trace's first open of the path
+    less the client's (start plus its time). Each client open or read then
+    takes the trace's event of the same kind, path (and offset) that ended
+    nearest to when the client saw it end, within ``window_s``. A client
+    read with none was answered by native code (no event); ``transit`` is
+    the client's time less the callback's. Phases split at ``boundary``,
+    the replay's (its ``reads.boundary_s``, in the client's ``t``); without
+    it, at the trace's first position moved to the client's clock. Trace
+    opens of other processes than the harness (its most common ``pid``)
+    are left out. The replays run at ``speed`` 1."""
+    speed = max(0.01, float(speed or 1.0))
+    trace_opens = [e for e in events if e.get("op") == "open" and _is_texture(e.get("path"))]
+    pids = Counter(e.get("pid") for e in trace_opens if e.get("pid") is not None)
+    harness_pid = pids.most_common(1)[0][0] if pids else None
+    trace_opens = [e for e in trace_opens if e.get("pid") in (None, harness_pid)]
+    trace_reads = [e for e in events if e.get("op") == "read" and _is_texture(e.get("path"))]
+    client = [op for op in ops if _is_texture(op["path"]) and not op["err"]]
+    client_opens = sorted((op for op in client if op["kind"] == "open"), key=lambda op: op["start"])
+    client_reads = [op for op in client if op["kind"] == "read"]
+
+    def ended(op):
+        return op["start"] / speed + op["ms"] / 1000.0
+
+    first_client: Dict[str, float] = {}
+    for op in client_opens:
+        first_client.setdefault(op["path"], ended(op))
+    first_trace: Dict[str, float] = {}
+    for event in trace_opens:
+        first_trace.setdefault(event["path"], float(event.get("t", 0.0)))
+    common = [path for path in first_client if path in first_trace][:500]
+    if not common:
+        return {"clock_offset_s": None, "harness_pid": harness_pid, "matched": 0,
+                "why": "no texture path opened by both"}
+    offset = statistics.median(first_trace[p] - first_client[p] for p in common)
+    if boundary is None:
+        first_pos = Positions(events).first
+        boundary = first_pos - offset if first_pos is not None else None
+
+    index: Dict[tuple, list] = defaultdict(list)
+    for event in trace_opens:
+        index[("open", event["path"], None)].append(event)
+    for event in trace_reads:
+        try:
+            index[("read", event["path"], int(event.get("offset", 0)))].append(event)
+        except (TypeError, ValueError):
+            continue
+    times = {}
+    for key, found in index.items():
+        found.sort(key=lambda e: float(e.get("t", 0.0)))
+        times[key] = [float(e.get("t", 0.0)) for e in found]
+    used = set()
+
+    def match(op):
+        key = (op["kind"], op["path"], op["offset"] if op["kind"] == "read" else None)
+        found = index.get(key)
+        if not found:
+            return None
+        expected = ended(op) + offset
+        at = bisect.bisect_left(times[key], expected)
+        best, best_gap = None, window_s
+        for i in range(max(0, at - 3), min(len(found), at + 3)):
+            gap = abs(times[key][i] - expected)
+            if gap <= best_gap and id(found[i]) not in used:
+                best, best_gap = found[i], gap
+        if best is not None:
+            used.add(id(best))
+        return best
+
+    read_by_open = {op["open_id"] for op in client_reads if op["open_id"] is not None}
+    opens: Dict[tuple, dict] = defaultdict(lambda: {"client": [], "transit": []})
+    for op in client_opens:
+        event = match(op)
+        read = "read" if op["open_id"] in read_by_open else "unread"
+        cell = opens[(_phase(op["t"], boundary), _open_class(event), read)]
+        cell["client"].append(op["ms"])
+        callback = _float(event.get("ms")) if event is not None else None
+        if callback is not None:
+            cell["transit"].append(op["ms"] - callback)
+    reads: Dict[tuple, dict] = defaultdict(lambda: {"client": [], "transit": []})
+    for op in client_reads:
+        event = match(op)
+        cell = reads[(_phase(op["t"], boundary), "python" if event is not None else "native")]
+        cell["client"].append(op["ms"])
+        callback = _float(event.get("ms")) if event is not None else None
+        if callback is not None:
+            cell["transit"].append(op["ms"] - callback)
+
+    def row(cell):
+        out = ms_stats(cell["client"])
+        transit = ms_stats(cell["transit"])
+        out["transit_ms_p50"], out["transit_ms_p95"] = transit["ms_p50"], transit["ms_p95"]
+        out["transit_ms_total"] = transit["ms_total"]
+        return out
+
+    open_table: Dict[str, dict] = {}
+    for (phase, kind, read), cell in sorted(opens.items()):
+        open_table.setdefault(phase, {}).setdefault(kind, {})[read] = row(cell)
+    read_table: Dict[str, dict] = {}
+    for (phase, kind), cell in sorted(reads.items()):
+        read_table.setdefault(phase, {})[kind] = row(cell)
+    return {
+        "clock_offset_s": round(offset, 4),
+        "harness_pid": harness_pid,
+        "boundary_s": boundary,
+        "client_opens": len(client_opens),
+        "client_reads": len(client_reads),
+        "opens_unmatched": sum(len(c["client"]) for (p, k, r), c in opens.items()
+                               if k == "unmatched"),
+        "reads_without_event": sum(len(c["client"]) for (p, k), c in reads.items()
+                                   if k == "native"),
+        "opens": open_table,
+        "reads": read_table,
+    }
+
+
+def boundary_beside(ops_path: str) -> Optional[float]:
+    """The replay's ``reads.boundary_s`` from the run's JSON beside its
+    per-operation file (``X.ops.csv.gz`` beside ``X.json``), or None."""
+    if not ops_path.endswith(".ops.csv.gz"):
+        return None
+    try:
+        with open(ops_path[: -len(".ops.csv.gz")] + ".json", encoding="utf-8") as handle:
+            return (json.load(handle).get("reads") or {}).get("boundary_s")
+    except (OSError, ValueError):
+        return None
+
+
 def score(events: list, report: Optional[dict] = None) -> dict:
     opens = texture_opens(events)
     positions = Positions(events)
@@ -614,6 +869,8 @@ def score(events: list, report: Optional[dict] = None) -> dict:
         "live_wait_s_by_level": {
             level: round(ms / 1000.0, 1) for level, ms in sorted(wait_by_level.items())
         },
+        "live_wait_s_by_phase_level": live_wait_by_phase_level(opens, first_pos),
+        "open_ms_by_phase": open_ms_by_phase(opens, first_pos),
         "segments": segment_cards,
         "rings": rings["rings"],
         "distance": rings["distance"],
@@ -779,6 +1036,55 @@ def load_report(path: Optional[str]) -> Optional[dict]:
         return json.load(handle)
 
 
+def _ms_line(s: dict) -> str:
+    return (f"{s['count']:>7}  {s['ms_p50']} / {s['ms_p95']} / {s['ms_p99']} / {s['ms_max']} ms,"
+            f" total {s['ms_total'] / 1000.0:.1f} s")
+
+
+def _render_waits_and_opens(card: dict) -> list:
+    lines = []
+    waits = card.get("live_wait_s_by_phase_level")
+    if waits:
+        lines.append("")
+        lines.append("Live waits by phase and the open's wanted level (s: header / first / cont)")
+        for phase, levels in waits.items():
+            for level, cell in levels.items():
+                lines.append(
+                    f"  {phase:<8} level {level:>4}: {cell['total_s']:>8} s  ({cell['header_s']}"
+                    f" / {cell['first_s']} / {cell['cont_s']}), {cell['reads']} reads")
+    opens = card.get("open_ms_by_phase")
+    if opens:
+        lines.append("")
+        lines.append("Texture opens, callback time (count, p50 / p95 / p99 / max)")
+        for phase, sides in opens.items():
+            for side, by_read in sides.items():
+                for read, stats in by_read.items():
+                    lines.append(f"  {phase:<8} {side:<7} {read:<7}: {_ms_line(stats)}")
+    join = card.get("ops_join")
+    if join:
+        lines.append("")
+        if join.get("clock_offset_s") is None:
+            lines.append(f"Client side: not joined ({join.get('why')})")
+            return lines
+        lines.append(
+            f"Client side (clock offset {join['clock_offset_s']} s, harness pid "
+            f"{join['harness_pid']}): {join['client_opens']} opens"
+            f" ({join['opens_unmatched']} without a trace event), {join['client_reads']} reads"
+            f" ({join['reads_without_event']} native, no event)")
+        for phase, kinds in join["opens"].items():
+            for kind, by_read in kinds.items():
+                for read, stats in by_read.items():
+                    lines.append(f"  open {phase:<8} {kind:<12} {read:<7}: {_ms_line(stats)},"
+                                 f" transit p50 {stats['transit_ms_p50']} p95"
+                                 f" {stats['transit_ms_p95']} ms")
+        for phase, kinds in join["reads"].items():
+            for kind, stats in kinds.items():
+                lines.append(f"  read {phase:<8} {kind:<12}        : {_ms_line(stats)},"
+                             f" transit p50 {stats['transit_ms_p50']} p95"
+                             f" {stats['transit_ms_p95']} ms")
+    return lines
+
+
 def render(card: dict) -> str:
     lines = [
         f"Texture opens {card['opens']}, that read {card['opens_that_read']}, "
@@ -806,6 +1112,7 @@ def render(card: dict) -> str:
                 f"{cell['ready_share_known_levels']}, by level {cell['ready_by_level']}, "
                 f"live wait {cell['live_wait_s']} s"
             )
+    lines.extend(_render_waits_and_opens(card))
     lines.append("")
     lines.append("Rings: where X-Plane first asked for a level in flight, to the near edge "
                  "over the ground (km)")
@@ -874,11 +1181,20 @@ def main(argv=None):
     parser.add_argument("trace")
     parser.add_argument("--report", help="the session report folder or report.json")
     parser.add_argument("--log", help="the session's autoortho.log: gates W, R and M")
+    parser.add_argument("--ops", help="the replay's per-operation file (<run>.ops.csv.gz):"
+                                      " the client's side joined to the trace")
+    parser.add_argument("--boundary", type=float, default=None,
+                        help="with --ops: the loading screen's end in the replay's time"
+                             " (default: the run's JSON beside the --ops file)")
     parser.add_argument("--json", help="write the scorecard to this file")
     args = parser.parse_args(argv)
-    card = score(read_trace.load(args.trace), load_report(args.report))
+    events = read_trace.load(args.trace)
+    card = score(events, load_report(args.report))
     if args.log:
         card["gates"] = gates_from_log(args.log)
+    if args.ops:
+        boundary = args.boundary if args.boundary is not None else boundary_beside(args.ops)
+        card["ops_join"] = join_ops(events, read_ops(args.ops), boundary=boundary)
     print(render(card))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
