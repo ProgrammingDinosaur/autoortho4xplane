@@ -179,11 +179,12 @@ OrthoStreamXP keeps downloaded images in a 256 MB memory cache and writes only z
 | zstd on texture files | -1.9 GB, but native reads would decompress | M to L | rejected |
 | T1 and T2 (the in-place texture file) | for these two rows, the same bytes as A1 and A3 | L | not needed for these rows; kept for the fsyncs, the JSON parsing (37 s), one writer and T3. A later T3/T4 must keep fresh builds served from memory, or the reads row rises |
 
-**Decided:** A1, A2 and A3 now, then B1. B2 is the only path that is clearly ahead, and it
-changes what the cache keeps.
+**Decided:** A1, A2 and A3 now. B1 and B2 together, built after the pieces below are merged,
+so the next replay measures them; B2 is the only path that is clearly ahead, and it changes
+what the cache keeps (the user's decision below).
 
-**Decision for the user:** after a texture level is saved, do we keep the downloaded images inside it?
-- **What would change:** they would be dropped once the texture holds them. Kept imagery (the user's offline map downloads) and partly built textures keep theirs.
+**Decided by the user, 2026-12-09:** after a texture level is saved, the downloaded images inside it are not kept ("Yes, let's do it").
+- **What changes:** they are dropped once the texture holds them; images are written to the store only after a short delay, so most never reach the disk. Kept imagery (the user's offline map downloads) and partly built textures keep theirs.
 - **What it costs:** a settings change that throws away saved textures, such as another compressor or max zoom, would download those images again.
 
 **Targets:** after the replay, about 44 GB written. With B1, 30 to 35 GB. With B2, about 20 GB.
@@ -226,7 +227,7 @@ Built now, each with unit tests and counters, on top of the four fixes:
 1. **Loading:** the load-ahead keeps its entry when X-Plane opens a texture; the load level follows the texture's width; the wait cap before the first flight; the start focus from the first full-detail read; the builder queue at 1,024.
 2. **In flight:** a small level built whole on its first partial read.
 3. **Opens:** cold rows in the native ready table.
-4. **Writes:** A1, A2 and A3.
+4. **Writes:** A1, A2 and A3; then B1 and B2 (images held briefly in memory, written only if no saved level holds them by then; images of saved levels removed), with an internal switch to turn them off.
 5. **CPU:**
    - the native thread count capped by the work;
    - the in-process downloader, off by default, switched on for one run.
@@ -260,7 +261,6 @@ Built now, each with unit tests and counters, on top of the four fixes:
 Left for after the replay, by its counters:
 - **Loading:** more builder capacity; host rotation (after the user's check); the idle-gap warm.
 - **In flight:** level 0 whole or ahead.
-- **Writes:** B1, then B2.
 - **CPU:** the buffer pool and lanes.
 - **Downloads:** the ZL12 and level-1 changes; the margin and the lead.
 
