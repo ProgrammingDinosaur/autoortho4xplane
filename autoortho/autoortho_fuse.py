@@ -290,8 +290,8 @@ class _NativeOpens:
     the ready table. Ten times a second :meth:`tick` follows the settings,
     puts what the cache stored since, and catches up on what was answered:
     the load-ahead's hint and the cache's last use for an open, the closing of
-    the cache file for a release. An open's first read comes to
-    ``AutoOrtho._bind_late``.
+    the cache file for a release. It also puts the cold rows (``native_open``).
+    An open's first read comes to ``AutoOrtho._bind_late``.
     """
 
     COUNTED = {
@@ -300,6 +300,10 @@ class _NativeOpens:
         "releases_queued": "native_releases_queued", "notes_dropped": "native_notes_dropped",
         "puts_refused": "native_ready_puts_refused", "misses_dds": "native_ready_misses_dds",
         "no_slot": "native_open_no_slot",
+        # The ready table's cold rows (ReadyTable.counts).
+        "cold_puts": "native_cold_puts", "cold_refused": "native_cold_refused",
+        "cold_upgrades": "native_cold_upgrades", "cold_downgrades": "native_cold_downgrades",
+        "cold_evicted": "native_cold_evicted",
     }
 
     def __init__(self, native):
@@ -340,8 +344,18 @@ class _NativeOpens:
                 if wanted != (mount in self._enabled):
                     self._enable(mount, ao, wanted)
             self._drain()
+            mounts = list(self._mounts.values())
         if settings is not None:
             self.table.take_stored()
+        self._put_cold(mounts, settings)
+
+    def _put_cold(self, mounts, settings):
+        """Cold rows: back for the entries the cache dropped since, and for
+        the textures the ``.ter`` files X-Plane opened since name."""
+        if settings is not None:
+            self.table.take_gone()
+        for ao in mounts:
+            ao._put_cold_rows(self.table, settings)
 
     def _enable(self, mount, ao, wanted):
         if wanted and not self.native.set_open_template(mount, ao._stat_template()):
@@ -352,6 +366,7 @@ class _NativeOpens:
 
     def count(self):
         stats = self.native.open_stats()
+        stats.update(self.table.counts())
         for name, counter in self.COUNTED.items():
             delta = stats[name] - self._counted.get(name, 0)
             if delta > 0:
@@ -359,6 +374,7 @@ class _NativeOpens:
         self._counted = stats
         try:
             getortho.set_stat(f"native_ready_rows:{os.getpid()}", stats["rows"])
+            getortho.set_stat(f"native_ready_rows_cold:{os.getpid()}", self.table.cold_count())
         except Exception:  # statistics only
             pass
 
@@ -1213,6 +1229,9 @@ class AutoOrtho(Operations):
         self._direct_fh = itertools.count(1 << 32)
         # First reads of opens native code answered (_bind_late), by handle.
         self._late_locks = _KeyLocks()
+        # .ter paths X-Plane opened, for the cold rows of the textures they
+        # name in the native open's ready table (_put_cold_rows).
+        self._cold_pending = native_open.cold_queue()
 
         self.use_ns = kwargs.get("use_ns", False)
 
@@ -2168,6 +2187,10 @@ class AutoOrtho(Operations):
                 )
             except Exception as exc:  # load-ahead is best effort
                 log.debug(f"Load-ahead could not note {path}: {exc}")
+            if native_open.COLD_ROWS and self._native_opens is not None:
+                # The texture it names gets a cold row on the drain's next
+                # tick, before X-Plane opens it.
+                self._cold_pending.append(path)
 
         if self._stream is not None and not os.path.exists(full_path):
             rel = self._stream_rel(path)
@@ -2356,11 +2379,87 @@ class AutoOrtho(Operations):
             resolved = self.tc._resolve_maptype(row, col, maptype, zoom)
             max_zoom = self.tc._get_target_zoom_level(zoom, row=row, col=col)
             key = getortho.dynamic_dds_cache._tile_key(f"{row}_{col}_{resolved}_{zoom}", max_zoom)
-            opens.table.note_asked(
-                native_open.Texture(path, row, col, resolved, zoom, max_zoom, key)
-            )
+            texture = native_open.Texture(path, row, col, resolved, zoom, max_zoom, key)
+            opens.table.note_asked(texture)
+            if opens.table.cold_rows:
+                # Nothing to serve it from: its next opens are answered in C
+                # all the same, and their first read opens it (a cold row).
+                size = self._cold_size(row, col, maptype, zoom, max_zoom)
+                if size:
+                    opens.table.note_cold(texture, size, settings)
         except Exception as exc:  # the next open comes to Python again
             log.debug(f"Ready table: {path}: {exc}")
+
+    def _cold_size(self, row, col, maptype, zoom, max_zoom):
+        """The size a cold row promises for this texture, or None when a tile
+        in memory has another: its first read would open that tile."""
+        size = getortho._expected_dds_size(*getortho._tile_dimensions(zoom, max_zoom))
+        tile = self._tile_in_memory(row, col, maptype, zoom)
+        if tile is not None:
+            try:
+                held = tile.dds.total_size
+            except Exception:
+                held = None
+            if held != size:
+                _bump_stat("native_cold_skipped")
+                return None
+        return size
+
+    def _put_cold_rows(self, table, settings, limit=native_open.COLD_PER_TICK):
+        """Cold rows for the textures the ``.ter`` files X-Plane opened since
+        name: their opens are answered in C before anything is cached, and
+        their first read opens them (_open_late). On the drain's thread;
+        returns how many were put."""
+        pending = getattr(self, "_cold_pending", None)
+        if pending is None:
+            return 0
+        if settings is None or not table.cold_rows:
+            pending.clear()  # dynamic zoom, or no native open now
+            return 0
+        cache = getortho.dynamic_dds_cache
+        put = 0
+        for _ in range(limit):
+            try:
+                ter = pending.popleft()
+            except IndexError:
+                break
+            try:
+                put += self._put_cold_row(table, settings, cache, ter)
+            except Exception as exc:  # its opens come to Python
+                log.debug(f"No cold row for the texture of {ter}: {exc}")
+        return put
+
+    def _put_cold_row(self, table, settings, cache, ter):
+        match = self.ter_tile_re.match(ter)
+        path = match and native_open.texture_of_terrain(ter, ter[match.start(1):match.end(4)])
+        if not path or table.has_row(path):
+            return False
+        dds = self.dds_re.match(path)
+        if dds is None:
+            return False  # a ZL name: not a texture of ours
+        row, col, maptype, zoom = dds.groups()
+        row, col, zoom = int(row), int(col), int(zoom)
+        maptype = self._resolve_dds_maptype(maptype)
+        if maptype != "BI":
+            getortho.register_discovered_maptype(maptype)
+        resolved = self.tc._resolve_maptype(row, col, maptype, zoom)
+        max_zoom = self.tc._get_target_zoom_level(zoom, row=row, col=col)
+        size = self._cold_size(row, col, maptype, zoom, max_zoom)
+        if not size:
+            return False
+        key = cache._tile_key(f"{row}_{col}_{resolved}_{zoom}", max_zoom)
+        texture = native_open.Texture(path, row, col, resolved, zoom, max_zoom, key)
+        # Cached already (a warm area): a served row, as an open in Python
+        # leaves, so the trace tells its native reads. The probe's two stat
+        # calls only for keys the cache's index holds.
+        entries = getattr(cache, "_entries", None)
+        found = self._probe_ready(cache, texture) if entries is None or key in entries else None
+        if found is not None and found[0] == size:
+            if table.note_served(texture, size, found[1], settings):
+                _bump_stat("native_ter_rows_served")
+                return True
+            return False
+        return table.note_cold(texture, size, settings)
 
     def _probe_ready(self, cache, texture):
         row, col, zoom = texture.row, texture.col, texture.zoom
@@ -2427,10 +2526,12 @@ class AutoOrtho(Operations):
             return handle
         native.disable(fh)
         opens = self._native_opens
-        if opens is not None:
-            opens.table.note_unservable(path)
         max_zoom = self.tc._get_target_zoom_level(zoom, row=row, col=col)
         size = getortho._expected_dds_size(*getortho._tile_dimensions(zoom, max_zoom))
+        # A cold row promised only the size: it stays while that holds.
+        cold = opens is not None and size == told and opens.table.is_cold(path)
+        if opens is not None and not cold:
+            opens.table.note_unservable(path)
         if size > told > 0:
             # X-Plane would not see the end of this file, where the coarse
             # levels are: a placeholder of the size it was told, until it
@@ -2440,12 +2541,28 @@ class AutoOrtho(Operations):
             handle.standin_size = told
             return handle
         tile = self.tc._open_tile(row, col, maptype, zoom)
+        try:
+            held = tile.dds.total_size
+        except Exception:
+            held = None
+        if held is not None and held != told:
+            # A tile in memory of another size: a placeholder of the size
+            # X-Plane was told, until it loads the texture again.
+            self.tc._close_tile(row, col, maptype, zoom)
+            if cold:
+                opens.table.note_unservable(path)
+            log.debug(f"{path}: the tile in memory is {held} bytes and X-Plane was told {told}")
+            _bump_stat("native_late_size_mismatch")
+            handle.standin_size = told
+            return handle
         handle.live = True
         try:
             self._set_dds_size_cached(row, col, maptype, zoom, tile.dds.total_size)
         except Exception:
             log.debug(f"Late open: no size for the tile at {path}")
         _bump_stat("native_late_live")
+        if cold:
+            _bump_stat("native_late_live_cold")
         return handle
 
     def _finish_native_release(self, note, ended):
