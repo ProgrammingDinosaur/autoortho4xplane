@@ -1269,6 +1269,8 @@ def _get_http2_client():
         return _http2_client
     if _http2_client_failed or HTTP2Broker is None:
         return None
+    if os.environ.get("AO_DOWNLOADER", "").strip().lower() == "in_process":
+        return _get_in_process_downloader()
     address = os.getenv("AO_HTTP2_BROKER_ADDR")
     token = os.getenv("AO_HTTP2_BROKER_TOKEN")
     if not address or not token:
@@ -1304,6 +1306,35 @@ def _get_http2_client():
         except Exception as exc:
             _http2_client_failed = True
             log.error("Could not connect to shared HTTP/2 broker: %s", exc)
+            return None
+        return _http2_client
+
+
+def _get_in_process_downloader():
+    """This worker's own downloader (AO_DOWNLOADER=in_process, a bench A/B).
+
+    One libcurl thread replaces the broker processes (curl_downloader.py).
+    Off by default: without the variable nothing of it is imported.
+    """
+    global _http2_client, _http2_client_failed
+    with _http2_client_lock:
+        if _http2_client is not None:
+            return _http2_client
+        try:
+            try:
+                from autoortho import curl_downloader
+            except ImportError:
+                import curl_downloader
+            _http2_client = curl_downloader.create_downloader(
+                resolve_provider_setting,
+                live_queue_timeout=_live_queue_timeout_seconds(),
+                bump_many=bump_many,
+                set_stat=set_stat,
+                live_settings=live_settings,
+            )
+        except Exception as exc:
+            _http2_client_failed = True
+            log.error("Could not start the in-process downloader: %s", exc)
             return None
         return _http2_client
 
@@ -1375,6 +1406,8 @@ def _broker_env_configured():
 
     if HTTP2Broker is None:
         return False
+    if os.environ.get("AO_DOWNLOADER", "").strip().lower() == "in_process":
+        return True    # the in-process downloader takes the broker's place
     return bool(
         os.getenv("AO_HTTP2_BROKER_ADDR") and os.getenv("AO_HTTP2_BROKER_TOKEN")
     )
