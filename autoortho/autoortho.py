@@ -983,6 +983,24 @@ class AOMount:
                     "Download limit: %.0f Mbit/s",
                     active_limits.bandwidth_mbps,
                 )
+            if os.environ.get("AO_DOWNLOADER", "").strip().lower() == "in_process":
+                # Bench A/B (curl_downloader.py): each mount worker downloads
+                # on its own libcurl thread with these settings; no broker.
+                try:
+                    from autoortho import curl_downloader
+                except ImportError:
+                    import curl_downloader
+                handle = curl_downloader.ParentHandle(broker_kwargs)
+                self._download_broker = handle
+                self._download_broker_env = handle.client_environment()
+                os.environ.update(self._download_broker_env)
+                log.info(
+                    "Downloads run in the mount workers (AO_DOWNLOADER=in_process): "
+                    "no broker process (concurrency=%d, connections=%d)",
+                    max_concurrency,
+                    max_connections,
+                )
+                return
             processes = self._broker_process_count()
             broker = None
             autoscale = bool(aoconfig.resolve_provider_setting(
