@@ -2122,6 +2122,8 @@ class PrefetchCoordinator:
                 )
                 chunk.prefetch = True
                 chunk.prefetch_imminent = candidate.imminent
+            # For download accounting (download_ledger.py).
+            chunk.fetch_purpose = "sharp"
             status = self.chunk_getter.submit_prefetch(
                 chunk,
                 timeout=(5, 10),
