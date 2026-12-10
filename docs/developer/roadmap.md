@@ -353,11 +353,13 @@ Next, in this order. Problems reported from 3.5.0 come before all of it. The bar
    `feature/rare-collections-stretched-levels` (`c2a7a243`, not pushed). In order:
    1. the pieces for the next replay (orthostreamxp-gap-plan.md, "What goes into the
       next replay"), built 2026-12-09 with their tests and the harness's same-boundary
-      splits;
-   2. the session later in the week (about 9 hours): a smoke run, ref1 with the builder
-      on, OrthoStreamXP's ref1 again with the same harness, ref1 with the builder off,
-      ref1 with the in-process downloader; a heli1 pair on both programs in a second
-      session;
+      splits, with B1 and B2 (decided by the user), reviewed and fixed (the plan's "Built
+      and reviewed"); all on the local branch at `4ec9b278`, not pushed;
+   2. the session: started 2026-12-10 at 00:42 from the frozen copy
+      `D:/ao-bench/autoortho-p4` (`4ec9b278`), to end by 06:15: a smoke run (passed),
+      ref1 with the builder on, OrthoStreamXP's ref1 again with the same harness.
+      Another night: ref1 with the builder off, ref1 with the in-process downloader,
+      and a heli1 pair on both programs;
    3. by the result: the pieces the plan leaves for after the replay (builder capacity,
       host rotation, the idle-gap warm, level 0 whole or ahead, B1, the buffer pool, the
       ZL12 and level-1 changes);

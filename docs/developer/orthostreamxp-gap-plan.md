@@ -250,13 +250,62 @@ Built now, each with unit tests and counters, on top of the four fixes:
    - the settings pinned to 6a's;
    - compare.py on true totals.
 
-**The session** (about 9 hours of an idle PC, later in the week):
-1. A smoke run.
-2. ref1 with the builder on.
-3. OrthoStreamXP's ref1 again with the same harness (its first run's loading figure came from its own log).
-4. ref1 with the builder off.
-5. ref1 with the in-process downloader.
-6. A heli1 pair, on both programs, in a second session: the release table needs it, and OrthoStreamXP has never run heli1.
+### Built and reviewed (2026-12-10)
+
+All of the above is on the local branch at 4ec9b278 (not pushed), in eight pieces built in parallel plus B1 and B2, each with its tests. The whole suite, run one file at a time, shows only the 89 known failures and two files that did not load before either. Two reviews read the merged code: eight reviewers by area, then five on B1 and B2.
+
+**What differs from the plan** (read the replay with these in mind):
+- **Load level:** it follows the texture's width (`paging_model.load_level_for_width`); BC3 is one level coarser.
+- **Wait cap:** it also holds while a flight starts (until the aircraft first passes 10 m/s, and again after a jump), not only before the first flight. That covers the real loading screen, which goes on after the first position, so taxi reads at the start airport are capped too.
+- **Unread opens:** an unread open answered by a cold row no longer takes a tile, so the builder and the load-ahead see fewer held tiles.
+- **Row queue:** the partial-row queue is now 512 MB hard and 256 MB soft, with a 60 s grace (it was 16 MB).
+- **B1 and B2 (decided by the user), narrowed by the review.** Only a complete store whose level 0 is all the provider's consumes its images. Kept as before:
+  - **partly built textures (level stores):** a live open does not read the levels a partial file holds, so it rebuilds them from their images, and the level-0 fallbacks read level 2's images;
+  - **images shared with textures of another tile-name zoom:** an airport ZL18 texture inside a ZL16 one uses the same images at ZL17 and coarser. The terrain index places them, and nothing is consumed before it is ready;
+  - the user's kept imagery;
+  - everything in dynamic zoom mode;
+  - **prefetched images of a texture whose file holds some levels:** kept at the end of their window.
+
+  Held writes wait up to 180 s, with a cap of 256 MB; over the cap the oldest are written early. `AO_KEEP_SAVED_IMAGES=1` turns all of this off.
+
+**Fixed before the replay, from the reviews:**
+- **Harness crash:** the sampler crashed at the end of a run when two processes of one role had thread data. The replay now keeps its result if a summary fails.
+- **Deadline:** the session stops before a step that would end after its deadline.
+- **Log rotation:** the runs keep nine rotated logs, so the start of a two-hour session is not lost to the longer STATS line.
+- **OrthoStreamXP stop:** a slow stop no longer loses its logs.
+- **Download priority:** a small level built whole on a live read queues its images at the read's band priority and raises those a prefetch had queued. Before this it used priority 0 and left prefetched images in the prefetch lane.
+- **Counting fixes:**
+  - the cap's cut wait is counted once;
+  - opens by our prefetchers no longer count as X-Plane opening a tile kept after a build;
+  - a read's download keeps its label when the sharp prefetch meets it;
+  - stand-in reads are traced as `standin`;
+  - rows held for their grace are not counted as row-to-servable waits;
+  - compare.py reads the counter names the app writes.
+
+**Left for later**, none needed for this replay's numbers:
+- **Partial cache files and live tiles:** a live tile never loads the levels a partial cache file holds; it rebuilds them from images. This costs work today, and it is what keeps B2 from consuming on level stores. The fix is to install the partial entry's levels into the live tile.
+- **RAM brake:** it does not release the held images or the row queue.
+- **Counter accuracy:**
+  - the ter warm registers a level job for a texture X-Plane already holds, so `level_read_job_*` counts those reads as waiting;
+  - `load_ahead_level_*` and the X-Plane-open fetch counters count calls, not textures;
+  - `dl_class_*` settle after 10 idle minutes, and the final settle is not in a replay's numbers;
+  - the fix-2 guard counts a tile kept over budget while its downloads run.
+- **Cold rows:** a cold row over a cached texture stays cold until the next store, so the scorecard counts its opens as unread.
+- **Crash safety:**
+  - the row queue flushes for only 2 s at shutdown, and a torn record hides the later rows of its file;
+  - the uncompressed level store does not fsync before its .ddm, which A3 relies on after a power loss.
+- **In-process downloader:** the parent's downloader gauge mixes with the worker's, which only affects the downloader run.
+- **Reading the writes:**
+  - `cache_write_bytes_chunks` counts images handed to the store, not written: use `chunk_store_data_bytes_written`;
+  - held images left at the end of a replay (up to 256 MB, `chunk_store_delayed_bytes:<pid>`) are not in its writes;
+  - the result's `app_env` records the broker's local token, and the harness should drop it.
+
+**The session:**
+- **Tonight**, ending by 06:15: a smoke run, ref1 with the builder on, and OrthoStreamXP's ref1 again with the same harness (its first run's loading figure came from its own log). The smoke run passed at 00:45.
+- **Another night:**
+  - ref1 with the builder off;
+  - ref1 with the in-process downloader;
+  - a heli1 pair on both programs: the release table needs it, and OrthoStreamXP has never run heli1.
 
 Left for after the replay, by its counters:
 - **Loading:** more builder capacity; host rotation (after the user's check); the idle-gap warm.
