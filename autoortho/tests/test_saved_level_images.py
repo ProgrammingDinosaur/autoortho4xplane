@@ -110,15 +110,13 @@ def test_a_complete_store_consumes_every_level_but_the_base(recorder):
     assert handed == 256 + 64 + 16 + 4
 
 
-def test_only_the_providers_images_of_level_zero_are_consumed(recorder):
+def test_a_complete_store_with_holes_keeps_every_image(recorder):
+    # Level 0 not all the provider's: the entry is healed, not served, and
+    # healing rebuilds level 0 from its images, so none is consumed.
     fallback = {(0, 0), (3, 5)}
-    getortho._consume_saved_level_images(_tile(), None, _manifests(fallback=fallback))
-    # A texture not finished: its coarser images stay for the fallbacks of
-    # its holes.
-    ((maptype, zoom, keys),) = recorder.consumed
-    assert (maptype, zoom) == ("BI", 16)
-    assert len(keys) == 254
-    assert (COL, ROW) not in keys and (COL + 5, ROW + 3) not in keys
+    assert getortho._consume_saved_level_images(
+        _tile(), None, _manifests(fallback=fallback)) == 0
+    assert recorder.consumed == []
 
 
 def test_level_zero_without_its_manifests_is_not_consumed(recorder):
@@ -126,30 +124,32 @@ def test_level_zero_without_its_manifests_is_not_consumed(recorder):
     assert getortho._consume_saved_level_images(_tile(), None, None) == 0
     assert recorder.consumed == []
     partial = dict(list(_manifests().items())[:8])
-    getortho._consume_saved_level_images(_tile(), (0, 1), partial)
-    assert recorder.zooms() == [15]
+    assert getortho._consume_saved_level_images(_tile(), (0, 1), partial) == 0
+    assert recorder.consumed == []
 
 
-def test_a_level_store_consumes_its_levels_only(recorder):
-    getortho._consume_saved_level_images(_tile(), (2, 3, 4))
-    assert recorder.zooms() == [14, 13]
+def test_a_level_store_keeps_its_images(recorder):
+    # A partly built texture: a live open rebuilds the levels a partial file
+    # holds from their images, and the level-0 fallbacks read them.
+    assert getortho._consume_saved_level_images(_tile(), (2, 3, 4)) == 0
+    assert recorder.consumed == []
 
 
 def test_stretched_levels_and_shared_images_are_kept(recorder, monkeypatch):
-    getortho._consume_saved_level_images(_tile(_standin_mipmaps={2}), (1, 2, 3))
-    assert recorder.zooms() == [15, 13]
+    getortho._consume_saved_level_images(_tile(_standin_mipmaps={2}), None, _manifests())
+    assert recorder.zooms() == [16, 15, 13]
     recorder.consumed.clear()
     # A ZL16 texture capped at ZL14: its levels 3 and 4 are ZL11 and ZL10
     # images that neighbouring textures share.
     small = _tile(max_zoom=14, min_zoom=8, chunks_per_row=4, chunks_per_col=4)
     assert getortho._level_chunk_keys(small, 11) is None
     assert getortho._level_chunk_keys(small, 12) == [(COL >> 4, ROW >> 4)]
-    getortho._consume_saved_level_images(small, (1, 2, 3, 4))
-    assert recorder.zooms() == [13]  # ZL12 is a base zoom
+    getortho._consume_saved_level_images(small, None, _manifests(4, 4))
+    assert recorder.zooms() == [14, 13]  # ZL12 is a base zoom
     recorder.consumed.clear()
     monkeypatch.setattr(getortho, "_is_base_zoom", lambda zoom: False)
-    getortho._consume_saved_level_images(small, (1, 2, 3, 4))
-    assert recorder.zooms() == [13, 12]
+    getortho._consume_saved_level_images(small, None, _manifests(4, 4))
+    assert recorder.zooms() == [14, 13, 12]
 
 
 def test_the_base_zooms_follow_the_streaming_options(monkeypatch):
@@ -271,12 +271,18 @@ def test_a_failing_callback_does_not_fail_the_store(dds_cache, monkeypatch):
 def test_how_each_image_is_held(monkeypatch):
     monkeypatch.setattr(getortho, "_forget_saved_images", True)
     hold = getortho.Chunk._store_hold
-    assert hold(SimpleNamespace(prefetch=True, tile_id=TILE_ID)) == chunk_store.HOLD_DROP
-    assert hold(SimpleNamespace(prefetch=False, tile_id=TILE_ID)) == chunk_store.HOLD_PERSIST
+
+    def chunk(base=False, **values):
+        return SimpleNamespace(_is_base_chunk=lambda: base, **values)
+
+    assert hold(chunk(prefetch=True, tile_id=TILE_ID)) == chunk_store.HOLD_DROP
+    assert hold(chunk(prefetch=False, tile_id=TILE_ID)) == chunk_store.HOLD_PERSIST
     # Healing downloads belong to no texture: written at the window's end.
-    assert hold(SimpleNamespace(prefetch=True, tile_id=None)) == chunk_store.HOLD_PERSIST
+    assert hold(chunk(prefetch=True, tile_id=None)) == chunk_store.HOLD_PERSIST
+    # The base is kept for good and written at once.
+    assert hold(chunk(base=True, prefetch=True, tile_id=TILE_ID)) is None
     monkeypatch.setattr(getortho, "_forget_saved_images", False)
-    assert hold(SimpleNamespace(prefetch=True, tile_id=TILE_ID)) is None
+    assert hold(chunk(prefetch=True, tile_id=TILE_ID)) is None
 
 
 def test_save_cache_hands_the_hold_and_owner_to_the_store(recorder, tmp_path, monkeypatch):
@@ -573,12 +579,11 @@ def world(tmp_path, monkeypatch):
     cache.close()
 
 
-def test_a_saved_level_consumes_its_images(world):
+def test_a_saved_level_keeps_its_images(world):
     assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
     assert world.cache.finest_level(ROW, COL, "BI", ZOOM, ZOOM) == 2
-    # Levels 2 and 3 (ZL14, ZL13); ZL12 is the base.
-    assert world.store.zooms() == [14, 13]
-    assert world.store.consumed[0][2] == _keys(14)
+    # A level store: the texture is partly built, its images are kept.
+    assert world.store.consumed == []
 
 
 def test_nothing_is_consumed_when_the_level_is_not_saved(world, monkeypatch):
@@ -607,8 +612,8 @@ def test_the_builder_needs_only_the_levels_the_file_lacks(world):
     assert not world.downloads, "a background build must not download"
     # The saved levels were not replaced by halved ones.
     assert {level: saved(level) for level in (3, 4)} == before
-    # Consumed: ZL13 after the first store, then ZL15, ZL14 and ZL13.
-    assert world.store.zooms() == [13, 15, 14, 13]
+    # Level stores keep their images.
+    assert world.store.consumed == []
 
 
 def test_a_level_the_file_lacks_still_needs_its_images(world):
@@ -658,4 +663,50 @@ def test_with_the_switch_off_nothing_is_consumed(recorder, monkeypatch):
     monkeypatch.setattr(getortho, "_forget_saved_images", False)
     assert getortho._consume_saved_level_images(_tile(), None, _manifests()) == 0
     assert getortho._saved_levels_callback(_tile(), (1,)) is None
+    assert recorder.consumed == []
+
+
+# ------------------------------------ images other tile-name zooms also use
+
+
+def test_an_airport_texture_consumes_only_what_the_texture_around_it_lacks(
+    recorder, monkeypatch
+):
+    # A ZL18 texture inside a ZL16 one built at ZL17: zooms 17 and coarser
+    # are the ZL16 texture's images too.
+    cacher = SimpleNamespace(_get_target_zoom_level=lambda zoom, row=None, col=None: 17)
+    monkeypatch.setattr(getortho, "spatial_prefetcher", SimpleNamespace(_tile_cacher=cacher))
+    row18, col18 = ROW << 2, COL << 2
+    airport = _tile(id=f"{row18}_{col18}_BI_18", tilename_zoom=18, max_zoom=18,
+                    row=row18, col=col18, min_zoom=13)
+    getortho._consume_saved_level_images(airport, None, _manifests())
+    assert recorder.zooms() == [18]
+
+
+def test_a_texture_keeps_the_images_under_airport_textures(recorder, monkeypatch):
+    row18, col18 = (ROW << 2) + 16, (COL << 2) + 32  # one ZL18 texture inside
+    lookup = SimpleNamespace(is_ready=True)
+    monkeypatch.setattr(getortho, "_terrain_lookups", [lookup])
+    monkeypatch.setattr(getortho, "get_highzoom_tiles_near",
+                        lambda lat, lon, radius_nm=40.0, maptype_filter=None:
+                        [(row18, col18, "BI", 18), (row18 + 4096, col18, "BI", 18)])
+    getortho._consume_saved_level_images(_tile(), None, _manifests())
+    consumed = {zoom: set(keys) for _maptype, zoom, keys in recorder.consumed}
+    # Level 0 (ZL16): the airport texture covers 4 x 4 of its images.
+    assert len(consumed[16]) == 256 - 16
+    assert (COL + 8, ROW + 4) not in consumed[16]
+    assert (COL, ROW) in consumed[16]
+    # ZL13 (one image per 2 x 2 ZL14): the one over the airport is kept.
+    assert len(consumed[13]) == 3
+
+
+def test_nothing_is_consumed_before_the_terrain_index_is_ready(recorder, monkeypatch):
+    monkeypatch.setattr(getortho, "_terrain_lookups", [SimpleNamespace(is_ready=False)])
+    assert getortho._consume_saved_level_images(_tile(), None, _manifests()) == 0
+    assert recorder.consumed == []
+
+
+def test_dynamic_zoom_keeps_every_image(recorder, monkeypatch):
+    monkeypatch.setattr(getortho.CFG.autoortho, "max_zoom_mode", "dynamic", raising=False)
+    assert getortho._consume_saved_level_images(_tile(), None, _manifests()) == 0
     assert recorder.consumed == []

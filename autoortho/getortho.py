@@ -5187,7 +5187,21 @@ def _texture_in_progress(tile_id):
     ) is not None:
         return True
     has_jobs = getattr(level_build_queue, "has_jobs_for", None)
-    return bool(has_jobs is not None and has_jobs((row, col, maptype, zoom)))
+    if has_jobs is not None and has_jobs((row, col, maptype, zoom)):
+        return True
+    # Partly built: the cache file holds some levels but not level 0 (a live
+    # open rebuilds those levels from their images).
+    cache = dynamic_dds_cache
+    cacher = getattr(spatial_prefetcher, "_tile_cacher", None)
+    if cache is not None and cacher is not None:
+        try:
+            target = cacher._get_target_zoom_level(zoom, row=row, col=col)
+            finest = cache.finest_level(row, col, maptype, zoom, target)
+            if finest is not None and finest > 0:
+                return True
+        except Exception:
+            return True
+    return False
 
 
 def _configure_saved_image_policy():
@@ -5228,6 +5242,75 @@ def _level_chunk_keys(tile, zoom):
     return [(c, r) for r in range(row, row + height) for c in range(col, col + width)]
 
 
+def _texture_footprint_rows(row, col, size, zoom, at):
+    """Inclusive (row0, row1, col0, col1) at zoom ``at`` of a texture of
+    ``size`` x ``size`` images at ``zoom`` whose first image is (col, row)."""
+    if at <= zoom:
+        shift = zoom - at
+        return row >> shift, (row + size - 1) >> shift, col >> shift, (col + size - 1) >> shift
+    shift = at - zoom
+    return row << shift, ((row + size) << shift) - 1, col << shift, ((col + size) << shift) - 1
+
+
+def _shared_with_other_zooms(tile):
+    """What ``tile`` shares with textures of another tile-name zoom over its
+    ground, as a test ``shared(zoom, col, row)``; None when it cannot tell
+    (the terrain index is not ready yet): then nothing is consumed.
+
+    An airport texture (tile-name zoom 18 and finer) lies inside a texture of
+    zoom 16 or 17, which uses the same images at its own zooms: those are
+    shared everywhere. A texture of zoom 17 or coarser shares the images
+    under the airport textures the terrain index places inside it.
+    """
+    z = int(tile.tilename_zoom)
+    row, col = int(tile.row), int(tile.col)
+    size = max(int(getattr(tile, "width", 16) or 16), int(getattr(tile, "height", 16) or 16))
+    if z >= 18:
+        cacher = getattr(spatial_prefetcher, "_tile_cacher", None)
+        coarsest_finest = None
+        for zl in (16, 17):
+            shift = z - zl
+            r = ((row >> shift) // 16) * 16
+            c = ((col >> shift) // 16) * 16
+            try:
+                mz = int(cacher._get_target_zoom_level(zl, row=r, col=c)) if cacher else None
+            except Exception:
+                mz = None
+            if mz is None:
+                return None
+            coarsest_finest = mz if coarsest_finest is None else max(coarsest_finest, mz)
+        return lambda zoom, c, r, upto=coarsest_finest: int(zoom) <= upto
+    with _terrain_lookups_lock:
+        lookups = list(_terrain_lookups)
+    if not lookups:
+        return lambda zoom, c, r: False
+    if not all(getattr(lookup, "is_ready", False) for lookup in lookups):
+        return None
+    lat, lon = TerrainTileLookup._tile_to_latlon(row, col, z)
+    # Half the texture's diagonal in nautical miles, and an airport texture's.
+    radius_nm = size / float(2 ** z) * 360.0 * 60.0 * 0.75 + 1.0
+    rects = []
+    for r_u, c_u, _maptype, z_u in get_highzoom_tiles_near(lat, lon, radius_nm):
+        z_u = int(z_u)
+        if z_u <= z:
+            continue
+        r0, r1, c0, c1 = _texture_footprint_rows(int(r_u), int(c_u), 16, z_u, z)
+        if r1 < row or r0 >= row + size or c1 < col or c0 >= col + size:
+            continue
+        rects.append((int(r_u), int(c_u), z_u))
+    if not rects:
+        return lambda zoom, c, r: False
+
+    def shared(zoom, c, r):
+        for r_u, c_u, z_u in rects:
+            r0, r1, c0, c1 = _texture_footprint_rows(r_u, c_u, 16, z_u, int(zoom))
+            if r0 <= r <= r1 and c0 <= c <= c1:
+                return True
+        return False
+
+    return shared
+
+
 def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
     """Levels of ``tile`` landed in its cache file: their images are not kept.
 
@@ -5242,10 +5325,23 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
     """
     if not _forget_saved_images:
         return 0
+    if levels is not None:
+        # A level store: the texture is partly built, and a live open does
+        # not read the levels a partial file holds (it rebuilds them from
+        # their images), nor do the level-0 fallbacks: its images are kept.
+        return 0
     try:
+        if str(getattr(CFG.autoortho, "max_zoom_mode", "fixed")).lower() == "dynamic":
+            # The target zoom moves with altitude and the file is per target:
+            # the other target's build needs these images.
+            return 0
         store = chunk_store.store_for(getattr(tile, "cache_dir", None))
         if store is None:
             return 0
+        shared = _shared_with_other_zooms(tile)
+        if shared is None:
+            return 0
+        protect = getattr(disk_budget_manager, "protect_jpeg", None) if disk_budget_manager else None
         max_zoom = int(tile.max_zoom)
         max_mipmap = int(tile.max_mipmap)
         min_zoom = max(int(getattr(tile, "min_zoom", 0) or 0), 0)
@@ -5273,7 +5369,9 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
                     if source == int(MipmapSource.TARGET_PROVIDER)
                 }
                 if complete and not all(m.is_exact for m in manifests.values()):
-                    wanted = [0]
+                    # Not served as it is (healing rebuilds level 0 from
+                    # images): all kept.
+                    return 0
         handed = 0
         for level in wanted:
             zoom = max_zoom - level
@@ -5290,6 +5388,13 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
                 ]
                 if not keys:
                     continue
+            keys = [
+                (c, r) for c, r in keys
+                if not shared(zoom, c, r)
+                and not (protect and protect(f"{c}_{r}_{zoom}_{tile.maptype}.jpg"))
+            ]
+            if not keys:
+                continue
             store.consume(tile.maptype, zoom, keys)
             handed += len(keys)
         return handed
@@ -12385,7 +12490,7 @@ class Chunk(object):
         the prefetcher, dropped then unless its texture is in progress
         (``_texture_in_progress``). None, written at once: the switch is off.
         Kept images (the base) are written at once whatever this says."""
-        if not _forget_saved_images:
+        if not _forget_saved_images or self._is_base_chunk():
             return None
         if getattr(self, "prefetch", False) and getattr(self, "tile_id", None):
             return chunk_store.HOLD_DROP
