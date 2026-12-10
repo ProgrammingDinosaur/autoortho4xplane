@@ -182,6 +182,9 @@ def test_part_of_the_base_level_waits_too(in_flight, monkeypatch, tmp_path):
     as a build of all of it does, instead of building a missing-colour
     row."""
     tile, _submitted, bumps = in_flight
+    # The row path: otherwise the base level is built whole on its first
+    # partial read (test_small_level_whole_build.py, which checks it waits).
+    monkeypatch.setattr(CFG.streaming, "small_level_whole_build", False, raising=False)
     _chunks_arrive_after(monkeypatch, _jpeg(tmp_path))
     mm = tile.dds.mipmap_list[_base(tile)]
     tile.get_bytes(mm.startpos, max(1, mm.length // 2),

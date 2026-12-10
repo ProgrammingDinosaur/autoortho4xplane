@@ -2529,7 +2529,14 @@ class AutoOrtho(Operations):
         if direct is not None and not direct.live:
             tier = "partial" if getattr(direct.texture, "finest_level", 0) else "direct"
         started = time.monotonic()
+        # A live read leaves what it served on this thread (read_outcome_pop):
+        # cleared first, so a read answered elsewhere carries no older one.
+        pop_outcome = getattr(getortho, "read_outcome_pop", None)
+        if pop_outcome is not None:
+            pop_outcome()
         data = self._read(path, length, offset, fh)
+        outcome = pop_outcome() if pop_outcome is not None else None
+        served, built, band = outcome if outcome else (None, None, None)
         if tier != "live" and direct.live:
             tier += "_to_live"  # the file could not answer: switched this open
         # The thread is the file system's, not X-Plane's: reads in flight on
@@ -2539,6 +2546,7 @@ class AutoOrtho(Operations):
             "read", path, offset=int(offset), length=int(length),
             ms=round((time.monotonic() - started) * 1000.0, 2),
             tier=tier, tid=threading.get_ident(), got=len(data), fh=fh or None,
+            served=served, built=None if built is None else int(built), band=band,
         )
         return data
 

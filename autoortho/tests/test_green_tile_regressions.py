@@ -739,6 +739,12 @@ def test_level_completed_by_row_reads_is_kept(tmp_path, monkeypatch):
     cache = _RecordingCache()
     monkeypatch.setattr(getortho, "dynamic_dds_cache", cache)
     monkeypatch.setattr(getortho, "_persist_partial_dds", True)
+    # The row path: a level this small is otherwise built whole on its first
+    # read (test_small_level_whole_build.py).
+    monkeypatch.setattr(
+        getortho.streaming_options.CFG.streaming, "small_level_whole_build", False,
+        raising=False,
+    )
     tile = _tile(tmp_path, 18, 17)  # 2048 px: level 2 is two rows of 64 KB
     mipmap, row_bytes = 2, 65536
     mm = tile.dds.mipmap_list[mipmap]
@@ -870,7 +876,8 @@ def _counted_read(tile, monkeypatch, level, budget=0.3):
     tile.read_dds_bytes(0, READ)
     bumps.clear()
     tile._read_dds_bytes_budgeted(start, READ, getortho.TimeBudget(budget))
-    return [key for key in bumps if key.startswith("reads_wanted_")]
+    # By level too (reads_wanted_*_mm<n>): test_live_wait_counters.py.
+    return [key for key in bumps if key in ("reads_wanted_real", "reads_wanted_standin")]
 
 
 @pytest.fixture
