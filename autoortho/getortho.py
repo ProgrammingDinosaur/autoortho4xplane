@@ -1416,6 +1416,7 @@ def _profiled_http_get(session, url, headers, timeout, chunk):
         if broker is not None:
             request_id = uuid.uuid4().hex
             chunk._broker_request_id = request_id
+            _stamp_chunk_sent(chunk, request_id)
             try:
                 response = broker.get(
                     url,
@@ -3558,6 +3559,7 @@ class _BrokerDownloadStage(object):
         request_id = uuid.uuid4().hex
         state.request_id = request_id
         state.obj._broker_request_id = request_id
+        _stamp_chunk_sent(state.obj, request_id)
         state.started_at = time.monotonic()
         try:
             future = broker.submit_async(
@@ -7555,7 +7557,9 @@ class SpatialPrefetcher:
         fetched: the paging model says X-Plane will not want finer ones yet.
 
         ``source`` names the prefetch path for the prefetch ledger
-        (velocity, simbrief, paging, ter or dsf).
+        (velocity, simbrief, paging, ter, dsf or start). The ter, dsf and
+        start sources start at ``first_mip`` or at the texture's load level
+        (paging_model.load_level), whichever is finer.
 
         ``due_s``: in how many seconds X-Plane will read it, which orders the
         downloads; ``math.inf`` for work without a deadline, which goes last.
@@ -7580,9 +7584,10 @@ class SpatialPrefetcher:
         This ensures prefetched tiles can be evicted when no longer needed.
 
         If X-Plane has also opened this tile (refs > 1 after our open), we drop
-        it and let the on-demand tile build logic handle it instead.
+        it and let the on-demand tile build logic handle it instead, except
+        for the ter and start sources (see _fetch_while_xp_holds).
         """
-        load_ahead = source == "ter"
+        load_ahead = source in LOAD_AHEAD_SOURCES
         if not (
             is_load_ahead_allowed()
             if load_ahead
@@ -7607,8 +7612,9 @@ class SpatialPrefetcher:
             
             # If tile has refs > 1, X-Plane has also opened it - drop and let on-demand handle
             # Our _open_tile incremented refs to 1 (new) or +1 (existing). If refs > 1 now,
-            # it means X-Plane is actively using this tile.
-            if tile.refs > 1:
+            # it means X-Plane is actively using this tile. The load-ahead
+            # sources go on unless their level is at hand (_fetch_while_xp_holds).
+            if tile.refs > 1 and not _fetch_while_xp_holds(tile, source, first_mip):
                 log.debug(f"Tile {row},{col}@ZL{zoom} has refs={tile.refs}, X-Plane is using it - dropping prefetch")
                 return 0, True
             
@@ -7622,6 +7628,7 @@ class SpatialPrefetcher:
             job_chunks = []
             job_complete = True
             start_mip = min(max(0, int(first_mip)), tile.max_mipmap)
+            start_mip = _load_ahead_start_level(tile, start_mip, source)
             # =========================================================================
             # Download chunks for ALL mipmap levels (not just mipmap 0)
             # This ensures prebuilt DDS matches on-demand behavior where X-Plane
@@ -7925,21 +7932,25 @@ def load_ahead_warm(row, col, maptype, zoom):
     """Fetch what a texture X-Plane is about to load needs.
 
     Its paging level with a known aircraft position, else its base level
-    (one low-zoom chunk). Returns False when nothing could be queued now.
+    (one low-zoom chunk); _prefetch_tile lowers either to the texture's load
+    level. A texture X-Plane holds open is warmed too, unless its cache file
+    has that level already. Returns False when nothing could be queued now.
     """
     if not is_load_ahead_allowed():
         return False
     cacher = spatial_prefetcher._tile_cacher
     if cacher is None:
         return True
-    if cacher.is_tile_opened_by_xplane(row, col, maptype, zoom):
-        return True  # X-Plane is reading it: the live path owns it
+    held = cacher.is_tile_opened_by_xplane(row, col, maptype, zoom)
     mip = paging_target_mip(row, col, zoom)
     if mip is None:
         mip = paging_model.BASE_LEVEL  # no position yet: the base level of every texture
     # Never coarser than the level X-Plane reads first when it loads a
     # texture, however far away it is (see the DSF load-ahead above).
     mip = min(mip, paging_model.BASE_LEVEL)
+    if held and _load_level_in_file(cacher, row, col, maptype, zoom, mip):
+        bump("load_ahead_skipped_xp_open")
+        return True  # X-Plane reads it from a file that has the level
     submitted, complete = spatial_prefetcher._prefetch_tile(
         row, col, zoom, maptype, first_mip=mip, source="ter", imminent=True
     )
@@ -7947,6 +7958,180 @@ def load_ahead_warm(row, col, maptype, zoom):
     if not is_flight_runtime_allowed():
         bump("ter_load_ahead_before_flight")
     return complete or submitted > 0
+
+
+# ---------------------------------------------------------------------------
+# The loading screen (orthostreamxp-gap-plan.md, "Waits on the loading
+# screen"): the load level by texture width, warming textures X-Plane holds
+# open, and the start focus.
+# ---------------------------------------------------------------------------
+try:
+    from autoortho import start_focus
+except ImportError:  # direct execution / PyInstaller layout
+    import start_focus
+
+# Prefetch of the loading screen: runs before the flight (is_load_ahead_allowed)
+# and still warms a texture X-Plane holds open.
+LOAD_AHEAD_SOURCES = ("ter", "start")
+# Prefetch that fetches a texture's load level, which follows its width.
+LOAD_LEVEL_SOURCES = ("ter", "dsf", "start")
+
+
+def _dds_block_bytes():
+    return 16 if str(CFG.pydds.format).upper() in ("BC3", "DXT5") else 8
+
+
+def _load_ahead_start_level(tile, start_mip, source, count=True):
+    """The level a prefetch of ``source`` starts at on ``tile``.
+
+    For the ter, dsf and start sources, ``start_mip`` or the texture's load
+    level, whichever is finer: level 3 of a 4096 px texture, whose last 16
+    pages lie there (R20), where the callers' cap gave level 4 to every
+    texture. Counted as ``load_ahead_level_{n}`` (levels 1 and coarser:
+    full-detail DSF prefetch is not a load-level job).
+    """
+    if source not in LOAD_LEVEL_SOURCES:
+        return start_mip
+    try:
+        dds = tile.dds
+        if dds is not None:
+            width, block = int(dds.width), int(getattr(dds, "blocksize", 8) or 8)
+        else:
+            width, block = int(tile.chunks_per_row) * 256, _dds_block_bytes()
+        level = min(int(start_mip), paging_model.load_level_for_width(width, block))
+    except Exception:
+        return start_mip
+    if count and level > 0:
+        try:
+            bump(f"load_ahead_level_{level}")
+        except Exception:
+            pass
+    return level
+
+
+def _level_at_hand(tile, level):
+    """Whether ``level`` and the coarser levels of ``tile`` are built in
+    its buffers, or its cache file holds them."""
+    try:
+        dds = tile.dds
+        if dds is not None and dds.mipmap_list:
+            last = min(int(tile.max_mipmap), len(dds.mipmap_list) - 1)
+            if level <= last and all(
+                dds.mipmap_list[i].retrieved for i in range(level, last + 1)
+            ):
+                return True
+        cache = dynamic_dds_cache
+        if cache is None:
+            return False
+        finest = cache.finest_level(
+            tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom
+        )
+        return finest is not None and finest <= level
+    except Exception:
+        return False
+
+
+def _fetch_while_xp_holds(tile, source, first_mip):
+    """Whether a prefetch goes on with a texture X-Plane holds open.
+
+    The load-ahead sources do, unless the level they fetch is at hand: the
+    chunk getter skips images queued or in flight, and X-Plane's read joins
+    the downloads in flight. The level job follows the builder's own rules.
+    Other prefetch leaves the texture to the read, as before. Counted as
+    ``load_ahead_xp_open_fetched`` or ``prefetch_dropped_xp_open:{source}``.
+    """
+    fetch = False
+    try:
+        if source in LOAD_AHEAD_SOURCES:
+            level = _load_ahead_start_level(
+                tile, min(max(0, int(first_mip)), tile.max_mipmap), source,
+                count=False,
+            )
+            fetch = not _level_at_hand(tile, level)
+    except Exception:
+        fetch = False
+    try:
+        bump(
+            "load_ahead_xp_open_fetched" if fetch
+            else f"prefetch_dropped_xp_open:{source}"
+        )
+    except Exception:
+        pass
+    return fetch
+
+
+def _load_level_in_file(cacher, row, col, maptype, zoom, mip):
+    """Whether the cache file of a texture has its load level (``mip`` or
+    the load level, whichever is finer) and every coarser one."""
+    cache = dynamic_dds_cache
+    if cache is None:
+        return False
+    try:
+        target_zoom = cacher._get_target_zoom_level(zoom, row=row, col=col)
+        width, _height = _tile_dimensions(zoom, target_zoom)
+        level = min(int(mip), paging_model.load_level_for_width(width, _dds_block_bytes()))
+        resolve = getattr(cacher, "_resolve_maptype", None)
+        resolved = resolve(row, col, maptype, zoom) if resolve is not None else maptype
+        finest = cache.finest_level(row, col, resolved, zoom, target_zoom)
+        return finest is not None and finest <= level
+    except Exception:
+        return False
+
+
+# Where the aircraft is before X-Plane sends it, from the first sharp reads,
+# and one pass of warming around it (start_focus.py). AO_START_FOCUS=0: off.
+start_focus_state = start_focus.StartFocus()
+
+
+def _note_start_focus(row, col, tilename_zoom, width, mip):
+    """The first step of note_texture_wanted, until the first real position.
+
+    Python and native reads both report their wanted level there. Never
+    raises into the read.
+    """
+    state = start_focus_state
+    if state.done:
+        return
+    try:
+        camera = current_camera()
+        if camera is not None:
+            error_km = state.note_position(camera[0], camera[1])
+            if error_km is not None:
+                log.info(f"Start focus handed over: start_focus_error_km={error_km:.1f}")
+            return
+        if row is None or col is None or tilename_zoom is None:
+            return
+        if mip is None or int(mip) > start_focus.SHARP_LEVEL:
+            return
+        focus = state.note_read(
+            row, col, tilename_zoom, width, mip, _dds_block_bytes()
+        )
+        if focus is None:
+            return
+        bump("start_focus_set")
+        log.info(
+            f"Start focus at {focus[0]:.4f}, {focus[1]:.4f} from the first "
+            f"sharp reads: warming the textures around it"
+        )
+        state.start_ring(_start_ring_textures, _start_ring_prefetch, metric=bump)
+    except Exception as exc:
+        log.debug(f"Start focus failed: {exc}")
+
+
+def _start_ring_textures():
+    """The textures whose .ter X-Plane opened (the load-ahead's)."""
+    queue = terrain_load_ahead
+    if queue is None or spatial_prefetcher._tile_cacher is None:
+        return []
+    return queue.textures()
+
+
+def _start_ring_prefetch(texture, level):
+    row, col, maptype, zoom = texture[:4]
+    return spatial_prefetcher._prefetch_tile(
+        row, col, zoom, maptype, first_mip=level, source="start",
+        imminent=True, due_s=start_focus.RING_DUE_S.get(level),
+    )
 
 
 def _load_ahead_aircraft():
@@ -7971,6 +8156,7 @@ def note_texture_wanted(tile_id, row, col, tilename_zoom, width, mip):
 
     ``width`` is the texture's level-0 width in pixels.
     """
+    _note_start_focus(row, col, tilename_zoom, width, mip)
     try:
         held_textures.note(tile_id, max(1, int(width) >> int(mip)))
         tile_ledger.note_read(
@@ -10892,6 +11078,146 @@ def wait_for_chunks_settled(chunks, deadline):
         woke.clear()
 
 
+# ---------------------------------------------------------------------------
+# The stall cap (orthostreamxp-gap-plan.md, "A wait cap on reads before the
+# first flight"). Before the first flight, and while a flight starts, a read
+# stops waiting for an image once it has been out at a broker this long
+# since it was sent or since the read began waiting for it, whichever is
+# later, or after one broker timeout on it. The read is served by the
+# fallback chain; the download goes on into the cache, never cancelled; the
+# stretched level is not saved (R23). In flight the bands decide alone.
+# Internal: AO_READ_STALL_S sets the seconds (default 4), 0 turns it off.
+# ---------------------------------------------------------------------------
+def _read_stall_seconds():
+    try:
+        return max(0.0, float(os.environ.get("AO_READ_STALL_S", "4.0")))
+    except ValueError:
+        return 4.0
+
+
+READ_STALL_S = _read_stall_seconds()
+# How often a capped wait looks again at what it waits for.
+_STALL_POLL_S = 0.25
+
+
+def _stamp_chunk_sent(chunk, request_id):
+    """When ``chunk``'s broker request ``request_id`` was sent."""
+    try:
+        chunk._sent_stamp = (request_id, time.monotonic())
+    except Exception:
+        pass
+
+
+def _stall_cap_active():
+    """Whether reads stop waiting for stalled images now: before the first
+    flight (the flight gate itself, whether prefetch is on or not), and while
+    a flight starts (wait_bands.StartTracker)."""
+    if READ_STALL_S <= 0:
+        return False
+    try:
+        if not flight_runtime_gate.is_allowed():
+            return True
+        with _flight_start_lock:
+            return bool(_flight_start.starting)
+    except Exception:
+        return False
+
+
+def _chunk_stalled(chunk, now):
+    """Whether a read stops waiting for ``chunk``: a broker timeout on it, or
+    its current broker request out READ_STALL_S since it was sent or since a
+    read began waiting for it, whichever is later."""
+    if chunk.ready.is_set():
+        return False
+    if getattr(chunk, "broker_timeout_count", 0) >= 1:
+        return True
+    stamp = getattr(chunk, "_sent_stamp", None)
+    request_id = getattr(chunk, "_broker_request_id", None)
+    if stamp is None or request_id is None or stamp[0] != request_id:
+        return False
+    since = max(stamp[1], getattr(chunk, "_read_wait_since", None) or stamp[1])
+    return now - since >= READ_STALL_S
+
+
+def _stalled_wait_ends(chunks, deadline, count_read=True):
+    """Whether a read's wait for ``chunks`` ends now under the stall cap:
+    every one still awaited is stalled.
+
+    Those are kept (``_stall_kept``: the read's deadline does not cancel
+    them) and counted: ``read_stall_fallbacks`` (a read served from the
+    fallback chain; not for a native level build, whose Python pass serves
+    and counts them) and ``read_stall_cut_ms`` (the wait it had left).
+    """
+    if not _stall_cap_active():
+        return False
+    now = time.monotonic()
+    pending = [chunk for chunk in chunks if not chunk.ready.is_set()]
+    if not pending:
+        return False
+    for chunk in pending:
+        if getattr(chunk, "_read_wait_since", None) is None:
+            chunk._read_wait_since = now
+    if not all(_chunk_stalled(chunk, now) for chunk in pending):
+        return False
+    for chunk in pending:
+        chunk._stall_kept = True
+    try:
+        cut_ms = max(0, int((deadline - now) * 1000))
+        if count_read:
+            bump("read_stall_fallbacks")
+        bump("read_stall_cut_ms", cut_ms)
+        log.info(
+            f"Read stopped waiting for {len(pending)} stalled image(s) "
+            f"({pending[0]}), {cut_ms} ms before its deadline; served from "
+            f"the fallbacks, the downloads go on"
+        )
+    except Exception:
+        pass
+    return True
+
+
+def _wait_rows_or_stall(grid, chunks, deadline):
+    """``grid.wait_for(chunks, deadline)``, which under the stall cap also
+    ends once every image still awaited is stalled. False only when the
+    deadline passed."""
+    if not _stall_cap_active():
+        return grid.wait_for(chunks, deadline)
+    while True:
+        if _stalled_wait_ends(chunks, deadline):
+            return True
+        now = time.monotonic()
+        if now >= deadline:
+            return grid.wait_for(chunks, deadline)
+        if grid.wait_for(chunks, min(deadline, now + _STALL_POLL_S)):
+            return True
+
+
+def _wait_settled_or_stall(chunks, deadline):
+    """:func:`wait_for_chunks_settled`, which under the stall cap also ends
+    (False: not all settled) once every chunk still awaited is stalled."""
+    if not _stall_cap_active():
+        return wait_for_chunks_settled(chunks, deadline)
+    pending = [c for c in chunks if c is not None and not c.ready.is_set()]
+    if not pending:
+        return True
+    woke = threading.Event()
+    for chunk in pending:
+        add_callback = getattr(chunk.ready, "add_callback", None)
+        if add_callback is not None:
+            add_callback(lambda _event=None: woke.set())
+    while True:
+        pending = [c for c in pending if not c.ready.is_set()]
+        if not pending:
+            return True
+        if _stalled_wait_ends(pending, deadline, count_read=False):
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        woke.wait(min(remaining, _STALL_POLL_S))
+        woke.clear()
+
+
 class ChunkGrid:
     """Sparse canonical chunk grid with stable logical indices."""
 
@@ -11892,6 +12218,10 @@ class Chunk(object):
         ``revive_if_abandoned`` re-arms it when the rows are requested again.
         """
         if self.ready.is_set() or self.cancelled:
+            return
+        if getattr(self, "_stall_kept", False):
+            # A read stopped waiting for it under the stall cap: its download
+            # goes on into the cache as it was, in backoff too.
             return
         on_wire = bool(self._broker_request_id) or (
             self.in_flight and _get_http2_client() is None
@@ -16711,6 +17041,10 @@ class Tile(object):
                 still_waiting = remaining
                 if not still_waiting:
                     break
+                if _stalled_wait_ends(
+                    [chunk for chunk, _, _ in still_waiting], pass2_deadline
+                ):
+                    break  # the stall cap: to the fallbacks, downloads go on
 
                 # Wait briefly for ANY chunk to arrive (250ms poll interval)
                 wait_cap = min(0.25, pass2_deadline - time.monotonic())
@@ -18192,7 +18526,7 @@ class Tile(object):
                         # imagery for, or whose download failed for good, will
                         # not change by waiting. The threshold check below
                         # then sends the build to the fallback path.
-                        all_settled = wait_for_chunks_settled(
+                        all_settled = _wait_settled_or_stall(
                             [chunks[i] for i in missing_chunks_indices],
                             time.monotonic() + wait_time,
                         )
@@ -18606,7 +18940,7 @@ class Tile(object):
                 time_budget,
                 min(2.0, self.get_maxwait()),
             )
-        if not grid.wait_for(row_chunks, deadline):
+        if not _wait_rows_or_stall(grid, row_chunks, deadline):
             bump("row_batch_deadline_expired")
 
         jpeg_datas = [

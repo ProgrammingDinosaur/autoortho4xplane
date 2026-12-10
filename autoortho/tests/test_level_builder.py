@@ -643,7 +643,8 @@ def test_a_prefetched_level_is_handed_to_the_builder(prefetcher):
 def test_the_load_ahead_is_due_now(prefetcher):
     prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI", first_mip=4, source="ter")
     ((_key, level, _zoom, due_at, chunks),) = prefetcher.registry.calls
-    assert level == 4 and len(chunks) == 1
+    # A 4096 px texture's load level is 3 (test_load_level.py).
+    assert level == 3 and len(chunks) == 4 + 1
     assert due_at <= time.monotonic()
 
 
