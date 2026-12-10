@@ -24,6 +24,9 @@ No beta: what is built is released as 3.5.0, and step 6 goes into 3.6.0
 GitHub, R19's fix is replayed, pull request 537 is merged in and tested. The flight at
 the packaged settings is flown ("The flight on Balanced"). It showed R20, R21 and R22, which are
 fixed, and confirmed on a second flight the same day ("The second flight on Balanced").
+Updated 2026-12-09: 3.5.0 released; stage 6a built and replayed cold on ref1 and heli1;
+ref1 replayed against OrthoStreamXP 2.1.1, and the goal for 3.6.0 set against it
+("3.6.0: ahead of OrthoStreamXP"); four fixes written after the replays.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -73,8 +76,8 @@ and step 6 is 3.6.0. Draft notes: [release-notes-3.5.0.md](release-notes-3.5.0.m
 | Release | Comes after | What it carries |
 |---|---|---|
 | **3.5.0** | the checks below | the performance plan's code, native reads, the ready share work, steps 1b, 2a, 3 and 3a, R18's fix, step 1c (the native open, on by default on every system; decided 2026-12-07), R19's fix, the update helper's fix of pull request 537 (decided 2026-12-08) |
-| **3.6.0** | step 6 flown (Gate B) | step 6: background jobs that build coarse levels as files, the gain in new areas. Proposed with it: Python's own full collections made rare (R19), stretched levels not saved as real ones (R23). Problems reported from 3.5.0 come first |
-| later, after 3.6.0 | gate W read on step 6's writes | the in-place texture stages (T1 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet |
+| **3.6.0** | step 6 flown (Gate B), and the gap to OrthoStreamXP closed on every row ("3.6.0: ahead of OrthoStreamXP", decided 2026-12-09) | step 6: background jobs that build coarse levels as files, the gain in new areas, with the four fixes of 2026-12-09; Python's own full collections made rare (R19); stretched levels not saved as real ones (R23); the slowest read capped on the loading screen; the cold open in C. Proposed for the writes row: steps 4 and 5 (T1, T2). Problems reported from 3.5.0 come first |
+| later, after 3.6.0 | 3.6.0 | the in-place stages after T2 (T3 to T7), if they are still needed. Steps 8, 10 and 11 are not assigned to a release yet |
 
 **3.5.0 was released on 2026-12-09.** How it got there:
 
@@ -268,6 +271,46 @@ other plans point to it.
 | The texture table (one row per texture: what is ready, what X-Plane holds) | prediction plan, design part 1 | P2's planner (skipped 2026-12-06), the cheap open (hybrid N3), the native open (K2, K6; step 1c builds its first piece: ready textures and their size), the in-place plan's index and eviction (T5) |
 | The measurement stage (one replay harness, one scorecard, one "done when") | prediction plan, "P0 in detail" | Gate 0 and Gate A of the prediction plan; gates W, R, M of the in-place plan; the performance plan's baseline B0 and its gates |
 
+## 3.6.0: ahead of OrthoStreamXP
+
+*Decided by the user, 2026-12-09:* 3.6.0 must at least close the gap to OrthoStreamXP
+on every row below, and should open a gap in our favour. Measured as on that day: a
+cold replay of ref1 against OrthoStreamXP's current release at Ultra (our texture
+sizes), on this PC, from `D:/ao-bench/osxp` (prediction plan, "ref1 against
+OrthoStreamXP 2.1.1"). For the release, heli1 is replayed on both too (OrthoStreamXP
+has not run it yet), and a newer OrthoStreamXP is measured again.
+
+| Row (ref1, cold) | OrthoStreamXP 2.1.1 | AutoOrtho, stage 6a | Gap | What closes it | Step | Outlook |
+|---|---:|---:|---|---|---|---|
+| Waits on the loading screen | 19 s | 873 s | 46 times | the `.ter` load-ahead on the loading screen and level 4 built ahead (fixes 4 and 1, written 2026-12-09); more builder threads while scenery loads if one is not enough | 6 | likely closed; ahead is hard, 19 s is close to nothing |
+| Waits in flight | 1,028 s | 1,012 s | even | level 4 built ahead (fix 1); images that timed out not waited for again (fix 3) | 6 | likely ahead: reads of level 4 were most of our waits |
+| Read time, 95th percentile | 10 ms | 102 ms | 10 times | the same: our 95th percentile is reads waiting for level 4 | 6 | likely closed |
+| Slowest read | 6.3 s | 39 s | 6 times | fix 3 ends the second wait; a read on the loading screen also stops waiting for an image at its first timeout (12 s) and takes the coarser one, as in flight | 6 (new, S) | likely closed |
+| Opening a texture that is never read, 95th percentile | 0.8 ms | 6.2 ms (96 s in all, against 18 s) | 8 times | the native open answers only textures in its ready table, so on new ground most opens go to Python; open those in C too, from the texture's size rule (left open by step 1c). Profile first | new (S to M) | likely closed |
+| CPU, all processes | 1,865 s | 2,058 s | 10 % more | no level 5 builds (4,190 on ref1), fewer writes and reads from disk, cheaper opens. The parent and the two broker processes are ours alone | 6, and the rows below | possible; ahead needs the writes row |
+| Memory, median and peak | 2.2 and 4.03 GB | 1.66 and 2.66 GB | ours lower | kept: fix 2 keeps built textures in memory up to 70 % of the limit, so the next replay must show the lead holds | 6 | ahead now; watch fix 2 |
+| Written to disk | 20.1 GB | 52.1 GB | 2.6 times | each texture written once. Today the chunks (10.3 GB) and the same textures three ways: whole (12.4 GB), by level (8.3 GB), by rows (9.4 GB). The in-place storage (T1, T2) | 4, 5 | closed only with steps 4 and 5 in 3.6.0; ahead only if the images of a saved texture are not kept as well, a trade of cache size against rebuilding |
+| Read from disk | 18.9 GB | 55.1 GB | 2.9 times | follows the writes: what is rewritten is read back | 4, 5 | as the writes |
+| Downloaded | 9.46 GB | 10.28 GB | 9 % more | less prefetch that is never read (12 % of ref1's prefetch, step 3a) | 6, 10 | possible |
+| Picture quality | 63,631 of 63,785 reads of levels real | 8.0 GB of level 0 served exact, 229 KB from a coarser zoom | even | kept: the next replay compares the bytes served | | even now |
+
+What it takes, as the numbers stand:
+
+- **The rows the four fixes address** (the two waits, the 95th percentile, part of
+  the slowest read) are the larger part of the gap, and the replay later in the week
+  says whether they are closed. Most likely they are; the loading screen may need
+  more builder threads.
+- **Two small pieces of new work**, after that replay: the slowest read (a wait cap on
+  the loading screen) and the cold open in C.
+- **The writes and reads from disk need steps 4 and 5** (T1, T2: the texture file's
+  format and the one writer). No other change takes 32 GB out of the writes. That brings
+  them into 3.6.0, from "later" (proposed 2026-12-09, as the goal requires; the user
+  decides, since it makes 3.6.0 a large release rather than a medium one). The CPU row
+  likely follows them.
+- **Ahead on every row is not likely in one release.** Ahead is realistic on the waits
+  in flight, memory and the opens, possible on CPU and downloads, and unlikely on the
+  loading screen (19 s) and the writes (unless saved textures stop keeping their images).
+
 ## Next action
 
 *2026-12-08.* Steps 1 to 3a are done. Gate 0 is final (the slow
@@ -295,34 +338,34 @@ Since the release (2026-12-09): `main` is merged back into `develop`, and the
 "Unstable Release" build no longer refuses its own name (`autoortho.spec`), with
 pull request 542 (merged 2026-12-09).
 
-Next, in this order. Problems reported from 3.5.0 come before all of it.
+Next, in this order. Problems reported from 3.5.0 come before all of it. The bar for
+3.6.0 is the table in "3.6.0: ahead of OrthoStreamXP".
 
-1. Step 6 (P3), for 3.6.0. Its design is decided (prediction plan, "P3 design":
-   Gate B stays the bar) and stage 6a is built (2026-12-09, `fdddfc01` on
-   `feature/build-ahead-levels`, pushed, no pull request yet), with its tests. It is
-   replayed cold on ref1 and heli1 on 2026-12-09 (prediction plan, "The ref1 replay of
-   6a"): levels 1 to 3 ready for 81 to 100 % of reads in flight, level 4 not (half the
-   builder's jobs built level 5, which X-Plane never reads first). The same day ref1
-   was replayed against OrthoStreamXP 2.1.1: as long a wait in flight, less memory
-   for us, but 873 s of waits on the loading screen against its 19 s, 2.6 times its
-   writes and 10 % more CPU. Four fixes followed (level 4, eviction, unanswered images,
-   the `.ter` load-ahead on the loading screen), with R19's leftover and R23, on
-   `feature/rare-collections-stretched-levels`. In order:
+1. Step 6 (P3). Its design is decided (prediction plan, "P3 design": Gate B stays the
+   bar) and stage 6a is built (2026-12-09, `fdddfc01` on `feature/build-ahead-levels`,
+   pushed, no pull request yet). Replayed cold on ref1 and heli1 on 2026-12-09
+   (prediction plan, "The ref1 replay of 6a"): levels 1 to 3 ready for 81 to 100 % of
+   reads in flight, level 4 not (half the builder's jobs built level 5, which X-Plane
+   never reads first). ref1 was replayed against OrthoStreamXP the same day. Four fixes
+   followed (level 4, eviction, images that timed out, the `.ter` load-ahead on the
+   loading screen), with R19's leftover and R23, committed on
+   `feature/rare-collections-stretched-levels` (`c2a7a243`, not pushed). In order:
    1. ref1 with the builder on and off, same code, `balanced`, later in the week
-      (`D:/ao-bench/p4/run_p4.py`, about 4.5 hours): what the builder buys, the loading
-      screen against OrthoStreamXP, R19 and R23;
-   2. by the result: a flight by the user, or more builder capacity for the load
-      level, or stage 6b (level 0), or less CPU for the builder;
-   3. the pull request into `develop` after the replay and the flight;
-   4. the notes for 3.6.0.
-2. Python's own full collections made rare in the mount worker (what is left of
-   R19) and R23 (stretched levels saved as real ones): written 2026-12-09
-   (`autoortho/collector.py`, `Tile._stretched_level_is_final`), measured by the
-   replay above.
-3. One comparison flight against OrthoStudio XP right after step 6, not at the end
+      (`D:/ao-bench/p4/run_p4.py`, about 4.5 hours): what the builder buys, the rows
+      of the OrthoStreamXP table the fixes address, R19 and R23;
+   2. by the result: more builder capacity for the load level, or stage 6b (level 0),
+      or less CPU for the builder;
+   3. the two small pieces for the table: the slowest read capped on the loading
+      screen, and the cold open in C (after a profile);
+   4. a flight by the user, then the pull request into `develop`.
+2. Steps 4 and 5 (T1, T2), if the user agrees to bring them into 3.6.0: the writes and
+   reads from disk of the table.
+3. The release check: ref1 and heli1 replayed cold against OrthoStreamXP's current
+   release, every row at or under it; then the notes for 3.6.0.
+4. One comparison flight against OrthoStudio XP right after step 6, not at the end
    (proposed 2026-12-09): the performance plan's definition of done 1 to 4 has never
-   been measured, and its result should decide whether steps 4, 5, 7 and 9 and the
-   process count (definition of done 8) are worth their work.
+   been measured, and its result should decide whether steps 7 and 9 and the process
+   count (definition of done 8) are worth their work.
 
 *Decided 2026-12-06:* step 6 comes before steps 4 and 5, on today's
 storage, and counts its own writes. Gate W opened on ref1 and stayed closed

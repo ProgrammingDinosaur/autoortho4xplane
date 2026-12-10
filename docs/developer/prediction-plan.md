@@ -1519,7 +1519,7 @@ waits at their defaults: up to 60 s while a flight starts and 6 s in flight, as 
 |---|---:|---:|
 | CPU, all processes | 2,058 s | 1,865 s |
 | working set median / peak | 1.66 / 2.66 GB | 2.2 / 4.03 GB |
-| downloaded | 10.3 GB | 8.8 GB |
+| downloaded | 10.28 GB | 9.46 GB |
 | written / read from disk | 52.1 / 55.1 GB | 20.1 / 18.9 GB |
 | read time p50 / p95 / p99 / max | 0.6 / 102 / 227 ms / 39 s | 0.3 / 10 / 398 ms / 6.3 s |
 | open of a texture never read, p95 (55,632 opens) | 6.2 ms | 0.8 ms |
@@ -1529,7 +1529,16 @@ waits at their defaults: up to 60 s while a flight starts and 6 s in flight, as 
 Both served the real picture to nearly every read (OrthoStreamXP: 63,631 of 63,785 reads
 of levels; we served 8.0 GB of level 0 exact and 229 KB from a coarser zoom). So in
 flight the two wait about as long already, before fixes 1 and 3; the whole gap is the
-loading screen, plus the writes, the opens and 10 % of CPU.
+loading screen, plus the writes, the opens and 10 % of CPU. (OrthoStreamXP's flight
+report says 8.8 GB downloaded: binary gigabytes, 9.46 GB as counted here, 508,752
+images; we fetched 9 % more, not 17 % as said on 2026-12-09 at first.) Our writes by
+kind: chunks 10.3 GB, whole textures 12.4 GB, levels 8.3 GB, rows 9.4 GB.
+
+*Decided by the user, 2026-12-09:* 3.6.0 must at least close the gap to OrthoStreamXP
+on every row of this table, and should open one in our favour. The rows, what closes
+each and how likely, are in the roadmap ("3.6.0: ahead of OrthoStreamXP"). For this
+plan: the loading screen, the waits in flight, the 95th percentile and the slowest
+read are step 6's (fixes 1, 3 and 4, and a wait cap on the loading screen).
 
 Why the loading screen: OrthoStreamXP builds level 4 of each texture when X-Plane opens
 its `.ter` file, from the first seconds (6,252 builds of level 4 from four ZL13 images,
