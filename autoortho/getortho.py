@@ -5144,10 +5144,6 @@ def _release_jpeg_budget(nbytes):
             log.debug(f"JPEG budget release failed: {exc}")
 
 
-def _chunk_store_counter(name, amount):
-    bump(f"chunk_store_{name}", amount)
-
-
 def _parse_tile_id(tile_id):
     """``"{row}_{col}_{maptype}_{zoom}"`` -> ``(row, col, maptype, zoom)``, or None."""
     try:
@@ -5203,7 +5199,9 @@ def _configure_saved_image_policy():
         max_pending_bytes=_cache_write_limit_bytes(),
         keep_predicate=_texture_in_progress,
         on_released=_release_jpeg_budget,
-        counter=_chunk_store_counter,
+        # No counter callback: the store's stats reach STATS as
+        # chunk_store_<name> through _publish_chunk_store_stats, which
+        # would count them a second time.
     )
 
 
