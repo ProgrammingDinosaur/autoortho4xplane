@@ -54,12 +54,14 @@ def test_aircraft_is_focus_when_no_recent_request():
     assert warmed[0][:2] == _rc(47.0, 9.0)
 
 
-def test_requested_texture_leaves_the_queue():
+def test_requested_texture_stays_in_the_queue():
+    """X-Plane's open no longer drops the entry: the texture is still warmed
+    (orthostreamxp-gap-plan.md; test_load_ahead_keep.py)."""
     queue = load_ahead.LoadAhead(lambda *t: True)
     rc = _rc(47.0, 8.0)
     queue.note_terrain(*rc, "BI", 16)
     queue.note_texture_request(*rc, 16)
-    assert queue.waiting() == 0
+    assert queue.waiting() == 1
 
 
 def test_no_capacity_keeps_texture_waiting():
@@ -143,25 +145,29 @@ def test_warm_never_asks_coarser_than_xplanes_first_read(monkeypatch, paging_lev
 
 
 def test_tile_index_follows_the_queue():
-    """A texture request drops its waiting entries through the tile index,
-    which stays in step with queue, take and requeue."""
+    """The tile index stays in step with queue, take and requeue; a texture
+    request keeps its waiting entries."""
     queue = load_ahead.LoadAhead(lambda *a: True)
     queue.note_terrain(10, 20, "BI", 16)
     queue.note_terrain(10, 20, "GO2", 16)
     queue.note_terrain(10, 36, "BI", 16)
     queue.note_terrain(10, 20, "BI", 17)
     queue.note_texture_request(10, 20, 16)
-    assert set(queue._waiting) == {(10, 36, "BI", 16), (10, 20, "BI", 17)}
+    assert set(queue._waiting) == {
+        (10, 20, "BI", 16), (10, 20, "GO2", 16), (10, 36, "BI", 16), (10, 20, "BI", 17)
+    }
     entry = queue.take_next()
     queue.requeue(entry)
     queue.requeue(entry)  # twice: still one entry
-    assert queue.waiting() == 2
+    assert queue.waiting() == 4
     while queue.take_next() is not None:
         pass
     assert queue._by_tile == {} and queue._cells == {}
     queue.note_terrain(1, 2, "BI", 16)
     queue.note_texture_request(1, 2, 16)
-    assert queue.waiting() == 0 and queue._by_tile == {} and queue._cells == {}
+    assert queue.waiting() == 1
+    assert queue.take_next()[:4] == (1, 2, "BI", 16)
+    assert queue._by_tile == {} and queue._cells == {}
     assert queue.max_waiting == 4
 
 
