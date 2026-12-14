@@ -648,6 +648,38 @@ class IndexedPriorityQueue:
     ) -> Any:
         return self.get(block=False, predicate=predicate)
 
+    def peek_head(self) -> Any:
+        """The payload ``get_nowait()`` would return next, left in place, or
+        None when empty. Amortized O(log n): stale heap records on top are
+        dropped, as ``get`` would drop them (``peek()`` scans every entry)."""
+        with self._condition:
+            record = self._head_locked()
+            return None if record is None else record.payload
+
+    def head_priority(self, default: Any = None) -> Any:
+        """The priority of the entry ``get_nowait()`` would return next, or
+        ``default`` when empty. Amortized O(log n), like ``peek_head``."""
+        with self._condition:
+            record = self._head_locked()
+            return default if record is None else record.priority
+
+    def payload(self, key: Hashable, default: Any = None) -> Any:
+        """The payload queued under ``key``, left in place, or ``default``."""
+        with self._condition:
+            record = self._entries.get(key)
+            return default if record is None else record.payload
+
+    def _head_locked(self) -> Optional[_IndexedRecord]:
+        heap = self._heap
+        while heap:
+            _priority, _sequence, revision, key = heap[0]
+            record = self._entries.get(key)
+            if record is not None and record.revision == revision:
+                return record
+            heapq.heappop(heap)
+            self._tombstones = max(0, self._tombstones - 1)
+        return None
+
     def peek(self, predicate: Optional[Callable[[Any], bool]] = None) -> Any:
         with self._condition:
             candidates = (

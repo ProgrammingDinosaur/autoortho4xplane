@@ -221,6 +221,53 @@ def test_indexed_queue_reprioritizes_without_counting_tombstones():
     work.task_done()
 
 
+def test_indexed_queue_head_is_what_get_returns_next():
+    work = IndexedPriorityQueue()
+    assert work.peek_head() is None
+    assert work.head_priority() is None
+    assert work.head_priority(default=-1) == -1
+    work.put("late", item_key="a", item_priority=40)
+    work.put("first", item_key="b", item_priority=13)
+    work.put("tie", item_key="c", item_priority=13)
+    assert work.peek_head() == "first"
+    assert work.head_priority() == 13
+    assert work.qsize() == 3  # a look, not a take
+    # Re-keyed: the stale revision of "a" at 40 is skipped.
+    assert work.reprioritize("a", 1)
+    assert work.peek_head() == "late" and work.head_priority() == 1
+    assert work.reprioritize("a", 50)
+    assert work.peek_head() == "first"
+    # Removed: its record is a tombstone the head skips.
+    assert work.remove("b") == "first"
+    assert work.peek_head() == "tie"  # ties go by arrival
+    assert work.payload("a") == "late"
+    assert work.payload("b") is None
+    assert work.payload("b", default="gone") == "gone"
+    order = []
+    while not work.empty():
+        head = work.peek_head()
+        got = work.get_nowait()
+        work.task_done()
+        assert got == head
+        order.append(got)
+    assert order == ["tie", "late"]
+    assert work.peek_head() is None
+
+
+def test_indexed_queue_head_drops_stale_records_once():
+    work = IndexedPriorityQueue()
+    for n in range(10):
+        work.put(n, item_key=n, item_priority=n)
+    for n in range(9):
+        work.remove(n)
+    heap_before = len(work._heap)
+    assert work.peek_head() == 9
+    # The removed records above the head left the heap, once.
+    assert len(work._heap) < heap_before
+    assert work.tombstones >= 0
+    assert work.peek_head() == 9 and work.head_priority() == 9
+
+
 def test_candidates_coalesce_sources_and_reprioritize():
     coordinator, _, _ = make_coordinator()
     key = publish(coordinator, distance_meters=1000)
