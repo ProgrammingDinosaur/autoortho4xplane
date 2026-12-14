@@ -665,10 +665,14 @@ reads by level, and the reads of a file's last pages.
 - The image-store check behind `dl_derivable_*` ran on the download thread. It now
   runs in batches on its own thread.
 
-Being fixed: a race that installs the base level from the file without its coarser
-levels, so they stay unbuilt while the texture is open; installing the levels of
-pre-3.6.0 cache files; a re-download guard that missed prefetched images; and the
-per-read cost of checking the file's levels.
+- A race could install the base level from the file without its coarser levels,
+  which then stayed unbuilt while the texture was open. The base and every coarser
+  level now go in from the file only together, and a coarser level missing under a
+  built base is halved from it.
+- The levels of pre-3.6.0 cache files are now installed too.
+- The re-download guard now covers prefetched images.
+- Which levels a file holds is now looked up once per texture every 5 s, not on
+  every read.
 
 **The replay.** Same scenarios and settings as 2026-12-10:
 
