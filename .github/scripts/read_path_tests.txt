@@ -24,6 +24,7 @@ autoortho/tests/test_real_from_index.py
 autoortho/tests/test_fallback_imagery.py
 autoortho/tests/test_fallback_resolver.py
 autoortho/tests/test_dds_fallback.py
+autoortho/tests/test_fuse_python_calls.py
 autoortho/tests/test_green_tile_regressions.py
 autoortho/tests/test_dxt_upscale.py
 autoortho/tests/test_zl17_partial_loading.py

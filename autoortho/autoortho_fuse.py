@@ -473,6 +473,117 @@ MEMTRACE = False
 TRACE_READS = os.environ.get("AO_TRACE_READS") == "1"
 
 
+# ---------------------------------------------------------------------------
+# readlink on Windows (OrthoStreamXP gap plan, round 2, item 2).
+#
+# mfusepy lays out struct fuse_operations in libfuse 2's order: getattr,
+# readlink, getdir. WinFsp's fuse.h has getattr, getdir, readlink. So the
+# readlink a mount offers lands in WinFsp's getdir slot, and WinFsp sees none:
+# it turns its link support off and shows a link inside the root as an empty
+# file (a linked folder cannot be opened at all). Were a readlink to reach
+# WinFsp's own slot, it would also look up every folder of every opened path,
+# one Python getattr each. So on Windows the mount offers no readlink and
+# getattr follows links: a link inside the root shows as what it points to.
+# AO_FUSE_READLINK=1 offers readlink again and reports links as links.
+# ---------------------------------------------------------------------------
+
+
+def _readlink_offered(system=None, environ=None):
+    """Whether this process's mounts register readlink with mfusepy."""
+    system = system_type if system is None else system
+    environ = os.environ if environ is None else environ
+    if system != "windows":
+        return True
+    return str(environ.get("AO_FUSE_READLINK", "")).strip() == "1"
+
+
+_READLINK_OFFERED = _readlink_offered()
+
+
+def _bump_stats(counts):
+    """Add ``counts`` to STATS; never fails a callback."""
+    try:
+        getortho.bump_many(counts)
+    except Exception:
+        pass
+
+
+class _PythonCalls:
+    """FUSE callbacks that reached Python, by kind, in STATS as
+    ``fuse_py_<kind>`` (OrthoStreamXP gap plan, round 2, item 2).
+
+    Native code answers getattr and open of the textures in its ready table.
+    These count the rest, so a replay shows what a texture open still costs
+    in Python: ``fuse_py_getattr_folder`` against ``native_opens``, say.
+    Kinds: ``getattr_dds`` (textures), ``getattr_folder`` and
+    ``getattr_file`` (real paths in the root), ``getattr_missing`` (no such
+    path, the negative cache included), ``getattr_other`` (streamed files
+    not on disk yet, DSFs redirected to Global Scenery, the marker and the
+    poison pill); ``open_dds``, ``open_ter``, ``open_dsf``, ``open_other``.
+
+    Counting takes no lock: ``next()`` of an ``itertools.count`` is a single
+    step under the interpreter lock. The totals go to STATS at most once a
+    second, from the callbacks themselves, and when a mount shuts down.
+    """
+
+    KINDS = (
+        "getattr_dds", "getattr_folder", "getattr_file", "getattr_missing", "getattr_other",
+        "open_dds", "open_ter", "open_dsf", "open_other",
+    )
+    OPENS = {".dds": "open_dds", ".ter": "open_ter", ".dsf": "open_dsf"}
+    PUBLISH_S = 1.0
+
+    def __init__(self, publish=None, clock=None):
+        self._counters = {kind: itertools.count() for kind in self.KINDS}
+        self._reads = dict.fromkeys(self.KINDS, 0)  # next() calls of _totals
+        self._sent = dict.fromkeys(self.KINDS, 0)
+        self._lock = threading.Lock()  # one publish at a time
+        self._next_publish = 0.0
+        self._publish = publish or _bump_stats
+        self._clock = clock or time.monotonic
+
+    def count(self, kind):
+        next(self._counters[kind])
+        if self._clock() >= self._next_publish:
+            self.publish()
+
+    def count_open(self, suffix):
+        self.count(self.OPENS.get(suffix, "open_other"))
+
+    def _totals(self):
+        totals = {}
+        for kind, counter in self._counters.items():
+            # Every earlier next() was a call or one of these reads.
+            totals[kind] = next(counter) - self._reads[kind]
+            self._reads[kind] += 1
+        return totals
+
+    def totals(self):
+        with self._lock:
+            return self._totals()
+
+    def publish(self, force=False):
+        if not self._lock.acquire(blocking=force):
+            return  # another thread is publishing
+        try:
+            now = self._clock()
+            if not force and now < self._next_publish:
+                return
+            self._next_publish = now + self.PUBLISH_S
+            deltas = {}
+            for kind, total in self._totals().items():
+                if total > self._sent[kind]:
+                    deltas["fuse_py_" + kind] = total - self._sent[kind]
+                    self._sent[kind] = total
+            if deltas:
+                self._publish(deltas)
+        finally:
+            self._lock.release()
+
+
+_PY_CALLS = _PythonCalls()
+
+
 def locked(fn):
     @wraps(fn)
     def wrapped(self, *args, **kwargs):
@@ -574,7 +685,44 @@ def fuse_option_profiles_by_os(nothreads: bool, mount_name: str) -> dict:
             VolumeName=mount_name,
             FileSystemName=mount_name,
         ))
+        options.update(_winfsp_ab_options())
 
+    return options
+
+
+# Internal switches for an A/B replay of WinFsp's own options, off unless set.
+# Without them WinFsp-FUSE uses its defaults: dispatcher threads = the CPU
+# count clamped to 4..16, and file info kept 1000 ms (OrthoStreamXP: 96
+# threads, 1000 ms). The file info timeout does not save a callback on an
+# open: WinFsp asks getattr twice for every one regardless.
+_WINFSP_AB_SWITCHES = (
+    ("AO_FUSE_THREAD_COUNT", "ThreadCount", 1, 1024),
+    ("AO_FUSE_FILE_INFO_TIMEOUT_MS", "FileInfoTimeout", -1, 2 ** 31 - 1),
+)
+
+
+def _winfsp_ab_options(environ=None, library=None):
+    """The WinFsp options the AO_FUSE_* switches ask for, when the FUSE
+    library is WinFsp's (Dokan's would refuse to mount with them)."""
+    environ = os.environ if environ is None else environ
+    if library is None:
+        library = getattr(_libfuse, "_name", "") or ""
+    if "winfsp" not in os.path.basename(str(library)).lower():
+        return {}
+    options = {}
+    for switch, option, lowest, highest in _WINFSP_AB_SWITCHES:
+        text = str(environ.get(switch, "")).strip()
+        if not text:
+            continue
+        try:
+            value = int(text)
+        except ValueError:
+            value = None
+        if value is None or not lowest <= value <= highest:
+            log.warning(f"FUSE: ignoring {switch}={text!r} (an integer {lowest}..{highest})")
+            continue
+        options[option] = value
+        log.info(f"FUSE: WinFsp {option}={value} ({switch})")
     return options
 
 
@@ -1151,6 +1299,8 @@ class AutoOrtho(Operations):
     _virtual_lock = threading.Lock()
     _stream_fallback = set()
     _stream_placeholders = set()
+    # getattr of a real path follows links where readlink is not offered.
+    _follow_links = not _READLINK_OFFERED
 
     def __init__(self, root, cache_dir='.cache', *args, **kwargs):
         log.info(f"ROOT: {root}")
@@ -1294,6 +1444,7 @@ class AutoOrtho(Operations):
 
     def shutdown(self):
         """Stop background DSF scheduling when this FUSE runtime exits."""
+        _PY_CALLS.publish(force=True)
         self._dsf_prefetch_scheduler.shutdown()
         if self._stream is not None:
             self._stream.shutdown()
@@ -1536,6 +1687,7 @@ class AutoOrtho(Operations):
             redirect_path = time_exclusion_manager.get_redirect_path(path)
             if redirect_path:
                 log.debug(f"GETATTR: Redirecting DSF to global scenery: {path} -> {redirect_path}")
+                _PY_CALLS.count("getattr_other")
                 return self._getattr_redirected_dsf(redirect_path)
         
         # Generate fresh timestamps for each call
@@ -1543,6 +1695,7 @@ class AutoOrtho(Operations):
         
         m = self.dds_re.match(path)
         if m:
+            _PY_CALLS.count("getattr_dds")
             # DDS files are virtual - use cached size calculation but fresh timestamps
             trace = getattr(self, "_read_trace", None)
             if trace is None:
@@ -1559,13 +1712,16 @@ class AutoOrtho(Operations):
             )
             return attrs
         elif path.endswith(".poison"):
+            _PY_CALLS.count("getattr_other")
             return self._getattr_poison(now)
         elif path.endswith("AOISWORKING"):
+            _PY_CALLS.count("getattr_other")
             return self._getattr_marker(now)
         else:
             if self._stream is not None:
                 attrs = self._getattr_stream(path)
                 if attrs is not None:
+                    _PY_CALLS.count("getattr_other")
                     return attrs
             # Real filesystem files - never cache, always get fresh stats
             return self._getattr_real_file(path)
@@ -1887,26 +2043,38 @@ class AutoOrtho(Operations):
         full_path = self._full_path(path)
         cache_key = os.path.normcase(full_path)
 
-        with self._negative_getattr_cache_lock:
-            if cache_key in self._negative_getattr_cache:
-                # Cache Hit:  We already know file does not exist.
-                self._negative_getattr_cache.move_to_end(cache_key)  # LRU
-                raise FuseOSError(errno.ENOENT)
+        # Looked up without the lock: the lookup of a str key and move_to_end
+        # are each a single step under the interpreter lock, and a path that
+        # exists (most calls) needs nothing more. Adding and evicting lock.
+        negative = self._negative_getattr_cache
+        if cache_key in negative:
+            # Cache Hit:  We already know file does not exist.
+            try:
+                negative.move_to_end(cache_key)  # LRU
+            except KeyError:
+                pass  # evicted meanwhile
+            _PY_CALLS.count("getattr_missing")
+            raise FuseOSError(errno.ENOENT)
 
         if TRACE_READS:
             log.debug(f"GETATTR FULLPATH {full_path}")
         try:
-            st = os.lstat(full_path)
+            # Through links where readlink is not offered (Windows).
+            st = os.stat(full_path) if self._follow_links else os.lstat(full_path)
         except OSError as e:
             if TRACE_READS:
-                log.debug(f"GETATTR: lstat failed for {full_path}: {e}")
+                log.debug(f"GETATTR: stat failed for {full_path}: {e}")
             if getattr(e, "errno", None) in (errno.ENOENT, errno.ENOTDIR):
                 with self._negative_getattr_cache_lock:
                     # Cache Miss + Missing File: We just found out file does not exist
-                    while len(self._negative_getattr_cache) >= self._negative_getattr_cache_max:
-                        self._negative_getattr_cache.popitem(last=False)
-                    self._negative_getattr_cache[cache_key] = None
+                    while len(negative) >= self._negative_getattr_cache_max:
+                        negative.popitem(last=False)
+                    negative[cache_key] = None
+            _PY_CALLS.count("getattr_missing")
             raise FuseOSError(errno.ENOENT)
+        _PY_CALLS.count(
+            "getattr_folder" if (st.st_mode & 0o170000) == 0o040000 else "getattr_file"
+        )
         if TRACE_READS:
             log.debug(f"GETATTR: Orig stat: {st}")
         attrs = {k: getattr(st, k) for k in (
@@ -1939,7 +2107,8 @@ class AutoOrtho(Operations):
             dict: File attributes from the redirected DSF file
         """
         try:
-            st = os.lstat(redirect_path)
+            # As _getattr_real_file: through a link where readlink is not offered.
+            st = os.stat(redirect_path) if self._follow_links else os.lstat(redirect_path)
             log.debug(f"GETATTR: Redirected DSF stat: {st}")
             attrs = {k: getattr(st, k) for k in (
                 'st_atime',
@@ -1996,6 +2165,11 @@ class AutoOrtho(Operations):
             return os.path.relpath(pathname, self.root)
         else:
             return pathname
+
+    if not _READLINK_OFFERED:
+        # Not offered on Windows (see _readlink_offered): mfusepy leaves
+        # methods marked so out of fuse_operations.
+        readlink.libfuse_ignore = True
 
     def mknod(self, path, mode, dev):
         return os.mknod(self._full_path(path), mode, dev)
@@ -2245,8 +2419,10 @@ class AutoOrtho(Operations):
         """:meth:`_open_path`; with a read trace, ``.ter`` and ``.dsf`` opens
         are recorded too (tier ``ter`` or ``dsf``): when X-Plane loads an
         area, against the aircraft's position (prediction plan, P0)."""
+        suffix = path[-4:].lower()
+        _PY_CALLS.count_open(suffix)
         trace = self._read_trace
-        if trace is None or path[-4:].lower() not in self._SCENERY_TRACED:
+        if trace is None or suffix not in self._SCENERY_TRACED:
             return self._open_path(path, flags)
         started = time.monotonic()
         fh = self._open_path(path, flags)

@@ -101,6 +101,9 @@ COUNTERS = (
     "native_late_direct", "native_late_live", "native_late_outgrown",
     "native_releases_queued", "native_notes_dropped", "native_ready_puts_refused",
     "native_ready_misses_dds", "native_open_no_slot",
+    # The FUSE callbacks that still reach Python, by kind (gap plan round 2, item 2).
+    *(f"fuse_py_getattr_{k}" for k in ("dds", "folder", "file", "missing", "other")),
+    *(f"fuse_py_open_{k}" for k in ("dds", "ter", "dsf", "other")),
     *(f"wait_policy_{p}_{k}" for p in ("quality", "balanced", "smooth")
       for k in ("reads", "read_ms_total", "near_standins")),
 )
