@@ -15263,17 +15263,56 @@ class Tile(object):
 
     def _unseal_green_mipmaps(self):
         """Mark lower mipmaps holding missing color unbuilt so the next read
-        composes them again from chunks that arrived since."""
+        composes them again from chunks that arrived since.
+
+        The base level and every coarser one are one group: those are halved
+        from the base, so when one of them holds missing color they are all
+        built again, from the base down (``_unseal_levels``).
+        """
         with self._lock:
-            levels = sorted(self._green_mipmaps)
-            for level in levels:
-                if level < len(self.dds.mipmap_list):
-                    self.dds.mipmap_list[level].retrieved = False
-        for level in levels:
-            self._forget_cached_image(level)
+            levels = set(self._green_mipmaps)
+        group = self._base_group(levels) if levels else ()
+        if group:
+            levels.update(group)
+            # This rebuild replaces the header chunk's (_rebuild_header_base).
+            self._header_painted_base = False
+        levels = sorted(levels)
+        self._unseal_levels(levels)
         if levels:
             bump("lower_mipmaps_unsealed_on_reopen", len(levels))
         return len(levels)
+
+    def _base_group(self, levels):
+        """The base level and every coarser one when ``levels`` holds one of
+        them, else nothing."""
+        dds = self.dds
+        if dds is None or not dds.mipmap_list:
+            return ()
+        last = len(dds.mipmap_list) - 1
+        base = min(self.base_mipmap, last)
+        if any(int(level) >= base for level in levels):
+            return range(base, last + 1)
+        return ()
+
+    def _unseal_levels(self, levels):
+        """Mark ``levels`` (above 0) unbuilt so the next read builds them
+        again: not retrieved, no cached image, and every row of their build
+        coordinators uncovered. A coordinator left complete answers the next
+        build at once, so the level would never be built again and its old
+        bytes would be served to the next open."""
+        dds = self.dds
+        if dds is None:
+            return
+        levels = [int(level) for level in levels if 0 < int(level) < len(dds.mipmap_list)]
+        with self._lock:
+            for level in levels:
+                dds.mipmap_list[level].retrieved = False
+        for level in levels:
+            self._forget_cached_image(level)
+            with self._mipmap_builds_guard:
+                coordinator = self._mipmap_builds.get(level)
+            if coordinator is not None:
+                coordinator.uncover(range(coordinator.total_rows))
 
     def _drain_deferred_healing(self, limit=2):
         with self._exact_row_lock:
@@ -18974,20 +19013,10 @@ class Tile(object):
             return False  # finer levels only: the base is not needed yet
         self._header_painted_base = False
         with self._lock:
-            levels = sorted(
-                level for level in self._green_mipmaps if level >= base
-            )
-            if base not in levels:
-                return False
-            for level in levels:
-                if level < len(dds.mipmap_list):
-                    dds.mipmap_list[level].retrieved = False
-        for level in levels:
-            self._forget_cached_image(level)
-            with self._mipmap_builds_guard:
-                coordinator = self._mipmap_builds.get(level)
-            if coordinator is not None:
-                coordinator.uncover(range(coordinator.total_rows))
+            painted = base in self._green_mipmaps
+        if not painted:
+            return False
+        self._unseal_levels(self._base_group((base,)))
         bump("base_level_rebuilt_after_header")
         return True
 

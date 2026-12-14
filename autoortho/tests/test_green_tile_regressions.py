@@ -774,16 +774,102 @@ def test_clean_rebuild_clears_green_mark(tmp_path):
     assert tile._green_mipmaps == {3}
 
 
-def test_reopen_rebuilds_green_lower_mipmaps(no_dynamic_cache, tmp_path):
+def test_reopen_unseals_only_green_lower_mipmaps(no_dynamic_cache, tmp_path):
     tile = _tile(tmp_path, 16, 16)
+    tile.dds.mipmap_list[1].retrieved = True
     tile.dds.mipmap_list[2].retrieved = True
-    tile.dds.mipmap_list[3].retrieved = True
-    tile._note_mipmaps_built([2], {2})
+    tile._note_mipmaps_built([1], {1})
 
     assert tile.prepare_for_reopen() == 1
 
-    assert not tile.dds.mipmap_list[2].retrieved
-    assert tile.dds.mipmap_list[3].retrieved
+    assert not tile.dds.mipmap_list[1].retrieved
+    assert tile.dds.mipmap_list[2].retrieved
+
+
+def test_reopen_unseals_the_base_and_every_coarser_level_together(
+    no_dynamic_cache, tmp_path
+):
+    """The levels coarser than the base are halved from it: one green level
+    among them sends the base and all of them back to be built."""
+    tile = _tile(tmp_path, 16, 16)
+    base = tile.base_mipmap
+    last = len(tile.dds.mipmap_list) - 1
+    for mm in tile.dds.mipmap_list[base:]:
+        mm.retrieved = True
+    tile._note_mipmaps_built([last], {last})
+
+    assert tile.prepare_for_reopen() == last - base + 1
+    assert not any(mm.retrieved for mm in tile.dds.mipmap_list[base:])
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("level", [2, 3])
+def test_reopen_rebuilds_green_lower_mipmaps(
+    no_dynamic_cache, tmp_path, monkeypatch, native, level
+):
+    """A level built with missing color is built again by a read of the
+    next open, which is served the new bytes, not the old ones; for the
+    base level (3) the coarser levels come back with it."""
+    if native:
+        dds = getortho._get_native_dds()
+        if dds is None or not hasattr(dds, "build_single_mipmap"):
+            pytest.skip("native level builder not available")
+    monkeypatch.setattr(getortho.CFG.autoortho, "native_mipmap_enabled", native, raising=False)
+    monkeypatch.setattr(getortho, "_batch_read_cache_files", lambda paths: {})
+    monkeypatch.setattr(getortho, "current_camera", lambda: None)
+    monkeypatch.setattr(getortho, "flight_is_starting", lambda near_read=False: False)
+    monkeypatch.setattr(getortho, "_initial_load", lambda: False)
+    jpeg = _parent_jpeg(tmp_path)
+    arrive = [True]
+    held = []
+
+    def land(chunk):
+        chunk.data = jpeg
+        chunk.ready.set()
+
+    def submit(chunk, *args, **kwargs):
+        if arrive[0]:
+            land(chunk)
+        else:
+            held.append(chunk)
+        return True
+
+    monkeypatch.setattr(getortho.chunk_getter, "submit", submit)
+
+    def level_bytes(tile, n):
+        mm = tile.dds.mipmap_list[n]
+        return bytes(tile.dds.read_at(mm.startpos, mm.length))
+
+    (tmp_path / "clean").mkdir()
+    clean = _tile(tmp_path / "clean", 16, 16)
+    try:
+        assert clean.get_mipmap(level, time_budget=getortho.TimeBudget(5))
+        last = len(clean.dds.mipmap_list) - 1
+        expected = {n: level_bytes(clean, n) for n in range(level, last + 1)}
+    finally:
+        clean.close()
+
+    arrive[0] = False
+    tile = _tile(tmp_path, 16, 16)
+    try:
+        assert tile.get_mipmap(level, time_budget=getortho.TimeBudget(0.05))
+        assert level in tile._green_mipmaps
+        mm = tile.dds.mipmap_list[level]
+        green = tile.read_dds_bytes(mm.startpos, mm.length)
+        assert green != expected[level]
+
+        arrive[0] = True
+        for chunk in held:
+            land(chunk)
+        assert tile.prepare_for_reopen() >= 1
+        served = tile.read_dds_bytes(mm.startpos, mm.length)
+        assert served == expected[level]
+        assert tile._green_mipmaps == set()
+        for n in range(level, last + 1):
+            assert tile.dds.mipmap_list[n].retrieved
+            assert level_bytes(tile, n) == expected[n], f"level {n}"
+    finally:
+        tile.close()
 
 
 # ---------------------------------------------------------------------------
