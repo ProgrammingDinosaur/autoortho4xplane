@@ -599,8 +599,14 @@ links were never on. The builder then found the real cause in a lab mount:
   memory for a second. In the lab under load: open p50 -53 %, p99 -40 %; with one
   thread holding the lock, p50 77 ms to 27 ms. `AO_FUSE_FOLDER_CALLBACKS=1` turns it
   off.
-- **Being built:** aofast answers folder getattrs natively, which removes the last
-  Python call from an open. It needs a rebuilt native library.
+- **Also built:** aofast answers folder getattrs natively (aofast 1.4.0), for folders
+  Python has already answered as folders, for 10 s; mkdir, rmdir, rename and unmount
+  drop them. A texture open now reaches no Python callback; a .ter open keeps its own
+  getattr, open and release, since .ter files are served from Python. In the lab on
+  D:, the open's serial part at p50 / p99: 0.20 / 0.35 ms under eight Python loops
+  (lever 1 alone 0.54 / 1.17, C: 0.11 / 0.21), and 0.26 / 0.46 ms with one thread
+  holding the lock (lever 1 alone 30.6 / 172). `AO_NATIVE_FOLDER_GETATTR=0` turns it
+  off. The library ships when CI rebuilds it; the replay uses a local build.
 - Readlink is also off on Windows now (`AO_FUSE_READLINK=1` brings it back), and the
   replay counts Python getattrs and opens by kind (`fuse_py_*`).
 - For benchmarks: where the mount point sits changes the open numbers.
@@ -681,9 +687,8 @@ reads by level, and the reads of a file's last pages.
 3. heli1 with round 2.
 4. heli1 with OrthoStreamXP.
 
-About 7.5 hours, on an idle PC. The counter to check first is `fuse_py_getattr_folder`:
-close to the number of texture and .ter opens with item 2's first part only, and close
-to zero with the native folder table.
+About 7.5 hours, on an idle PC. The counters to check first are `fuse_py_getattr_folder`, close
+to zero, and `native_folder_getattr`, close to the number of texture and .ter opens.
 
 ## Feasibility
 

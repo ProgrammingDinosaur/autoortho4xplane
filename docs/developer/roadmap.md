@@ -391,7 +391,9 @@ Next, in this order. Problems reported from 3.5.0 come before all of it. The bar
       Built and reviewed 2026-12-14 (the plan, "What the second round built"). The opens'
       real cause was found on the way: a filter on D: opens each file's folder, and each
       of those Python callbacks waited for the interpreter lock. Two of the three calls
-      are gone; aofast answering folder getattrs natively removes the last one.
+      are gone, and aofast now answers the last one natively, so a texture open reaches
+      no Python callback (lab: open p50 0.20 ms under load on D:, against 0.54 with the
+      Python part alone and 0.11 on C:).
       Then a replay session: round 2 on ref1, the downloader run, and the heli1 pair;
    4. a flight by the user, then the pull request into `develop`.
 2. Steps 4 and 5 (T1, T2), in 3.6.0 (decided 2026-12-09). The plan found they are not
