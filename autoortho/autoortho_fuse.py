@@ -255,11 +255,28 @@ def _feed_native_samples(texture, samples):
             texture.note_wanted_level(int(level))
 
 
+def _count_native_wanted(samples):
+    """Reads of native opens by the level they wanted, whole counts
+    (``dds_native_wanted_l<level>``; OrthoStreamXP gap plan, item 7: its
+    reads of the wanted level, 13,320 on ref1). Native code classifies
+    every read of a native open, so this includes the reads it handed to
+    Python (``dds_native_deferred_level`` and the other deferred counts)."""
+    by_level = {}
+    for level, count in samples or ():
+        if int(count) > 0:
+            by_level[int(level)] = by_level.get(int(level), 0) + int(count)
+    for level, n in by_level.items():
+        _bump_stat(f"dds_native_wanted_l{level}", n)
+
+
 def _drain_native_once(native, last):
     by_handle = {}
     for handle, level, count in native.drain():
         by_handle.setdefault(handle, []).append((level, count))
     if by_handle:
+        _count_native_wanted(
+            sample for samples in by_handle.values() for sample in samples
+        )
         with _native_registry_lock:
             textures = {h: _native_registry.get(h) for h in by_handle}
             levels = _native_trace_levels
@@ -2627,6 +2644,7 @@ class AutoOrtho(Operations):
                 levels = _native_trace_levels.pop(direct.native, set())
                 levels.update(int(level) for level, _count in samples or ())
                 direct.native_levels = sorted(levels) if levels else None
+        _count_native_wanted(samples)
         if samples and direct.texture is not None:
             _feed_native_samples(direct.texture, samples)
 

@@ -3,8 +3,9 @@
 * Near: X-Plane wants mipmap 0 or 1, so the texture is next to the camera. It
   waits for real imagery.
 * Middle: a reduced level. It waits as long as near reads do.
-* Far: the base level (one low-zoom chunk). It barely waits: it gets the
-  best data at hand, and the real data is fetched behind it.
+* Far: the coarsest level above 256 px (``max_mipmap``, halved from the
+  base level since 3.6.0). It barely waits: it gets the best data at hand,
+  and the real data is fetched behind it.
 
 While a flight is starting (the loading screen and the time parked after
 it), X-Plane does not read those textures again for a while, so near and
@@ -86,10 +87,11 @@ def wait_seconds(band, starting):
 
 
 def base_wait_seconds():
-    """How long building a texture's base level may wait for its chunk.
+    """How long building a texture's base level may wait for its chunks.
 
-    The base level is one low-zoom chunk, and every coarser level and every
-    stand-in is made from it. Built without that chunk it is missing colour,
+    The base level is the load level's four low-zoom chunks (getortho's
+    ``_base_level``; one chunk before 3.6.0), and every coarser level and
+    every stand-in is made from it. Built without them it is missing colour,
     and X-Plane keeps a coarse level it read until it opens the texture
     again: distant textures stay dark (ready-share plan, R18). So the base
     waits the far band's configured wait under every policy, ``smooth``

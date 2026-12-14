@@ -331,6 +331,9 @@ def test_a_background_build_has_the_bytes_of_a_live_build(world, level):
     ahead = world.tile("ahead")
     assert ahead.build_level_in_background(level, thread_cap=2) == BUILT
     last = len(live.dds.mipmap_list) - 1
+    # Level 4 of this 4096 px texture is halved from level 3, its base
+    # level (getortho._base_level): both builds start there.
+    level = min(level, live.base_mipmap)
     assert _built_levels(ahead) == _built_levels(live) == list(range(level, last + 1))
     for n in range(level, last + 1):
         assert _level_bytes(ahead, n) == _level_bytes(live, n), f"level {n}"
@@ -513,7 +516,8 @@ def test_the_other_reasons_a_job_is_dropped(world, cacher, monkeypatch):
     assert getortho._run_level_job(cacher, _job(2)) == "disabled"  # no cache
     world.cache()
     assert getortho._run_level_job(cacher, _job(2, target_zoom=ZOOM - 1)) == "zoom_changed"
-    world.missing.add(f"{COL // 16}_{ROW // 16}_{ZOOM - 4}_BI.jpg")
+    # A ZL13 image of the base level (no ZL12 image is needed, item 7).
+    world.missing.add(f"{COL // 8}_{ROW // 8}_{ZOOM - 3}_BI.jpg")
     try:
         assert getortho._run_level_job(cacher, _job(2)) == "missing_imagery"
     finally:
@@ -630,11 +634,12 @@ def test_a_prefetched_level_is_handed_to_the_builder(prefetcher):
     submitted, complete = prefetcher._prefetch_tile(
         ROW, COL, ZOOM, "BI", first_mip=2, source="paging", due_s=40.0, imminent=True
     )
-    assert submitted == 16 + 4 + 1 and complete
+    # Down to the base level, 3: ZL14 and ZL13, no ZL12 image.
+    assert submitted == 16 + 4 and complete
     ((key, level, target_zoom, due_at, chunks),) = prefetcher.registry.calls
     assert (key, level, target_zoom) == (KEY, 2, ZOOM)
     assert before + 40.0 <= due_at <= time.monotonic() + 40.0
-    assert len(chunks) == 21
+    assert len(chunks) == 20
     # Registered after the prefetch let the tile go: a job may run at once.
     (tile,) = prefetcher._tile_cacher.tiles.values()
     assert tile.refs == 0
@@ -644,7 +649,7 @@ def test_the_load_ahead_is_due_now(prefetcher):
     prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI", first_mip=4, source="ter")
     ((_key, level, _zoom, due_at, chunks),) = prefetcher.registry.calls
     # A 4096 px texture's load level is 3 (test_load_level.py).
-    assert level == 3 and len(chunks) == 4 + 1
+    assert level == 3 and len(chunks) == 4
     assert due_at <= time.monotonic()
 
 
@@ -664,7 +669,7 @@ def test_an_incomplete_prefetch_registers_no_job(prefetcher, monkeypatch):
     # A download that failed for good.
     monkeypatch.setattr(getortho.chunk_getter, "submit", lambda chunk, **kwargs: True)
     tile = prefetcher._tile_cacher._open_tile(ROW, COL + 32, "BI", ZOOM)
-    tile._create_chunks(ZOOM - 4).ensure_all()[0].permanent_failure = True
+    tile._create_chunks(ZOOM - 3).ensure_all()[0].permanent_failure = True
     prefetcher._tile_cacher._close_tile(ROW, COL + 32, "BI", ZOOM)
     prefetcher._prefetch_tile(ROW, COL + 32, ZOOM, "BI", first_mip=2)
     assert prefetcher.registry.calls == []
@@ -685,7 +690,7 @@ def test_the_whole_way_from_prefetch_to_file(world, prefetcher, monkeypatch):
     )
     try:
         prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI", first_mip=3, source="paging", due_s=20.0)
-        assert len(pending) == 5 and queue.run_one() is None
+        assert len(pending) == 4 and queue.run_one() is None
         key = prefetch_ledger.ledger_key(ROW, COL, ZOOM)
         assert getortho.tile_ledger.classify_miss(key, 3, time.monotonic() + 5) == "late"
         for chunk in pending:

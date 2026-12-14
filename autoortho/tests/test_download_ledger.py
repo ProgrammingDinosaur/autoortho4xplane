@@ -281,3 +281,97 @@ def test_switch_reads_the_environment(monkeypatch):
     assert dl._env_flag("AO_DOWNLOAD_LEDGER", True) is True
     monkeypatch.delenv("AO_DOWNLOAD_LEDGER")
     assert dl._env_flag("AO_DOWNLOAD_LEDGER", True) is True
+
+
+# ---------------------------------------------------------------------------
+# the base level of each texture, tail reads (gap plan, item 7)
+# ---------------------------------------------------------------------------
+
+def _tail(level):
+    return 1 << (dl.TAIL_SHIFT + level)
+
+
+def test_finer_keys_are_the_four_images_one_zoom_finer():
+    assert dl.finer_keys(3, 5) == ((6, 10), (7, 10), (6, 11), (7, 11))
+
+
+def test_levels_read_are_the_placed_reads_else_the_tail_reads():
+    assert dl.levels_read(0) == 0
+    assert dl.levels_read(1 << 2) == 1 << 2
+    assert dl.levels_read(_tail(4)) == 1 << 4
+    assert dl.levels_read((1 << 1) | _tail(4)) == 1 << 1
+
+
+@pytest.mark.parametrize(
+    "level, wanted, base, expected",
+    [
+        (4, 1 << 5, 4, "wanted"),      # the base: a coarser level read is halved from it
+        (3, 1 << 4, 3, "wanted"),
+        (3, (1 << 4) | (1 << 5), 3, "wanted"),
+        (3, 1 << 2, 3, "skipped"),     # a finer level read
+        (2, 1 << 3, 3, "too_fine"),    # not the base: as before
+        (4, 1 << 3, 3, "below_base"),  # ZL12 of a 4096 px texture with base 3
+        (4, 1 << 4, 3, "wanted"),      # ... unless that level was read
+    ],
+)
+def test_classify_the_base_level_by_the_coarser_reads(level, wanted, base, expected):
+    assert dl.classify(16, 16 - level, wanted, base) == expected
+
+
+def _four_zl13(ledger, key, base_level=None):
+    trow, tcol, _ = key
+    for dc in (0, 1):
+        for dr in (0, 1):
+            ledger.note_downloaded(
+                key, 16, 13, (tcol >> 3) + dc, (trow >> 3) + dr, 100, "ter", 0.0,
+                base_level=base_level,
+            )
+
+
+def test_a_tail_read_counts_when_no_level_read_was_placed():
+    """A 4096 px texture read only at the file's end: its base images were
+    ``unread``, they are ``wanted`` (the tail stands for level 4, halved from
+    the base level 3)."""
+    ledger = _ledger(idle_s=60.0)
+    _four_zl13(ledger, KEY, base_level=3)
+    ledger.note_wanted(KEY, 4, 16, 0.0, tail=True)
+    out = ledger.settle(100.0)
+    assert out["dl_class_chunks:wanted"] == 4
+    assert "dl_class_chunks:unread" not in out
+
+    other = (KEY[0] + 16, KEY[1], KEY[2])
+    _four_zl13(ledger, other, base_level=3)
+    out = ledger.settle(200.0)
+    assert out["dl_class_chunks:unread"] == 4
+
+
+def test_a_placed_read_outranks_the_tail():
+    ledger = _ledger(idle_s=60.0)
+    _four_zl13(ledger, KEY, base_level=3)
+    ledger.note_wanted(KEY, 4, 16, 0.0, tail=True)
+    ledger.note_wanted(KEY, 2, 16, 0.0)  # X-Plane read level 2 itself
+    out = ledger.settle(100.0)
+    assert out["dl_class_chunks:skipped"] == 4
+    assert "dl_class_chunks:wanted" not in out
+
+
+def test_a_tail_read_before_the_download_is_kept():
+    ledger = _ledger(idle_s=60.0)
+    ledger.note_wanted(KEY, 4, 16, 0.0, tail=True)
+    _four_zl13(ledger, KEY, base_level=3)
+    assert ledger.settle(100.0)["dl_class_chunks:wanted"] == 4
+
+
+def test_the_textures_own_base_level_decides_below_base():
+    trow, tcol, _ = KEY
+    for base_level, expected in ((3, "below_base"), (None, "skipped")):
+        ledger = _ledger(idle_s=60.0)
+        # The ZL12 image of a 4096 px texture (level 4); X-Plane read level 3.
+        ledger.note_downloaded(KEY, 16, 12, tcol >> 4, trow >> 4, 50, "ter", 0.0,
+                               base_level=base_level)
+        ledger.note_wanted(KEY, 3, 16, 0.0)
+        assert ledger.settle(100.0) == {
+            f"dl_class_chunks:{expected}": 1,
+            f"dl_class_bytes:{expected}": 50,
+            f"dl_class_chunks:{expected}:ter": 1,
+        }

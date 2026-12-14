@@ -459,17 +459,19 @@ def test_the_prefetch_skips_levels_the_file_holds(prefetcher):
     prefetcher.held[0] = 2
     submitted, complete = prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI")
     assert complete
-    # Levels 0 and 1, and the base level; not levels 2 and 3.
-    assert _zooms(prefetcher.submitted) == {16: 256, 15: 64, 12: 1}
-    assert submitted == 321
+    # Levels 0 and 1; not levels 2 and 3. Level 3 is the base level of this
+    # 4096 px texture (its four ZL13 images): coarser ones are halved from
+    # it, so ZL12 is never fetched and a held base is not fetched again.
+    assert _zooms(prefetcher.submitted) == {16: 256, 15: 64}
+    assert submitted == 320
     assert prefetcher.counted["prefetch_levels_skipped_cached"] == 2
     assert prefetcher.tracked == [TILE_ID]
 
 
-def test_a_complete_file_leaves_only_the_base_to_fetch(prefetcher):
+def test_a_complete_file_leaves_nothing_to_fetch(prefetcher):
     prefetcher.held[0] = 0
     prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI")
-    assert _zooms(prefetcher.submitted) == {12: 1}
+    assert _zooms(prefetcher.submitted) == {}
     assert prefetcher.counted["prefetch_levels_skipped_cached"] == 4
     assert prefetcher.tracked == []  # no whole-texture build of a saved texture
 
@@ -477,21 +479,21 @@ def test_a_complete_file_leaves_only_the_base_to_fetch(prefetcher):
 def test_a_level_job_takes_only_the_levels_to_fetch(prefetcher):
     prefetcher.held[0] = 3
     prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI", first_mip=2, source="paging")
-    assert _zooms(prefetcher.submitted) == {14: 16, 12: 1}
+    assert _zooms(prefetcher.submitted) == {14: 16}
     ((key, level, _target, _due, chunks),) = prefetcher.registered
-    assert key == KEY and level == 2 and len(chunks) == 17
+    assert key == KEY and level == 2 and len(chunks) == 16
 
 
 def test_a_level_the_file_holds_registers_no_job(prefetcher):
     prefetcher.held[0] = 2
     prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI", first_mip=3, source="paging")
-    assert _zooms(prefetcher.submitted) == {12: 1}
+    assert _zooms(prefetcher.submitted) == {}
     assert prefetcher.registered == []
 
 
 def test_the_prefetch_fetches_every_level_without_a_file(prefetcher):
     prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI")
-    assert _zooms(prefetcher.submitted) == {16: 256, 15: 64, 14: 16, 13: 4, 12: 1}
+    assert _zooms(prefetcher.submitted) == {16: 256, 15: 64, 14: 16, 13: 4}
     assert "prefetch_levels_skipped_cached" not in prefetcher.counted
 
 
@@ -499,7 +501,19 @@ def test_with_the_switch_off_the_prefetch_fetches_every_level(prefetcher, monkey
     monkeypatch.setattr(getortho, "_forget_saved_images", False)
     prefetcher.held[0] = 1
     prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI")
+    assert _zooms(prefetcher.submitted) == {16: 256, 15: 64, 14: 16, 13: 4}
+
+
+def test_the_zl12_switch_fetches_the_one_image_base_as_before(prefetcher, monkeypatch):
+    """``AO_ZL12_BASE=1``: the base is the one ZL12 image again, fetched
+    even when the file holds its level (the low-zoom base on disk)."""
+    monkeypatch.setenv("AO_ZL12_BASE", "1")
+    prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI")
     assert _zooms(prefetcher.submitted) == {16: 256, 15: 64, 14: 16, 13: 4, 12: 1}
+    prefetcher.submitted.clear()
+    prefetcher.held[0] = 0
+    prefetcher._prefetch_tile(ROW, COL, ZOOM, "BI")
+    assert _zooms(prefetcher.submitted) == {12: 1}
 
 
 # ------------------------------------------ the level builder needs its level
