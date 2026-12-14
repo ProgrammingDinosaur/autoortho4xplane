@@ -50,14 +50,15 @@ _MAX_OBSERVED_MEMORY_SAMPLES = 7_200
 # every second cost about 16% of a flight's CPU.
 _DETAIL_SAMPLE_SECONDS = 10.0
 # On Windows the USS is read at every sample as the private working set, the same
-# figure in microseconds (windows_private_working_set). psutil's
-# memory_full_info() gives it elsewhere, or when that read fails, at most this
-# often: at every 10 s it cost about 35 s of kernel time on ref1 (2026-12-10), in
-# the worker's profiler and in the parent's, which samples the worker as well.
-_FULL_MEMORY_SAMPLE_SECONDS = 60.0
+# figure in microseconds (windows_private_working_set): psutil's
+# memory_full_info() walk, at every 10 s, cost about 35 s of kernel time on ref1
+# (2026-12-10), in the worker's profiler and in the parent's, which samples the
+# worker as well. Elsewhere, or when that read fails, memory_full_info() gives
+# it every _DETAIL_SAMPLE_SECONDS, as it always did, so the report's peak USS
+# is sampled as finely as before.
 # The parent's samples of another process are only used when that process wrote
-# no profile of its own (an ungraceful exit): its thread count, a walk of every
-# process on the system, is refreshed at most this often.
+# no profile of its own (an ungraceful exit). On Windows their thread count, a
+# walk of every process on the system, is refreshed at most this often.
 _OBSERVED_DETAIL_SECONDS = 60.0
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 # Processes whose timeline rarely explains a stutter (the parent, the brokers,
@@ -172,7 +173,7 @@ def _detail_fields(
 ) -> tuple[int, int]:
     """A process's USS bytes and thread count. The USS is read at every call
     where it is cheap (Windows), otherwise at most every
-    ``_FULL_MEMORY_SAMPLE_SECONDS``; the thread count at most every
+    ``_DETAIL_SAMPLE_SECONDS``; the thread count at most every
     ``thread_seconds``. The last values are returned in between."""
     now = time.monotonic()
     uss = _cheap_uss(process)
@@ -180,7 +181,7 @@ def _detail_fields(
         cache["uss"] = uss
     else:
         taken = cache.get("uss_taken")
-        if taken is None or now - taken >= _FULL_MEMORY_SAMPLE_SECONDS:
+        if taken is None or now - taken >= _DETAIL_SAMPLE_SECONDS:
             uss = 0
             try:
                 uss = int(getattr(process.memory_full_info(), "uss", 0) or 0)
@@ -1082,7 +1083,11 @@ class PerformanceProfiler:
             uss, threads = _detail_fields(
                 process,
                 entry.setdefault("detail", {}),
-                thread_seconds=_OBSERVED_DETAIL_SECONDS,
+                thread_seconds=(
+                    _OBSERVED_DETAIL_SECONDS
+                    if sys.platform == "win32"
+                    else _DETAIL_SAMPLE_SECONDS
+                ),
             )
             io_read = 0
             io_write = 0
