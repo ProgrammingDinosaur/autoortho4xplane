@@ -49,6 +49,17 @@ _MAX_OBSERVED_MEMORY_SAMPLES = 7_200
 # process) and a thread count lists every process on the system, so sampling them
 # every second cost about 16% of a flight's CPU.
 _DETAIL_SAMPLE_SECONDS = 10.0
+# On Windows the USS is read at every sample as the private working set, the same
+# figure in microseconds (windows_private_working_set). psutil's
+# memory_full_info() gives it elsewhere, or when that read fails, at most this
+# often: at every 10 s it cost about 35 s of kernel time on ref1 (2026-12-10), in
+# the worker's profiler and in the parent's, which samples the worker as well.
+_FULL_MEMORY_SAMPLE_SECONDS = 60.0
+# The parent's samples of another process are only used when that process wrote
+# no profile of its own (an ungraceful exit): its thread count, a walk of every
+# process on the system, is refreshed at most this often.
+_OBSERVED_DETAIL_SECONDS = 60.0
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 # Processes whose timeline rarely explains a stutter (the parent, the brokers,
 # the stats manager) are sampled at most this often. The mount worker keeps the
 # configured interval: its 1 s timeline is the one that explains stutters.
@@ -71,25 +82,121 @@ _JSON_SEPARATORS = (",", ":")
 _active_profiler: Optional["PerformanceProfiler"] = None
 
 
-def _detail_fields(process: psutil.Process, cache: dict) -> tuple[int, int]:
-    """A process's USS bytes and thread count, read at most every
-    ``_DETAIL_SAMPLE_SECONDS``; the last values are returned in between."""
-    now = time.monotonic()
-    taken = cache.get("taken")
-    if taken is None or now - taken >= _DETAIL_SAMPLE_SECONDS:
-        uss = 0
+_win_memory_api = None
+
+
+def windows_private_working_set(pid: Optional[int] = None) -> int:
+    """A process's private working set in bytes (Windows only; 0 elsewhere or
+    when unavailable). ``pid`` None: this process.
+
+    This is the same figure as psutil's USS, read in microseconds from
+    ``GetProcessMemoryInfo`` (``PROCESS_MEMORY_COUNTERS_EX2``, Windows 10 1809
+    and later) instead of walking the whole working set, which takes several
+    milliseconds per call for a process of a few GB.
+    """
+    global _win_memory_api
+    if sys.platform != "win32":
+        return 0
+    try:
+        if _win_memory_api is None:
+            import ctypes
+            from ctypes import wintypes
+
+            class _Counters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                ] + [
+                    (name, ctypes.c_size_t) for name in (
+                        "PeakWorkingSetSize", "WorkingSetSize",
+                        "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                        "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+                        "PagefileUsage", "PeakPagefileUsage", "PrivateUsage",
+                        "PrivateWorkingSetSize", "SharedCommitUsage",
+                    )
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32")
+            psapi = ctypes.WinDLL("psapi")
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [
+                wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+            ]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            psapi.GetProcessMemoryInfo.argtypes = [
+                wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+            ]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            _win_memory_api = (ctypes, _Counters, kernel32, psapi)
+        ctypes, counters_type, kernel32, psapi = _win_memory_api
+        own = pid is None or int(pid) == os.getpid()
+        if own:
+            handle = kernel32.GetCurrentProcess()
+        else:
+            handle = kernel32.OpenProcess(
+                _PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+            )
+            if not handle:
+                return 0
         try:
-            uss = int(getattr(process.memory_full_info(), "uss", 0) or 0)
-        except (
-            AttributeError,
-            psutil.AccessDenied,
-            psutil.NoSuchProcess,
-            NotImplementedError,
-        ):
-            pass
+            counters = counters_type()
+            counters.cb = ctypes.sizeof(counters)
+            if not psapi.GetProcessMemoryInfo(
+                handle, ctypes.byref(counters), counters.cb
+            ):
+                return 0
+            return int(counters.PrivateWorkingSetSize)
+        finally:
+            if not own:
+                kernel32.CloseHandle(handle)
+    except Exception:
+        return 0
+
+
+def _cheap_uss(process) -> int:
+    """USS without a walk of the working set where the OS gives it (0: no)."""
+    if sys.platform != "win32":
+        return 0
+    pid = getattr(process, "pid", None)
+    if pid is None:
+        return 0
+    return windows_private_working_set(pid)
+
+
+def _detail_fields(
+    process: psutil.Process,
+    cache: dict,
+    thread_seconds: float = _DETAIL_SAMPLE_SECONDS,
+) -> tuple[int, int]:
+    """A process's USS bytes and thread count. The USS is read at every call
+    where it is cheap (Windows), otherwise at most every
+    ``_FULL_MEMORY_SAMPLE_SECONDS``; the thread count at most every
+    ``thread_seconds``. The last values are returned in between."""
+    now = time.monotonic()
+    uss = _cheap_uss(process)
+    if uss > 0:
+        cache["uss"] = uss
+    else:
+        taken = cache.get("uss_taken")
+        if taken is None or now - taken >= _FULL_MEMORY_SAMPLE_SECONDS:
+            uss = 0
+            try:
+                uss = int(getattr(process.memory_full_info(), "uss", 0) or 0)
+            except (
+                AttributeError,
+                psutil.AccessDenied,
+                psutil.NoSuchProcess,
+                NotImplementedError,
+            ):
+                pass
+            cache.update(uss_taken=now, uss=uss)
+    taken = cache.get("taken")
+    if taken is None or now - taken >= thread_seconds:
         threads = int(process.num_threads())
-        cache.update(taken=now, uss=uss, threads=threads)
-    return cache["uss"], cache["threads"]
+        cache.update(taken=now, threads=threads)
+    return cache.get("uss", 0), cache["threads"]
 
 _active_profiler_lock = threading.RLock()
 
@@ -972,7 +1079,11 @@ class PerformanceProfiler:
         process = entry["process"]
         try:
             memory = process.memory_info()
-            uss, threads = _detail_fields(process, entry.setdefault("detail", {}))
+            uss, threads = _detail_fields(
+                process,
+                entry.setdefault("detail", {}),
+                thread_seconds=_OBSERVED_DETAIL_SECONDS,
+            )
             io_read = 0
             io_write = 0
             try:

@@ -1,11 +1,13 @@
 """Tiles kept in memory after a level build, and the guard on them
-(OrthoStreamXP gap plan, memory row; measure piece 7).
+(OrthoStreamXP gap plan, memory row; measure piece 7; second round, item 1).
 
-After a build the tile stays in memory for X-Plane's open (fix 2). It stays
-after a job of a load level (level 3 or coarser), or while the kept tiles'
-bytes stay within 256 MB; otherwise it leaves as when memory is tight. The
-counters say how many were kept, opened later, or evicted unopened, and the
-gauges how many bytes they hold.
+After a build the tile stays in memory for X-Plane's open (fix 2), while the
+kept tiles' bytes stay within 256 MB. A load level (level 3 or coarser) is
+kept first: it displaces the tiles of finer levels and those kept before it,
+which leave memory, the least useful first. A finer level stays only when it
+fits beside the load levels; otherwise it leaves as when memory is tight. The
+counters say how many were kept, opened later, sent out to hold the budget or
+evicted unopened, and the gauges how many bytes they hold.
 """
 
 import os
@@ -44,9 +46,11 @@ def test_keep_and_release_move_the_tally():
     assert not kept.release(_Tile())
 
 
-def test_load_levels_are_always_kept_and_finer_ones_within_the_budget():
-    kept = KeptTiles(max_bytes=10 * MB)
-    kept.keep(_Tile(), 8 * MB)
+def test_without_the_trim_load_levels_are_kept_whatever_the_budget():
+    """AO_LEVEL_BUILD_KEPT_TRIM=0: the first guard."""
+    kept = KeptTiles(max_bytes=10 * MB, trim=False)
+    held = _Tile()
+    kept.keep(held, 8 * MB)
     assert kept.may_keep(3, _Tile(), 100 * MB)
     assert kept.may_keep(4, _Tile(), 100 * MB)
     assert kept.may_keep(2, _Tile(), 2 * MB)        # 10 MB: within
@@ -57,6 +61,85 @@ def test_load_levels_are_always_kept_and_finer_ones_within_the_budget():
     kept.keep(again, 2 * MB)
     assert kept.may_keep(1, again, 2 * MB)
     assert not kept.may_keep(1, again, 2 * MB + 1)
+    # Nothing is ever over the budget to send out.
+    kept.keep(_Tile(), 50 * MB)
+    assert kept.excess() == 0
+
+
+def test_the_trim_is_on_unless_the_environment_turns_it_off(monkeypatch):
+    monkeypatch.delenv("AO_LEVEL_BUILD_KEPT_TRIM", raising=False)
+    assert KeptTiles().trim
+    monkeypatch.setenv("AO_LEVEL_BUILD_KEPT_TRIM", "0")
+    assert not KeptTiles().trim
+    monkeypatch.setenv("AO_LEVEL_BUILD_KEPT_TRIM", "1")
+    assert KeptTiles().trim
+
+
+def test_a_tile_may_stay_when_it_fits_once_the_less_useful_have_left():
+    kept = KeptTiles(max_bytes=10 * MB, trim=True)
+    load, fine = _Tile(), _Tile()
+    kept.keep(load, 6 * MB, level_builder.RANK_LOAD)
+    kept.keep(fine, 3 * MB, level_builder.RANK_FINE)
+    # A load level displaces everything else: it only has to fit alone.
+    assert kept.may_keep(3, _Tile(), 10 * MB)
+    assert kept.may_keep(4, _Tile(), 10 * MB)
+    assert not kept.may_keep(3, _Tile(), 10 * MB + 1)
+    # A finer level displaces finer ones, never a load level.
+    assert kept.may_keep(2, _Tile(), 4 * MB)
+    assert not kept.may_keep(2, _Tile(), 4 * MB + 1)
+    # A load-level tile built again to a finer level gives its bytes way.
+    assert kept.may_keep(1, load, 10 * MB)
+    # No budget: nothing stays.
+    assert not KeptTiles(max_bytes=0, trim=True).may_keep(4, _Tile(), 1)
+
+
+def test_the_least_useful_come_first_in_the_eviction_order():
+    kept = KeptTiles(max_bytes=0, trim=True)
+    tiles = {name: _Tile() for name in ("load1", "fine1", "load2", "refused", "fine2")}
+    kept.keep(tiles["load1"], MB, level_builder.RANK_LOAD)
+    kept.keep(tiles["fine1"], MB, level_builder.RANK_FINE)
+    kept.keep(tiles["load2"], MB, level_builder.RANK_LOAD)
+    kept.keep(tiles["refused"], MB, level_builder.RANK_REFUSED)
+    kept.keep(tiles["fine2"], MB, level_builder.RANK_FINE)
+    names = {id(tile): name for name, tile in tiles.items()}
+
+    def order(limit=None):
+        return [names[id(tile)] for tile, _ in kept.eviction_order(limit)]
+
+    assert order() == ["refused", "fine1", "fine2", "load1", "load2"]
+    assert order(limit=2) == ["refused", "fine1"]
+    # Kept again after another build: the most recent of its rank.
+    assert not kept.keep(tiles["load1"], MB, level_builder.RANK_LOAD)
+    assert order() == ["refused", "fine1", "fine2", "load2", "load1"]
+    # Built to a finer level: it moves to that rank.
+    kept.keep(tiles["load2"], 2 * MB, level_builder.RANK_FINE)
+    assert order() == ["refused", "fine1", "fine2", "load2", "load1"]
+    assert kept.totals() == (6 * MB, 5) and kept.excess() == 6 * MB
+    assert kept.rank_for(2) == level_builder.RANK_FINE
+    assert kept.rank_for(3) == level_builder.RANK_LOAD
+    assert kept.rank_for(None) == level_builder.RANK_LOAD
+
+
+def test_the_tally_follows_the_buffers_and_forgets_tiles_that_are_gone():
+    kept = KeptTiles(max_bytes=4 * MB, trim=True)
+    a, b = _Tile(), _Tile()
+    kept.keep(a, MB)
+    kept.keep(b, MB)
+    kept.refresh([(a, 3 * MB), (_Tile(), 9 * MB)])  # a tile not kept is ignored
+    assert kept.totals() == (4 * MB, 2) and kept.excess() == 0
+    kept.refresh([(b, 2 * MB)])
+    assert kept.excess() == MB
+    # A tile that went without a release (its object freed) is dropped.
+    del a
+    assert [t for t, _ in kept.eviction_order()] == [b]
+    assert kept.totals() == (2 * MB, 1)
+    assert kept.take_stale() == 1 and kept.take_stale() == 0
+    # Off, the tally keeps the bytes of the build.
+    off = KeptTiles(max_bytes=MB, trim=False)
+    c = _Tile()
+    off.keep(c, MB)
+    off.refresh([(c, 5 * MB)])
+    assert off.totals() == (MB, 1)
 
 
 def test_the_budget_is_256_mb_unless_the_environment_says_otherwise(monkeypatch):
@@ -87,6 +170,9 @@ class _Queue:
         self.others = others
 
     def has_other_jobs(self, job):
+        return self.others
+
+    def has_jobs_for(self, key):
         return self.others
 
 
@@ -131,7 +217,7 @@ def world(tmp_path, monkeypatch):
     world.bumps = bumps
     world.built = []
     world.outcome = BUILT
-    world.kept = KeptTiles(max_bytes=256 * MB)
+    world.kept = KeptTiles(max_bytes=256 * MB, trim=True)
     world.cacher = _cacher(tmp_path)
     monkeypatch.setattr(getortho, "bump", bump)
     monkeypatch.setattr(getortho, "kept_built_tiles", world.kept)
@@ -194,8 +280,9 @@ def test_kept_tiles_are_published_as_gauges(world, monkeypatch):
     assert stats[f"tile_count_kept_built:{pid}"] == 2
 
 
-def test_finer_levels_are_kept_only_within_the_budget(world):
+def test_without_the_trim_finer_levels_are_kept_only_within_the_budget(world):
     cacher = world.cacher
+    world.kept.trim = False
     world.kept.max_bytes = SIZES[1] + SIZES[2]
     assert getortho._run_level_job(cacher, _job(1)) == BUILT
     assert getortho._run_level_job(cacher, _job(2, col=COL + 16)) == BUILT
@@ -205,12 +292,212 @@ def test_finer_levels_are_kept_only_within_the_budget(world):
     assert world.bumps["level_build_kept_over_budget"] == 1
     assert world.bumps["level_build_tiles_released"] == 1
     assert len(cacher.tiles) == 2
-    # A load level is kept all the same.
+    # A load level is kept all the same, over the budget.
     assert getortho._run_level_job(cacher, _job(3, col=COL + 48)) == BUILT
     assert len(cacher.tiles) == 3
     assert world.bumps["level_build_tiles_kept"] == 3
     assert world.kept.totals()[1] == 3
     assert "level_build_kept_evicted_unopened" not in world.bumps
+    assert "level_build_kept_trimmed" not in world.bumps
+
+
+def _kept_cols(world):
+    return sorted(
+        tile.col for tile in world.cacher.tiles.values() if KeptTiles.is_kept(tile)
+    )
+
+
+def test_load_levels_are_held_to_the_budget_the_oldest_leaving_first(world):
+    """ref1, 2026-12-10: load-level tiles alone held a median of 538 MB."""
+    cacher = world.cacher
+    world.kept.max_bytes = 3 * SIZES[3]
+    for i in range(5):
+        assert getortho._run_level_job(cacher, _job(3, col=COL + 16 * i)) == BUILT
+    # The three built last stay; the two kept longest ago left unopened.
+    assert _kept_cols(world) == [COL + 32, COL + 48, COL + 64]
+    assert len(cacher.tiles) == 3
+    assert world.kept.totals() == (3 * SIZES[3], 3)
+    assert world.bumps["level_build_tiles_kept"] == 5
+    assert world.bumps["level_build_kept_trimmed"] == 2
+    assert world.bumps["level_build_kept_trimmed_bytes"] == 2 * SIZES[3]
+    assert world.bumps["level_build_kept_evicted_unopened"] == 2
+    assert "level_build_kept_over_budget" not in world.bumps
+
+
+def test_a_load_level_displaces_a_finer_one_kept_after_it(world):
+    cacher = world.cacher
+    world.kept.max_bytes = SIZES[2] + SIZES[3]
+    getortho._run_level_job(cacher, _job(3, col=COL))
+    getortho._run_level_job(cacher, _job(2, col=COL + 16))
+    assert _kept_cols(world) == [COL, COL + 16]
+    # Another load level: the finer tile goes, though it was kept later.
+    getortho._run_level_job(cacher, _job(4, col=COL + 32))
+    assert _kept_cols(world) == [COL, COL + 32]
+    assert world.bumps["level_build_kept_trimmed"] == 1
+    assert world.bumps["level_build_kept_trimmed_bytes"] == SIZES[2]
+
+
+def test_a_finer_level_never_displaces_a_load_level(world):
+    cacher = world.cacher
+    world.kept.max_bytes = 2 * SIZES[3] + SIZES[2]
+    getortho._run_level_job(cacher, _job(3, col=COL))
+    getortho._run_level_job(cacher, _job(3, col=COL + 16))
+    getortho._run_level_job(cacher, _job(2, col=COL + 32))
+    assert _kept_cols(world) == [COL, COL + 16, COL + 32]
+    # A second finer level fits beside the load levels once the first left.
+    getortho._run_level_job(cacher, _job(2, col=COL + 48))
+    assert _kept_cols(world) == [COL, COL + 16, COL + 48]
+    assert world.bumps["level_build_kept_trimmed"] == 1
+    # Too big to fit beside the load levels: refused, as when memory is tight.
+    assert getortho._run_level_job(cacher, _job(1, col=COL + 64)) == BUILT
+    assert world.bumps["level_build_kept_over_budget"] == 1
+    assert world.bumps["level_build_tiles_released"] == 1
+    assert _kept_cols(world) == [COL, COL + 16, COL + 48]
+
+
+def test_a_tile_that_cannot_leave_now_stays_and_goes_later(world, monkeypatch):
+    cacher = world.cacher
+    world.kept.max_bytes = 2 * SIZES[3]
+    getortho._run_level_job(cacher, _job(3, col=COL))
+    getortho._run_level_job(cacher, _job(3, col=COL + 16))
+    # A prefetch holds a lease on the oldest: it stays, and no other tile
+    # leaves in its place.
+    cacher._open_tile_background(ROW, COL, "BI", ZOOM)
+    getortho._run_level_job(cacher, _job(3, col=COL + 32))
+    assert _kept_cols(world) == [COL, COL + 16, COL + 32]
+    assert world.bumps["level_build_kept_trim_blocked"] == 1
+    assert "level_build_kept_trimmed" not in world.bumps
+    # The lease ends: the clean thread's pass sends it out.
+    cacher._close_tile(ROW, COL, "BI", ZOOM)
+    assert cacher._trim_kept_tiles() == 1
+    assert _kept_cols(world) == [COL + 16, COL + 32]
+
+    # A level job of its texture is queued: it stays too.
+    class Queue(_Queue):
+        def has_jobs_for(self, key):
+            return key[1] == COL + 16
+
+    monkeypatch.setattr(getortho, "level_build_queue", Queue())
+    getortho._run_level_job(cacher, _job(3, col=COL + 48))
+    assert _kept_cols(world) == [COL + 16, COL + 32, COL + 48]
+    assert world.bumps["level_build_kept_trim_blocked"] == 2
+    # Its downloads run.
+    monkeypatch.setattr(getortho, "level_build_queue", None)
+    real = getortho.Tile._has_downloads_under_way
+    monkeypatch.setattr(
+        getortho.Tile, "_has_downloads_under_way",
+        lambda tile: tile.col == COL + 16 or real(tile),
+    )
+    assert cacher._trim_kept_tiles() == 0
+    assert world.bumps["level_build_kept_trim_blocked"] == 3
+    # Free again: it goes, the least useful.
+    monkeypatch.setattr(getortho.Tile, "_has_downloads_under_way", real)
+    assert cacher._trim_kept_tiles() == 1
+    assert _kept_cols(world) == [COL + 32, COL + 48]
+    assert world.kept.totals() == (2 * SIZES[3], 2)
+    assert world.bumps["level_build_kept_trimmed"] == 2
+
+
+def test_a_tile_refused_while_its_downloads_run_is_the_first_to_go(world, monkeypatch):
+    """The review's case: it was counted as kept, over the budget."""
+    cacher = world.cacher
+    world.kept.max_bytes = SIZES[3] + SIZES[2]
+    getortho._run_level_job(cacher, _job(3, col=COL))
+    getortho._run_level_job(cacher, _job(3, col=COL + 16))
+    busy = {"on": True}
+    real = getortho.Tile._has_downloads_under_way
+
+    def downloads(tile):
+        return busy["on"] and tile.col == COL + 32 or real(tile)
+
+    monkeypatch.setattr(getortho.Tile, "_has_downloads_under_way", downloads)
+    # Refused (it does not fit beside the load levels), but it cannot leave.
+    getortho._run_level_job(cacher, _job(1, col=COL + 32))
+    assert world.bumps["level_build_kept_over_budget"] == 1
+    assert world.bumps["level_build_kept_refused_stayed"] == 1
+    assert COL + 32 in _kept_cols(world)
+    # Once its downloads are done it goes before any load level.
+    busy["on"] = False
+    cacher._trim_kept_tiles()
+    assert _kept_cols(world) == [COL, COL + 16]
+
+
+def test_kept_tiles_that_grew_are_held_to_the_budget_at_the_next_pass(world, monkeypatch):
+    cacher = world.cacher
+    world.kept.max_bytes = 3 * SIZES[3]
+    for i in range(3):
+        getortho._run_level_job(cacher, _job(3, col=COL + 16 * i))
+    first = next(t for t in cacher.tiles.values() if t.col == COL)
+    first.fake_bytes = SIZES[2]  # grown since its build
+    stats = {}
+    monkeypatch.setattr(getortho, "set_stat", lambda name, value: stats.__setitem__(name, value))
+    getortho._publish_tile_buffers(list(cacher.tiles.values()))
+    pid = os.getpid()
+    assert stats[f"tile_buffer_bytes_kept_built:{pid}"] == SIZES[2] + 2 * SIZES[3]
+    assert cacher._trim_kept_tiles() == 1
+    getortho._publish_tile_buffers(list(cacher.tiles.values()))
+    assert stats[f"tile_buffer_bytes_kept_built:{pid}"] == 2 * SIZES[3]
+    assert stats[f"tile_count_kept_built:{pid}"] == 2
+
+
+def test_no_budget_keeps_nothing(world):
+    cacher = world.cacher
+    world.kept.max_bytes = 0
+    assert getortho._run_level_job(cacher, _job(4)) == BUILT
+    assert not cacher.tiles
+    assert world.bumps["level_build_kept_over_budget"] == 1
+    assert "level_build_tiles_kept" not in world.bumps
+
+
+def test_xplane_reopening_a_texture_soon_after_its_trim_is_counted(world, monkeypatch):
+    cacher = world.cacher
+    world.kept.max_bytes = SIZES[3]
+    getortho._run_level_job(cacher, _job(3, col=COL))
+    getortho._run_level_job(cacher, _job(3, col=COL + 16))
+    assert world.bumps["level_build_kept_trimmed"] == 1
+    # A prefetch's open is not X-Plane's.
+    cacher._open_tile_background(ROW, COL, "BI", ZOOM)
+    cacher._close_prefetch_tile(ROW, COL, "BI", ZOOM)
+    assert "level_build_kept_trimmed_reopened" not in world.bumps
+    getortho._run_level_job(cacher, _job(3, col=COL + 32))  # trims COL + 16
+    cacher._open_tile(ROW, COL + 16, "BI", ZOOM)
+    assert world.bumps["level_build_kept_trimmed_reopened"] == 1
+    cacher._close_tile(ROW, COL + 16, "BI", ZOOM)
+    # Long after: not counted.
+    getortho._run_level_job(cacher, _job(3, col=COL + 48))  # trims COL + 32
+    clock = [time.monotonic() + cacher._TRIMMED_REOPEN_S + 1]
+    monkeypatch.setattr(getortho.time, "monotonic", lambda: clock[0])
+    cacher._open_tile(ROW, COL + 32, "BI", ZOOM)
+    assert world.bumps["level_build_kept_trimmed_reopened"] == 1
+
+
+def test_a_kept_tile_a_prefetch_leased_leaves_the_tally_with_it(world):
+    cacher = world.cacher
+    getortho._run_level_job(cacher, _job(3))
+    (tile,) = cacher.tiles.values()
+    assert cacher._open_tile_background(ROW, COL, "BI", ZOOM) is tile
+    assert KeptTiles.is_kept(tile)  # a prefetch's open is not X-Plane's
+    cacher._close_prefetch_tile(ROW, COL, "BI", ZOOM)
+    assert not cacher.tiles
+    assert world.kept.totals() == (0, 0)
+    assert world.bumps["level_build_kept_evicted_unopened"] == 1
+
+
+def test_a_tile_that_left_without_a_release_is_dropped_from_the_tally(world):
+    cacher = world.cacher
+    world.kept.max_bytes = 2 * SIZES[3]
+    getortho._run_level_job(cacher, _job(3, col=COL))
+    getortho._run_level_job(cacher, _job(3, col=COL + 16))
+    # Gone from the cacher by a path that keeps no tally.
+    gone = next(t for t in cacher.tiles.values() if t.col == COL)
+    with cacher.tc_lock:
+        cacher.tiles.pop(f"{ROW}_{COL}_BI_{ZOOM}")
+    getortho._run_level_job(cacher, _job(3, col=COL + 32))
+    assert world.bumps["level_build_kept_stale"] == 1
+    assert not KeptTiles.is_kept(gone)
+    assert _kept_cols(world) == [COL + 16, COL + 32]
+    assert "level_build_kept_trimmed" not in world.bumps
+    gone.close()
 
 
 def test_tight_memory_lets_the_tile_go_without_keeping_it(world):
