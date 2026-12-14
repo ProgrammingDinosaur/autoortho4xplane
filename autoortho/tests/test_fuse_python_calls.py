@@ -19,6 +19,14 @@ from types import SimpleNamespace
 
 import pytest
 
+# autoortho_fuse's own imports, loaded for this system before copies of it are
+# run as another system's (AoImage, for one, picks its library by system_type).
+from autoortho import (  # noqa: F401
+    aoconfig, dds_fallback, debug_faults, diagnostics, disk_texture, flighttrack, getortho,
+    native_open, read_trace, streaming_options, texture_plan, tile_stream, time_exclusion,
+    wait_bands,
+)
+
 FUSE_PY = Path(__file__).resolve().parents[1] / "autoortho_fuse.py"
 WINFSP_DLL = r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll"
 
