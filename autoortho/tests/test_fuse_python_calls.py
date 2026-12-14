@@ -5,6 +5,10 @@ mfusepy lays out struct fuse_operations in libfuse 2's order (getattr,
 readlink, getdir); WinFsp's header has getattr, getdir, readlink. On Windows
 the mount offers no readlink, so neither slot holds one, and getattr follows
 links. The callbacks left in Python are counted by kind for STATS.
+
+On Windows the mount also offers no opendir or releasedir and keeps a
+folder's attributes for a second: a filter on some volumes opens the folder
+of every file opened through the mount point (segment A of texture opens).
 """
 import importlib.util
 import os
@@ -46,7 +50,8 @@ def _load(monkeypatch, system, env=None, library=WINFSP_DLL, stub=True):
             fuse_get_context=lambda: (0, 0, 0), _libfuse=SimpleNamespace(_name=library),
         ))
     monkeypatch.setattr(constants, "system_type", system)
-    for name in ("AO_FUSE_READLINK", "AO_FUSE_THREAD_COUNT", "AO_FUSE_FILE_INFO_TIMEOUT_MS"):
+    for name in ("AO_FUSE_READLINK", "AO_FUSE_THREAD_COUNT", "AO_FUSE_FILE_INFO_TIMEOUT_MS",
+                 "AO_FUSE_FOLDER_CALLBACKS", "AO_TRACE_READS"):
         monkeypatch.delenv(name, raising=False)
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
@@ -293,6 +298,144 @@ def test_shutdown_publishes_what_is_left(windows, monkeypatch):
     assert sent == [{"fuse_py_open_dsf": 1}]
 
 
+# -- folders on Windows -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("system, env, trace_reads, offered", [
+    ("linux", {}, False, True),
+    ("darwin", {}, False, True),
+    ("windows", {}, False, False),
+    ("windows", {"AO_FUSE_FOLDER_CALLBACKS": "1"}, False, True),
+    ("windows", {"AO_FUSE_FOLDER_CALLBACKS": "0"}, False, False),
+    ("windows", {}, True, True),  # they log under AO_TRACE_READS
+])
+def test_folder_callbacks_offered_everywhere_but_windows(windows, system, env, trace_reads,
+                                                         offered):
+    assert windows._folder_callbacks_offered(system, env, trace_reads) is offered
+    assert windows._folder_attrs_seconds(offered) == (0.0 if offered else 1.0)
+
+
+def test_windows_mount_leaves_opendir_and_releasedir_out(windows):
+    ao = windows.AutoOrtho.__new__(windows.AutoOrtho)
+    assert not _registered(ao, "opendir") and not _registered(ao, "releasedir")
+    assert _registered(ao, "readdir")
+    assert windows._folder_attrs_seconds() == 1.0
+    # They still answer as before when called.
+    assert ao.opendir("/textures") == 0 and ao.releasedir("/textures", 0) == 0
+
+
+@pytest.mark.parametrize("system, env", [
+    ("linux", {}), ("darwin", {}), ("windows", {"AO_FUSE_FOLDER_CALLBACKS": "1"}),
+    ("windows", {"AO_TRACE_READS": "1"}),
+])
+def test_folder_callbacks_kept_off_windows_or_when_asked(monkeypatch, system, env):
+    module = _load(monkeypatch, system, env)
+    ao = module.AutoOrtho.__new__(module.AutoOrtho)
+    assert _registered(ao, "opendir") and _registered(ao, "releasedir")
+    assert module._folder_attrs_seconds() == 0.0
+
+
+def _stats_counted(monkeypatch):
+    stats = []
+    real_stat, real_lstat = os.stat, os.lstat
+    monkeypatch.setattr(os, "stat", lambda p, *a, **k: (stats.append(p), real_stat(p, *a, **k))[1])
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: (stats.append(p), real_lstat(p, *a, **k))[1])
+    return stats
+
+
+def _keeping(module, root):
+    ao = _bare(module, root)
+    ao._folder_attrs_s = 1.0
+    ao._folder_attrs = {}
+    return ao
+
+
+def test_folder_attributes_are_kept_for_a_second(windows, tmp_path, monkeypatch):
+    calls = _counting(monkeypatch, windows)
+    (tmp_path / "textures").mkdir()
+    ao = _keeping(windows, tmp_path)
+    stats = _stats_counted(monkeypatch)
+    first = ao.getattr("/textures")
+    assert stat.S_ISDIR(first["st_mode"])
+    assert ao.getattr("/textures") == first and ao.getattr("/textures") == first
+    assert len(stats) == 1  # one stat, the rest from memory
+    assert _nonzero(calls.totals()) == {"getattr_folder": 3}
+    deadline, attrs = ao._folder_attrs["/textures"]
+    ao._folder_attrs["/textures"] = (deadline - 1.0, attrs)  # a second later
+    ao.getattr("/textures")
+    assert len(stats) == 2
+
+
+def test_files_and_missing_paths_are_not_kept(windows, tmp_path, monkeypatch):
+    (tmp_path / "plain.txt").write_bytes(b"x")
+    ao = _keeping(windows, tmp_path)
+    stats = _stats_counted(monkeypatch)
+    for _ in range(2):
+        assert ao.getattr("/plain.txt")["st_size"] == 1
+    assert len(stats) == 2
+    with pytest.raises(OSError):
+        ao.getattr("/gone")
+    assert set(ao._folder_attrs) == set()
+
+
+def test_without_keeping_every_folder_getattr_stats(windows, tmp_path, monkeypatch):
+    (tmp_path / "terrain").mkdir()
+    ao = _bare(windows, tmp_path)  # as a mount that offers the folder callbacks
+    stats = _stats_counted(monkeypatch)
+    for _ in range(3):
+        ao.getattr("/terrain")
+    assert len(stats) == 3
+
+
+def test_changes_through_the_mount_forget_kept_folders(windows, tmp_path):
+    (tmp_path / "a").mkdir()
+    ao = _keeping(windows, tmp_path)
+
+    ao.getattr("/a")
+    ao.mkdir("/b", 0o755)
+    assert ao._folder_attrs == {}
+    ao.getattr("/b")
+    ao.rename("/b", "/c")
+    assert ao._folder_attrs == {}
+    ao.getattr("/c")
+    ao.rmdir("/c")
+    assert ao._folder_attrs == {}
+    with pytest.raises(OSError):
+        ao.getattr("/c")
+
+
+def test_kept_folders_are_bounded(windows, tmp_path, monkeypatch):
+    monkeypatch.setattr(windows, "FOLDER_ATTRS_MAX", 3)
+    for name in "abcd":
+        (tmp_path / name).mkdir()
+    ao = _keeping(windows, tmp_path)
+    for name in "abc":
+        ao.getattr(f"/{name}")
+    assert len(ao._folder_attrs) == 3
+    ao.getattr("/d")  # full: starts over
+    assert list(ao._folder_attrs) == ["/d"]
+
+
+def test_kept_folder_answers_from_many_threads(windows, tmp_path):
+    (tmp_path / "textures").mkdir()
+    ao = _keeping(windows, tmp_path)
+    seen, errors = [], []
+
+    def ask():
+        try:
+            for _ in range(2000):
+                seen.append(stat.S_ISDIR(ao.getattr("/textures")["st_mode"]))
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors and len(seen) == 16000 and all(seen)
+
+
 # -- WinFsp's options for an A/B replay -----------------------------------------
 
 
@@ -376,3 +519,19 @@ def test_mfusepy_gives_winfsp_no_readlink(monkeypatch, env, readlink):
     # WinFsp's readlink slot: neither may hold a readlink unless asked for.
     assert ("readlink" in slots) is readlink
     assert "getdir" not in slots
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="WinFsp's layout")
+@pytest.mark.parametrize("env, folders", [({}, False), ({"AO_FUSE_FOLDER_CALLBACKS": "1"}, True)])
+def test_mfusepy_gives_winfsp_no_folder_callbacks(monkeypatch, env, folders):
+    try:
+        module = _load(monkeypatch, "windows", env, stub=False)
+    except (ImportError, OSError, EnvironmentError) as exc:
+        pytest.skip(f"mfusepy does not load here: {exc}")
+    ao = module.AutoOrtho.__new__(module.AutoOrtho)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # use_ns, on a bare instance
+        slots = _operations_slots(module, ao)
+    assert {"getattr", "open", "read", "readdir", "release"} <= slots
+    assert ("opendir" in slots) is folders
+    assert ("releasedir" in slots) is folders
