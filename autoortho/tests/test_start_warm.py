@@ -79,14 +79,22 @@ class FakeJob:
         self.done = threading.Event()
         self.end_reason = None
         self.raised = []
+        self.urgent = threading.Event()
+        self.running = False  # a whole build under way: cancel lets it finish
 
     def cancel(self, reason="cancelled"):
+        if self.running:
+            return False
         if not self.done.is_set():
             self.end_reason = reason
             self.done.set()
+        return None
 
-    def finish(self, built=True):
-        self.end_reason = "finished"
+    def hurry(self):
+        self.urgent.set()
+
+    def finish(self, built=True, reason="finished"):
+        self.end_reason = reason
         if built:
             self.tile.built.add(self.level)
         self.done.set()
@@ -137,6 +145,11 @@ class FakeGlue:
         self.busy = set()
         self.files = {}
         self.tight = False
+        self.withdrawn = []
+        self.moved = []
+        self.given_back = []
+        self.read_open = set()  # tile ids X-Plane holds open
+        self.queued_elsewhere = 0  # images of each request on their way for others
 
     def textures(self):
         return [(*texture, prep.lat, prep.lon) for texture, prep in self.preps.items()]
@@ -194,7 +207,27 @@ class FakeGlue:
         chunks = tile.grid(level)
         pending = [chunk for chunk in chunks if not chunk.ready.is_set()]
         self.requests.append((tile.id, level, priority, live, len(pending)))
-        return chunks, pending
+        return chunks, pending, max(0, len(pending) - self.queued_elsewhere)
+
+    def withdraw(self, tile, level, chunks, low, high):
+        self.withdrawn.append((tile.id, level, None if chunks is None else len(chunks), low, high))
+        return 0 if chunks is None else len(chunks)
+
+    def reading(self, tile):
+        return tile.id in self.read_open
+
+    def raise_job(self, job, build_priority, chunk_priority):
+        self.moved.append((job.tile.id, build_priority, chunk_priority))
+        job.build_priority = min(job.build_priority, build_priority)
+        job.chunk_priority = min(job.chunk_priority, chunk_priority)
+        return True
+
+    def hurry(self, job):
+        job.hurry()
+
+    def give_back(self, job):
+        self.given_back.append((job.tile.id, job.level))
+        return True
 
     def whole_ready(self, tile, level):
         if level >= 1 and tile.exact0:
@@ -266,8 +299,8 @@ def test_the_switches(environ, on):
 def test_tunables_and_their_defaults():
     s = start_focus.WarmSettings({})
     assert (s.heavy_jobs, s.fine_cap, s.ring_cap) == (8, 2048, 512)
-    assert s.priorities == (36, 37, 38, 39) and s.ring_priority == 42
-    assert s.rest_priority == 45
+    assert s.priorities == (36, 44, 45, 46) and s.ring_priority == 47
+    assert s.rank_spread == 8
     assert s.replan_m == 1500.0 and s.window_s == 60.0
     assert not s.idle_warm
     s = start_focus.WarmSettings({
@@ -276,6 +309,7 @@ def test_tunables_and_their_defaults():
     })
     assert (s.heavy_jobs, s.fine_cap, s.ring_cap) == (3, 100, 50)
     assert s.priorities == (20, 21, 22, 23) and s.ring_priority == 40
+    assert s.rank_spread == 1  # no room between levels 0 and 1: one priority
     assert s.replan_m == 3000.0
     # A wrong value keeps the default.
     assert start_focus.WarmSettings({"AO_START_WARM_CAPS": "x"}).fine_cap == 2048
@@ -289,7 +323,14 @@ def test_the_planned_work_goes_behind_every_read_and_ahead_of_the_read_ahead():
     # X-Plane's far reads, with the most the distance adds once a
     # position is known (getortho: spatial priority / 20).
     assert far + 5 < min(s.priorities)
-    assert max(s.priorities) < s.ring_priority < s.rest_priority < getortho.PRIORITY_READ_AHEAD
+    assert max(s.priorities) < s.ring_priority < getortho.PRIORITY_READ_AHEAD
+    # The level-0 builds by plan rank stay ahead of level 1.
+    warm = _warm(FakeGlue([]))
+    assert warm._build_priorities(0) == (warm.PLAN_BUILD_PRIORITY, 36)
+    assert warm._build_priorities(100) == (warm.PLAN_BUILD_PRIORITY + 7, 43)
+    assert warm._build_priorities(100)[1] < s.priorities[1]
+    assert warm._light_build_priority() > warm._build_priorities(100)[0]
+    assert warm._light_build_priority() < getortho.PRIORITY_READ_AHEAD
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +470,7 @@ def test_the_memory_budget_leaves_the_farthest_fine_textures_out():
     focus = _centre()
     prepared = _ring(2)
     fine, _ring_, _over = start_focus.plan(focus, prepared, _mip_for)
-    one = fine[0][2].chain_bytes(0)
+    one = fine[0][2].memory_bytes(0)
     fine2, _ring2, over = start_focus.plan(
         focus, prepared, _mip_for, memory_bytes=int(one * 1.5)
     )
@@ -481,7 +522,8 @@ def test_level0_is_built_whole_at_a_speculative_priority_in_the_live_lane():
     # Never a live build: those paint the images that have not come.
     assert job.build_priority == warm.PLAN_BUILD_PRIORITY > getortho.PRIORITY_LIVE
     assert job.chunk_priority == s.priorities[0]
-    assert job.rest_priority == s.rest_priority
+    # The images of the rows it builds next only: no rest in the live lane.
+    assert job.rest_priority is None
     assert warm.counts["start_jobs_started_l0"] == 1
     assert warm.counts["start_planned_l0"] == 1
 
@@ -502,6 +544,7 @@ def test_after_level0_the_coarser_levels_are_halved_from_it():
     warm.run_once()
     assert warm.counts["start_jobs_finished_l0"] == 1
     assert warm.counts["start_jobs_finished_l1"] == 1
+    assert warm.counts["start_levels_built_l0"] == warm.counts["start_levels_built_l1"] == 1
     assert len(glue.jobs) == 2
 
 
@@ -524,7 +567,7 @@ def test_a_planned_level1_texture_asks_for_its_images_then_builds_the_level():
     warm.run_once()
     whole = [job for job in glue.jobs if job.tile is tile]
     assert [job.level for job in whole] == [target]
-    assert whole[0].build_priority == warm.PLAN_BUILD_PRIORITY
+    assert whole[0].build_priority == warm._light_build_priority()
 
 
 def test_no_whole_build_while_a_read_builds_rows_of_the_level():
@@ -726,9 +769,9 @@ def test_reads_are_counted_ready_waited_or_not_started():
     assert warm.on_level_read(other, 1, built=False, whole=False, priority=0) == "unstarted"
     assert warm.on_level_read(other, 2, built=True, whole=True, priority=12) == "ready"
     assert warm.on_level_read(other, 3, built=False) is None
-    assert warm.counts["start_reads_waited_l0"] == 1
-    assert warm.counts["start_reads_unstarted_l1"] == 1
-    assert warm.counts["start_reads_ready_l2"] == 1
+    assert warm.counts["start_python_reads_waited_l0"] == 1
+    assert warm.counts["start_python_reads_unstarted_l1"] == 1
+    assert warm.counts["start_python_reads_ready_l2"] == 1
 
 
 def test_a_read_of_a_level_not_started_starts_it_at_the_reads_priority():
@@ -742,7 +785,7 @@ def test_a_read_of_a_level_not_started_starts_it_at_the_reads_priority():
     # past the planned caps.
     assert [r[1] for r in asked] == [1, 2, 3, 4]
     assert all(r[2] == 1 for r in asked)
-    assert warm.counts["start_reads_adopted_l1"] == 1
+    assert warm.counts["start_python_reads_adopted_l1"] == 1
     # Its level is X-Plane's to build, row by row: no whole build.
     tile.settle(1)
     warm.run_once()
@@ -783,8 +826,8 @@ def test_a_whole_level_is_adopted_once_and_a_built_one_not_at_all():
     warm.on_level_read(tile, 2, built=True, whole=True, priority=12)
     warm.on_level_read(tile, 1, built=False, whole=False, priority=0)
     warm.on_level_read(tile, 1, built=False, whole=False, priority=0)
-    assert warm.counts["start_reads_adopted_l1"] == 1
-    assert "start_reads_adopted_l2" not in warm.counts
+    assert warm.counts["start_python_reads_adopted_l1"] == 1
+    assert "start_python_reads_adopted_l2" not in warm.counts
 
 
 def test_reads_start_nothing_with_the_switch_off():
@@ -880,9 +923,20 @@ def test_prefetch_switched_off_ends_the_work_and_keeps_the_focus():
     glue.is_allowed = False
     warm.run_once()
     assert glue.jobs[0].end_reason == "prefetch_off"
+    assert glue.withdrawn and glue.withdrawn[0][:3] == (_prep().key, 0, None)
     glue.is_allowed = True
     warm.run_once()
     assert warm.estimate.focus is not None
+    # Planned again around the same focus: the work goes on.
+    assert len(glue.jobs) == 2 and not glue.jobs[1].done.is_set()
+    assert warm.counts["start_plans_again"] == 1
+    assert warm.counts["start_focus_set"] == 1
+    # The start ending does not plan again.
+    glue.is_starting = False
+    warm.run_once()
+    glue.is_starting = True
+    warm.run_once()
+    assert warm.estimate.due() is None and len(glue.jobs) == 2
 
 
 def test_the_thread_starts_and_stops():
@@ -940,66 +994,216 @@ def test_a_start_build_is_never_a_live_build(monkeypatch):
 
 def test_a_cancelled_start_build_never_runs():
     calls = []
-    tile = types.SimpleNamespace(_build_level_exact=lambda *a: calls.append(a) or True)
+    tile = types.SimpleNamespace(
+        _build_level_exact=lambda *a, **k: calls.append((a, k)) or True
+    )
     job = getortho._StartLevelBuild(tile, 1, 2)
-    job.cancel("start_ended")
+    assert job.cancel("start_ended") is True
     job.run()
     assert calls == [] and job.done.is_set() and job.end_reason == "start_ended"
+    job = getortho._StartLevelBuild(tile, 1, 2, thread_cap=3)
+    job.run()
+    ((args, kwargs),) = calls
+    assert args == (1, 2) and job.end_reason == "finished"
+    # Its slot goes as a live build's once a read waits for it.
+    assert kwargs == {"urgent": job.urgent, "thread_cap": 3}
+    assert not job.urgent.is_set()
+    job.hurry()
+    assert job.urgent.is_set()
+
+
+def test_a_start_build_finds_a_build_under_way_busy():
+    tile = types.SimpleNamespace(_build_level_exact=lambda *a, **k: None)
     job = getortho._StartLevelBuild(tile, 1, 2)
     job.run()
-    assert calls == [(1, 2)] and job.end_reason == "finished"
+    assert job.end_reason == "busy"
 
 
-def test_the_scheduler_names_the_jobs_download_purpose(monkeypatch):
+def test_a_start_build_under_way_is_not_stopped():
+    started, release = threading.Event(), threading.Event()
+
+    def build(*a, **k):
+        started.set()
+        release.wait(5)
+        return True
+
+    job = getortho._StartLevelBuild(types.SimpleNamespace(_build_level_exact=build), 1, 2)
+    thread = threading.Thread(target=job.run)
+    thread.start()
+    assert started.wait(5)
+    assert job.running and job.cancel("replanned") is False
+    release.set()
+    thread.join(5)
+    assert job.end_reason == "finished"
+
+
+class _Level0Grid:
+    zoom, width, closed = 17, 2, False
+
+    def __init__(self, height):
+        self.height = height
+
+    def ensure_rows(self, start, end):
+        return [types.SimpleNamespace(row=r, ready=FakeEvent()) for r in range(start, end + 1)]
+
+
+class _Level0Tile:
+    """A tile the row scheduler builds level 0 of (its requests recorded)."""
+
+    max_zoom = 17
+    _closed = False
+    refs = 0
+
+    def __init__(self, seen, rows=20):
+        self.id = f"t{len(seen)}"
+        self.seen = seen
+        self._lock = threading.RLock()
+        self._read_ahead_zooms = set()
+        self._row_ahead_jobs = {}
+        self.dds = types.SimpleNamespace(
+            mipmap_list=[types.SimpleNamespace(retrieved=False, length=100 * rows)]
+        )
+        self.coordinator = getortho.MipmapBuildCoordinator(rows)
+        self.grid = _Level0Grid(rows)
+
+    def _get_mipmap_build_coordinator(self, mipmap):
+        return self.coordinator
+
+    def _get_chunk_grid(self, zoom):
+        return self.grid
+
+    def _request_row_images(self, chunks, priority, **kwargs):
+        self.seen.append(("rows", [c.row for c in chunks], priority, kwargs))
+        return len(chunks)
+
+    def _queue_level_rows(self, grid, first_row, priority, **kwargs):
+        self.seen.append(("rest", first_row, priority, kwargs))
+
+
+@pytest.fixture
+def level0_scheduler(monkeypatch):
     monkeypatch.setattr(
         getortho, "_get_native_dds",
         lambda: types.SimpleNamespace(build_partial_mipmap=object()),
     )
-    seen = []
-
-    class Grid:
-        zoom, width, height, closed = 17, 2, 4, False
-
-        def ensure_rows(self, start, end):
-            return [types.SimpleNamespace(row=r, ready=FakeEvent()) for r in range(start, end + 1)]
-
-    class Tile_:
-        id = "t"
-        max_zoom = 17
-        _closed = False
-        refs = 0
-        _lock = threading.RLock()
-        _read_ahead_zooms = set()
-        _row_ahead_jobs = {}
-        dds = types.SimpleNamespace(mipmap_list=[types.SimpleNamespace(retrieved=False, length=400)])
-        coordinator = getortho.MipmapBuildCoordinator(4)
-
-        def _get_mipmap_build_coordinator(self, mipmap):
-            return self.coordinator
-
-        def _get_chunk_grid(self, zoom):
-            return Grid()
-
-        def _request_row_images(self, chunks, priority, **kwargs):
-            seen.append(("rows", priority, kwargs))
-            return len(chunks)
-
-        def _queue_level_rows(self, grid, first_row, priority, **kwargs):
-            seen.append(("rest", priority, kwargs))
-
     scheduler = getortho.RowAheadScheduler(workers=1)
     monkeypatch.setattr(scheduler, "_ensure_workers_locked", lambda: None)
-    tile = Tile_()
+    yield scheduler
+    scheduler.stop()
+
+
+def _next_request(scheduler, job):
+    with scheduler._cond:
+        task = scheduler._task_for_locked(job)
+    assert task is not None and task[0] == "request"
+    scheduler._request(job, task[2], task[3])
+    return task
+
+
+def test_the_scheduler_names_the_jobs_download_purpose(level0_scheduler):
+    scheduler = level0_scheduler
+    seen = []
+    tile = _Level0Tile(seen)
     job = scheduler.start(tile, 0, priority=2, chunk_priority=36, rest_priority=45,
-                          reason="start", purpose="start")
-    scheduler._request(job, [0], True)
-    assert seen == [("rows", 36, {"purpose": "start"}), ("rest", 45, {"purpose": "start"})]
+                          window=2, reason="start", purpose="start")
+    _next_request(scheduler, job)
+    assert seen == [
+        ("rows", [0], 36, {"purpose": "start"}),
+        ("rows", [1], 36, {"purpose": "start"}),
+        ("rest", 2, 45, {"purpose": "start"}),
+    ]
+    assert job.rest_queued
     seen.clear()
-    other = types.SimpleNamespace(**{k: getattr(job, k) for k in ("tile", "mipmap", "order", "chunk_priority", "rest_priority")}, purpose=None)
+    other = types.SimpleNamespace(
+        **{k: getattr(job, k) for k in ("tile", "mipmap", "order", "chunk_priority",
+                                        "rest_priority", "state", "PENDING")},
+        purpose=None,
+    )
     scheduler._watch = lambda *a: None
     scheduler._request(other, [1], True)
-    assert seen == [("rows", 36, {}), ("rest", 45, {})]
-    scheduler.stop()
+    assert seen == [("rows", [1], 36, {}), ("rest", 2, 45, {})]
+
+
+def test_a_window_only_level0_job_queues_no_rest_until_a_read_wants_it(level0_scheduler):
+    """The start warm's planned level 0: the images of the rows it builds
+    next only, so its outstanding images stay within the warm's cap."""
+    scheduler = level0_scheduler
+    seen = []
+    tile = _Level0Tile(seen)
+    job = scheduler.start(tile, 0, priority=2, chunk_priority=36, rest_priority=None,
+                          window=2, reason="start", purpose="start")
+    assert 17 in tile._read_ahead_zooms  # the reads leave the rest to the job
+    _next_request(scheduler, job)
+    assert [entry[0] for entry in seen] == ["rows", "rows"]
+    assert not job.rest_queued
+    seen.clear()
+    # X-Plane reads row 0: the rest is asked for at the read-ahead's priority.
+    assert scheduler.note_read(tile, 0, 0, 0) == "unbuilt"
+    assert job.rest_priority == getortho.PRIORITY_READ_AHEAD
+    _next_request(scheduler, job)
+    assert seen == [
+        ("rows", [2], 36, {"purpose": "start"}),
+        ("rest", 3, getortho.PRIORITY_READ_AHEAD, {"purpose": "start"}),
+    ]
+    assert job.rest_queued
+
+
+def test_a_window_only_job_raised_by_a_read_request_queues_the_rest(level0_scheduler):
+    scheduler = level0_scheduler
+    seen = []
+    tile = _Level0Tile(seen)
+    job = scheduler.start(tile, 0, priority=2, chunk_priority=36, rest_priority=None,
+                          window=2, reason="start", purpose="start")
+    _next_request(scheduler, job)
+    seen.clear()
+    # The warm raises it for a read: the same job, the rest at 50.
+    assert scheduler.start(tile, 0, priority=1, chunk_priority=1, rest_priority=50,
+                           reason="start") is job
+    assert (job.priority, job.chunk_priority, job.rest_priority) == (1, 1, 50)
+    assert job.saved is None  # its own job: nothing to give back
+    _next_request(scheduler, job)
+    assert seen == [("rest", 2, 50, {"purpose": "start"})]
+
+
+def test_a_window_only_job_that_ends_leaves_the_rest_to_the_reads(level0_scheduler):
+    scheduler = level0_scheduler
+    tile = _Level0Tile([])
+    job = scheduler.start(tile, 0, priority=2, chunk_priority=36, rest_priority=None,
+                          reason="start")
+    job.cancel("replanned")
+    assert job.done.is_set()
+    assert 17 not in tile._read_ahead_zooms
+
+
+def test_a_reads_job_the_warm_made_whole_gets_its_lead_back(level0_scheduler):
+    scheduler = level0_scheduler
+    tile = _Level0Tile([])
+    job = scheduler.start(tile, 0, priority=getortho.PRIORITY_ROW_AHEAD, chunk_priority=10,
+                          max_lead=4, follow_reads=True, reason="read", read_front=0)
+    glue = getortho._StartWarmGlue()
+    # The warm's request (build_level_ahead): whole, more urgent.
+    assert scheduler.start(tile, 0, priority=1, chunk_priority=1, rest_priority=50,
+                           follow_reads=False, reason="start") is job
+    assert (job.follow_reads, job.max_lead, job.chunk_priority) == (False, None, 1)
+    assert glue.give_back(job)  # through the job's own scheduler
+    assert (job.follow_reads, job.max_lead, job.priority, job.chunk_priority) == (
+        True, 4, getortho.PRIORITY_ROW_AHEAD, 10
+    )
+    assert not scheduler.restore(job)  # once
+    assert glue.give_back(object()) is False
+
+
+def test_a_planned_level0_job_moves_up_but_never_down(level0_scheduler):
+    scheduler = level0_scheduler
+    tile = _Level0Tile([])
+    job = scheduler.start(tile, 0, priority=5, chunk_priority=40, rest_priority=None,
+                          reason="start")
+    assert getortho._StartWarmGlue().raise_job(job, 3, 38)
+    assert (job.priority, job.chunk_priority) == (3, 38)
+    scheduler.raise_job(job, 9, 45)
+    assert (job.priority, job.chunk_priority) == (3, 38)
+    job.cancel()
+    assert not scheduler.raise_job(job, 2, 36)
 
 
 @pytest.fixture
@@ -1083,8 +1287,9 @@ def test_the_glue_asks_for_a_levels_images_in_the_live_lane(real_tile, monkeypat
     )
     monkeypatch.setattr(getortho, "_batch_read_cache_files", lambda paths: {})
     glue = getortho._StartWarmGlue()
-    chunks, pending = glue.request(tile, 2, 37, True)
+    chunks, pending, asked = glue.request(tile, 2, 37, True)
     assert len(chunks) == glue.level_images(tile, 2) == len(pending) == len(submitted)
+    assert asked == len(submitted)
     for chunk in submitted:
         assert chunk.priority == 37 and chunk.prefetch is False
         assert chunk.fetch_purpose == "start"
@@ -1155,3 +1360,594 @@ def test_levels_the_file_holds_are_installed_not_built(real_tile, monkeypatch):
     assert getortho._StartWarmGlue().at_hand(tile, 2)
     assert tile._build_level_exact(1, 2)
     assert installed == [(2, "start"), (1, "start")]
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: ranks, withdrawn images, ends, memory, late textures, counters
+# ---------------------------------------------------------------------------
+
+def test_the_planned_level0_builds_go_nearest_first_by_rank():
+    prepared = [_prep(ROW, COL + 16 * i) for i in range(0, 5)]
+    glue = FakeGlue(prepared)
+    glue.mip_for = lambda distance, size: 0
+    warm = _warm(glue, AO_START_WARM_HEAVY="3", AO_START_WARM_CAPS="100000,512")
+    _level0_read(warm)
+    warm.run_once()
+    jobs = _jobs_at(glue, 0)
+    assert [job.tile.id for job in jobs] == [p.key for p in prepared[:3]]
+    assert [(job.build_priority, job.chunk_priority) for job in jobs] == [
+        (2, 36), (3, 37), (4, 38)
+    ]
+    assert all(job.rest_priority is None for job in jobs)
+    jobs[0].finish()
+    warm.run_once()
+    # The ones behind move up; the next one goes behind them.
+    assert glue.moved == [(prepared[1].key, 2, 36), (prepared[2].key, 3, 37)]
+    new = _jobs_at(glue, 0)[3]
+    assert new.tile.id == prepared[3].key
+    assert (new.build_priority, new.chunk_priority) == (4, 38)
+    assert warm.counts["start_jobs_moved_up_l0"] == 2
+    warm.run_once()
+    assert len(glue.moved) == 2  # once
+
+
+def test_dropped_work_takes_its_waiting_images_back():
+    prepared = [_prep(ROW, COL), _prep(ROW, COL + 32)]
+    glue = FakeGlue(prepared)
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    far = prepared[1].key
+    target = warm._items[far].target
+    images = glue.level_images(glue.tiles[far], target)
+    glue.is_starting = False
+    warm.run_once()
+    low, high = 36, 47
+    assert (prepared[0].key, 0, None, low, high) in glue.withdrawn
+    assert (far, target, images, low, high) in glue.withdrawn
+    assert warm.counts[f"start_images_withdrawn_l{target}"] == images
+
+
+def test_a_moved_plan_takes_back_what_it_dropped():
+    clock = Clock()
+    west = [_prep(ROW, COL)]
+    east = [_prep(ROW, COL + 16 * 21)]
+    glue = FakeGlue(west + east)
+    glue.mip_for = lambda distance, size: 0 if distance < 30_000 else 9
+    warm = _warm(glue, clock=clock)
+    _level0_read(warm)
+    warm.run_once()
+    clock.now += 61
+    _level0_read(warm, col=COL + 16 * 21)
+    warm.run_once()
+    assert [entry[:3] for entry in glue.withdrawn] == [(west[0].key, 0, None)]
+
+
+def test_a_reads_job_made_whole_is_given_back_when_the_start_ends():
+    prep = _prep()
+    glue = FakeGlue([prep])
+    warm = _warm(glue)
+    tile = glue.tile(prep)
+    read_job = FakeJob(tile, 0, 1, 0, 50)
+    read_job.reason = "read"
+    tile.jobs[0] = read_job
+    _level0_read(warm)
+    warm.run_once()
+    step = warm._items[prep.key].steps[0]
+    assert step.job is read_job and not step.owned
+    assert warm.counts["start_jobs_raised_l0"] == 1
+    glue.is_starting = False
+    warm.run_once()
+    assert glue.given_back == [(prep.key, 0)]
+    assert not read_job.done.is_set()  # the read's: it goes on
+    assert glue.withdrawn == []  # its images are the read's
+    assert glue.released == []  # held until it ends
+    read_job.finish()
+    warm.run_once()
+    assert glue.released == [(prep.key, None)]
+
+
+def test_memory_tight_is_counted_once_per_texture_and_waits_idle():
+    glue = FakeGlue(_ring(2))
+    glue.tight = True
+    warm = _warm(glue)
+    _level0_read(warm)
+    delays = [warm.run_once() for _ in range(25)]
+    assert warm._order and glue.tiles == {}
+    assert warm.counts["start_items_memory_tight"] == len(warm._order)
+    assert set(delays) == {warm.IDLE_S}
+    glue.tight = False
+    assert warm.run_once() == warm.TICK_S
+    assert glue.jobs
+
+
+def test_memory_tight_lets_go_of_finished_textures_nobody_reads():
+    prepared = [_prep(ROW, COL), _prep(ROW, COL + 16)]
+    glue = FakeGlue(prepared)
+    glue.mip_for = lambda distance, size: 0
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    for tile in glue.tiles.values():
+        tile.built.update({1, 2, 3})
+    for job in list(glue.jobs):
+        job.finish()
+    warm.run_once()
+    assert all(item.done and item.held for item in warm._items.values())
+    assert glue.released == []  # kept for X-Plane's reads
+    glue.read_open = {prepared[0].key}
+    glue.tight = True
+    warm.run_once()
+    assert glue.released == [(prepared[1].key, 0)]
+    assert warm.counts["start_holds_let_go_memory_tight"] == 1
+
+
+def test_textures_loaded_after_the_plan_join_it():
+    clock = Clock()
+    first = _prep()
+    glue = FakeGlue([first])
+    warm = _warm(glue, clock=clock)
+    _level0_read(warm)
+    warm.run_once()
+    late = _prep(ROW, COL + 16)  # the neighbour, its .ter opened later
+    glue.preps[late.texture] = late
+    warm.run_once()
+    assert late.key not in warm._items  # looked for once a second
+    clock.now += warm.PREPARE_EVERY_S
+    warm.run_once()
+    assert late.key in warm._items and warm.plans == 1
+    assert warm.counts["start_planned_late_l0"] == 1
+    assert late.key in {job.tile.id for job in glue.jobs}
+
+
+def test_late_textures_stay_within_the_memory_budget():
+    clock = Clock()
+    first = _prep()
+    glue = FakeGlue([first])
+    budget = first.memory_bytes(0) + 1
+    warm = _warm(glue, clock=clock, AO_START_WARM_MEMORY_MB=str(budget / (1 << 20)))
+    _level0_read(warm)
+    warm.run_once()
+    late = _prep(ROW, COL + 16)
+    glue.preps[late.texture] = late
+    clock.now += warm.PREPARE_EVERY_S
+    warm.run_once()
+    assert late.key not in warm._items
+    assert warm.counts["start_planned_over_budget"] == 1
+
+
+def test_the_memory_budget_counts_the_images_too():
+    prep = _prep()
+    assert prep.memory_bytes(0) == (
+        prep.chain_bytes(0) + 1024 * start_focus.IMAGE_BYTES
+    )
+    assert prep.memory_bytes(2) == prep.chain_bytes(2) + 64 * start_focus.IMAGE_BYTES
+
+
+def test_a_whole_build_that_found_the_level_busy_is_tried_again():
+    prep = _prep(ROW, COL + 32)
+    glue = FakeGlue([_prep(), prep])
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    target = warm._items[prep.key].target
+    tile = glue.tiles[prep.key]
+    tile.settle(target)
+    warm.run_once()
+    (job,) = [job for job in glue.jobs if job.tile is tile]
+    job.finish(built=False, reason="busy")
+    warm.run_once()
+    warm.run_once()
+    jobs = [job for job in glue.jobs if job.tile is tile]
+    assert [job.level for job in jobs] == [target, target]
+    assert warm.counts[f"start_whole_deferred_l{target}"] == 1
+    assert f"start_jobs_ended_busy_l{target}" not in warm.counts
+
+
+def test_a_level_a_read_keeps_building_is_deferred_once():
+    prep = _prep(ROW, COL + 32)
+    glue = FakeGlue([_prep(), prep])
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    target = warm._items[prep.key].target
+    glue.busy.add((prep.key, target))
+    glue.tiles[prep.key].settle(target)
+    for _ in range(10):
+        warm.run_once()
+    assert warm.counts[f"start_whole_deferred_l{target}"] == 1
+
+
+def test_a_read_of_a_level_built_whole_hurries_its_build():
+    prep = _prep(ROW, COL + 32)
+    glue = FakeGlue([_prep(), prep])
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    target = warm._items[prep.key].target
+    tile = glue.tiles[prep.key]
+    tile.settle(target)
+    warm.run_once()
+    (job,) = [job for job in glue.jobs if job.tile is tile]
+    assert not job.urgent.is_set()
+    warm.on_level_read(tile, target, built=False, whole=False, priority=12)
+    warm.run_once()
+    assert job.urgent.is_set()
+    assert warm.counts[f"start_builds_hurried_l{target}"] == 1
+
+
+def test_a_level0_read_does_not_hurry_a_coarser_whole_build():
+    prep = _prep(ROW, COL + 32)
+    glue = FakeGlue([_prep(), prep])
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    target = warm._items[prep.key].target
+    tile = glue.tiles[prep.key]
+    tile.settle(target)
+    warm.run_once()
+    (job,) = [job for job in glue.jobs if job.tile is tile]
+    warm.on_level_read(tile, 0, built=False, whole=False, priority=0)
+    warm.run_once()
+    assert not job.urgent.is_set()
+
+
+def test_the_images_of_a_texture_xplane_reads_stay_queued():
+    prep = _prep()
+    glue = FakeGlue([prep])
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    warm.on_level_read(glue.tiles[prep.key], 0, built=False, whole=False, priority=0)
+    warm.run_once()
+    glue.is_starting = False
+    warm.run_once()
+    assert glue.jobs[0].end_reason == "start_ended"
+    assert glue.withdrawn == []
+
+
+def test_a_raise_keeps_the_job_it_gets():
+    prep = _prep()
+    glue = FakeGlue([prep])
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    tile = glue.tiles[prep.key]
+    other = FakeJob(tile, 0, 1, 1, 50)
+    other.reason = "read"
+    glue.start_job = lambda *args: other
+    warm.on_level_read(tile, 0, built=False, whole=False, priority=0)
+    warm.run_once()
+    step = warm._items[prep.key].steps[0]
+    assert step.job is other and not step.owned
+    assert warm.counts["start_jobs_raised_by_read_l0"] == 1
+
+
+def test_a_dropped_whole_build_under_way_is_counted_when_it_ends():
+    prep = _prep(ROW, COL + 32)
+    glue = FakeGlue([_prep(), prep])
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    target = warm._items[prep.key].target
+    tile = glue.tiles[prep.key]
+    tile.settle(target)
+    warm.run_once()
+    (job,) = [job for job in glue.jobs if job.tile is tile]
+    job.running = True
+    glue.is_starting = False
+    warm.run_once()
+    assert f"start_jobs_ended_start_ended_l{target}" not in warm.counts
+    assert (prep.key, None) not in glue.released  # held until it ends
+    job.running = False
+    job.finish()
+    warm.run_once()
+    assert warm.counts[f"start_jobs_finished_l{target}"] == 1
+    assert warm.counts[f"start_levels_built_l{target}"] == 1
+    assert (prep.key, None) in glue.released
+
+
+def test_a_level0_job_that_finishes_with_rows_left_is_not_counted_built():
+    glue = FakeGlue([_prep()])
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    glue.jobs[0].finish(built=False)
+    warm.run_once()
+    assert warm.counts["start_jobs_finished_l0"] == 1
+    assert "start_levels_built_l0" not in warm.counts
+
+
+def test_images_on_their_way_for_others_are_not_counted_asked():
+    prep = _prep(ROW, COL + 32)
+    glue = FakeGlue([prep])
+    glue.queued_elsewhere = 10
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    target = warm._items[prep.key].target
+    images = glue.level_images(glue.tiles[prep.key], target)
+    assert warm.counts[f"start_images_asked_l{target}"] == images - 10
+
+
+def test_the_level0_focus_averages_across_the_antimeridian():
+    estimate = start_focus.FocusEstimate(clock=Clock())
+    estimate.note_read(ROW, 0, ZOOM, 8192, 0)
+    estimate.note_read(ROW, (1 << ZOOM) - 16, ZOOM, 8192, 0)
+    _lat, lon = estimate.focus
+    assert abs(abs(lon) - 180.0) < 0.1
+
+
+def test_stop_never_ends_the_start_beside_a_round_under_way():
+    entered, release = threading.Event(), threading.Event()
+    glue = FakeGlue([_prep()])
+    warm = _warm(glue)
+    _level0_read(warm)
+    warm.run_once()
+    (job,) = glue.jobs
+
+    def slow():
+        entered.set()
+        release.wait(5)
+        return True
+
+    glue.allowed = slow
+    thread = warm.start()
+    assert entered.wait(5)
+    warm.stop(timeout=0.05)
+    assert job.end_reason is None  # the round under way ends it as it leaves
+    release.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert job.end_reason == "stopped"
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: getortho's side
+# ---------------------------------------------------------------------------
+
+def test_a_whole_build_never_takes_a_level_a_read_builds_rows_of():
+    coordinator = getortho.MipmapBuildCoordinator(4)
+    action, revision = coordinator.begin_partial(0, 0, getortho.time.monotonic())
+    assert action == "build"
+    assert coordinator.begin_full_if_idle() == ("busy", None)
+    assert coordinator.can_commit_partial(revision)  # the read's rows still go in
+    coordinator.finish_partial(0, 0, revision, True)
+    action, whole = coordinator.begin_full_if_idle()
+    assert action == "build"
+    assert coordinator.begin_full_if_idle() == ("busy", None)
+    coordinator.finish_full(whole, True)
+    assert coordinator.begin_full_if_idle()[0] == "complete"
+
+
+def test_a_read_that_waits_for_a_start_build_raises_it():
+    coordinator = getortho.MipmapBuildCoordinator(4)
+    urgent = threading.Event()
+    action, revision = coordinator.begin_full_if_idle(urgent=urgent)
+    assert action == "build"
+    # One that cannot wait does not raise it.
+    assert coordinator.begin_full(getortho.time.monotonic()) == ("timeout", None)
+    assert not urgent.is_set()
+    results = []
+    reader = threading.Thread(
+        target=lambda: results.append(
+            coordinator.begin_partial(0, 0, getortho.time.monotonic() + 5)
+        )
+    )
+    reader.start()
+    assert urgent.wait(5)
+    coordinator.finish_full(revision, True)
+    reader.join(5)
+    assert results == [("covered", revision)]
+    # A whole read waiting raises it too.
+    coordinator = getortho.MipmapBuildCoordinator(4)
+    urgent = threading.Event()
+    _action, revision = coordinator.begin_full_if_idle(urgent=urgent)
+    reader = threading.Thread(
+        target=lambda: coordinator.begin_full(getortho.time.monotonic() + 5)
+    )
+    reader.start()
+    assert urgent.wait(5)
+    coordinator.finish_full(revision, False)
+    reader.join(5)
+
+
+def test_an_exact_build_is_busy_beside_a_reads_rows(real_tile):
+    coordinator = real_tile._get_mipmap_build_coordinator(1)
+    action, revision = coordinator.begin_partial(0, 0, getortho.time.monotonic())
+    assert action == "build"
+    assert real_tile._build_level_exact(1, 2) is None
+    assert coordinator.can_commit_partial(revision)
+    coordinator.finish_partial(0, 0, revision, False)
+
+
+def test_an_exact_build_takes_its_slot_behind_the_reads(real_tile, monkeypatch):
+    seen = {}
+
+    def build(mipmap, time_budget, **kwargs):
+        seen.update(kwargs, mipmap=mipmap)
+        return False
+
+    monkeypatch.setattr(real_tile, "_try_native_mipmap_build", build)
+    urgent = threading.Event()
+    assert real_tile._build_level_exact(1, 5, urgent=urgent, thread_cap=3) is False
+    assert seen == {
+        "mipmap": 1, "maxwait": 0.0, "build_priority": 5, "thread_cap": 3,
+        "urgent": urgent, "exact": True,
+    }
+    coordinator = real_tile._get_mipmap_build_coordinator(1)
+    assert coordinator.state == getortho.MipmapBuildCoordinator.IDLE
+
+
+def _painted_level_native(tile, level):
+    levels = tile.dds.mipmap_list
+    count = tile.dds.smallest_mm - level + 1
+    datas = [b"\x11" * levels[level + i].length for i in range(count)]
+    result = types.SimpleNamespace(
+        success=True, data=datas[0], mipmap_count=count,
+        get_mipmap_data=lambda i: datas[i],
+    )
+    return types.SimpleNamespace(
+        build_single_mipmap=lambda *a, **k: result,
+        build_all_mipmaps_native=lambda *a, **k: result,
+    )
+
+
+def test_an_exact_build_installs_nothing_with_an_image_that_does_not_decode(
+    real_tile, monkeypatch
+):
+    tile = real_tile
+    level = 1
+    for chunk in tile._get_chunk_grid(tile.max_zoom - level).ensure_all():
+        chunk.set_cached_data(b"jpeg")
+    native = _painted_level_native(tile, level)
+    monkeypatch.setattr(getortho, "_get_native_dds", lambda: native)
+    monkeypatch.setattr(getortho, "_batch_read_cache_files", lambda paths: {})
+    monkeypatch.setattr(getortho, "painted_missing_chunks", lambda *a, **k: [0])
+    monkeypatch.setattr(tile, "_confirm_corrupt_chunks", lambda corrupt, get: corrupt)
+    monkeypatch.setattr(tile, "_derive_levels_from_mm0", lambda *a, **k: False)
+    levels = tile.dds.mipmap_list
+    assert tile._build_level_exact(level, 2) is False
+    assert not levels[level].retrieved and level not in tile._green_mipmaps
+    coordinator = tile._get_mipmap_build_coordinator(level)
+    assert coordinator.state == getortho.MipmapBuildCoordinator.IDLE
+    # A read's build (not exact) puts it in, painted, and says so.
+    assert tile._try_native_mipmap_build(level, getortho.TimeBudget(0.0), maxwait=0.0)
+    assert levels[level].retrieved and level in tile._green_mipmaps
+
+
+def test_the_derive_takes_the_callers_build_slot(real_tile, monkeypatch):
+    tile = real_tile
+    seen = {}
+
+    def derive(mipmap, native, **kwargs):
+        seen.update(kwargs, mipmap=mipmap)
+        return True
+
+    flag = getortho.streaming_options.flag
+    monkeypatch.setattr(
+        getortho.streaming_options, "flag",
+        lambda name: True if name == "real_from_index" else flag(name),
+    )
+    monkeypatch.setattr(tile, "_probe_chunk_cache_ratio", lambda zoom: 0.0)
+    monkeypatch.setattr(tile, "_derive_levels_from_mm0", derive)
+    monkeypatch.setattr(
+        getortho, "_get_native_dds",
+        lambda: types.SimpleNamespace(build_single_mipmap=lambda *a, **k: None),
+    )
+    urgent = threading.Event()
+    assert tile._try_native_mipmap_build(
+        1, None, build_priority=7, thread_cap=2, urgent=urgent
+    )
+    assert seen == {"mipmap": 1, "priority": 7, "cap": 2, "urgent": urgent}
+
+
+def test_the_derive_asks_for_the_slot_it_is_given(real_tile, monkeypatch):
+    tile = real_tile
+    recorded = []
+
+    class Slot:
+        def __init__(self, threads=None, *, priority=getortho.PRIORITY_LIVE, cap=None,
+                     urgent=None):
+            recorded.append((priority, cap, urgent))
+
+        def __enter__(self):
+            return 1
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(getortho, "_native_build_context", Slot)
+    exact = types.SimpleNamespace(is_exact=True)
+    monkeypatch.setattr(
+        tile, "_mm0_manifest_rows",
+        lambda: {r: exact for r in range(tile.chunks_per_col)},
+    )
+    tile.dds.mipmap_list[0].retrieved = True
+    monkeypatch.setattr(
+        tile, "_collect_chunks_for_zoom",
+        lambda zoom: [b"jpeg"] * (tile.chunks_per_row * tile.chunks_per_col),
+    )
+    native = types.SimpleNamespace(
+        build_mipmap_chain=lambda *a, **k: types.SimpleNamespace(success=False)
+    )
+    urgent = threading.Event()
+    assert not tile._derive_levels_from_mm0(1, native, priority=7, cap=2, urgent=urgent)
+    assert not tile._derive_levels_from_mm0(1, native)
+    assert recorded == [(7, 2, urgent), (getortho.PRIORITY_LIVE, None, None)]
+
+
+def _withdrawable(chunk_id="c1", priority=40, purpose="start"):
+    return types.SimpleNamespace(
+        chunk_id=chunk_id, priority=priority, prefetch=False, in_queue=True,
+        in_flight=False, fetch_purpose=purpose, _profile_queued_at=1.0,
+    )
+
+
+def _getter_with(*chunks):
+    from autoortho.prefetch import IndexedPriorityQueue
+
+    getter = getortho.ChunkGetter.__new__(getortho.ChunkGetter)
+    getter._queued_chunk_ids = set()
+    getter._queued_chunk_objs = {}
+    getter._queued_chunk_waiters = {}
+    getter._queued_lock = threading.Lock()
+    getter.live_queue = IndexedPriorityQueue(
+        key=lambda item: item[0].chunk_id,
+        priority=lambda item: int(item[0].priority),
+    )
+    for chunk in chunks:
+        getter.live_queue.put_nowait(
+            (chunk, (), {}), item_key=chunk.chunk_id, item_priority=chunk.priority
+        )
+        getter._queued_chunk_ids.add(chunk.chunk_id)
+        getter._queued_chunk_objs[chunk.chunk_id] = chunk
+    return getter
+
+
+def test_the_live_lane_gives_back_work_nobody_needs_sooner():
+    chunk = _withdrawable()
+    getter = _getter_with(chunk)
+    assert getter.withdraw(chunk, 36, 47, purpose="start")
+    assert getter.live_queue.qsize() == 0
+    assert not chunk.in_queue and chunk.fetch_purpose is None
+    assert "c1" not in getter._queued_chunk_ids and "c1" not in getter._queued_chunk_objs
+    assert not getter.withdraw(chunk, 36, 47)  # not queued any more
+
+
+@pytest.mark.parametrize("change", ["raised", "waiter", "purpose", "in_flight"])
+def test_the_live_lane_keeps_work_someone_else_wants(change):
+    chunk = _withdrawable()
+    getter = _getter_with(chunk)
+    if change == "raised":
+        chunk.priority = 0  # a read asked for it since
+    elif change == "waiter":
+        getter._queued_chunk_waiters["c1"] = [object()]
+    elif change == "purpose":
+        chunk.fetch_purpose = "read_ahead"
+    else:
+        chunk.in_flight = True
+    assert not getter.withdraw(chunk, 36, 47, purpose="start")
+    assert getter.live_queue.qsize() == 1 and chunk.in_queue
+
+
+def test_the_glue_withdraws_a_levels_waiting_images(real_tile, monkeypatch):
+    tile = real_tile
+    calls = []
+    monkeypatch.setattr(
+        getortho, "chunk_getter",
+        types.SimpleNamespace(
+            withdraw=lambda chunk, low, high, purpose=None: calls.append(
+                (low, high, purpose)
+            ) or True
+        ),
+    )
+    monkeypatch.setattr(getortho, "_batch_read_cache_files", lambda paths: {})
+    grid = tile._get_chunk_grid(tile.max_zoom - 2)
+    chunks = grid.ensure_all()
+    chunks[0].set_cached_data(b"jpeg")  # here: nothing to take back
+    glue = getortho._StartWarmGlue()
+    assert glue.withdraw(tile, 2, chunks, 36, 47) == len(chunks) - 1
+    assert set(calls) == {(36, 47, "start")}
+    assert glue.withdraw(tile, 2, None, 36, 47) == len(chunks) - 1
+    assert glue.reading(tile) is False
