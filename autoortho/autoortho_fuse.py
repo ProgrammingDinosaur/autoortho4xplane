@@ -2107,7 +2107,8 @@ class AutoOrtho(Operations):
             dict: File attributes from the redirected DSF file
         """
         try:
-            st = os.lstat(redirect_path)
+            # As _getattr_real_file: through a link where readlink is not offered.
+            st = os.stat(redirect_path) if self._follow_links else os.lstat(redirect_path)
             log.debug(f"GETATTR: Redirected DSF stat: {st}")
             attrs = {k: getattr(st, k) for k in (
                 'st_atime',

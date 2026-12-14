@@ -142,6 +142,15 @@ def test_getattr_follows_links_inside_the_root(windows, tmp_path):
     assert err.value.errno == 2
 
 
+def test_redirected_dsf_follows_a_link_too(windows, tmp_path):
+    _links(tmp_path)
+    ao = _bare(windows, tmp_path)
+    ao._follow_links = True
+    assert ao._getattr_redirected_dsf(str(tmp_path / "link_file"))["st_size"] == 5
+    ao._follow_links = False
+    assert stat.S_ISLNK(ao._getattr_redirected_dsf(str(tmp_path / "link_file"))["st_mode"])
+
+
 def test_getattr_reports_links_as_links_with_readlink(windows, tmp_path):
     _links(tmp_path)
     ao = _bare(windows, tmp_path)
