@@ -183,3 +183,69 @@ def painted_missing_chunks(
         if all(abs(a - int(b)) <= tolerance for a, b in zip(colour, missing_color)):
             painted.append(int(index))
     return painted
+
+
+def decode_blocks_rgba(data, width_blocks, height_blocks, blocksize):
+    """RGBA pixels of BC1 (8-byte) or BC3 (16-byte) blocks, row-major.
+
+    ``data`` holds ``height_blocks`` rows of ``width_blocks`` blocks. Returns
+    bytes of ``width_blocks * 4`` x ``height_blocks * 4`` RGBA pixels, alpha
+    255 (orthophotos are opaque; a BC1 block's transparent index reads as
+    black, as X-Plane shows it), or None. For lower-zoom fallbacks painted
+    from a level of the texture's cache file (round 2, item 4).
+    """
+    if np is None or blocksize not in (8, 16):
+        return None
+    width_blocks = int(width_blocks)
+    height_blocks = int(height_blocks)
+    count = width_blocks * height_blocks
+    if count <= 0 or len(data) < count * blocksize:
+        return None
+    words = np.frombuffer(data, dtype="<u8", count=count * (blocksize // 8))
+    colour = words.reshape(count, blocksize // 8)[:, -1]
+    c0 = (colour & np.uint64(0xFFFF)).astype(np.int32)
+    c1 = ((colour >> np.uint64(16)) & np.uint64(0xFFFF)).astype(np.int32)
+    bits = (colour >> np.uint64(32)).astype(np.uint32)
+
+    def rgb(c):
+        return np.stack(
+            (
+                ((c >> 11) & 0x1F) * 255 // 31,
+                ((c >> 5) & 0x3F) * 255 // 63,
+                (c & 0x1F) * 255 // 31,
+            ),
+            axis=-1,
+        )
+
+    p0, p1 = rgb(c0), rgb(c1)
+    # A BC3 colour block always has four colours.
+    four = (c0 > c1) if blocksize == 8 else np.ones(count, dtype=bool)
+    four = four[:, None]
+    p2 = np.where(four, (2 * p0 + p1) // 3, (p0 + p1) // 2)
+    p3 = np.where(four, (p0 + 2 * p1) // 3, 0)
+    palette = np.stack((p0, p1, p2, p3), axis=1).astype(np.uint8)  # (N, 4, 3)
+    shifts = np.arange(16, dtype=np.uint32) * np.uint32(2)
+    index = ((bits[:, None] >> shifts[None, :]) & np.uint32(3)).astype(np.intp)
+    pixels = np.take_along_axis(palette, index[:, :, None], axis=1)  # (N, 16, 3)
+    out = np.empty((height_blocks, 4, width_blocks, 4, 4), dtype=np.uint8)
+    out[..., :3] = pixels.reshape(height_blocks, width_blocks, 4, 4, 3).transpose(
+        0, 2, 1, 3, 4
+    )
+    out[..., 3] = 255
+    return out.tobytes()
+
+
+def block_columns(data, level_width_blocks, block_x, block_width, blocksize):
+    """Blocks ``block_x`` to ``block_x + block_width - 1`` of every block row
+    in ``data`` (whole block rows of a level ``level_width_blocks`` wide)."""
+    if np is None:
+        return None
+    row_bytes = int(level_width_blocks) * blocksize
+    if row_bytes <= 0 or not data or len(data) % row_bytes:
+        return None
+    first = int(block_x) * blocksize
+    last = first + int(block_width) * blocksize
+    if first < 0 or last > row_bytes:
+        return None
+    grid = np.frombuffer(data, dtype=np.uint8).reshape(len(data) // row_bytes, row_bytes)
+    return grid[:, first:last].tobytes()

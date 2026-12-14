@@ -4,7 +4,8 @@ Once a texture level is in its cache file, the downloaded images it was
 built from are consumed from the chunk store; prefetched images nothing used
 are dropped; levels the file holds are neither required by the level builder
 nor fetched again by the prefetcher. AO_KEEP_SAVED_IMAGES=1 keeps today's
-behaviour.
+behaviour. Level stores consume their images too since live tiles read the
+levels a file holds from it (round 2, item 4; test_file_levels_live.py).
 """
 
 import os
@@ -32,10 +33,12 @@ class _Store:
 
     def __init__(self):
         self.consumed = []
+        self.kinds = []
         self.puts = []
 
-    def consume(self, maptype, zoom, keys):
+    def consume(self, maptype, zoom, keys, kind=None):
         self.consumed.append((maptype, zoom, sorted(keys)))
+        self.kinds.append(kind)
         return 0
 
     def put(self, *args, **kwargs):
@@ -51,6 +54,12 @@ class _Store:
 
     def zooms(self):
         return [zoom for _maptype, zoom, _keys in self.consumed]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_consumptions(monkeypatch):
+    """Each test starts with no level consumed yet this session."""
+    monkeypatch.setattr(getortho, "_consumed_levels", OrderedDict())
 
 
 @pytest.fixture
@@ -128,11 +137,97 @@ def test_level_zero_without_its_manifests_is_not_consumed(recorder):
     assert recorder.consumed == []
 
 
-def test_a_level_store_keeps_its_images(recorder):
-    # A partly built texture: a live open rebuilds the levels a partial file
-    # holds from their images, and the level-0 fallbacks read them.
+class _HeldLevels:
+    """A DDS cache whose file for the texture holds ``levels`` from ``first``."""
+
+    def __init__(self, first, levels=None):
+        self.first = first
+        self.levels = frozenset(levels if levels is not None else range(first or 1, 13))
+        self.asked = []
+
+    def held_levels(self, row, col, maptype, tilename_zoom, max_zoom, expected_size=None):
+        self.asked.append((row, col, maptype, tilename_zoom, max_zoom))
+        return self.levels, self.first
+
+
+def test_a_level_store_consumes_the_images_of_its_levels(recorder, monkeypatch):
+    # Round 2, item 4: a live tile reads the levels a partial file holds
+    # from the file, and the level-0 fallbacks paint from them.
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _HeldLevels(2))
+    handed = getortho._consume_saved_level_images(_tile(), (2, 3, 4))
+    assert recorder.zooms() == [14, 13]  # ZL12 is a base zoom
+    for _maptype, zoom, keys in recorder.consumed:
+        assert keys == _keys(zoom)
+    assert recorder.kinds == ["level", "level"]
+    assert handed == 16 + 4
+
+
+def test_a_level_store_keeps_the_images_of_levels_outside_the_run(recorder, monkeypatch):
+    # Level 2 is in the file but level 3 is not (left out, R23): the file's
+    # run starts at 4, the prefetcher and the level builder still want
+    # level 2, and would fetch its images again.
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _HeldLevels(4, {2, 4, 5}))
+    monkeypatch.setattr(getortho, "_is_base_zoom", lambda zoom: False)
+    getortho._consume_saved_level_images(_tile(), (2, 4))
+    assert recorder.zooms() == [12]
+
+
+def test_a_level_store_without_a_readable_file_keeps_its_images(recorder, monkeypatch):
+    # No cache, or a file a live tile cannot read (being healed, compressed).
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", None)
+    assert getortho._consume_saved_level_images(_tile(), (2, 3, 4)) == 0
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _HeldLevels(None, ()))
     assert getortho._consume_saved_level_images(_tile(), (2, 3, 4)) == 0
     assert recorder.consumed == []
+
+
+def test_a_level_store_keeps_its_images_with_the_switch_off(recorder, monkeypatch):
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _HeldLevels(2))
+    monkeypatch.setattr(getortho, "_consume_level_images", False)
+    assert getortho._consume_saved_level_images(_tile(), (2, 3, 4)) == 0
+    assert recorder.consumed == []
+
+
+def test_a_level_store_keeps_the_protected_images(recorder, monkeypatch):
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _HeldLevels(1))
+    # Stretched levels were not built from their images.
+    getortho._consume_saved_level_images(_tile(_standin_mipmaps={2}), (1, 2, 3))
+    assert recorder.zooms() == [15, 13]
+    recorder.consumed.clear()
+    getortho._consumed_levels.clear()
+    # Kept imagery.
+    monkeypatch.setattr(getortho, "disk_budget_manager", SimpleNamespace(
+        protect_jpeg=lambda name: name.endswith(f"_{ZOOM - 1}_BI.jpg")))
+    getortho._consume_saved_level_images(_tile(), (1, 3))
+    assert recorder.zooms() == [13]
+    recorder.consumed.clear()
+    getortho._consumed_levels.clear()
+    monkeypatch.setattr(getortho, "disk_budget_manager", None)
+    # Nothing before the terrain index is ready; nothing in dynamic zoom.
+    monkeypatch.setattr(getortho, "_terrain_lookups", [SimpleNamespace(is_ready=False)])
+    assert getortho._consume_saved_level_images(_tile(), (1, 3)) == 0
+    monkeypatch.setattr(getortho, "_terrain_lookups", [])
+    monkeypatch.setattr(getortho.CFG.autoortho, "max_zoom_mode", "dynamic", raising=False)
+    assert getortho._consume_saved_level_images(_tile(), (1, 3)) == 0
+    assert recorder.consumed == []
+
+
+def test_images_consumed_once_are_kept_when_they_come_again(recorder, monkeypatch):
+    # The download-loop guard: a level built again after its images were
+    # consumed (its file was dropped) fetched them again; they stay now.
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _HeldLevels(2))
+    counted = {}
+    monkeypatch.setattr(getortho, "bump",
+                        lambda key, n=1: counted.__setitem__(key, counted.get(key, 0) + n))
+    assert getortho._consume_saved_level_images(_tile(), (2, 3)) == 20
+    assert getortho._consume_saved_level_images(_tile(), (2, 3)) == 0
+    assert recorder.zooms() == [14, 13]
+    assert counted["saved_level_images_not_consumed_again"] == 20
+    assert counted["saved_level_images_consumed_level_store"] == 20
+    assert counted["saved_level_images_consumed_level_store_z14"] == 16
+    # A complete store later consumes only the levels not consumed yet.
+    getortho._consume_saved_level_images(_tile(), None, _manifests())
+    assert recorder.zooms() == [14, 13, 16, 15]
 
 
 def test_stretched_levels_and_shared_images_are_kept(recorder, monkeypatch):
@@ -147,6 +242,7 @@ def test_stretched_levels_and_shared_images_are_kept(recorder, monkeypatch):
     getortho._consume_saved_level_images(small, None, _manifests(4, 4))
     assert recorder.zooms() == [14, 13]  # ZL12 is a base zoom
     recorder.consumed.clear()
+    getortho._consumed_levels.clear()  # as if it were the first store again
     monkeypatch.setattr(getortho, "_is_base_zoom", lambda zoom: False)
     getortho._consume_saved_level_images(small, None, _manifests(4, 4))
     assert recorder.zooms() == [14, 13, 12]
@@ -295,7 +391,9 @@ def test_save_cache_hands_the_hold_and_owner_to_the_store(recorder, tmp_path, mo
     chunk.save_cache(b"\xff\xd8\xff" + b"j" * 50)
     ((args, kwargs),) = recorder.puts
     assert args[:4] == (COL, ROW, ZOOM, "BI")
-    assert kwargs["hold"] == chunk_store.HOLD_DROP and kwargs["owner"] == TILE_ID
+    # The owner names the image's zoom too: an image of a level the file
+    # holds is dropped at the end of its hold (round 2, item 4).
+    assert kwargs["hold"] == chunk_store.HOLD_DROP and kwargs["owner"] == (TILE_ID, ZOOM)
     assert kwargs["keep"] is False
 
 
@@ -593,11 +691,14 @@ def world(tmp_path, monkeypatch):
     cache.close()
 
 
-def test_a_saved_level_keeps_its_images(world):
+def test_a_saved_level_consumes_its_images(world):
     assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
     assert world.cache.finest_level(ROW, COL, "BI", ZOOM, ZOOM) == 2
-    # A level store: the texture is partly built, its images are kept.
-    assert world.store.consumed == []
+    # A level store: a live tile reads levels 2 and coarser from the file
+    # now, and the fallbacks paint from them (round 2, item 4). ZL12 is the
+    # base.
+    assert world.store.zooms() == [14, 13]
+    assert world.store.kinds == ["level", "level"]
 
 
 def test_nothing_is_consumed_when_the_level_is_not_saved(world, monkeypatch):
@@ -624,10 +725,15 @@ def test_the_builder_needs_only_the_levels_the_file_lacks(world):
     assert tile.build_level_in_background(1, thread_cap=2) == BUILT
     assert world.cache.finest_level(ROW, COL, "BI", ZOOM, ZOOM) == 1
     assert not world.downloads, "a background build must not download"
-    # The saved levels were not replaced by halved ones.
+    # The saved levels were not replaced by halved ones, in the file or in
+    # the tile, which read them from the file.
     assert {level: saved(level) for level in (3, 4)} == before
-    # Level stores keep their images.
-    assert world.store.consumed == []
+    for level in (3, 4):
+        mm = tile.dds.mipmap_list[level]
+        assert mm.buffer.read_at(0, mm.length) == before[level]
+    # Each level store consumed the images of its own levels once: ZL13 by
+    # the first, ZL15 and ZL14 by the second (ZL12 is the base).
+    assert world.store.zooms() == [13, 15, 14]
 
 
 def test_a_level_the_file_lacks_still_needs_its_images(world):
