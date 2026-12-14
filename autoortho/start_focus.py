@@ -22,10 +22,16 @@ item 5) does it along OrthoStreamXP's lines:
   8192 px texture level 0 to about 9 km over the ground, 1 to 17, 2 to 33,
   3 to 66 (4096 px textures by their size). Finest level first, nearest
   first; then the level-3 ring (within 100 km), so the lead on level 3 stays.
+  The fine textures take at most ``MEMORY_MB`` (their levels and the images
+  of their finest level). Textures whose ``.ter`` opens later join the plan
+  (looked for every second).
 * **Lane**: the images are asked for in the live lane, at priorities
   behind every read X-Plane waits on, far textures' first reads included,
   and ahead of the read-ahead (50) and prefetch (``PRIORITIES``); the images
-  outstanding at those priorities are capped by band (``CAPS``).
+  outstanding at those priorities are capped by band (``CAPS``), and those
+  still waiting when the plan drops a texture or the start ends are taken
+  back out. A planned level 0 asks for the images of the rows it builds
+  next only, at a priority by its rank in the plan (the nearest first).
 * **Speed**: the texture list is prepared while X-Plane loads its scenery,
   before the first sharp read, so queueing takes milliseconds. Nothing is
   downloaded before the focus (the idle-gap warm needs a second start place
@@ -35,10 +41,12 @@ item 5) does it along OrthoStreamXP's lines:
   built whole ahead of X-Plane (``getortho.build_level_ahead``): at most
   ``HEAVY_JOBS`` heavy textures at once, so they finish one after another.
   A level above 0 is built once its images are all here (or from level 0 by
-  halving), never while a read waits for it. A read of level 0 to 2 that
-  finds its level not built starts the same work for that texture, at the
-  read's own priority, instead of leaving the rest of the level to the
-  read-ahead.
+  halving), never beside a read's build of it, never with an image that does
+  not decode; a read that waits for it raises its build to a live one. A
+  read of level 0 to 2 that finds its level not built starts the same work
+  for that texture, at the read's own priority, instead of leaving the rest
+  of the level to the read-ahead; a read's own level-0 job made whole gets
+  its lead behind the reads back when the start ends.
 
 Internal switches, all on unless said: ``AO_START_FOCUS=0`` turns every
 start warm off; ``AO_START_WARM=0`` brings back the old start focus and its
@@ -51,8 +59,9 @@ old rule only; ``AO_START_REPLAN=0``: planned once, never moved;
 ``AO_START_WARM_READS=0``: reads start nothing; ``AO_START_IDLE_WARM=1``
 (off): call the idle-gap hook. Tunables: ``AO_START_WARM_HEAVY`` (8),
 ``AO_START_WARM_LIGHT`` (4), ``AO_START_WARM_CAPS`` (``2048,512``: fine
-levels, level-3 ring), ``AO_START_WARM_PRIORITIES`` (``36,37,38,39,42``:
-levels 0 to 3, ring), ``AO_START_WARM_MEMORY_MB`` (1024),
+levels, level-3 ring), ``AO_START_WARM_PRIORITIES`` (``36,44,45,46,47``:
+levels 0 to 3, ring; the level-0 builds by rank from the first up to just
+before the second), ``AO_START_WARM_MEMORY_MB`` (1024),
 ``AO_START_FOCUS_WINDOW_S`` (60), ``AO_START_REPLAN_KM`` (1.5).
 
 The old start focus (``AO_START_WARM=0``): before the first real position, a
@@ -281,16 +290,20 @@ RING_LEVEL = 3
 # most about 5 by distance once a position is known: the planned work goes
 # behind every read X-Plane waits on, far textures' first reads included, and
 # ahead of the read-ahead (50), prefetch and the .ter load-ahead (100). The
-# rest of a planned level 0 (past the rows being built) waits at
-# REST_PRIORITY. A level X-Plane started reading during the start asks at its
-# read's priority + 1 (StartWarm.on_level_read).
-PRIORITIES = (36, 37, 38, 39)
-RING_PRIORITY = 42
-REST_PRIORITY = 45
+# planned level-0 builds go from the first priority up by their rank in the
+# plan (nearest first, at most up to the level-1 priority), so the nearest
+# texture's level is done first instead of all of them a little at a time;
+# they ask for the images of the rows they build next only (no rest of the
+# level in the live lane). A level X-Plane started reading during the start
+# asks at its read's priority + 1 (StartWarm.on_level_read).
+PRIORITIES = (36, 44, 45, 46)
+RING_PRIORITY = 47
 # Images the planned work may have asked for at those priorities and not
 # received yet (a level-0 build counts the rows it asks for ahead), fine
 # levels and ring: what the read-ahead and the load-ahead wait behind, and
-# what a wrong focus can waste before the next plan.
+# what a wrong focus can waste before the next plan. Those still waiting in
+# the live lane when the plan drops a texture or the start ends are taken
+# back out (ChunkGetter.withdraw).
 CAPS = (2048, 512)
 # Textures whose level 0 is built ahead at once (heavy: 256 images or more),
 # and whole builds of a coarser level at once (from images in memory).
@@ -300,8 +313,12 @@ FOCUS_WINDOW_S = 60.0
 REPLAN_M = 1500.0
 # The level-3 ring: textures within this distance of the focus.
 RING_M = 100_000.0
-# The planned textures' levels, at most this much texture memory in all.
+# The planned textures' levels, at most this much memory in all: their
+# levels' texture bytes and the images of the finest level asked for, which
+# stay in memory while the start holds the tile (IMAGE_BYTES each, a typical
+# 256 px JPEG: ~1,024 of them for level 0 of an 8192 px texture).
 MEMORY_MB = 1024
+IMAGE_BYTES = 32 * 1024
 # The images a planned level-0 build asks for ahead (its rows being built:
 # getortho.ROW_AHEAD_WINDOW rows), before its tile is there to count them.
 ROW_WINDOW_IMAGES_GUESS = 160
@@ -370,7 +387,9 @@ class WarmSettings:
         )
         self.priorities = tuple(int(p) for p in priorities[:4])
         self.ring_priority = int(priorities[4])
-        self.rest_priority = min(49, max(REST_PRIORITY, max(priorities) + 3))
+        # The planned level-0 builds' priorities by plan rank: from the
+        # first one to just before level 1's.
+        self.rank_spread = max(1, min(64, self.priorities[1] - self.priorities[0]))
         self.window_s = _number("AO_START_FOCUS_WINDOW_S", FOCUS_WINDOW_S, 1.0, 3600.0, environ)
         self.replan_m = 1000.0 * _number(
             "AO_START_REPLAN_KM", REPLAN_M / 1000.0, 0.1, 1000.0, environ
@@ -410,6 +429,12 @@ class Prepared:
     def chain_bytes(self, level, last=RING_LEVEL):
         return sum(self.level_bytes(lv) for lv in range(int(level), last + 1))
 
+    def memory_bytes(self, level, last=RING_LEVEL):
+        """What warming it to ``level`` keeps in memory: the levels' texture
+        bytes and the images of ``level`` (the coarser ones are halved from
+        it, or built from fewer images)."""
+        return self.chain_bytes(level, last) + self.level_images(level) * IMAGE_BYTES
+
     def __repr__(self):
         return f"Prepared({self.key}, {self.width}px)"
 
@@ -423,14 +448,17 @@ def _ring_level(distance_m, rings=RINGS):
     return paging_model.BASE_LEVEL
 
 
-def plan(focus, prepared, mip_for, *, paging=True, ring_m=RING_M, memory_bytes=None):
+def plan(focus, prepared, mip_for, *, paging=True, ring_m=RING_M, memory_bytes=None,
+         used=0):
     """The start's work around ``focus``: ``(fine, ring, over_budget)``.
 
     ``fine``: ``[(level, distance_m, prepared)]`` for the textures X-Plane
     will want at level 0 to 2 (``mip_for(distance_m, size_m)``, the paging
     model), finest level first and nearest first. ``ring``: ``[(distance_m,
-    prepared)]`` for those at level 3 within ``ring_m``, nearest first. Fine textures past ``memory_bytes`` of texture levels are left
-    out; ``over_budget`` counts them.
+    prepared)]`` for those at level 3 within ``ring_m``, nearest first. Fine
+    textures past ``memory_bytes`` (``Prepared.memory_bytes``; ``used`` of
+    it taken already, by an earlier plan these join) are left out;
+    ``over_budget`` counts them.
     """
     lat, lon = focus
     fine, ring = [], []
@@ -450,10 +478,10 @@ def plan(focus, prepared, mip_for, *, paging=True, ring_m=RING_M, memory_bytes=N
     ring.sort(key=lambda entry: entry[0])
     over = 0
     if memory_bytes:
-        kept, used = [], 0
+        kept, used = [], int(used)
         for entry in fine:
-            cost = entry[2].chain_bytes(entry[0])
-            if kept and used + cost > memory_bytes:
+            cost = entry[2].memory_bytes(entry[0])
+            if (kept or used) and used + cost > memory_bytes:
                 over += 1
                 continue
             kept.append(entry)
@@ -498,6 +526,9 @@ class FocusEstimate:
             self.first_texture = None
             self.planned = None
             self.handed_over = False
+            # The work around the planned focus stopped (prefetch switched
+            # off, the warm stopped) while the start goes on: plan again.
+            self.again = False
 
     def note_read(self, row, col, zoom, width_px, level, block_bytes=8):
         """X-Plane wants ``level`` of a texture. True when the focus moved."""
@@ -520,10 +551,15 @@ class FocusEstimate:
                 for old in [k for k, v in self._level0.items() if v[0] < cutoff]:
                     del self._level0[old]
                 points = list(self._level0.values())
-                focus = (
-                    sum(p[1] for p in points) / len(points),
-                    sum(p[2] for p in points) / len(points),
-                )
+                # Longitudes from the first one's side, so textures either
+                # side of the antimeridian average near it, not near 0.
+                ref = points[0][2]
+                lon = ref + sum(
+                    ((p[2] - ref + 180.0) % 360.0) - 180.0 for p in points
+                ) / len(points)
+                if not -180.0 <= lon < 180.0:
+                    lon = ((lon + 180.0) % 360.0) - 180.0
+                focus = (sum(p[1] for p in points) / len(points), lon)
                 return self._set_locked(focus, "level0", key, now)
             if self.focus is not None:
                 return False  # the old rule only places a first focus
@@ -572,13 +608,13 @@ class FocusEstimate:
             return error_km
 
     def due(self, replan=True):
-        """``"first"``, ``"moved"`` (by ``replan_m`` or more since the last
-        plan) or None."""
+        """``"first"``, ``"again"`` (the work stopped, see :meth:`unplan`),
+        ``"moved"`` (by ``replan_m`` or more since the last plan) or None."""
         with self._lock:
             if self.focus is None:
                 return None
             if self.planned is None:
-                return "first"
+                return "again" if self.again else "first"
             if not replan:
                 return None
             moved = paging_model.ground_distance_m(
@@ -591,14 +627,23 @@ class FocusEstimate:
         the time the focus took this value."""
         with self._lock:
             self.planned = self.focus
+            self.again = False
             return self.focus, self.source, self.changed_at
+
+    def unplan(self):
+        """The work of the last plan was dropped while the start goes on:
+        the focus (kept) is planned again (``due`` says ``"again"``)."""
+        with self._lock:
+            if self.planned is not None:
+                self.planned = None
+                self.again = True
 
 
 class _Step:
     """One level of one texture: its images asked for, then its build."""
 
     __slots__ = ("level", "state", "pending", "left", "poll", "band", "job",
-                 "owned", "window")
+                 "owned", "window", "rank", "deferred")
 
     def __init__(self, level):
         self.level = level
@@ -610,6 +655,8 @@ class _Step:
         self.job = None
         self.owned = False  # the start's own job, not a read's it raised
         self.window = 0  # images a planned level-0 build holds of the fine cap
+        self.rank = None  # a planned level-0 build's rank: its priority offset
+        self.deferred = False  # its whole build waited for a read's (counted once)
 
     def active_job(self):
         """A build job of this step that has not ended (it may be under way
@@ -623,7 +670,7 @@ class _Item:
 
     __slots__ = ("key", "prep", "target", "distance", "source", "seq", "tile",
                  "held", "steps", "done", "built", "worked", "read_levels",
-                 "read_priority")
+                 "read_priority", "memory_blocked")
 
     def __init__(self, key, prep, target, distance, source, seq, tile=None):
         self.key = key
@@ -640,6 +687,7 @@ class _Item:
         self.worked = False  # asked for images or started a build
         self.read_levels = set()
         self.read_priority = None
+        self.memory_blocked = False  # waited for memory once (counted once)
 
     @property
     def ring(self):
@@ -680,7 +728,7 @@ class _Round:
     """What one dispatch round may still start."""
 
     __slots__ = ("heavy", "light", "room", "jobs", "images", "acquire",
-                 "tight")
+                 "tight", "items", "blocked")
 
     ACQUIRE_PER_ROUND = 32
 
@@ -692,6 +740,8 @@ class _Round:
         self.images = 0
         self.acquire = self.ACQUIRE_PER_ROUND
         self.tight = tight
+        self.items = 0  # items looked at
+        self.blocked = 0  # of them, those waiting for memory
 
 
 class StartWarm:
@@ -709,11 +759,17 @@ class StartWarm:
       (a hold only), ``gone(tile)``, ``last_level(tile)`` (its base level);
     * ``at_hand(tile, level)`` (built, or in the cache file),
       ``level_images(tile, level)``, ``window_images(tile)``,
-      ``request(tile, level, priority, live) -> (chunks, pending) or None``,
+      ``request(tile, level, priority, live) -> (chunks, pending, asked) or
+      None``, ``withdraw(tile, level, chunks, low, high)`` (the images
+      still waiting at the start's priorities taken back out),
       ``whole_ready(tile, level) -> "images", "derive" or None``,
-      ``level_busy(tile, level)`` (a read builds rows of it now) and
+      ``level_busy(tile, level)`` (a read builds rows of it now),
+      ``reading(tile)`` (X-Plane holds it open) and
       ``start_job(tile, level, build_priority, chunk_priority,
-      rest_priority) -> job or None`` (``getortho.build_level_ahead``).
+      rest_priority) -> job or None`` (``getortho.build_level_ahead``);
+      ``raise_job(job, build_priority, chunk_priority)``, ``hurry(job)``
+      (a read waits for it) and ``give_back(job)`` (a read's job made whole
+      gets its own priorities and lead back).
 
     Read threads call :meth:`note_read` (focus evidence) and
     :meth:`on_level_read` (a level read during the start); everything else
@@ -725,7 +781,8 @@ class StartWarm:
     PREPARE_EVERY_S = 1.0
     # Native build slots and the row scheduler's order: X-Plane's reads (0),
     # the textures X-Plane is reading (1, getortho.PRIORITY_ROW_AHEAD), then
-    # the planned ones.
+    # the planned level-0 builds from 2 up by plan rank (``rank_spread`` of
+    # them), then the whole builds of levels 1 and 2.
     READ_BUILD_PRIORITY = 1
     PLAN_BUILD_PRIORITY = 2
     # The rest of a level 0 X-Plane is reading: the read-ahead's.
@@ -746,9 +803,12 @@ class StartWarm:
         )
         self._lock = threading.Lock()
         self._count_lock = threading.Lock()
+        # Held by the thread for a round, and by stop() for the last end.
+        self._round_lock = threading.RLock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread = None
+        self._exit_end = False  # stop() asked for the end of the start
         # Reads may place the focus and start work (the start phase).
         self.accepting = bool(s.on)
         self.armed = False
@@ -764,8 +824,15 @@ class StartWarm:
         self._started = set()  # (tile id, level) whose work started
         self._out = {"fine": 0, "ring": 0, "read": 0}
         self._releases = []  # items whose holds go once their jobs end
+        # Whole builds dropped while under way: (job, level, tile), counted
+        # once they end.
+        self._finishing = []
         self._queue_since = None  # the focus change the next round queues for
+        self._plan_used = 0  # memory the plan's fine textures take
         self.plans = 0
+        s_priorities = tuple(s.priorities) + (s.ring_priority,)
+        # The start's own download priorities: what withdraw takes back.
+        self._own_priorities = (min(s_priorities), max(s_priorities))
         # The idle-gap warm (AO_START_IDLE_WARM, off): called with the
         # prepared textures while no focus is set. Nothing else downloads
         # before the focus.
@@ -795,9 +862,14 @@ class StartWarm:
         priority.
 
         Counted as finding its level ready, waited (the start's work for it
-        had begun) or not started (``start_reads_<kind>_l<level>``), which
-        is returned (None outside the start). A level not whole has its
+        had begun) or not started (``start_python_reads_<kind>_l<level>``),
+        which is returned (None outside the start). A level not whole has its
         work started now at ``priority`` + 1 (``AO_START_WARM_READS``).
+
+        Only the reads Python answers come here (``Tile.
+        _read_dds_bytes_budgeted``), hence the counters' names: those
+        answered elsewhere (the native read path, the texture's cache file)
+        are not counted.
         """
         if not self.accepting or level is None:
             return None
@@ -825,9 +897,9 @@ class StartWarm:
                 self._adopted.add((key, level))
                 self._adopt.append((tile, level, priority))
                 adopt = True
-        self._count(f"start_reads_{kind}_l{level}")
+        self._count(f"start_python_reads_{kind}_l{level}")
         if adopt:
-            self._count(f"start_reads_adopted_l{level}")
+            self._count(f"start_python_reads_adopted_l{level}")
             self._wake.set()
         return kind
 
@@ -838,9 +910,18 @@ class StartWarm:
             return None
         if self._thread is not None and self._thread.is_alive():
             return self._thread
-        self._stop.clear()
+        old = getattr(self, "_old_thread", None)
+        if old is not None and old.is_alive() and old is not threading.current_thread():
+            old.join(2.0)  # a round stop() did not wait for to the end
+        self._old_thread = None
+        # A stop event of its own: a thread stop() did not wait for leaves
+        # on its own, whatever starts after it.
+        self._stop = threading.Event()
+        self._exit_end = False
         self._armed_at = self._clock()
-        self._thread = threading.Thread(target=self._run, name="StartWarm", daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, args=(self._stop,), name="StartWarm", daemon=True
+        )
         self._thread.start()
         return self._thread
 
@@ -848,26 +929,46 @@ class StartWarm:
         return self._thread is not None and self._thread.is_alive()
 
     def stop(self, timeout=2.0):
+        """Stop the thread and end the start. A round still under way after
+        ``timeout`` ends it itself as it leaves (never two at once)."""
+        self._exit_end = True
         self._stop.set()
         self._wake.set()
         thread, self._thread = self._thread, None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
+            if thread.is_alive():
+                self._old_thread = thread
+        if self._round_lock.acquire(timeout=max(0.0, float(timeout))):
+            try:
+                self._end_on_stop()
+            finally:
+                self._round_lock.release()
+
+    def _end_on_stop(self):
+        """Under the round lock: the end stop() asked for, once."""
+        if not self._exit_end:
+            return
+        self._exit_end = False
         self._end("stopped")
         self._release_ended(force=True)
 
     def wake(self):
         self._wake.set()
 
-    def _run(self):
-        while not self._stop.is_set():
+    def _run(self, stop=None):
+        stop = self._stop if stop is None else stop
+        while not stop.is_set():
             self._wake.clear()
-            try:
-                delay = self.run_once()
-            except Exception as exc:
-                log.debug(f"Start warm round failed: {exc}")
-                delay = self.IDLE_S
+            with self._round_lock:
+                try:
+                    delay = self.run_once()
+                except Exception as exc:
+                    log.debug(f"Start warm round failed: {exc}")
+                    delay = self.IDLE_S
             self._wake.wait(delay)
+        with self._round_lock:
+            self._end_on_stop()
 
     def run_once(self):
         """One round: the start phase, the focus, the plan, the dispatch.
@@ -877,6 +978,7 @@ class StartWarm:
             return 5.0
         glue = self.glue
         self._release_ended()
+        self._count_finishing()
         if not glue.allowed():
             if self.armed:
                 self._end("prefetch_off")
@@ -901,12 +1003,19 @@ class StartWarm:
         due = self.estimate.due(replan=s.replan)
         if due is not None:
             self._plan(due)
-        elif self.estimate.focus is None and s.prepare and (
+        elif (
             self._prepared_at is None
             or self._clock() - self._prepared_at >= self.PREPARE_EVERY_S
         ):
-            self._prepare()
-            self._idle_gap()
+            if self.estimate.focus is None:
+                if s.prepare:
+                    self._prepare()
+                    self._idle_gap()
+            elif self.estimate.planned is not None:
+                # Textures whose .ter X-Plane opened since: into the plan.
+                added = self._prepare()
+                if added:
+                    self._extend_plan(added)
         state = self._dispatch()
         if self._queue_since is not None and (state.jobs or state.images or not self._order):
             since, self._queue_since = self._queue_since, None
@@ -917,7 +1026,10 @@ class StartWarm:
                 f"Start warm queued {state.jobs} level builds and {state.images} "
                 f"images {ms:.0f} ms after the focus"
             )
-        return self.TICK_S if self._order else self.IDLE_S
+        if not self._order or (state.tight and state.items and state.blocked == state.items):
+            # Nothing to do, or nothing that can go on before memory frees.
+            return self.IDLE_S
+        return self.TICK_S
 
     def _arm(self):
         """A start begins: the first, or again after a jump."""
@@ -951,14 +1063,16 @@ class StartWarm:
     # -- the list and the plan ---------------------------------------------
 
     def _prepare(self):
-        """The loaded textures not prepared yet. Returns how many were added."""
+        """The loaded textures not prepared yet. Returns those added (the
+        ones that could be prepared)."""
         self._prepared_at = self._clock()
         try:
             textures = self.glue.textures()
         except Exception as exc:
             log.debug(f"Start warm texture list failed: {exc}")
-            return 0
-        added = 0
+            return []
+        added = []
+        tried = 0
         for texture in textures:
             key = tuple(texture[:4])
             if key in self._prepared:
@@ -969,8 +1083,10 @@ class StartWarm:
                 log.debug(f"Start warm could not prepare {key}: {exc}")
                 prep = None
             self._prepared[key] = prep
-            added += 1
-        self._count("start_prepared_textures", added)
+            tried += 1
+            if prep is not None:
+                added.append(prep)
+        self._count("start_prepared_textures", tried)
         return added
 
     def _plan(self, due):
@@ -988,6 +1104,7 @@ class StartWarm:
             ring_m=s.ring_m,
             memory_bytes=s.memory_bytes or None,
         )
+        self._plan_used = sum(prep.memory_bytes(level) for level, _d, prep in fine)
         wanted = {}
         for level, distance, prep in fine:
             wanted.setdefault(prep.key, (level, distance, prep))
@@ -1039,6 +1156,12 @@ class StartWarm:
                 f"Start focus at {focus[0]:.4f}, {focus[1]:.4f} from {origin}, "
                 f"{at_ms / 1000.0:.1f} s after the start: warming the textures around it"
             )
+        elif due == "again":
+            self._count("start_plans_again")
+            log.info(
+                f"Start warm planning again around {focus[0]:.4f}, {focus[1]:.4f}: "
+                f"its work had stopped while the start went on"
+            )
         else:
             self._count("start_focus_moves")
             log.info(
@@ -1065,6 +1188,57 @@ class StartWarm:
             key=_Item.sort_key,
         )
 
+    def _extend_plan(self, prepared):
+        """Textures prepared since the last plan (X-Plane opened their .ter
+        later) join it, around the same focus and within what is left of
+        the memory budget: a plan is made again only when the focus moves."""
+        focus = self.estimate.planned
+        if focus is None:
+            return 0
+        s = self.settings
+        new = [prep for prep in prepared if prep.key not in self._items]
+        if not new:
+            return 0
+        fine, ring, over = plan(
+            focus,
+            new,
+            self.glue.mip_for,
+            paging=s.paging,
+            ring_m=s.ring_m,
+            memory_bytes=s.memory_bytes or None,
+            used=self._plan_used,
+        )
+        added = {0: 0, 1: 0, 2: 0, RING_LEVEL: 0}
+        for level, distance, prep in fine:
+            if prep.key in self._items:
+                continue
+            self._seq += 1
+            self._items[prep.key] = _Item(prep.key, prep, level, distance, "plan", self._seq)
+            self._plan_used += prep.memory_bytes(level)
+            added[level] += 1
+        for distance, prep in ring:
+            if prep.key in self._items:
+                continue
+            self._seq += 1
+            self._items[prep.key] = _Item(
+                prep.key, prep, RING_LEVEL, distance, "plan", self._seq
+            )
+            added[RING_LEVEL] += 1
+        for level, n in added.items():
+            name = (
+                "start_planned_late_ring" if level == RING_LEVEL
+                else f"start_planned_late_l{level}"
+            )
+            self._count(name, n)
+        self._count("start_planned_over_budget", over)
+        if any(added.values()):
+            self._resort()
+            log.debug(
+                f"Start warm plan {self.plans}: {sum(added.values())} textures "
+                f"loaded since joined it ({added})"
+            )
+        return sum(added.values())
+
     def _take_adoptions(self):
         with self._lock:
             adopt, self._adopt = self._adopt, []
@@ -1089,19 +1263,36 @@ class StartWarm:
                 item.read_priority = prio
             for step in item.steps.values():
                 if step.level >= level or (level == 0 and step.level == 0):
-                    self._raise(item, step)
+                    self._raise(item, step, level)
         self._resort()
 
-    def _raise(self, item, step):
-        """X-Plane reads a level whose work the plan had started: the work
-        goes on at the read's priority, off the planned caps."""
+    def _raise(self, item, step, read_level=None):
+        """X-Plane reads a level (``read_level``) whose work the plan had
+        started: the work goes on at the read's priority, off the planned
+        caps."""
         tile = item.tile
         prio = self._priority(item, step.level)
+        if read_level is None:
+            read_level = step.level
         try:
             if step.level == 0 and step.active_job():
-                self.glue.start_job(
+                # The same job, more urgent, and the rest of the level asked
+                # for at the read-ahead's priority, as a read's own would.
+                job = self.glue.start_job(
                     tile, 0, self.READ_BUILD_PRIORITY, prio, self.READ_REST_PRIORITY
                 )
+                if job is not None and job is not step.job:
+                    step.job = job
+                    step.owned = getattr(job, "reason", "start") == "start"
+                step.rank = None
+                self._count("start_jobs_raised_by_read_l0")
+            elif step.level >= 1 and step.active_job():
+                if read_level >= 1:
+                    # A whole build of it, or of a level it is halved from,
+                    # under way: X-Plane waits for it, so its build slot
+                    # goes as a live build's.
+                    self.glue.hurry(step.job)
+                    self._count(f"start_builds_hurried_l{step.level}")
             elif step.state == ASKED and step.left > 0:
                 self.glue.request(tile, step.level, prio, True)
         except Exception as exc:
@@ -1134,6 +1325,18 @@ class StartWarm:
         room = state.room[band]
         return room >= need or room >= self._cap(band)
 
+    def _build_priorities(self, rank):
+        """A planned level-0 build's ``(build, chunk)`` priorities at plan
+        ``rank`` (0: the nearest under way)."""
+        s = self.settings
+        rank = max(0, min(int(rank), s.rank_spread - 1))
+        return min(48, self.PLAN_BUILD_PRIORITY + rank), s.priorities[0] + rank
+
+    def _light_build_priority(self):
+        """The whole builds of levels 1 and 2: after every planned level 0
+        (native build slots: still ahead of the read-ahead's and prefetch)."""
+        return min(49, self.PLAN_BUILD_PRIORITY + self.settings.rank_spread)
+
     def _dispatch(self):
         s = self.settings
         heavy = light = window = 0
@@ -1143,6 +1346,10 @@ class StartWarm:
                     continue
                 if step.level == 0:
                     if step.owned and item.source == "plan":
+                        # Nearest first: once those ahead are done, a build
+                        # moves up to their priorities.
+                        if step.rank is not None and step.rank > heavy:
+                            self._move_up(item, step, heavy)
                         heavy += 1
                         window += step.window
                 else:
@@ -1157,11 +1364,14 @@ class StartWarm:
             tight = bool(self.glue.memory_tight())
         except Exception:
             tight = False
+        if tight:
+            self._let_go_for_memory()
         state = _Round(heavy, light, room, tight)
         finished = False
         for item in list(self._order):
             if item.done:
                 continue
+            state.items += 1
             try:
                 self._advance_item(item, state)
             except Exception as exc:
@@ -1173,6 +1383,30 @@ class StartWarm:
             self._resort()
         return state
 
+    def _move_up(self, item, step, rank):
+        build, chunk = self._build_priorities(rank)
+        try:
+            self.glue.raise_job(step.job, build, chunk)
+        except Exception as exc:
+            log.debug(f"Start warm could not move {item.key} up: {exc}")
+        step.rank = rank
+        self._count("start_jobs_moved_up_l0")
+
+    def _let_go_for_memory(self):
+        """Memory is tight: the planned textures done and kept for X-Plane's
+        reads that X-Plane does not hold open are let go of (evictable)."""
+        for item in self._items.values():
+            if (
+                item.held
+                and item.done
+                and item.source == "plan"
+                and item.tile is not None
+                and not self.glue.reading(item.tile)
+            ):
+                self._release(item)
+                if not item.held:
+                    self._count("start_holds_let_go_memory_tight")
+
     def _advance_item(self, item, state):
         s = self.settings
         glue = self.glue
@@ -1180,10 +1414,13 @@ class StartWarm:
             if item.prep is None:
                 self._finish(item)
                 return
-            if state.acquire <= 0:
-                return
             if state.tight and item.source == "plan":
-                self._count("start_items_memory_tight")
+                state.blocked += 1
+                if not item.memory_blocked:
+                    item.memory_blocked = True
+                    self._count("start_items_memory_tight")
+                return
+            if state.acquire <= 0:
                 return
             band = item.band
             first = min(item.target, RING_LEVEL)
@@ -1274,12 +1511,16 @@ class StartWarm:
                 if glue.at_hand(tile, 0):
                     step.state = DONE
                     return
-                job = glue.start_job(
-                    tile, 0,
-                    self.READ_BUILD_PRIORITY if read else self.PLAN_BUILD_PRIORITY,
-                    prio,
-                    self.READ_REST_PRIORITY if read else s.rest_priority,
-                )
+                if read:
+                    build, chunk = self.READ_BUILD_PRIORITY, prio
+                    rest = self.READ_REST_PRIORITY
+                else:
+                    # After the planned level-0 builds under way (nearer),
+                    # and no rest of the level: its window only, capped.
+                    rank = state.heavy
+                    build, chunk = self._build_priorities(rank)
+                    rest = None
+                job = glue.start_job(tile, 0, build, chunk, rest)
                 self._mark_started(item, 0)
                 if job is None:
                     self._count("start_jobs_unbuildable_l0")
@@ -1288,6 +1529,9 @@ class StartWarm:
                 step.job, step.state, step.band = job, BUILD, band
                 step.owned = getattr(job, "reason", "start") == "start"
                 step.window = window if step.owned and not read else 0
+                step.rank = None if read or not step.owned else min(
+                    state.heavy, s.rank_spread - 1
+                )
                 if not read:
                     state.heavy += 1
                     state.room["fine"] -= step.window
@@ -1310,18 +1554,20 @@ class StartWarm:
             if glue.at_hand(tile, level):
                 step.state = DONE
                 return
-            asked = glue.request(tile, level, prio, live)
+            result = glue.request(tile, level, prio, live)
             self._mark_started(item, level)
-            if asked is None:
+            if result is None:
                 step.state = DONE
                 return
-            _chunks, pending = asked
-            pending = list(pending)
+            pending = list(result[1])
+            # Those this asked for (queued or moved up), not those already
+            # on their way for others.
+            asked = int(result[2]) if len(result) > 2 else len(pending)
             self._watch(step, pending, band)
             if band != "read":
                 state.room[band] -= len(pending)
             state.images += len(pending)
-            self._count(f"start_images_asked_l{level}", len(pending))
+            self._count(f"start_images_asked_l{level}", asked)
         if step.state == ASKED:
             if step.poll:
                 self._repoll(step)
@@ -1343,13 +1589,26 @@ class StartWarm:
             job = step.job
             if job is not None and not job.done.is_set():
                 return
+            reason = getattr(job, "end_reason", None) or "finished"
+            if reason == "busy":
+                # A build of the level (a read's rows) was under way when it
+                # began: tried again once that is done.
+                self._defer(step)
+                with self._lock:
+                    step.state = ASKED
+                    step.left = 0
+                step.pending = ()
+                step.job = None
+                return
             step.state = DONE
             step.window = 0
-            reason = getattr(job, "end_reason", None) or "finished"
             if reason in ("finished", "level_done"):
                 self._count(f"start_jobs_finished_l{level}")
                 if glue.at_hand(tile, level):
+                    # Counted apart: a job can finish with rows left to the
+                    # reads (an image missing, or a read built them first).
                     item.note_built(level)
+                    self._count(f"start_levels_built_l{level}")
             else:
                 self._count(f"start_jobs_ended_{reason}_l{level}")
 
@@ -1359,7 +1618,9 @@ class StartWarm:
         if state.light >= self.settings.light_jobs:
             return "wait"
         if self.glue.level_busy(item.tile, step.level):
-            self._count(f"start_whole_deferred_l{step.level}")
+            # A cheap look first; the build itself claims the level only if
+            # nothing builds it (begin_full_if_idle, "busy" otherwise).
+            self._defer(step)
             return "wait"
         with self._lock:
             if step.state == ASKED:
@@ -1367,9 +1628,10 @@ class StartWarm:
                 step.left = 0
         job = self.glue.start_job(
             item.tile, step.level,
-            self.READ_BUILD_PRIORITY if item.source == "read" else self.PLAN_BUILD_PRIORITY,
+            self.READ_BUILD_PRIORITY if item.source == "read"
+            else self._light_build_priority(),
             self._priority(item, step.level),
-            self.settings.rest_priority,
+            None,
         )
         item.worked = True
         if job is None:
@@ -1381,6 +1643,11 @@ class StartWarm:
         state.jobs += 1
         self._count(f"start_jobs_started_l{step.level}")
         return "started"
+
+    def _defer(self, step):
+        if not step.deferred:
+            step.deferred = True
+            self._count(f"start_whole_deferred_l{step.level}")
 
     def _watch(self, step, pending, band):
         step.pending = pending
@@ -1465,24 +1732,79 @@ class StartWarm:
             else:
                 self._releases.append(item)
 
+    def _withdraw(self, item, level, chunks):
+        """The images the start asked for ``level`` of ``item`` that still
+        wait in the live lane at its priorities go back out (``chunks``
+        None: those of a level 0 built by rows)."""
+        tile = item.tile
+        if tile is None or item.source == "read" or self.glue.gone(tile):
+            return  # (X-Plane reads it: its images are wanted)
+        low, high = self._own_priorities
+        try:
+            taken = self.glue.withdraw(tile, level, chunks, low, high)
+        except Exception as exc:
+            log.debug(f"Start warm could not withdraw {item.key} mm{level}: {exc}")
+            return
+        self._count(f"start_images_withdrawn_l{level}", taken)
+
     def _drop(self, item, reason):
-        """Stop an item: its own jobs are cancelled (a read's it raised go
-        on), its tile let go of once they have ended."""
+        """Stop an item: its own jobs are cancelled (a read's it raised get
+        their own priorities and lead back), the images it asked for that
+        still wait at its priorities are taken back, its tile let go of once
+        the jobs have ended."""
         for step in item.steps.values():
             if step.active_job():
+                job = step.job
                 if step.owned:
                     try:
-                        step.job.cancel(reason)
+                        stopped = job.cancel(reason)
                     except Exception:
-                        pass
-                    self._count(f"start_jobs_ended_{reason}_l{step.level}")
+                        stopped = None
+                    if stopped is False:
+                        # A whole build under way finishes: counted then.
+                        self._finishing.append((job, step.level, item.tile))
+                    else:
+                        self._count(f"start_jobs_ended_{reason}_l{step.level}")
+                    if step.level == 0:
+                        self._withdraw(item, 0, None)
+                else:
+                    try:
+                        if self.glue.give_back(job):
+                            self._count(f"start_jobs_given_back_l{step.level}")
+                    except Exception as exc:
+                        log.debug(f"Start warm could not give {item.key} back: {exc}")
                 step.state = DONE
             elif step.state == ASKED:
+                if step.left > 0:
+                    self._withdraw(item, step.level, step.pending)
                 self._forget(step)
             else:
                 step.state = DONE
         item.done = True
         self._release(item)
+
+    def _count_finishing(self):
+        """Whole builds dropped while under way, once they have ended."""
+        if not self._finishing:
+            return
+        waiting, self._finishing = self._finishing, []
+        for job, level, tile in waiting:
+            if not job.done.is_set():
+                self._finishing.append((job, level, tile))
+                continue
+            reason = getattr(job, "end_reason", None) or "finished"
+            if reason == "finished":
+                self._count(f"start_jobs_finished_l{level}")
+                try:
+                    built = tile is not None and not self.glue.gone(tile) and (
+                        self.glue.at_hand(tile, level)
+                    )
+                except Exception:
+                    built = False
+                if built:
+                    self._count(f"start_levels_built_l{level}")
+            else:
+                self._count(f"start_jobs_ended_{reason}_l{level}")
 
     def _end(self, reason):
         """The start is over (or the warm stopped): every item dropped."""
@@ -1490,11 +1812,16 @@ class StartWarm:
             self._drop(item, reason)
         self._items.clear()
         self._order = []
+        self._plan_used = 0
         with self._lock:
             self._adopt = []
             self._adopted.clear()
             self._started.clear()
             self._out = {"fine": 0, "ring": 0, "read": 0}
+        if reason != "start_ended":
+            # The start goes on (prefetch off, the warm stopped): its focus
+            # is planned again once the work may run.
+            self.estimate.unplan()
         if self.armed and reason != "stopped":
             def by_level(prefix, last=FINE_LEVEL):
                 return {
@@ -1505,11 +1832,12 @@ class StartWarm:
                 f"Start warm ended ({reason}): {self.plans} plans, "
                 f"{self.counts.get('start_focus_moves', 0)} focus moves, level "
                 f"builds started {by_level('start_jobs_started_l')}, finished "
-                f"{by_level('start_jobs_finished_l')}, images asked "
-                f"{by_level('start_images_asked_l', RING_LEVEL)}, reads ready "
-                f"{by_level('start_reads_ready_l')}, waited "
-                f"{by_level('start_reads_waited_l')}, not started "
-                f"{by_level('start_reads_unstarted_l')}"
+                f"{by_level('start_jobs_finished_l')}, levels built "
+                f"{by_level('start_levels_built_l')}, images asked "
+                f"{by_level('start_images_asked_l', RING_LEVEL)}, Python reads ready "
+                f"{by_level('start_python_reads_ready_l')}, waited "
+                f"{by_level('start_python_reads_waited_l')}, not started "
+                f"{by_level('start_python_reads_unstarted_l')}"
             )
         if self.armed:
             self._count(f"start_warm_ended_{reason}")
