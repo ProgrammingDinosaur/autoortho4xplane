@@ -1846,6 +1846,13 @@ def begin_shutdown(reason="shutdown"):
         chunk_getter.cancel_all_work(reason)
     except Exception:
         pass
+    try:
+        # The Windows timer request ends with the run (a later TileCacher
+        # asks again), and the counters summed locally are handed over.
+        release_windows_timer_settings(force=True)
+        flush_local_counters()
+    except Exception as exc:
+        log.debug(f"Shutdown: timer settings or counters: {exc}")
 
 
 def clear_shutdown_request():
@@ -2487,8 +2494,16 @@ def _env_int(name, default, low, high):
 WINDOWS_TIMER_MS = _env_int("AO_WINDOWS_TIMER_MS", 1, 0, 15)
 GIL_SWITCH_MS = _env_int("AO_GIL_SWITCH_MS", 2, 0, 50)
 GIL_PROBE = os.environ.get("AO_GIL_PROBE", "1").strip() != "0"
-_windows_timer_applied = False
+# What apply_windows_timer_settings changed, to undo (None: nothing applied),
+# how many tile caches use it, and which application of it (a cache's
+# release counts only against the one it asked for).
+_windows_timer_state = None
+_windows_timer_users = 0
+_windows_timer_generation = 0
+_windows_timer_lock = threading.Lock()
+_windows_timer_atexit = False
 _gil_probe_thread = None
+_gil_probe_stop = None
 
 # Upper bounds (ms) of the buckets of the row build and GIL histograms: 1 ms
 # wide from 2 to 26 ms, so 17 ms tells from 24.
@@ -2510,10 +2525,78 @@ def _ms_bucket(ms):
     return "ge1000"
 
 
-def _keep_timer_resolution_when_throttled():
+class _LocalCounters:
+    """Counters summed here and handed to STATS (``bump_many``) every
+    ``every`` adds or ``seconds``, whichever comes first: a row build's
+    stage timers or a GIL probe sample cost a few dict updates, not a STATS
+    add per key. ``flush()`` hands over what is left (shutdown, idle)."""
+
+    def __init__(self, every=64, seconds=2.0):
+        self.every = int(every)
+        self.seconds = float(seconds)
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._adds = 0
+        self._since = time.monotonic()
+
+    def add(self, counts):
+        with self._lock:
+            pending = self._pending
+            for key, n in counts.items():
+                pending[key] = pending.get(key, 0) + n
+            self._adds += 1
+            if (
+                self._adds < self.every
+                and time.monotonic() - self._since < self.seconds
+            ):
+                return
+            out = self._take_locked()
+        self._publish(out)
+
+    def flush(self, stale_only=False):
+        with self._lock:
+            if not self._pending:
+                return
+            if stale_only and time.monotonic() - self._since < self.seconds:
+                return
+            out = self._take_locked()
+        self._publish(out)
+
+    def _take_locked(self):
+        out, self._pending = self._pending, {}
+        self._adds = 0
+        self._since = time.monotonic()
+        return out
+
+    @staticmethod
+    def _publish(out):
+        try:
+            bump_many(out)
+        except Exception as exc:  # statistics only
+            log.debug(f"Publishing local counters failed: {exc}")
+
+
+# The row build timers' and the GIL probe's counters.
+_row_build_counters = _LocalCounters()
+_gil_probe_counters = _LocalCounters(every=50, seconds=5.0)
+
+
+def flush_local_counters(stale_only=False):
+    _row_build_counters.flush(stale_only)
+    _gil_probe_counters.flush(stale_only)
+
+
+def _win_dll(name):
+    """A handle of our own on a Windows DLL: argtypes set on it do not
+    change the functions ``ctypes.windll`` hands every other caller."""
+    return ctypes.WinDLL(name)
+
+
+def _set_timer_throttling(keep_resolution):
     """Windows 11 may ignore the timer request of a process it throttles for
-    power; ask it not to, for the timer only (PROCESS_POWER_THROTTLING_
-    IGNORE_TIMER_RESOLUTION in the control mask, clear in the state)."""
+    power. ``keep_resolution``: ask it not to, for the timer only
+    (PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION in the control mask,
+    clear in the state); otherwise give the policy back to the system."""
 
     class _PowerThrottlingState(ctypes.Structure):
         _fields_ = [
@@ -2522,49 +2605,104 @@ def _keep_timer_resolution_when_throttled():
             ("StateMask", ctypes.c_ulong),
         ]
 
-    kernel32 = ctypes.windll.kernel32
-    state = _PowerThrottlingState(1, 0x4, 0)
+    kernel32 = _win_dll("kernel32")
+    state = _PowerThrottlingState(1, 0x4 if keep_resolution else 0, 0)
     set_info = kernel32.SetProcessInformation
     set_info.argtypes = [
         ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong,
     ]
     set_info.restype = ctypes.c_int
+    get_process = kernel32.GetCurrentProcess
+    get_process.restype = ctypes.c_void_p
     # 4: ProcessPowerThrottling.
     return bool(set_info(
-        kernel32.GetCurrentProcess(), 4, ctypes.byref(state),
-        ctypes.sizeof(state),
+        get_process(), 4, ctypes.byref(state), ctypes.sizeof(state),
     ))
 
 
 def apply_windows_timer_settings():
     """Ask Windows for the finer tick and set the GIL switch interval (see
-    above). Once per process, Windows only; called when the tile cache
-    starts. Returns True when the tick was raised."""
-    global _windows_timer_applied
-    if _windows_timer_applied or sys.platform != "win32":
-        return False
-    _windows_timer_applied = True
-    raised = False
-    if WINDOWS_TIMER_MS > 0:
-        try:
-            _keep_timer_resolution_when_throttled()
-        except Exception as exc:
-            log.debug(f"Power throttling opt-out for the timer failed: {exc}")
-        try:
-            raised = ctypes.windll.winmm.timeBeginPeriod(WINDOWS_TIMER_MS) == 0
-        except Exception as exc:
-            log.debug(f"timeBeginPeriod({WINDOWS_TIMER_MS}) failed: {exc}")
-    if GIL_SWITCH_MS > 0:
-        sys.setswitchinterval(GIL_SWITCH_MS / 1000.0)
+    above), for as long as a tile cache runs: each TileCacher on Windows
+    asks when it starts and releases when it stops
+    (``release_windows_timer_settings``); shutdown (begin_shutdown) and the
+    process's exit undo whatever is left. Returns True when this call
+    raised the tick."""
+    return _apply_windows_timer()[0]
+
+
+def _apply_windows_timer():
+    """``(raised, generation)``: apply_windows_timer_settings, and the
+    application this caller holds (None off Windows), for its release."""
+    global _windows_timer_state, _windows_timer_users, _windows_timer_atexit
+    if sys.platform != "win32":
+        return False, None
+    with _windows_timer_lock:
+        _windows_timer_users += 1
+        generation = _windows_timer_generation
+        if _windows_timer_state is not None:
+            return False, generation
+        state = {"timer_ms": 0, "switch_before": None, "throttling": False}
+        if WINDOWS_TIMER_MS > 0:
+            try:
+                state["throttling"] = _set_timer_throttling(True)
+            except Exception as exc:
+                log.debug(f"Power throttling opt-out for the timer failed: {exc}")
+            try:
+                if _win_dll("winmm").timeBeginPeriod(WINDOWS_TIMER_MS) == 0:
+                    state["timer_ms"] = WINDOWS_TIMER_MS
+            except Exception as exc:
+                log.debug(f"timeBeginPeriod({WINDOWS_TIMER_MS}) failed: {exc}")
+        if GIL_SWITCH_MS > 0:
+            state["switch_before"] = sys.getswitchinterval()
+            sys.setswitchinterval(GIL_SWITCH_MS / 1000.0)
+        _windows_timer_state = state
+        if not _windows_timer_atexit:
+            _windows_timer_atexit = True
+            atexit.register(release_windows_timer_settings, True)
+        if GIL_PROBE:
+            _start_gil_probe()
+    raised = bool(state["timer_ms"])
     log.info(
         "Windows timer tick %s, GIL switch interval %.1f ms",
         f"{WINDOWS_TIMER_MS} ms" if raised else "left at the default",
         sys.getswitchinterval() * 1000.0,
     )
     bump("windows_timer_raised" if raised else "windows_timer_default")
-    if GIL_PROBE:
-        _start_gil_probe()
-    return raised
+    return raised, generation
+
+
+def release_windows_timer_settings(force=False, generation=None):
+    """A tile cache stopped (``force``: shutdown or exit, whoever is left;
+    ``generation``: the application it held, from _apply_windows_timer:
+    nothing to release when that one was undone already). When none is
+    left, end the timer request (timeEndPeriod), give the switch interval
+    and the throttling policy back and stop the GIL probe. Returns True
+    when the settings were undone."""
+    global _windows_timer_state, _windows_timer_users, _windows_timer_generation
+    with _windows_timer_lock:
+        if generation is not None and generation != _windows_timer_generation:
+            return False
+        _windows_timer_users = 0 if force else max(0, _windows_timer_users - 1)
+        if _windows_timer_users > 0 or _windows_timer_state is None:
+            return False
+        state, _windows_timer_state = _windows_timer_state, None
+        _windows_timer_generation += 1
+        # Undone under the lock: a cache starting meanwhile applies them
+        # again after this, not before.
+        _stop_gil_probe()
+        if state["timer_ms"]:
+            try:
+                _win_dll("winmm").timeEndPeriod(state["timer_ms"])
+            except Exception as exc:
+                log.debug(f"timeEndPeriod({state['timer_ms']}) failed: {exc}")
+        if state["throttling"]:
+            try:
+                _set_timer_throttling(False)
+            except Exception as exc:
+                log.debug(f"Giving the throttling policy back failed: {exc}")
+        if state["switch_before"] is not None:
+            sys.setswitchinterval(state["switch_before"])
+    return True
 
 
 def _start_gil_probe():
@@ -2572,29 +2710,45 @@ def _start_gil_probe():
     GIL: the wait to get it back is what every thread back from a native
     call waits at that moment. Published as ``gil_probe_n``,
     ``gil_probe_us_total`` and ``gil_probe_hist_<bucket>`` (see
-    ``_ms_bucket``): the next replay shows whether the tick fix held."""
-    global _gil_probe_thread
-    if _gil_probe_thread is not None or sys.platform != "win32":
+    ``_ms_bucket``): the next replay shows whether the tick fix held.
+    Stopped with the timer settings or by shutdown; started again with
+    them."""
+    global _gil_probe_thread, _gil_probe_stop
+    if sys.platform != "win32":
         return
-    probe = ctypes.windll.kernel32.GetCurrentThreadId
+    thread = _gil_probe_thread
+    if (
+        thread is not None
+        and thread.is_alive()
+        and _gil_probe_stop is not None
+        and not _gil_probe_stop.is_set()
+    ):
+        return
+    stop = threading.Event()
+    probe = _win_dll("kernel32").GetCurrentThreadId
 
     def run():
-        while not is_shutdown_requested():
-            time.sleep(0.1)
+        while not stop.wait(0.1) and not is_shutdown_requested():
             started = time.perf_counter()
             probe()
             seconds = time.perf_counter() - started
-            try:
-                bump_many({
-                    "gil_probe_n": 1,
-                    "gil_probe_us_total": int(seconds * 1e6),
-                    f"gil_probe_hist_{_ms_bucket(seconds * 1000.0)}": 1,
-                })
-            except Exception:  # statistics only
-                pass
+            _gil_probe_counters.add({
+                "gil_probe_n": 1,
+                "gil_probe_us_total": int(seconds * 1e6),
+                f"gil_probe_hist_{_ms_bucket(seconds * 1000.0)}": 1,
+            })
+            _row_build_counters.flush(stale_only=True)
+        _gil_probe_counters.flush()
 
+    _gil_probe_stop = stop
     _gil_probe_thread = threading.Thread(target=run, name="ao-gil-probe", daemon=True)
     _gil_probe_thread.start()
+
+
+def _stop_gil_probe():
+    stop = _gil_probe_stop
+    if stop is not None:
+        stop.set()
 
 
 # ---------------------------------------------------------------------------
@@ -2619,7 +2773,7 @@ _ROW_BUILD_HIST_STAGES = ("total", "native", "work")
 
 
 class _RowBuildTimer:
-    """The stage times of one row build, published once as STATS counters:
+    """The stage times of one row build, as STATS counters:
 
     * ``row_build_<lane>_n`` and ``row_build_<lane>_n_<outcome>``: builds;
     * ``row_build_<lane>_us_<stage>``: microseconds summed, and
@@ -2627,6 +2781,9 @@ class _RowBuildTimer:
     * for builds that reached the native call,
       ``row_build_<lane>_hist_<stage>_<bucket>`` for the stages in
       ``_ROW_BUILD_HIST_STAGES`` (buckets: ``_ms_bucket``).
+
+    Summed in ``_row_build_counters`` and handed to STATS every 64 builds
+    or 2 s, not per build (CPU).
 
     Lanes: ``live`` (an X-Plane read builds its row), ``ahead`` (the row
     scheduler), ``background`` (prefetch and exact-row builds).
@@ -2657,10 +2814,7 @@ class _RowBuildTimer:
             counts[f"{prefix}_n_{stage}"] = 1
             if reached_native and stage in _ROW_BUILD_HIST_STAGES:
                 counts[f"{prefix}_hist_{stage}_{_ms_bucket(seconds * 1000.0)}"] = 1
-        try:
-            bump_many(counts)
-        except Exception as exc:  # statistics only
-            log.debug(f"Row build timers failed: {exc}")
+        _row_build_counters.add(counts)
 
 
 def _row_build_lane(priority, lane=None):
@@ -2706,6 +2860,23 @@ ROW_AHEAD_IDLE_S = 30.0
 # The live download queue the one-row read-ahead may add to (images of this
 # many rows): it gave up on any queued live work and never ran.
 _READ_AHEAD_LIVE_QUEUE_ROWS = 4
+
+
+_ahead_rows_lock = threading.Lock()
+
+
+def _new_ahead_rows(tile, mipmap, rows):
+    """How many of ``rows`` of ``mipmap`` of ``tile`` were never scheduled
+    ahead before (by the row scheduler or the one-row read-ahead): the
+    scheduled-rows counters count each row once, not once per job."""
+    with _ahead_rows_lock:
+        seen = getattr(tile, "_ahead_rows_counted", None)
+        if seen is None:
+            seen = tile._ahead_rows_counted = {}
+        level = seen.setdefault(int(mipmap), set())
+        new = [row for row in rows if row not in level]
+        level.update(new)
+    return len(new)
 
 
 def _read_sequence_step(state, startrow, endrow, now):
@@ -2775,7 +2946,13 @@ class LevelBuildJob:
         self.fetch_left = {}
         self.fetch_chunks = {}
         self.in_flight = 0
+        # prepared: the request that queues the rest of the level was handed
+        # out; rest_queued: it queued it. marked_zoom: the zoom this job
+        # marked in tile._read_ahead_zooms (so the reads leave the rest of
+        # the level to it), unmarked if the job ends before queuing it.
         self.prepared = self.mipmap != 0
+        self.rest_queued = self.mipmap != 0
+        self.marked_zoom = None
         self.read_front = read_front if read_front is not None else -1
         self.read_rows = set()
         self.last_read = time.monotonic()
@@ -2901,17 +3078,23 @@ class RowAheadScheduler:
             if existing is not None and existing.end_reason is None:
                 self._merge_locked(existing, priority, chunk_priority, follow_reads, max_lead)
                 return existing
+        marked_zoom = None
         if mipmap == 0:
             # The job queues the rest of the level from its own thread: the
             # read that started it does not read ~1,000 images from the
-            # image store first (_read_ahead_level).
+            # image store first (_read_ahead_level). The job owns the mark
+            # and takes it back if it ends before queuing (_retire_locked).
             grid = tile._get_chunk_grid(tile.max_zoom)
             with tile._lock:
-                tile._read_ahead_zooms.add(grid.zoom)
+                if grid.zoom not in tile._read_ahead_zooms:
+                    tile._read_ahead_zooms.add(grid.zoom)
+                    marked_zoom = grid.zoom
         with self._cond:
             existing = self._jobs_of(tile).get(mipmap)
             if existing is not None and existing.end_reason is None:
                 self._merge_locked(existing, priority, chunk_priority, follow_reads, max_lead)
+                if marked_zoom is not None and existing.marked_zoom is None:
+                    existing.marked_zoom = marked_zoom
                 return existing
             job = LevelBuildJob(
                 self, tile, mipmap, rows,
@@ -2929,17 +3112,21 @@ class RowAheadScheduler:
                 wait_seconds=wait_seconds,
                 timeout_seconds=timeout_seconds,
             )
+            job.marked_zoom = marked_zoom
             self._jobs_of(tile)[mipmap] = job
             self._jobs.append(job)
             self._ensure_workers_locked()
             self._cond.notify_all()
-        bump_many({
-            "row_ahead_jobs_started": 1,
-            f"row_ahead_jobs_started_{reason}": 1,
-            "row_ahead_rows_scheduled": len(rows),
+        counts = {"row_ahead_jobs_started": 1, f"row_ahead_jobs_started_{reason}": 1}
+        # Rows a later job of the level schedules again are not counted again.
+        new = _new_ahead_rows(tile, mipmap, rows)
+        if new and mipmap == 0:
+            counts["row_ahead_rows_scheduled"] = new
             # The one-row read-ahead's counter, for scorecards that read it.
-            "partial_rows_extra_scheduled": len(rows),
-        })
+            counts["partial_rows_extra_scheduled"] = new
+        elif new:
+            counts["row_ahead_levels_scheduled"] = new
+        bump_many(counts)
         return job
 
     def note_read(self, tile, mipmap, startrow, endrow):
@@ -3136,6 +3323,13 @@ class RowAheadScheduler:
         jobs = self._jobs_of(job.tile)
         if jobs.get(job.mipmap) is job:
             del jobs[job.mipmap]
+        if job.marked_zoom is not None and not job.rest_queued:
+            # Ended before it queued the rest of the level: the reads queue
+            # it again (_read_ahead_level). One set operation, atomic: no
+            # tile lock under the scheduler's.
+            job.tile._read_ahead_zooms.discard(job.marked_zoom)
+            job.marked_zoom = None
+            counts["row_ahead_rest_left_to_reads"] = 1
         job.done.set()
 
     def _pick_locked(self, now, counts):
@@ -3163,12 +3357,8 @@ class RowAheadScheduler:
         return None
 
     def _task_for_locked(self, job):
-        if job.mipmap != 0:
-            row = job.order[0]
-            if job.state[row] == job.PENDING:
-                job.state[row] = job.BUILDING
-                return ("build", job, row)
-            return None
+        # A coarser level is one unit (row 0): its images are asked for and
+        # waited for as a row's are, then the level is built.
         limit = job.read_front + job.max_lead if job.max_lead else None
         request = []
         ready = None
@@ -3217,13 +3407,18 @@ class RowAheadScheduler:
             _native_team_mine.always_keep = True
         while True:
             counts = {}
+            idle = False
             with self._cond:
                 if self._stopped:
                     return
                 task = self._pick_locked(time.monotonic(), counts)
                 if task is None and not counts:
                     self._cond.wait(self.SWEEP_S if self._jobs else 5.0)
-                    continue
+                    idle = True
+            if idle:
+                # Timers summed locally reach STATS when builds pause.
+                _row_build_counters.flush(stale_only=True)
+                continue
             if counts:
                 bump_many(counts)
             if task is not None:
@@ -3275,10 +3470,20 @@ class RowAheadScheduler:
         """Ask for the images of ``rows`` at the job's priority and watch
         them; on the job's first request, the rest of the level too."""
         tile = job.tile
+        asked = 0
+        if job.mipmap != 0:
+            # The images the level is built from; none when it needs none
+            # (built, or read from the texture's cache file).
+            for row in rows:
+                chunks = tile._level_unit_chunks(job)
+                asked += tile._request_row_images(chunks, job.chunk_priority)
+                self._watch(job, row, chunks)
+            if asked:
+                bump("row_ahead_images_asked", asked)
+            return
         grid = tile._get_chunk_grid(tile.max_zoom - job.mipmap)
         if grid.closed:
             return
-        asked = 0
         for row in rows:
             chunks = grid.ensure_rows(row, row)
             asked += tile._request_row_images(chunks, job.chunk_priority)
@@ -3287,6 +3492,8 @@ class RowAheadScheduler:
             after = max(rows) + 1 if rows else job.order[0]
             if after < grid.height:
                 tile._queue_level_rows(grid, after, job.rest_priority)
+            with self._cond:
+                job.rest_queued = True
         if asked:
             bump("row_ahead_images_asked", asked)
 
@@ -3339,18 +3546,27 @@ def build_level_ahead(tile, mipmap, *, priority, chunk_priority=None,
     * Mipmap 0: its rows from ``first_row``, ``depth`` builds in flight
       (default ``ROW_AHEAD_DEPTH``), in row order as their images allow;
       the images of the next rows at ``chunk_priority`` (default
-      ``priority``), the rest of the level's at ``rest_priority``. Rows
-      with an image that did not come are left to the reads.
-    * A coarser level: one ``Tile.get_mipmap`` call on a scheduler thread,
-      with ``wait_seconds`` for its images (default the tile's maxwait).
-      It builds from images, whatever the tile's cache file holds.
+      ``priority``), the rest of the level's at ``rest_priority``.
+    * A coarser level: one unit. The level the texture's cache file holds
+      is read from it; one halved from a level already here (the built
+      base level, or an exact mipmap 0) needs no images; otherwise its
+      images (those of the base level for a level coarser than it) are
+      asked for at ``chunk_priority``. Then ``Tile.get_mipmap`` builds it
+      on a scheduler thread (``wait_seconds``: its budget, default the
+      tile's maxwait) once all of them came (Tile._level_unit_plan).
+
+    Whatever the priority, only exact rows and levels are committed: one
+    with an image missing, failed or corrupt is left to X-Plane's read,
+    which waits for it and fills in what did not come. A level built with
+    stand-ins would be answered as built and never waited for again.
 
     ``timeout_seconds``: the job ends (``end_reason`` ``timeout``) when it
     is not done by then; rows whose images never settled are otherwise
     waited for as long as the tile stays.
 
-    ``priority`` orders native build slots (PRIORITY_LIVE: X-Plane's reads
-    go first at equal priority; PRIORITY_ROW_AHEAD: just after them) and
+    ``priority`` orders native build slots (PRIORITY_LIVE: as X-Plane's
+    reads, first come first served among them; PRIORITY_ROW_AHEAD: just
+    after them; a build a read waits for is raised to live) and
     the scheduler's jobs (lower first). The scheduler bounds the builds in
     flight over all jobs (``worker_count``); the caller bounds how many
     jobs it holds (``active_jobs(reason)``), e.g. about 8 heavy textures.
@@ -14727,6 +14943,8 @@ class Tile(object):
         # Levels being built ahead, by mipmap (RowAheadScheduler; changed
         # under its lock).
         self._row_ahead_jobs = {}
+        # Rows ever scheduled ahead, by mipmap: counted once (_new_ahead_rows).
+        self._ahead_rows_counted = {}
         # The DDS cache metadata last applied, and its file's stat signature
         # (see _dds_cache_metadata).
         self._dds_meta_signature = None
@@ -15834,7 +16052,8 @@ class Tile(object):
                 self._read_ahead_state[key]["scheduled"].discard(candidate)
             return
 
-        bump("partial_rows_extra_scheduled")
+        if _new_ahead_rows(self, mipmap, [candidate]):
+            bump("partial_rows_extra_scheduled")
         try:
             _get_read_ahead_executor().submit(
                 self._run_read_ahead,
@@ -15957,11 +16176,50 @@ class Tile(object):
                 asked += 1
         return asked
 
+    def _level_unit_plan(self, job):
+        """How a coarser level of a LevelBuildJob is made, on a scheduler
+        thread: ``closed``; ``done`` (built, or read here from the texture's
+        cache file); ``base`` (halved from the built base level);
+        ``derive`` (halved from mipmap 0, exact and with all its images here:
+        get_mipmap derives it, real_from_index); ``images`` (from its own
+        images, the base level's for a level coarser than it)."""
+        dds = self.dds
+        if self._closed or dds is None:
+            return "closed"
+        mipmap = int(job.mipmap)
+        if dds.mipmap_list[mipmap].retrieved or self._install_file_levels(mipmap):
+            return "done"
+        base = int(self.base_mipmap)
+        if mipmap > base and (
+            dds.mipmap_list[base].retrieved
+            or (base > 0 and self._install_file_levels(base))
+        ):
+            return "base"
+        if (
+            streaming_options.flag("real_from_index")
+            and self._mm0_all_exact()
+            and self._probe_chunk_cache_ratio(self.max_zoom) >= 1.0
+        ):
+            return "derive"
+        return "images"
+
+    def _level_unit_chunks(self, job):
+        """The images a coarser level of a LevelBuildJob waits for: none
+        (an empty list) unless it is made from images (_level_unit_plan)."""
+        if self._level_unit_plan(job) != "images":
+            return []
+        level = min(int(job.mipmap), int(self.base_mipmap))
+        return self._get_chunk_grid(self.max_zoom - level).ensure_all()
+
     def _build_level_unit(self, job, row):
         """One unit of a LevelBuildJob, on a scheduler thread: row ``row``
         of mipmap 0, or all of a coarser level. Returns its outcome: built,
         covered (built already), taken (a read is building it), unbuilt
-        (an image missing or corrupt: left to the read), closed."""
+        (an image missing or corrupt: left to the read), closed.
+
+        Exact only, whatever the job's priority (its build slot's): a row
+        or level built with stand-ins would be answered as built, and the
+        reads would never wait for the real images (they paint their own)."""
         if job.mipmap == 0:
             info = {}
             built = self._try_native_partial_mipmap_build(
@@ -15974,6 +16232,7 @@ class Tile(object):
                 lane="ahead",
                 info=info,
                 urgent=job.urgent_event(row),
+                exact_only=True,
             )
             action = info.get("action")
             outcome = info.get("outcome")
@@ -15985,6 +16244,21 @@ class Tile(object):
             if action == "closed" or outcome == "closed":
                 return "closed"
             return "built" if built and outcome == "built" else "unbuilt"
+        plan = self._level_unit_plan(job)
+        if plan == "closed":
+            return "closed"
+        if plan == "done":
+            return "covered"
+        if plan == "images":
+            # Built only when every image it is built from came: get_mipmap
+            # paints what is missing at the end of its budget.
+            level = min(int(job.mipmap), int(self.base_mipmap))
+            chunks = self._get_chunk_grid(self.max_zoom - level).ensure_all()
+            if not chunks or not all(
+                chunk.ready.is_set() and chunk.data for chunk in chunks
+            ):
+                bump("row_ahead_level_incomplete_skip")
+                return "unbuilt"
         wait = job.wait_seconds
         if wait is None:
             wait = self.get_maxwait()
@@ -22217,6 +22491,7 @@ class Tile(object):
         lane=None,
         info=None,
         urgent=None,
+        exact_only=None,
     ) -> bool:
         """
         Try to build specific mipmap rows using native aopipeline.
@@ -22244,6 +22519,12 @@ class Tile(object):
             info: A dict given ``action`` (begin_partial's) and ``outcome``
             urgent: An Event set when a read waits for this build: from
                 then on it waits for a build slot as a live one
+            exact_only: Commit only rows whose every image is here and
+                sound; otherwise build nothing and leave the rows to the
+                read, which waits for the images and fills in what did not
+                come. Default: every build but a live read's (priority
+                PRIORITY_LIVE). The row scheduler passes True at any
+                priority: ``priority`` is then only its build slot's.
 
         Returns:
             True if native build succeeded and data written to DDS buffer
@@ -22268,6 +22549,13 @@ class Tile(object):
 
         # Calculate zoom for this mipmap
         zoom = self.max_zoom - mipmap
+        exact = priority != PRIORITY_LIVE if exact_only is None else bool(exact_only)
+        # A build that paints nothing is no live read's: its images are
+        # asked for as speculative work (no revival, fallback warm or rest
+        # of level), whatever its build slot priority.
+        collect_priority = (
+            PRIORITY_ROW_AHEAD if exact and priority == PRIORITY_LIVE else priority
+        )
         timer = _RowBuildTimer(_row_build_lane(priority, lane))
         if info is None:
             info = {}
@@ -22309,7 +22597,7 @@ class Tile(object):
                 endrow,
                 time_budget,
                 deadline=deadline,
-                priority=priority,
+                priority=collect_priority,
                 timer=timer,
             )
 
@@ -22333,7 +22621,7 @@ class Tile(object):
                 bump('native_partial_mipmap_threshold_miss')
                 bump("native_partial_strict_build")
                 return False
-            if valid_count < chunk_count and priority != PRIORITY_LIVE:
+            if valid_count < chunk_count and exact:
                 # Speculative builds commit exact rows only. A degraded row
                 # would be marked covered and later served to X-Plane without
                 # the live read ever waiting for the real chunks.
@@ -22375,7 +22663,7 @@ class Tile(object):
             generation = self._mm0_rows.next_generation()
             self._mm0_rows.mark_building(
                 range(startrow, endrow + 1),
-                prefetch=priority != PRIORITY_LIVE,
+                prefetch=exact,
             )
 
             def manifest_for(target_jpegs, provenance):
@@ -22508,7 +22796,7 @@ class Tile(object):
                 self._discard_corrupt_chunks(
                     zoom, startrow * chunks_width, corrupt
                 )
-                if priority != PRIORITY_LIVE or not (
+                if exact or not (
                     allow_incomplete
                     and hasattr(native_dds, "build_partial_mipmap_v2")
                 ):
@@ -23200,15 +23488,19 @@ class TileCacher(object):
             # Windows doesn't handle FS cache the same way so enable here.
             self.enable_cache = True
             self.cache_tile_lim = 50
-            # The finer timer tick and GIL switch interval (see
-            # apply_windows_timer_settings).
-            apply_windows_timer_settings()
+            # The finer timer tick and GIL switch interval while this cache
+            # runs (see apply_windows_timer_settings).
+            _raised, self._windows_timer_held = _apply_windows_timer()
 
     def stop(self):
         """Stop periodic work before clearing tile state or the stats manager."""
         self._clean_stop.set()
         if self.clean_t is not threading.current_thread():
             self.clean_t.join(timeout=1.0)
+        held = getattr(self, "_windows_timer_held", None)
+        if held is not None:
+            self._windows_timer_held = None
+            release_windows_timer_settings(generation=held)
 
     RADAR_EVERY_S = 10.0
     RADAR_RADIUS_NM = 60.0
