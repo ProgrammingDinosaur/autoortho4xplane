@@ -173,6 +173,10 @@ class _DirectInfo(NamedTuple):
     dds_size: int
     dds_mtime_ns: int
     no_imagery_chunks: int  # lower-zoom chunks where the provider has none
+    # The levels the entry says it holds (populated_mipmaps), and how many
+    # it has; for live tiles reading levels from the file (held_levels).
+    populated: frozenset = frozenset()
+    mm_count: int = 0
 
 
 def mm0_row_layout(width: int, height: int, fmt) -> Tuple[int, int, int]:
@@ -181,6 +185,20 @@ def mm0_row_layout(width: int, height: int, fmt) -> Tuple[int, int, int]:
     length = max(1, (width * height) >> 4) * block
     rows = max(1, (height + 255) // 256)
     return DDS_HEADER_BYTES, length // rows, rows
+
+
+def level_layout(width: int, height: int, fmt) -> List[Tuple[int, int]]:
+    """(start, length) of every level of a DDS file, as pydds lays them out."""
+    block = 16 if str(fmt).upper() in ("BC3", "DXT5") else 8
+    out = []
+    start = DDS_HEADER_BYTES
+    while width >= 1 and height >= 1:
+        length = max(1, (width * height) >> 4) * block
+        out.append((start, length))
+        start += length
+        width >>= 1
+        height >>= 1
+    return out
 
 
 def _rows_match(raw: bytes, manifests, width: int, height: int, fmt) -> bool:
@@ -2260,6 +2278,11 @@ class DynamicDDSCache:
             dds_size=dds_stat.st_size,
             dds_mtime_ns=dds_stat.st_mtime_ns,
             no_imagery_chunks=no_imagery,
+            populated=frozenset(
+                range(mm_count) if populated is None
+                else (int(level) for level in populated)
+            ),
+            mm_count=mm_count,
         )
 
     @staticmethod
@@ -2510,6 +2533,147 @@ class DynamicDDSCache:
         except Exception as exc:
             log.debug(f"DDS cache level lookup failed: {exc}")
             return None
+
+    # ------------------------------------------------------------------
+    # Levels read from the file by live tiles (round 2, item 4)
+    # ------------------------------------------------------------------
+
+    def _level_read_info(self, tile_id, dds_path, ddm_path, max_zoom,
+                         expected_size):
+        """``(info, None)`` when a live tile may read the entry's levels,
+        else ``(None, reason)``: what :meth:`open_direct` asks of a partial
+        entry, without asking for any level."""
+        info = self._direct_info(tile_id, dds_path, ddm_path)
+        if info is None:
+            return None, "no_entry"
+        if info.max_zl != max_zoom:
+            return None, "zoom"
+        size = info.dds_size if expected_size is None else int(expected_size)
+        if self._direct_info_stale(info, size):
+            return None, "stale"
+        if info.disk_compression != "none":
+            return None, "compressed"
+        if info.dds_size != size:
+            return None, "size"
+        if info.needs_healing:
+            # Level 0 holds fallbacks, and coarser levels built down from it
+            # hold them too: not exact. Healing rebuilds the texture from its
+            # images (finest_level gives no level either).
+            return None, "healing"
+        return info, None
+
+    def held_levels(self, row: int, col: int, maptype: str,
+                    tilename_zoom: int, max_zoom: int,
+                    expected_size: Optional[int] = None):
+        """The levels above 0 a live tile may read from this texture's file.
+
+        Returns ``(levels, first)``: the levels the entry holds (a cache file
+        holds real levels only, never painted ones: ready share plan, R23),
+        and the first level of the run that goes on to the last one (None
+        without such a run), as :meth:`finest_level` gives it. Nothing for an
+        entry being healed, compressed, stale, or of another size than
+        ``expected_size`` (when given). Two ``stat`` calls; never raises.
+        """
+        empty = (frozenset(), None)
+        if not self._enabled:
+            return empty
+        tile_id = f"{row}_{col}_{maptype}_{tilename_zoom}"
+        try:
+            dds_path, ddm_path = self._paths_for(
+                row, col, maptype, tilename_zoom, max_zoom
+            )
+            info, _reason = self._level_read_info(
+                tile_id, dds_path, ddm_path, max_zoom, expected_size
+            )
+            if info is None:
+                return empty
+            levels = frozenset(
+                level for level in info.populated if 1 <= level < info.mm_count
+            )
+            run = 0 if info.full else info.finest_run
+            return levels, (None if run is None else max(1, run))
+        except Exception as exc:
+            log.debug(f"DDS cache held levels of {tile_id} unknown: {exc}")
+            return empty
+
+    def read_levels(self, row: int, col: int, maptype: str,
+                    tilename_zoom: int, max_zoom: int, expected_size: int,
+                    wanted) -> Dict[int, bytes]:
+        """Bytes of levels this texture's file holds, exactly as they are there.
+
+        ``wanted`` maps a level (1 and coarser) to None for the whole level,
+        or to ``(offset, length)`` inside it for a part (the block rows a
+        lower-zoom fallback paints from). Only levels :meth:`held_levels`
+        names are read, and a part must lie inside its level. Returns
+        ``{level: bytes}`` for what was read; nothing when the file changed
+        while it was read (a rewrite, healing, another store). Never raises.
+        """
+        if not self._enabled or not wanted:
+            return {}
+        tile_id = f"{row}_{col}_{maptype}_{tilename_zoom}"
+        try:
+            dds_path, ddm_path = self._paths_for(
+                row, col, maptype, tilename_zoom, max_zoom
+            )
+            for attempt in (0, 1):
+                info, reason = self._level_read_info(
+                    tile_id, dds_path, ddm_path, max_zoom, expected_size
+                )
+                if info is None:
+                    self._bump(f"dds_file_level_skip_{reason}")
+                    return {}
+                layout = level_layout(info.width, info.height, info.fmt)
+                plan = []
+                for level, part in sorted(dict(wanted).items()):
+                    level = int(level)
+                    if level < 1 or level >= len(layout) or level not in info.populated:
+                        continue
+                    start, length = layout[level]
+                    if part is not None:
+                        offset, size = int(part[0]), int(part[1])
+                        if offset < 0 or size <= 0 or offset + size > length:
+                            continue
+                        start, length = start + offset, size
+                    plan.append((level, start, length))
+                if not plan:
+                    return {}
+                out = {}
+                with open(dds_path, "rb") as f:
+                    before = os.fstat(f.fileno())
+                    if (before.st_size, before.st_mtime_ns) != (
+                        info.dds_size, info.dds_mtime_ns
+                    ):
+                        # Written since it was last looked at: look again.
+                        self._forget_direct_info(ddm_path)
+                        if attempt == 0:
+                            continue
+                        self._bump("dds_file_level_changed_while_read")
+                        return {}
+                    for level, start, length in plan:
+                        f.seek(start)
+                        data = f.read(length)
+                        if len(data) != length:
+                            self._bump("dds_file_level_short_read")
+                            return {}
+                        out[level] = data
+                    after = os.fstat(f.fileno())
+                if (after.st_size, after.st_mtime_ns) != (
+                    before.st_size, before.st_mtime_ns
+                ):
+                    self._bump("dds_file_level_changed_while_read")
+                    return {}
+                self._bump("dds_file_level_reads", len(out))
+                self._bump(
+                    "dds_file_level_read_bytes", sum(len(d) for d in out.values())
+                )
+                return out
+        except OSError as exc:
+            log.debug(f"Levels of {tile_id} not read from its file: {exc}")
+            self._bump("dds_file_level_read_failed")
+        except Exception as exc:
+            log.debug(f"Levels of {tile_id} not read from its file: {exc}")
+            self._bump("dds_file_level_read_failed")
+        return {}
 
     def get_staging_path(self, tile_id: str, max_zoom: int, tile) -> Optional[str]:
         """Get a temp file path for native direct-to-disk writes.
