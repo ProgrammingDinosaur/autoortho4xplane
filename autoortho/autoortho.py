@@ -1665,7 +1665,9 @@ class AOMount:
                 cache_dir,
                 low_zoom_base.protector(
                     streaming_options.flag("low_zoom_base"),
-                    streaming_options.number("low_zoom_base_max_zoom"),
+                    low_zoom_base.base_max_zoom(
+                        streaming_options.number("low_zoom_base_max_zoom")
+                    ),
                 ),
             )
         except Exception as exc:

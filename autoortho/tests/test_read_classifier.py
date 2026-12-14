@@ -174,7 +174,9 @@ def test_header_chunk_downloads_no_level_zero_rows(tile):
     data = tile._read_dds_bytes_budgeted(0, CHUNK, getortho.TimeBudget(5))
     assert len(data) == CHUNK
     assert not any(level == 0 for level, _o, _l in tile.calls.bytes)
-    assert tile.calls.mipmaps == [tile.max_mipmap]  # the base level only
+    # The base level only: level 3 of this 4096 px texture, its load level
+    # (four ZL13 images); coarser levels are halved from it.
+    assert tile.calls.mipmaps == [tile.base_mipmap] == [3]
 
 
 def test_header_chunk_does_not_seal_level_zero(tile):

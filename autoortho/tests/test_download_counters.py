@@ -505,3 +505,132 @@ def test_rpc_counts_ride_on_the_batchers_next_flush(monkeypatch):
         assert sent == [{"k": 2, "stats_rpc_calls:get": 1}]
     finally:
         batcher.stop()
+
+
+# ---------------------------------------------------------------------------
+# derivable downloads: the four finer images were at hand (gap plan, item 7)
+# ---------------------------------------------------------------------------
+
+ZL14 = (TCOL >> 2, TROW >> 2)
+
+
+def _finer_grid(tmp_path, monkeypatch, present):
+    """The tile's ZL15 grid in memory holding the finer images ``present``
+    (of the four under ZL14), each with its bytes."""
+    monkeypatch.setattr(getortho, "_batch_read_cache_files", lambda paths: {})
+    col, row = ZL14
+    grid = getortho.ChunkGrid(
+        col=2 * col, row=2 * row, width=2, height=2, zoom=15, maptype="BI",
+        cache_dir=str(tmp_path), tile_id=TILE_ID, top_zoom=16,
+    )
+    for chunk in grid.ensure_all():
+        if (chunk.col, chunk.row) in present:
+            chunk.data = JPEG
+            chunk.ready.set()
+    tile = SimpleNamespace(chunks={15: grid})
+    monkeypatch.setattr(
+        getortho, "spatial_prefetcher",
+        SimpleNamespace(_tile_cacher=SimpleNamespace(tiles={TILE_ID: tile})),
+    )
+    return grid
+
+
+class _Store:
+    def __init__(self, keys=()):
+        self.keys = set(keys)
+        self.asked = []
+
+    def contains_many(self, maptype, zoom, keys):
+        keys = list(keys)
+        self.asked.append((maptype, zoom, sorted(keys)))
+        return {k for k in keys if (zoom, k) in self.keys}
+
+
+def _store(monkeypatch, store):
+    """``store`` is the image store the lookup sees; the download itself
+    saves nothing."""
+    monkeypatch.setattr(getortho.Chunk, "save_cache", lambda self, *a, **k: None)
+    monkeypatch.setattr(getortho.chunk_store, "store_for", lambda cache_dir: store)
+
+
+def test_a_download_whose_finer_images_are_in_memory_is_derivable(
+    isolated, monkeypatch, tmp_path
+):
+    finer = download_ledger.finer_keys(*ZL14)
+    _finer_grid(tmp_path, monkeypatch, set(finer))
+    store = _Store()
+    _store(monkeypatch, store)
+    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    assert isolated["dl_derivable_chunks"] == 1
+    assert isolated["dl_derivable_bytes"] == len(JPEG)
+    assert _with_prefix(isolated, "dl_derivable_chunks:") == {
+        "dl_derivable_chunks:unknown:z14": 1
+    }
+    assert _with_prefix(isolated, "dl_derivable_bytes:") == {
+        "dl_derivable_bytes:unknown:z14": len(JPEG)
+    }
+    assert store.asked == []  # memory had them all
+
+
+def test_the_store_is_asked_only_for_the_images_memory_lacks(isolated, monkeypatch, tmp_path):
+    finer = download_ledger.finer_keys(*ZL14)
+    _finer_grid(tmp_path, monkeypatch, set(finer[:2]))
+    store = _Store((15, k) for k in finer[2:])
+    _store(monkeypatch, store)
+    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    assert store.asked == [("BI", 15, sorted(finer[2:]))]
+    assert isolated["dl_derivable_chunks"] == 1
+
+
+@pytest.mark.parametrize("in_store", [0, 1, 2, 3])
+def test_three_of_four_finer_images_are_not_enough(isolated, monkeypatch, tmp_path, in_store):
+    finer = download_ledger.finer_keys(*ZL14)
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    _store(monkeypatch, _Store((15, k) for k in finer[:in_store]))
+    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    assert isolated["dl_chunks:unknown:z14"] == 1
+    assert not _with_prefix(isolated, "dl_derivable")
+
+
+def test_the_finest_zoom_is_never_derivable(isolated, monkeypatch, tmp_path):
+    store = _Store((17, k) for k in download_ledger.finer_keys(TCOL, TROW))
+    _store(monkeypatch, store)
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    _download(_chunk(tmp_path))  # ZL16 of a 4096 px texture
+    assert not _with_prefix(isolated, "dl_derivable")
+    assert store.asked == []
+
+
+def test_no_lookup_with_the_ledger_off(isolated, monkeypatch, tmp_path):
+    monkeypatch.setattr(download_ledger, "ENABLED", False)
+    store = _Store((15, k) for k in download_ledger.finer_keys(*ZL14))
+    _store(monkeypatch, store)
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    assert store.asked == []
+    assert not _with_prefix(isolated, "dl_derivable")
+
+
+def test_a_failing_lookup_counts_nothing(isolated, monkeypatch, tmp_path):
+    def broken(cache_dir):
+        raise OSError("no store")
+
+    _store(monkeypatch, None)
+    monkeypatch.setattr(getortho.chunk_store, "store_for", broken)
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    assert isolated["dl_chunks:unknown:z14"] == 1
+    assert not _with_prefix(isolated, "dl_derivable")
+
+
+def test_the_ledger_gets_the_textures_own_base_level(isolated, monkeypatch, tmp_path):
+    """A ZL12 image of a 4096 px texture is below its base level (3, the
+    four ZL13 images) when X-Plane read level 3."""
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    _store(monkeypatch, None)
+    _download(_chunk(tmp_path, col=TCOL >> 4, row=TROW >> 4, zoom=12))
+    key = (TROW, TCOL, TZOOM)
+    assert getortho.dl_ledger._entries[key].base == 3
+    getortho.dl_ledger.note_wanted(key, 3, 16, time.monotonic())
+    out = getortho.dl_ledger.settle(time.monotonic() + 3600.0)
+    assert out["dl_class_chunks:below_base"] == 1

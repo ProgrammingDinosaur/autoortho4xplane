@@ -114,7 +114,9 @@ def in_flight(policy, monkeypatch, tmp_path):
 
 
 def _base(tile):
-    return min(tile.max_mipmap, len(tile.dds.mipmap_list) - 1)
+    # The load level, four ZL13 images for this 4096 px texture
+    # (getortho._base_level; OrthoStreamXP gap plan, item 7).
+    return tile.base_mipmap
 
 
 def _chunks_arrive_after(monkeypatch, data, delay=CHUNK_DELAY_S):

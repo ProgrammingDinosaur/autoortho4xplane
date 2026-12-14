@@ -173,7 +173,8 @@ def test_a_held_texture_is_fetched_by_the_load_ahead(held, source):
     submitted, complete = held.prefetcher._prefetch_tile(
         ROW, COL, ZOOM, "BI", first_mip=4, source=source, imminent=True
     )
-    assert submitted == 5 and complete  # level 3 and the base of 4096 px
+    # Level 3 of 4096 px, its base level: level 4 is halved from it.
+    assert submitted == 4 and complete
     assert all(c.prefetch_load_ahead for c in held.submitted)
     assert "load_ahead_xp_open_fetched" in held.bumps
     assert held.tile.refs == 1  # our open was closed
@@ -187,7 +188,7 @@ def test_images_queued_or_in_flight_are_not_asked_again(held):
     submitted, _complete = held.prefetcher._prefetch_tile(
         ROW, COL, ZOOM, "BI", first_mip=4, source="ter", imminent=True
     )
-    assert submitted == 3
+    assert submitted == 2
     assert level3[0] not in held.submitted and level3[1] not in held.submitted
 
 
@@ -225,7 +226,7 @@ def test_the_start_source_runs_before_the_flight(held, monkeypatch):
     submitted, _complete = held.prefetcher._prefetch_tile(
         ROW, COL, ZOOM, "BI", first_mip=3, source="start", imminent=True, due_s=0.0
     )
-    assert submitted == 5
+    assert submitted == 4
     assert all(c.prefetch_load_ahead and c.prefetch_imminent for c in held.submitted)
     assert held.prefetcher._prefetch_tile(
         ROW, COL + 16, ZOOM, "BI", first_mip=3, source="paging"
