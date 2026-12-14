@@ -168,8 +168,30 @@ def test_a_level_store_keeps_the_images_of_levels_outside_the_run(recorder, monk
     # level 2, and would fetch its images again.
     monkeypatch.setattr(getortho, "dynamic_dds_cache", _HeldLevels(4, {2, 4, 5}))
     monkeypatch.setattr(getortho, "_is_base_zoom", lambda zoom: False)
+    counted = {}
+    monkeypatch.setattr(getortho, "bump",
+                        lambda key, n=1: counted.__setitem__(key, counted.get(key, 0) + n))
     getortho._consume_saved_level_images(_tile(), (2, 4))
     assert recorder.zooms() == [12]
+    # Counted in images (level 2's 16 ZL14 images), not in levels.
+    assert counted["saved_level_images_kept_outside_run"] == 16
+
+
+def test_with_the_shipped_base_a_level_store_keeps_the_zl13_images(monkeypatch):
+    # The default base (item 6): ZL13 and coarser are base zooms, kept for
+    # good; of a store of levels 2 to 4 only the ZL14 images go.
+    store = _Store()
+    monkeypatch.setattr(getortho.chunk_store, "store_for", lambda cache_dir: store)
+    monkeypatch.setattr(getortho, "_forget_saved_images", True)
+    monkeypatch.setattr(getortho, "_consume_level_images", True)
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _HeldLevels(2))
+    assert getortho._is_base_zoom(13) and not getortho._is_base_zoom(14)
+    assert getortho._consume_saved_level_images(_tile(), (2, 3, 4)) == 16
+    assert store.zooms() == [14]
+    store.consumed.clear()
+    # A complete store: every zoom finer than the base.
+    getortho._consume_saved_level_images(_tile(), None, _manifests())
+    assert store.zooms() == [16, 15]
 
 
 def test_a_level_store_without_a_readable_file_keeps_its_images(recorder, monkeypatch):
@@ -219,10 +241,15 @@ def test_images_consumed_once_are_kept_when_they_come_again(recorder, monkeypatc
     counted = {}
     monkeypatch.setattr(getortho, "bump",
                         lambda key, n=1: counted.__setitem__(key, counted.get(key, 0) + n))
+    monkeypatch.setattr(getortho, "bump_many", lambda items: [
+        counted.__setitem__(key, counted.get(key, 0) + n) for key, n in items.items()
+    ])
     assert getortho._consume_saved_level_images(_tile(), (2, 3)) == 20
     assert getortho._consume_saved_level_images(_tile(), (2, 3)) == 0
     assert recorder.zooms() == [14, 13]
-    assert counted["saved_level_images_not_consumed_again"] == 20
+    # None of them is in the store now (the fake is empty): consumed before.
+    assert counted["saved_level_images_consumed_before"] == 20
+    assert "saved_level_images_kept_fetched_again" not in counted
     assert counted["saved_level_images_consumed_level_store"] == 20
     assert counted["saved_level_images_consumed_level_store_z14"] == 16
     # A complete store later consumes only the levels not consumed yet.
