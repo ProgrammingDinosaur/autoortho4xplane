@@ -165,15 +165,18 @@ class _Cache:
         return None
 
 
-class _Queue:
-    def __init__(self, others=False):
-        self.others = others
+def _queue(cacher):
+    """The level builder's own queue, run on the test's thread: as in the
+    worker, a job stays registered until the queue ends it, after its build
+    returns, so it is still counted while its tile is released."""
+    return level_builder.LevelBuildQueue(
+        lambda job: getortho._run_level_job(cacher, job)
+    )
 
-    def has_other_jobs(self, job):
-        return self.others
 
-    def has_jobs_for(self, key):
-        return self.others
+def _register(queue, level, col=COL, due_at=0.0):
+    """A job whose imagery is in: queued, run by ``queue.run_one()``."""
+    assert queue.register((ROW, col, "BI", ZOOM), level, ZOOM, due_at, [])
 
 
 def _cacher(tmp_path):
@@ -373,12 +376,11 @@ def test_a_tile_that_cannot_leave_now_stays_and_goes_later(world, monkeypatch):
     assert _kept_cols(world) == [COL + 16, COL + 32]
 
     # A level job of its texture is queued: it stays too.
-    class Queue(_Queue):
-        def has_jobs_for(self, key):
-            return key[1] == COL + 16
-
-    monkeypatch.setattr(getortho, "level_build_queue", Queue())
-    getortho._run_level_job(cacher, _job(3, col=COL + 48))
+    queue = _queue(cacher)
+    monkeypatch.setattr(getortho, "level_build_queue", queue)
+    _register(queue, 2, col=COL + 16, due_at=time.monotonic() + 600)
+    _register(queue, 3, col=COL + 48)
+    assert queue.run_one() == BUILT  # COL + 48's, due first
     assert _kept_cols(world) == [COL + 16, COL + 32, COL + 48]
     assert world.bumps["level_build_kept_trim_blocked"] == 2
     # Its downloads run.
@@ -420,6 +422,50 @@ def test_a_tile_refused_while_its_downloads_run_is_the_first_to_go(world, monkey
     busy["on"] = False
     cacher._trim_kept_tiles()
     assert _kept_cols(world) == [COL, COL + 16]
+
+
+def test_the_budget_holds_right_after_each_build_of_the_queue(world, monkeypatch):
+    """The queue ends a job after its build returns, so the job is still
+    registered when the tile it built is released and the kept tiles are
+    held to their budget. It does not keep its own tile over the budget
+    until the clean thread's next pass."""
+    cacher = world.cacher
+    kept = world.kept
+    kept.max_bytes = 2 * SIZES[3]
+    queue = _queue(cacher)
+    monkeypatch.setattr(getortho, "level_build_queue", queue)
+    for i in range(4):
+        _register(queue, 3, col=COL + 16 * i)
+        assert queue.run_one() == BUILT
+        assert kept.totals()[0] <= kept.max_bytes
+    assert _kept_cols(world) == [COL + 32, COL + 48]
+    assert world.bumps["level_build_kept_trimmed"] == 2
+
+    # A finer level refused while its downloads ran, which end as its hold
+    # is let go: it stayed, the least useful, and its own job is no reason
+    # to keep it.
+    real = getortho.Tile._has_downloads_under_way
+    monkeypatch.setattr(
+        getortho.Tile, "_has_downloads_under_way",
+        lambda tile: (tile.col == COL + 64 and tile._build_holds > 0) or real(tile),
+    )
+    _register(queue, 2, col=COL + 64)
+    assert queue.has_jobs_for((ROW, COL + 64, "BI", ZOOM))
+    assert queue.run_one() == BUILT
+    assert world.bumps["level_build_kept_over_budget"] == 1
+    assert world.bumps["level_build_kept_refused_stayed"] == 1
+    assert kept.totals() == (2 * SIZES[3], 2)
+    assert _kept_cols(world) == [COL + 32, COL + 48]
+    assert world.bumps["level_build_kept_trimmed"] == 3
+    assert "level_build_kept_trim_blocked" not in world.bumps
+    assert not queue.has_jobs_for((ROW, COL + 64, "BI", ZOOM))
+
+    # Another job of the same texture still to run keeps it, as before.
+    _register(queue, 2, col=COL + 80)
+    _register(queue, 1, col=COL + 80, due_at=time.monotonic() + 600)
+    assert queue.run_one() == BUILT
+    assert COL + 80 in _kept_cols(world)
+    assert world.bumps["level_build_kept_trim_blocked"] == 1
 
 
 def test_kept_tiles_that_grew_are_held_to_the_budget_at_the_next_pass(world, monkeypatch):
@@ -513,14 +559,19 @@ def test_tight_memory_lets_the_tile_go_without_keeping_it(world):
 def test_other_jobs_of_the_texture_keep_it_over_the_budget(world, monkeypatch):
     cacher = world.cacher
     world.kept.max_bytes = 0
-    monkeypatch.setattr(getortho, "level_build_queue", _Queue(others=True))
-    assert getortho._run_level_job(cacher, _job(1)) == BUILT
+    queue = _queue(cacher)
+    monkeypatch.setattr(getortho, "level_build_queue", queue)
+    _register(queue, 1)
+    _register(queue, 2)
+    assert queue.run_one() == BUILT
+    assert world.built == [1]  # level 2's job is still queued
     (tile,) = cacher.tiles.values()
     assert KeptTiles.is_kept(tile)
     assert "level_build_kept_over_budget" not in world.bumps
+    assert world.bumps["level_build_kept_trim_blocked"] == 1
     # The last job of the texture decides.
-    monkeypatch.setattr(getortho, "level_build_queue", _Queue(others=False))
-    assert getortho._run_level_job(cacher, _job(2)) == BUILT
+    assert queue.run_one() == BUILT
+    assert world.built == [1, 2]
     assert not cacher.tiles
     assert world.bumps["level_build_kept_over_budget"] == 1
     # It was kept, and left without an open.
