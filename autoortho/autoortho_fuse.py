@@ -500,6 +500,47 @@ def _readlink_offered(system=None, environ=None):
 _READLINK_OFFERED = _readlink_offered()
 
 
+# ---------------------------------------------------------------------------
+# Folder callbacks on Windows (OrthoStreamXP gap plan, round 2, segment A).
+#
+# On some volumes (here D:, where X-Plane and its Custom Scenery live, not C:)
+# a file system filter opens the folder of every file opened through the
+# mount point, on the opener's thread, before the file's own open reaches us:
+# a getattr, an opendir and a releasedir of /textures or /terrain per open.
+# Each is a Python callback that waits for the interpreter lock behind all
+# Python work in the process, and the getattr's stat lets go of the lock and
+# waits for it again. That is the stage of texture opens that grew with the
+# Python work in flight. Our opendir and releasedir do nothing (they log under
+# AO_TRACE_READS), so on Windows the mount does not offer them and WinFsp
+# opens folders on its own; and a folder's attributes are kept for
+# FOLDER_ATTRS_S, so these getattrs answer from memory without a stat.
+# AO_FUSE_FOLDER_CALLBACKS=1 offers both again and stats every folder.
+# ---------------------------------------------------------------------------
+
+FOLDER_ATTRS_S = 1.0
+FOLDER_ATTRS_MAX = 4096
+
+
+def _folder_callbacks_offered(system=None, environ=None, trace_reads=None):
+    """Whether this process's mounts register opendir and releasedir and
+    stat a folder at every getattr (the behaviour before segment A)."""
+    system = system_type if system is None else system
+    environ = os.environ if environ is None else environ
+    trace_reads = TRACE_READS if trace_reads is None else trace_reads
+    if system != "windows" or trace_reads:
+        return True
+    return str(environ.get("AO_FUSE_FOLDER_CALLBACKS", "")).strip() == "1"
+
+
+_FOLDER_CALLBACKS_OFFERED = _folder_callbacks_offered()
+
+
+def _folder_attrs_seconds(offered=None):
+    """How long a mount keeps a folder's attributes (0: not at all)."""
+    offered = _FOLDER_CALLBACKS_OFFERED if offered is None else offered
+    return 0.0 if offered else FOLDER_ATTRS_S
+
+
 def _bump_stats(counts):
     """Add ``counts`` to STATS; never fails a callback."""
     try:
@@ -1301,6 +1342,10 @@ class AutoOrtho(Operations):
     _stream_placeholders = set()
     # getattr of a real path follows links where readlink is not offered.
     _follow_links = not _READLINK_OFFERED
+    # Seconds a folder's attributes are kept (0: stat every time), and the
+    # kept ones: path -> (monotonic deadline, attrs). Set up by __init__.
+    _folder_attrs_s = 0.0
+    _folder_attrs = None
 
     def __init__(self, root, cache_dir='.cache', *args, **kwargs):
         log.info(f"ROOT: {root}")
@@ -1365,6 +1410,8 @@ class AutoOrtho(Operations):
         self._negative_getattr_cache = OrderedDict()  # LRU cache for avoiding getattr probes for files that don't exist
         self._negative_getattr_cache_max = 16384  # Max entries before LRU eviction
         self._negative_getattr_cache_lock = threading.Lock()
+        self._folder_attrs_s = _folder_attrs_seconds()
+        self._folder_attrs = {}
         self._ft_started = False
         self._ft_start_lock = threading.Lock()
 
@@ -1679,7 +1726,13 @@ class AutoOrtho(Operations):
     def getattr(self, path, fh=None):
         if TRACE_READS:
             log.debug(f"GETATTR {path}")
-        
+        if self._folder_attrs_s:
+            # The folder of a file being opened (see _folder_callbacks_offered).
+            kept = self._folder_attrs.get(path)
+            if kept is not None and kept[0] > time.monotonic():
+                _PY_CALLS.count("getattr_folder")
+                return kept[1]
+
         # Check for DSF time exclusion redirect
         # Instead of hiding DSF files (which breaks X-Plane's indexing),
         # we redirect to X-Plane's global scenery DSF files
@@ -2072,9 +2125,8 @@ class AutoOrtho(Operations):
                     negative[cache_key] = None
             _PY_CALLS.count("getattr_missing")
             raise FuseOSError(errno.ENOENT)
-        _PY_CALLS.count(
-            "getattr_folder" if (st.st_mode & 0o170000) == 0o040000 else "getattr_file"
-        )
+        folder = (st.st_mode & 0o170000) == 0o040000
+        _PY_CALLS.count("getattr_folder" if folder else "getattr_file")
         if TRACE_READS:
             log.debug(f"GETATTR: Orig stat: {st}")
         attrs = {k: getattr(st, k) for k in (
@@ -2091,7 +2143,18 @@ class AutoOrtho(Operations):
         )}
         if TRACE_READS:
             log.debug(f"GETATTR: ATTRS: {attrs}")
+        if folder and self._folder_attrs_s:
+            kept = self._folder_attrs
+            if len(kept) >= FOLDER_ATTRS_MAX:
+                kept.clear()
+            kept[path] = (time.monotonic() + self._folder_attrs_s, attrs)
         return attrs
+
+    def _forget_folders(self):
+        """Drop the kept folder attributes once a change through the mount
+        is done (before it, a getattr meanwhile could keep the old ones)."""
+        if self._folder_attrs:
+            self._folder_attrs.clear()
 
     def _getattr_redirected_dsf(self, redirect_path):
         """Get attributes for a DSF file redirected to global scenery.
@@ -2176,10 +2239,16 @@ class AutoOrtho(Operations):
 
     def rmdir(self, path):
         full_path = self._full_path(path)
-        return os.rmdir(full_path)
+        try:
+            return os.rmdir(full_path)
+        finally:
+            self._forget_folders()
 
     def mkdir(self, path, mode):
-        return os.mkdir(self._full_path(path), mode)
+        try:
+            return os.mkdir(self._full_path(path), mode)
+        finally:
+            self._forget_folders()
 
     @lru_cache(maxsize=128)
     def statfs(self, path):
@@ -2222,7 +2291,10 @@ class AutoOrtho(Operations):
         return os.symlink(target, self._full_path(name))
 
     def rename(self, old, new):
-        return os.rename(self._full_path(old), self._full_path(new))
+        try:
+            return os.rename(self._full_path(old), self._full_path(new))
+        finally:
+            self._forget_folders()
 
     def link(self, target, name):
         return os.link(self._full_path(name), self._full_path(target))
@@ -3109,6 +3181,12 @@ class AutoOrtho(Operations):
         if TRACE_READS:
             log.debug(f"OPENDIR: {path}")
         return 0
+
+    if not _FOLDER_CALLBACKS_OFFERED:
+        # WinFsp opens and closes folders on its own (see
+        # _folder_callbacks_offered); mfusepy leaves these out.
+        opendir.libfuse_ignore = True
+        releasedir.libfuse_ignore = True
 
     #@locked
     def release(self, path, fh):
