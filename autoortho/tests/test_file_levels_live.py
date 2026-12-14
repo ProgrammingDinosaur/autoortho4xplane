@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import zlib
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -226,7 +227,8 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(getortho, "tile_completion_tracker", None)
     monkeypatch.setattr(getortho, "prefetch_coordinator", None)
     monkeypatch.setattr(getortho, "tile_ledger", prefetch_ledger.PrefetchLedger())
-    monkeypatch.setattr(getortho, "_is_base_zoom", lambda zoom: int(zoom) <= 12)
+    # The shipped base: ZL13 and coarser kept (_is_base_zoom, item 6); the
+    # base level of this 4096 px ZL16 texture is level 3 (four ZL13 images).
     monkeypatch.setattr(getortho, "_forget_saved_images", True)
     monkeypatch.setattr(getortho, "_consumed_levels", OrderedDict())
     downloads = []
@@ -391,6 +393,268 @@ def test_with_the_switch_off_a_live_tile_builds_the_level(world, monkeypatch):
     assert not tile._file_levels
 
 
+# ------------------------------------------- the base and the levels after it
+
+
+def _hold(tile, levels):
+    """Claim ``levels`` as another whole build would."""
+    held = []
+    for level in levels:
+        coordinator = tile._get_mipmap_build_coordinator(level)
+        action, revision = coordinator.begin_full(time.monotonic())
+        assert action == "build"
+        held.append((coordinator, revision))
+    return held
+
+
+def _let_go(held):
+    for coordinator, revision in held:
+        coordinator.finish_full(revision, False)
+
+
+def _rewrite_file(world, built, levels):
+    """The texture's cache file, holding ``levels`` of ``built`` only."""
+    world.cache.invalidate(TILE_ID, ZOOM)
+    offsets = {mm.idx: (mm.startpos, mm.length) for mm in built.dds.mipmap_list}
+    levels = list(levels)
+    world.cache.store_incremental(
+        TILE_ID, ZOOM, ROW, COL, "BI", ZOOM, built.dds.header.getvalue(),
+        built.dds.total_size, SIZE, SIZE, built.dds.mipMapCount,
+        {level: _tile_level(built, level) for level in levels},
+        {level: offsets[level] for level in levels},
+    )
+
+
+def test_the_base_goes_in_only_with_the_levels_after_it(world):
+    # From the reviewer's test_review_r2a.py: the base read from the file
+    # alone left the levels after it unbuilt for the whole open.
+    assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
+    world.missing.update({14, 13, 12})  # their images were consumed
+    tile = world.tile("b")
+    base = tile.base_mipmap
+    last = len(tile.dds.mipmap_list) - 1
+    assert base == 3
+    held = _hold(tile, range(base + 1, last + 1))
+    # Another build holds the levels after the base: the base stays out.
+    assert not tile._install_file_levels(base)
+    assert not tile.dds.mipmap_list[base].retrieved
+    # A read of level 2 takes level 2 alone, which nothing else builds.
+    assert tile._install_file_levels(2)
+    assert tile._file_levels == {2}
+    _let_go(held)
+    assert world.counted["live_file_level_group_left_out"] >= 2
+    # Let go: the whole group goes in.
+    assert tile._install_file_levels(base)
+    assert tile._file_levels == set(range(2, last + 1))
+    for level in range(base, last + 1):
+        assert _tile_level(tile, level) == _file_level(world, tile, level)
+    assert not world.downloads
+
+
+def test_a_level_after_the_base_taken_meanwhile_keeps_the_group_out(world, monkeypatch):
+    assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
+    tile = world.tile("b")
+    base = tile.base_mipmap
+    last = len(tile.dds.mipmap_list) - 1
+    held = _hold(tile, [last])
+    # The other build claims its level after the look at the coordinators.
+    monkeypatch.setattr(tile, "_coordinator_busy", lambda level: False)
+    assert not tile._install_file_levels(base)
+    assert not any(tile.dds.mipmap_list[i].retrieved for i in range(base, last + 1))
+    # The base's claim was let go: a build of it is not kept waiting.
+    coordinator = tile._get_mipmap_build_coordinator(base)
+    assert coordinator.state == getortho.MipmapBuildCoordinator.IDLE
+    _let_go(held)
+    assert tile._install_file_levels(base)
+
+
+@pytest.mark.parametrize("damage", ["missing", "short"])
+def test_a_group_the_file_read_does_not_give_whole_stays_out(world, monkeypatch, damage):
+    assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
+    tile = world.tile("b")
+    last = len(tile.dds.mipmap_list) - 1
+    real = world.cache.read_levels
+
+    def read_levels(*args, **kwargs):
+        data = real(*args, **kwargs)
+        if damage == "missing":
+            data.pop(last, None)
+        else:
+            data[tile.base_mipmap] = data[tile.base_mipmap][:-8]
+        return data
+
+    monkeypatch.setattr(world.cache, "read_levels", read_levels)
+    assert tile._install_file_levels(2)
+    # Level 2 goes in; the base and the levels after it all stay out.
+    assert tile._file_levels == {2}
+    assert not any(tile.dds.mipmap_list[i].retrieved for i in range(3, last + 1))
+    for level in range(3, last + 1):
+        coordinator = tile._get_mipmap_build_coordinator(level)
+        assert coordinator.state == getortho.MipmapBuildCoordinator.IDLE
+    monkeypatch.setattr(world.cache, "read_levels", real)
+    assert tile.get_mipmap(3)
+    assert tile._file_levels == set(range(2, last + 1))
+
+
+def _base_alone(world, name):
+    """A tile whose base level is there and the levels after it not, with
+    no cache file and no images of the base: nothing would build them."""
+    built = world.tile("built-" + name)
+    assert built.build_level_in_background(2, thread_cap=2) == BUILT
+    tile = world.tile(name)
+    base = tile.base_mipmap
+    last = len(tile.dds.mipmap_list) - 1
+    expected = {level: _tile_level(built, level) for level in range(base, last + 1)}
+    world.cache.invalidate(TILE_ID, ZOOM)
+    world.missing.update({14, 13, 12})
+    with tile._dds_write_lock:
+        tile.dds.replace_mipmap_dense(base, expected[base])
+    coordinator = tile._get_mipmap_build_coordinator(base)
+    action, revision = coordinator.begin_full(time.monotonic())
+    coordinator.finish_full(revision, True)
+    return tile, expected
+
+
+def _mean_colour(data, level):
+    width = SIZE >> level
+    rgba = dxt_upscale.decode_blocks_rgba(data, width // 4, width // 4, 8)
+    pixels = len(rgba) // 4
+    return [sum(rgba[channel::4]) / pixels for channel in range(3)]
+
+
+@pytest.mark.parametrize("read", ["whole", "part"])
+def test_levels_after_a_base_alone_are_halved_from_it(world, read):
+    tile, expected = _base_alone(world, "b")
+    base = tile.base_mipmap
+    last = len(tile.dds.mipmap_list) - 1
+    coarser = base + 1
+    mm = tile.dds.mipmap_list[coarser]
+    if read == "whole":
+        assert tile.get_mipmap(coarser)
+    else:
+        assert tile.get_bytes(mm.startpos, mm.length // 2)
+    assert all(tile.dds.mipmap_list[i].retrieved for i in range(base, last + 1))
+    assert world.counted["coarser_levels_halved_from_base"] == last - base
+    assert not world.downloads
+    # The base's pixels, halved: not filler. (The built tile's own coarser
+    # levels came from the ZL12 image on disk, a colour of its own here.)
+    data = _tile_level(tile, coarser)
+    assert len({data[i:i + 8] for i in range(0, len(data), 8)}) > 1
+    for got, want in zip(_mean_colour(data, coarser), _mean_colour(expected[base], base)):
+        assert abs(got - want) < 6
+    # The base itself is left as it was.
+    assert _tile_level(tile, base) == expected[base]
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_an_old_cache_file_is_read_from_its_one_image_level_on(world, monkeypatch, native):
+    # A cache file of before 3.6.0 holds the levels from the one ZL12 image
+    # (level 4 of this texture, under the base) to the last.
+    built = world.tile("a")
+    assert built.build_level_in_background(2, thread_cap=2) == BUILT
+    last = len(built.dds.mipmap_list) - 1
+    _rewrite_file(world, built, range(4, last + 1))
+    world.missing.add(12)
+    tile = world.tile("b")
+    assert tile.base_mipmap == 3
+    if not native:
+        monkeypatch.setattr(tile, "_try_native_mipmap_build", lambda *a, **k: False)
+    assert tile.get_mipmap(4)
+    assert tile._file_levels == set(range(4, last + 1))
+    assert world.counted["live_file_level_installs_l4"] == 1
+    # A later build of the base leaves them.
+    assert tile.get_mipmap(3)
+    assert tile.dds.mipmap_list[3].retrieved
+    for level in range(4, last + 1):
+        assert _tile_level(tile, level) == _file_level(world, tile, level)
+    assert not world.downloads
+
+
+# --------------------------------------------- builds racing the file levels
+
+
+def test_a_row_build_does_not_commit_over_a_level_from_the_file(world, monkeypatch):
+    assert world.tile("a").build_level_in_background(1, thread_cap=2) == BUILT
+    tile = world.tile("b")
+    install = tile._install_file_levels
+    # The read's own look at the file misses it (it came in just after).
+    monkeypatch.setattr(tile, "_install_file_levels", lambda *a, **k: False)
+    coordinator = tile._get_mipmap_build_coordinator(1)
+    check = coordinator.can_commit_partial
+    asked = []
+
+    def can_commit_partial(revision):
+        answer = check(revision)
+        asked.append(answer)
+        if len(asked) == 1:
+            assert install(1)  # the file's level 1 goes in meanwhile
+        return answer
+
+    monkeypatch.setattr(coordinator, "can_commit_partial", can_commit_partial)
+    mm = tile.dds.mipmap_list[1]
+    assert not tile._whole_level_first_read(1)
+    assert tile.get_bytes(mm.startpos, 65536)
+    assert asked[0] is True and asked[1:] == [False]
+    assert mm.retrieved and 1 in tile._file_levels
+    assert _tile_level(tile, 1) == _file_level(world, tile, 1)
+    assert world.counted["partial_rows_dropped_for_whole_level"] == 1
+
+
+def test_a_background_build_takes_the_file_levels_not_their_images(world, monkeypatch):
+    assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
+    last = len(world.tile("a").dds.mipmap_list) - 1
+    tile = world.tile("b")
+    before = {level: _file_level(world, tile, level) for level in range(2, last + 1)}
+    # The images of levels 2 and the base were consumed (the base's are
+    # kept in a flight: gone here, to show neither is asked for).
+    world.missing.update({14, 13})
+    assert tile.get_img(0, maxwait=5) is not None  # the chunks of level 0
+    asked = []
+    get_img = tile.get_img
+    monkeypatch.setattr(
+        tile, "get_img", lambda mipmap, *a, **k: asked.append(mipmap) or get_img(mipmap, *a, **k)
+    )
+    monkeypatch.setattr(getortho, "get_pipeline_mode", lambda: getortho.PIPELINE_MODE_PYTHON)
+    monkeypatch.setattr(getortho.CFG.autoortho, "streaming_builder_enabled", False, raising=False)
+    monkeypatch.setattr(getortho, "_defer_background_build_if_live", lambda tile=None: None)
+    builder = getortho.BackgroundDDSBuilder(dds_cache=world.cache)
+    builder._build_tile_dds(tile)
+    assert asked == [0, 1]
+    assert not [chunk for chunk in world.downloads if chunk.zoom in (14, 13)]
+    assert world.counted["prebuild_file_levels"] == last - 1
+    assert world.counted["prebuilt_dds_builds"] == 1
+    # The whole file now, its levels from the old one byte for byte.
+    for level, data in before.items():
+        assert _file_level(world, tile, level) == data
+
+
+def test_the_levels_a_file_holds_are_looked_up_once_a_while(world, monkeypatch):
+    assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
+    tile = world.tile("b")
+    lookups = []
+    real = world.cache.held_levels
+    monkeypatch.setattr(
+        world.cache, "held_levels", lambda *a, **k: lookups.append(1) or real(*a, **k)
+    )
+    for _ in range(5):
+        held, _first = tile._file_held_levels()
+    assert 2 in held and len(lookups) == 1
+    # A store writes the texture's file: looked up again.
+    getortho._forget_file_held(tile)
+    tile._file_held_levels()
+    assert len(lookups) == 2
+    # And once the time is up.
+    levels, first, _until = tile._file_held_cache
+    tile._file_held_cache = (levels, first, 0.0)
+    tile._file_held_levels()
+    assert len(lookups) == 3
+    # An answer out of date reads nothing, and is dropped.
+    world.cache.invalidate(TILE_ID, ZOOM)
+    assert not tile._install_file_levels(2)
+    assert tile._file_held_cache is None
+    assert not tile.dds.mipmap_list[2].retrieved
+
+
 # ------------------------------------------------------------------ fallbacks
 
 
@@ -497,8 +761,9 @@ def test_a_level0_build_needs_no_image_of_the_levels_the_file_holds(world):
 
 def test_consumed_images_are_downloaded_again_only_without_the_file(world):
     assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
-    assert [zoom for zoom, _kind in world.store.consumed] == [14, 13]
-    world.missing.update({14, 13})
+    # ZL14 only: ZL13 is the base (the shipped default), kept for good.
+    assert [zoom for zoom, _kind in world.store.consumed] == [14]
+    world.missing.update({14})
     # With the file: no image is needed.
     reader = world.tile("b")
     assert reader.get_mipmap(2) and not world.downloads
@@ -512,8 +777,10 @@ def test_consumed_images_are_downloaded_again_only_without_the_file(world):
     world.missing.clear()
     third = world.tile("d")
     assert third.build_level_in_background(2, thread_cap=2) == BUILT
-    assert [zoom for zoom, _kind in world.store.consumed] == [14, 13]
-    assert world.counted["saved_level_images_not_consumed_again"] == 16 + 4
+    assert [zoom for zoom, _kind in world.store.consumed] == [14]
+    # They are in the store again (fetched again), and stay.
+    assert world.counted["saved_level_images_kept_fetched_again"] == 16
+    assert "saved_level_images_consumed_before" not in world.counted
 
 
 # ------------------------------------------------- held images, at hold end
@@ -545,23 +812,64 @@ def verdicts(monkeypatch):
     monkeypatch.setattr(getortho, "tile_ledger", prefetch_ledger.PrefetchLedger())
     monkeypatch.setattr(getortho, "_terrain_lookups", [])
     monkeypatch.setattr(getortho, "disk_budget_manager", None)
-    monkeypatch.setattr(getortho, "_is_base_zoom", lambda zoom: int(zoom) <= 12)
+    # The shipped base (ZL13 and coarser), not a pinned one.
     monkeypatch.setattr(getortho, "_forget_saved_images", True)
+    monkeypatch.setattr(getortho, "_consume_level_images", True)
+    monkeypatch.setattr(getortho, "_consumed_levels", OrderedDict())
     monkeypatch.setattr(getortho, "dynamic_dds_cache", _Cache(2))
     return cacher
 
 
 def test_a_prefetched_image_of_a_level_the_file_holds_is_dropped(verdicts, monkeypatch):
+    assert getortho._is_base_zoom(13) and not getortho._is_base_zoom(14)
     in_progress = getortho._texture_in_progress
     assert in_progress((TILE_ID, 14)) is chunk_store.DROP_SAVED_LEVEL
     # Level 1 is not in the file: the texture is partly built, kept.
     assert in_progress((TILE_ID, 15)) is True
-    # The base zoom: never dropped this way.
+    # The base zooms (ZL13 by default): never dropped this way.
+    assert in_progress((TILE_ID, 13)) is True
     assert in_progress((TILE_ID, 12)) is True
     # Even while X-Plane has the texture open.
     verdicts.tiles[TILE_ID] = SimpleNamespace(refs=1)
-    assert in_progress((TILE_ID, 13)) is chunk_store.DROP_SAVED_LEVEL
+    assert in_progress((TILE_ID, 14)) is chunk_store.DROP_SAVED_LEVEL
     assert in_progress(TILE_ID) is True  # an owner without its zoom
+
+
+def test_images_of_a_level_consumed_before_are_written_at_hold_end(verdicts, monkeypatch):
+    # The download-loop guard: ZL14 was consumed once, its file dropped and
+    # its images fetched again by the prefetcher. Though the file holds the
+    # level again, they are written, so a third need finds them on disk.
+    counted = {}
+    monkeypatch.setattr(getortho, "bump",
+                        lambda key, n=1: counted.__setitem__(key, counted.get(key, 0) + n))
+    getortho._consumed_levels[(TILE_ID, ZOOM, 14)] = True
+    assert getortho._texture_in_progress((TILE_ID, 14)) is True
+    assert counted["saved_image_hold_kept_consumed_before_verdicts"] == 1
+    # Also with consumption by level stores off (complete stores consume).
+    monkeypatch.setattr(getortho, "_consume_level_images", False)
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _Cache(None))
+    assert getortho._texture_in_progress((TILE_ID, 14)) is True
+    # Another zoom of the texture, never consumed: dropped as before.
+    assert getortho._texture_in_progress((TILE_ID, 15)) is False
+
+
+def test_the_guard_and_the_verdict_agree_through_a_store(verdicts, monkeypatch, tmp_path):
+    # From the reviewer's test_guard_bypass.py: a level store consumed ZL14
+    # once; built again from images fetched again, its store keeps them,
+    # and their held copies are written at the end of their hold too.
+    store = SimpleNamespace(consumed=[], contains_many=lambda maptype, zoom, keys: set(keys))
+    store.consume = lambda maptype, zoom, keys, kind=None: store.consumed.append(zoom) or 0
+    monkeypatch.setattr(getortho.chunk_store, "store_for", lambda cache_dir: store)
+    tile = SimpleNamespace(
+        id=TILE_ID, cache_dir="cache", max_zoom=ZOOM, max_mipmap=4, min_zoom=12,
+        tilename_zoom=ZOOM, col=COL, row=ROW, width=16, height=16, maptype="BI",
+        chunks_per_row=16, chunks_per_col=16, _standin_mipmaps=set(),
+        dds=SimpleNamespace(total_size=None),
+    )
+    assert getortho._consume_saved_level_images(tile, (2, 3, 4)) == 16
+    assert getortho._consume_saved_level_images(tile, (2, 3, 4)) == 0
+    assert store.consumed == [14]
+    assert getortho._texture_in_progress((TILE_ID, 14)) is True
 
 
 def test_protected_or_shared_images_of_a_held_level_stay(verdicts, monkeypatch):

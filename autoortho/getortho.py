@@ -6096,6 +6096,9 @@ def _env_on(name):
 _file_levels_live = _env_on("AO_FILE_LEVELS")
 _file_level_fallbacks = _file_levels_live and _env_on("AO_FILE_LEVEL_FALLBACKS")
 _consume_level_images = _file_level_fallbacks and _env_on("AO_CONSUME_LEVEL_IMAGES")
+# How long a tile remembers which levels its cache file holds
+# (Tile._file_held_levels).
+_FILE_HELD_TTL_S = 5.0
 
 
 def _release_jpeg_budget(nbytes):
@@ -6184,7 +6187,8 @@ def _texture_in_progress(tile_id):
 
 def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom):
     """``chunk_store.DROP_SAVED_LEVEL`` for a prefetched image of a level the
-    texture's cache file holds, else None (the other checks decide).
+    texture's cache file holds, True for one of a level consumed before in
+    this session, else None (the other checks decide).
 
     Such an image builds nothing: a live tile reads that level from the file
     and the fallbacks of finer levels paint from it (round 2, item 4). It
@@ -6193,20 +6197,33 @@ def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom):
     protections of ``_consume_saved_level_images``: base zooms, kept imagery,
     images other tile-name zooms share (each image of the zoom is checked;
     nothing goes before the terrain index is ready), dynamic zoom.
+
+    The images of a level consumed before were fetched again (its file was
+    dropped): they are written, whatever the file holds by now, as a store
+    keeps them then (``_first_consumption``), so a third need finds them on
+    disk instead of downloading them once more.
     """
-    if not _consume_level_images or not _forget_saved_images:
+    if not _forget_saved_images:
         return None
     cache = dynamic_dds_cache
     cacher = getattr(spatial_prefetcher, "_tile_cacher", None)
-    if cache is None or cacher is None or not hasattr(cache, "held_levels"):
+    if cacher is None:
         return None
     try:
+        image_zoom = int(image_zoom)
+        target = int(cacher._get_target_zoom_level(zoom, row=row, col=col))
+        key = (f"{row}_{col}_{maptype}_{zoom}", target, image_zoom)
+        with _consumed_levels_lock:
+            consumed_before = key in _consumed_levels
+        if consumed_before:
+            bump("saved_image_hold_kept_consumed_before_verdicts")
+            return True
+        if not _consume_level_images or cache is None or not hasattr(cache, "held_levels"):
+            return None
         if str(getattr(CFG.autoortho, "max_zoom_mode", "fixed")).lower() == "dynamic":
             return None
-        image_zoom = int(image_zoom)
         if _is_base_zoom(image_zoom):
             return None
-        target = int(cacher._get_target_zoom_level(zoom, row=row, col=col))
         level = target - image_zoom
         if level < 1:
             return None
@@ -6231,7 +6248,9 @@ def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom):
                 protect and protect(f"{c}_{r}_{image_zoom}_{maptype}.jpg")
             ):
                 return None
-        bump("saved_image_holds_level_in_file")
+        # One verdict per texture and zoom in a batch of held images; the
+        # store counts the images (chunk_store_writes_dropped_saved_level).
+        bump("saved_image_holds_level_in_file_verdicts")
         return chunk_store.DROP_SAVED_LEVEL
     except Exception as exc:
         log.debug(f"Held image verdict for {row}_{col}@{image_zoom} failed: {exc}")
@@ -6390,6 +6409,79 @@ def _level_store_run_start(tile):
     return first
 
 
+def _prebuild_file_levels(tile, dds, base):
+    """Put the levels above 0 that ``tile``'s cache file holds into ``dds``
+    (a whole-texture build of BackgroundDDSBuilder), byte for byte, and
+    return them: their images may be consumed (item 4), so the build does
+    not fetch them again. The levels from the base to the last go in only
+    as a group from the first the file holds there, as in a live tile
+    (``Tile._install_file_levels``); a build of the base then stops at them.
+    """
+    if not _file_levels_live:
+        return frozenset()
+    cache = dynamic_dds_cache
+    if cache is None or not hasattr(cache, "read_levels") or not dds.mipmap_list:
+        return frozenset()
+    try:
+        held, _first = cache.held_levels(
+            tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom,
+            dds.total_size,
+        )
+        last = len(dds.mipmap_list) - 1
+        base = min(int(base), last)
+        group = []
+        if last in held:
+            start = last
+            while start - 1 >= max(1, base) and start - 1 in held:
+                start -= 1
+            if start >= base:
+                group = list(range(start, last + 1))
+        wanted = [level for level in range(1, base) if level in held] + group
+        if not wanted:
+            return frozenset()
+        data = cache.read_levels(
+            tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom,
+            dds.total_size, {level: None for level in wanted},
+        )
+
+        def fits(level):
+            block = data.get(level)
+            return block is not None and len(block) == dds.mipmap_list[level].length
+
+        if group and not all(fits(level) for level in group):
+            wanted = [level for level in wanted if level < base]
+        installed = []
+        for level in wanted:
+            if fits(level):
+                dds.replace_mipmap_dense(level, data[level])
+                installed.append(level)
+        if installed:
+            bump_many({
+                "prebuild_file_levels": len(installed),
+                "prebuild_file_level_bytes": sum(len(data[level]) for level in installed),
+            })
+        return frozenset(installed)
+    except Exception as exc:
+        log.debug(f"Levels of {getattr(tile, 'id', '?')} not taken from its file: {exc}")
+        return frozenset()
+
+
+def _forget_file_held(tile):
+    """``tile``'s cache file was written: the tiles of its texture look up
+    again which levels it holds (``Tile._file_held_levels``), before a read
+    builds a level the file now holds from images it may consume."""
+    owners = [tile]
+    tiles = getattr(getattr(spatial_prefetcher, "_tile_cacher", None), "tiles", None)
+    if tiles is not None:
+        try:
+            owners.append(tiles.get(getattr(tile, "id", None)))
+        except Exception:
+            pass
+    for owner in owners:
+        if owner is not None and hasattr(owner, "_file_held_cache"):
+            owner._file_held_cache = None
+
+
 def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
     """Levels of ``tile`` landed in its cache file: their images are not kept.
 
@@ -6408,6 +6500,7 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
     level consumed before in this session (``_first_consumption``). Returns
     the images handed to the store. Never raises: a failure keeps the images.
     """
+    _forget_file_held(tile)
     if not _forget_saved_images:
         return 0
     if levels is not None and not _consume_level_images:
@@ -6462,9 +6555,13 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
             first = _level_store_run_start(tile)
             if first is None:
                 return 0
-            outside = [level for level in wanted if 1 <= level < first]
+            outside = 0
+            for level in wanted:
+                zoom = max_zoom - level
+                if 1 <= level < first and min_zoom <= zoom <= 24 and not _is_base_zoom(zoom):
+                    outside += len(_level_chunk_keys(tile, zoom) or ())
             if outside:
-                bump("saved_level_images_kept_outside_run", len(outside))
+                bump("saved_level_images_kept_outside_run", outside)
             wanted = [level for level in wanted if level >= max(1, first)]
         handed = 0
         for level in wanted:
@@ -6493,7 +6590,15 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
                 # Consumed before in this session: gone already (a complete
                 # store after a level store), or built again from images
                 # fetched again (dl_redownload_*), which stay this time.
-                bump("saved_level_images_not_consumed_again", len(keys))
+                try:
+                    again = len(store.contains_many(tile.maptype, zoom, keys))
+                except Exception:
+                    again = 0
+                counts = {
+                    "saved_level_images_consumed_before": len(keys) - again,
+                    "saved_level_images_kept_fetched_again": again,
+                }
+                bump_many({name: n for name, n in counts.items() if n})
                 continue
             if complete:
                 store.consume(tile.maptype, zoom, keys)
@@ -11631,14 +11736,19 @@ class BackgroundDDSBuilder:
             
             # Step 4: Build each subsequent mipmap from its native chunks
             # This matches on-demand behavior where X-Plane might request
-            # any mipmap first and get native-resolution chunks
+            # any mipmap first and get native-resolution chunks. The levels
+            # the cache file holds come from it (item 4): their images may
+            # be consumed, and get_img would fetch them again.
+            from_file = _prebuild_file_levels(tile, temp_dds, base)
             green_levels = []
             for mipmap in range(1, base + 1):
                 _defer_background_build_if_live(tile)
                 mipmap_zoom = tile.max_zoom - mipmap
                 if mipmap_zoom < tile.min_zoom:
                     break
-                
+                if mipmap in from_file:
+                    continue
+
                 # Get native image for this mipmap level
                 level_missing = []
                 img = tile.get_img(mipmap, startrow=0, endrow=None, maxwait=30,
@@ -11649,8 +11759,12 @@ class BackgroundDDSBuilder:
                     # Fall back to generating remaining mipmaps by downscaling
                     log.debug(f"BackgroundDDSBuilder: {tile_id} - mipmap {mipmap} get_img failed, "
                              f"will generate by downscaling")
-                    # Generate remaining mipmaps from what we have
-                    temp_dds.gen_mipmaps(img0, startmipmap=mipmap, maxmipmaps=99)
+                    # Generate remaining mipmaps from what we have (gen_mipmaps
+                    # stops at a level there, from the cache file: one call
+                    # for each run of levels that are not).
+                    for start in range(mipmap, len(temp_dds.mipmap_list)):
+                        if not temp_dds.mipmap_list[start].retrieved:
+                            temp_dds.gen_mipmaps(img0, startmipmap=start, maxmipmaps=99)
                     break
                 
                 mipmap_images.append(img)
@@ -14672,6 +14786,10 @@ class Tile(object):
         # Levels above 0 installed from the texture's cache file, byte for
         # byte (round 2, item 4): no build replaces them.
         self._file_levels = frozenset()
+        # (levels, first, until) of DynamicDDSCache.held_levels for this
+        # texture: two stat calls a lookup, asked on every read of a level
+        # above 0 not built yet (_file_held_levels).
+        self._file_held_cache = None
         self._live_transition_event = None              # Event to signal transition
         self._active_streaming_builder = None           # Reference for transition coordination
         
@@ -17696,8 +17814,10 @@ class Tile(object):
         if mipmap > self.base_mipmap:
             # Levels coarser than the base are halved from it: build the
             # whole base level, never fetch their own images (_base_level).
+            # get_mipmap takes this level from the cache file, or halves it
+            # from a base already there, first (item 4).
             if not self.dds.mipmap_list[mipmap].retrieved:
-                self.get_mipmap(self.base_mipmap, time_budget=time_budget)
+                self.get_mipmap(mipmap, time_budget=time_budget)
             return True
 
         # A level the texture's cache file holds is read from it, whole
@@ -17942,7 +18062,18 @@ class Tile(object):
                     return True
             else:
                 with self._dds_write_lock:
-                    install_partial()
+                    # Asked again under the lock a level from the cache file
+                    # goes in under (item 4): one put in since the check
+                    # above is not written over, nor marked not there.
+                    rows_kept = (
+                        coordinator.can_commit_partial(revision)
+                        and mipmap not in self._file_levels
+                    )
+                    if rows_kept:
+                        install_partial()
+                if not rows_kept:
+                    bump("partial_rows_dropped_for_whole_level")
+                    return True
                 # Rows other than these may be clean, so a partial build
                 # only ever adds a mark.
                 if composed_standin and composed_standin[-1]:
@@ -21051,23 +21182,49 @@ class Tile(object):
 
     def _file_held_levels(self):
         """``(levels, first)`` of this texture's cache file (see
-        ``DynamicDDSCache.held_levels``), or ``(frozenset(), None)``."""
+        ``DynamicDDSCache.held_levels``), or ``(frozenset(), None)``.
+
+        Remembered for ``_FILE_HELD_TTL_S``, and forgotten when a store
+        writes the texture's file (``_forget_file_held``): a lookup is two
+        ``stat`` calls, and every read of a level above 0 not built yet asks.
+        An answer out of date costs no wrong byte: a level the file no longer
+        holds is not read (``read_levels`` looks at the entry again), and a
+        level it holds since is built from its images, as before item 4."""
         cache = dynamic_dds_cache
         dds = self.dds
         if cache is None or dds is None or not hasattr(cache, "held_levels"):
             return frozenset(), None
+        now = time.monotonic()
+        cached = self._file_held_cache
+        if cached is not None and now < cached[2]:
+            return cached[0], cached[1]
         try:
-            return cache.held_levels(
+            levels, first = cache.held_levels(
                 self.row, self.col, self.maptype, self.tilename_zoom,
                 self.max_zoom, dds.total_size,
             )
         except Exception:
-            return frozenset(), None
+            levels, first = frozenset(), None
+        self._file_held_cache = (levels, first, now + _FILE_HELD_TTL_S)
+        bump("live_file_held_lookups")
+        return levels, first
 
     def _file_level_set(self):
         """The levels installed from the cache file (a frozenset, replaced
         whole under ``_dds_write_lock``)."""
         return self._file_levels
+
+    def _coordinator_busy(self, level):
+        """Whether a build of ``level`` is under way (whole or rows)."""
+        with self._mipmap_builds_guard:
+            coordinator = self._mipmap_builds.get(level)
+        if coordinator is None:
+            return False
+        with coordinator._condition:
+            return coordinator.state in (
+                MipmapBuildCoordinator.FULL_BUILDING,
+                MipmapBuildCoordinator.PARTIAL_BUILDING,
+            )
 
     def _install_file_levels(self, level, why="read", held=None):
         """Read ``level``, and the coarser levels the cache file holds that
@@ -21077,8 +21234,19 @@ class Tile(object):
         Each level goes in as a build would put it: under its coordinator,
         so a row build of it running meanwhile does not commit over it. A
         build of ``level`` in progress is not waited for here (the caller's
-        own path waits for it). The base level and the levels after it go
-        only together: builds make those from the base.
+        own path waits for it).
+
+        The levels from the base (item 6: the load level; coarser ones are
+        halved from it) to the last go in only as one group, never the base
+        or a level after it alone: nothing would build the levels left out
+        (a read of one asks for the base, which is there). The group starts
+        at the first level the file holds there, so a run of the file's
+        coarser than the base (a cache file of before 3.6.0 holds the levels
+        from the one image on) goes in too; a later build of the base leaves
+        it (gen_mipmaps stops at a level there, the native chain skips
+        ``_file_levels``). A level of the group another build holds, or one
+        the file read does not give whole, keeps the whole group out. The
+        levels finer than the base go in one by one.
         """
         if not _file_levels_live or level <= 0 or self._closed:
             return False
@@ -21086,24 +21254,30 @@ class Tile(object):
         cache = dynamic_dds_cache
         if dds is None or cache is None or level >= len(dds.mipmap_list):
             return False
-        if dds.mipmap_list[level].retrieved:
+        mipmaps = dds.mipmap_list
+        if mipmaps[level].retrieved:
             return False
         if held is None:
             held, _first = self._file_held_levels()
         if level not in held:
             return False
-        last = len(dds.mipmap_list) - 1
+        last = len(mipmaps) - 1
+        base = min(int(self.base_mipmap), last)
         wanted = [
             i for i in range(level, last + 1)
-            if i in held and not dds.mipmap_list[i].retrieved
+            if i in held and not mipmaps[i].retrieved
         ]
-        # The base level (item 6: the load level; coarser ones are halved
-        # from it) and the levels after it go in only together.
-        base = int(self.base_mipmap)
-        if any(i >= base for i in wanted) and not all(
-            i in held or dds.mipmap_list[i].retrieved for i in range(base, last + 1)
-        ):
-            wanted = [i for i in wanted if i < base]
+        fine = [i for i in wanted if i < base]
+        group = [i for i in wanted if i >= base]
+        if group:
+            span = range(group[0], last + 1)
+            if not all(i in held or mipmaps[i].retrieved for i in span) or any(
+                self._coordinator_busy(i) for i in group
+            ):
+                bump("live_file_level_group_left_out")
+                group = []
+        fine = [i for i in fine if i == level or not self._coordinator_busy(i)]
+        wanted = fine + group
         if not wanted or wanted[0] != level:
             return False
         claims = {}
@@ -21111,31 +21285,62 @@ class Tile(object):
         for i in wanted:
             coordinator = self._get_mipmap_build_coordinator(i)
             action, revision = coordinator.begin_full(now)
+            if action == "complete" and not mipmaps[i].retrieved:
+                # Marked built, yet not there (the level was let go since).
+                coordinator.uncover(range(coordinator.total_rows))
+                action, revision = coordinator.begin_full(now)
             if action == "build":
                 claims[i] = (coordinator, revision)
             elif i == level:
-                return False
+                return False  # the first claimed: nothing to let go
         installed = []
         data = {}
         try:
+            if group and not all(
+                i in claims or mipmaps[i].retrieved for i in range(group[0], last + 1)
+            ):
+                # Another build took a level of the group meanwhile.
+                bump("live_file_level_group_left_out")
+                for i in group:
+                    claimed = claims.pop(i, None)
+                    if claimed is not None:
+                        claimed[0].finish_full(claimed[1], mipmaps[i].retrieved)
+                group = []
+            if level not in claims:
+                return False
             data = cache.read_levels(
                 self.row, self.col, self.maptype, self.tilename_zoom,
                 self.max_zoom, dds.total_size, {i: None for i in claims},
             )
             if level not in data:
                 bump("live_file_level_read_failed")
+                self._file_held_cache = None
             else:
                 with self._dds_write_lock:
                     dds = self.dds
                     if dds is not None:
                         self.ready.clear()
                         try:
-                            for i in sorted(claims):
+                            mipmaps = dds.mipmap_list
+
+                            def fits(i):
                                 block = data.get(i)
-                                mm = dds.mipmap_list[i]
-                                if block is None or mm.retrieved or len(block) != mm.length:
+                                return block is not None and len(block) == mipmaps[i].length
+
+                            put = [i for i in sorted(claims) if i < base]
+                            if group:
+                                pending = [
+                                    i for i in range(group[0], last + 1)
+                                    if not mipmaps[i].retrieved
+                                ]
+                                if all(i in claims and fits(i) for i in pending):
+                                    put += pending
+                                else:
+                                    bump("live_file_level_group_left_out")
+                            for i in put:
+                                if mipmaps[i].retrieved or not fits(i):
                                     continue
-                                dds.replace_mipmap_dense(i, block)
+                                dds.replace_mipmap_dense(i, data[i])
                                 installed.append(i)
                             if installed:
                                 # Replaced whole, under the write lock that
@@ -21144,8 +21349,12 @@ class Tile(object):
                         finally:
                             self.ready.set()
         finally:
+            dds_now = self.dds
             for i, (coordinator, revision) in claims.items():
-                coordinator.finish_full(revision, i in installed)
+                coordinator.finish_full(
+                    revision,
+                    dds_now is not None and dds_now.mipmap_list[i].retrieved,
+                )
         if not installed:
             return False
         self._note_mipmaps_built(installed, set())
@@ -21159,6 +21368,88 @@ class Tile(object):
             counts[f"live_file_level_bytes_l{i}"] = len(data[i])
         bump_many(counts)
         return level in installed
+
+    def _halve_from_base(self, mipmap):
+        """``mipmap`` (coarser than the base) and the other levels after the
+        base not there, halved again from the base level in place, when the
+        base is there and ``mipmap`` is not: nothing else builds them then (a
+        read of a coarser level asks for the base, whose build is complete).
+        Needs no image (the base's may be consumed, or came from the cache
+        file) and fetches none. True when ``mipmap`` is there now."""
+        dds = self.dds
+        if dds is None or not dds.mipmap_list or mipmap >= len(dds.mipmap_list):
+            return False
+        last = len(dds.mipmap_list) - 1
+        base = min(int(self.base_mipmap), last)
+        base_mm = dds.mipmap_list[base]
+        if mipmap <= base or not base_mm.retrieved or dds.mipmap_list[mipmap].retrieved:
+            return False
+        if self._coordinator_busy(base):
+            return False  # the base's own build puts the levels after it in
+        coordinator = self._get_mipmap_build_coordinator(mipmap)
+        action, revision = coordinator.begin_full(time.monotonic())
+        if action == "complete":
+            # Marked built, yet not there: let it be built again.
+            coordinator.uncover(range(coordinator.total_rows))
+            action, revision = coordinator.begin_full(time.monotonic())
+        if action != "build":
+            return False
+        image = None
+        written = []
+        try:
+            buffer = base_mm.buffer
+            data = buffer.read_at(0, base_mm.length) if buffer is not None else b""
+            if (
+                len(data) != base_mm.length
+                or not base_mm.retrieved
+                or getattr(buffer, "_closed", False)
+                or base_mm.buffer is not buffer
+            ):
+                return False
+            width = int(dds.width) >> base
+            height = int(dds.height) >> base
+            if width < 4 or height < 4:
+                return False
+            rgba = dxt_upscale.decode_blocks_rgba(
+                data, width // 4, height // 4, dds.blocksize
+            )
+            if rgba is None:
+                return False
+            image = AoImage.new("RGBA", (width, height), (0, 0, 0))
+            ctypes.memmove(image.data_ptr(), rgba, len(rgba))
+            with self._dds_write_lock:
+                if self.dds is not dds:
+                    return False
+                self.ready.clear()
+                try:
+                    before = [mm.retrieved for mm in dds.mipmap_list]
+                    # gen_mipmaps stops at a level already there: one call
+                    # for each run of levels that are not.
+                    for start in range(base + 1, last + 1):
+                        if not dds.mipmap_list[start].retrieved:
+                            dds.gen_mipmaps(image, start)
+                    written = [
+                        mm.idx for mm in dds.mipmap_list
+                        if mm.retrieved and not before[mm.idx]
+                    ]
+                finally:
+                    self.ready.set()
+        finally:
+            dds_now = self.dds
+            coordinator.finish_full(
+                revision,
+                dds_now is not None and dds_now.mipmap_list[mipmap].retrieved,
+            )
+            if image is not None:
+                image.close()
+        if not written:
+            return False
+        with self._lock:
+            green = base in self._green_mipmaps
+            standin = base in self._standin_mipmaps
+        self._note_mipmaps_built(written, set(written) if green else set(), standin=standin)
+        bump("coarser_levels_halved_from_base", len(written))
+        return dds.mipmap_list[mipmap].retrieved
 
     def _install_coarser_file_levels(self, mipmap):
         """Before ``mipmap`` is built: the coarser levels the cache file holds
@@ -21256,6 +21547,7 @@ class Tile(object):
             self.max_zoom, dds.total_size, {level: (offset, length)},
         ).get(level)
         if data is None or len(data) != length:
+            self._file_held_cache = None  # the file changed: look again
             return None, None
         bump_many({
             "fallback_file_level_band_reads": 1,
@@ -22673,6 +22965,12 @@ class Tile(object):
                 and dds.mipmap_list[mipmap].retrieved
             ):
                 return True
+            # Item 4: the cache file's run from this level to the last (a
+            # file of before 3.6.0 holds the levels from the one image on),
+            # or, with the base already there, halved from it again: the
+            # base's build is complete and would not put the level in.
+            if self._install_file_levels(mipmap) or self._halve_from_base(mipmap):
+                return True
             mipmap = base
 
         # A level the texture's cache file holds is read from it (item 4).
@@ -23023,6 +23321,7 @@ class Tile(object):
         self._standin_mipmaps.clear()
         self._standin_images.clear()
         self._file_levels = frozenset()
+        self._file_held_cache = None
         self._aopipeline_attempted = False
         self._tile_time_budget = None
         self._fallback_time_budget = None
