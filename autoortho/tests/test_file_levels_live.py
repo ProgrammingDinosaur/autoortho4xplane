@@ -5,7 +5,9 @@ A live tile reads a level its partial cache file holds from the file, byte
 for byte, instead of building it again from its images; no build replaces
 it later. The lower-zoom fallbacks of finer levels paint from those levels.
 A cache file holds real levels only (R23): a level left out of it, or a file
-being healed, gives nothing.
+being healed, gives nothing. With both on, the images of those levels are
+not kept: level stores consume them, and prefetched ones are dropped at the
+end of their hold.
 """
 
 import json
@@ -13,13 +15,15 @@ import os
 import subprocess
 import sys
 import zlib
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
 
-from autoortho import dxt_upscale, getortho, prefetch_ledger, pydds
+from autoortho import chunk_store, dxt_upscale, getortho, prefetch_ledger, pydds
 from autoortho.aopipeline import dynamic_dds_cache as ddc
 from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
+from autoortho.chunk_store import HOLD_DROP, ChunkStore
 from autoortho.level_builder import BUILT
 
 ROW, COL, ZOOM = 21728, 34432, 16
@@ -224,6 +228,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(getortho, "tile_ledger", prefetch_ledger.PrefetchLedger())
     monkeypatch.setattr(getortho, "_is_base_zoom", lambda zoom: int(zoom) <= 12)
     monkeypatch.setattr(getortho, "_forget_saved_images", True)
+    monkeypatch.setattr(getortho, "_consumed_levels", OrderedDict())
     downloads = []
     monkeypatch.setattr(
         getortho.chunk_getter, "submit", lambda chunk, *a, **k: downloads.append(chunk)
@@ -475,7 +480,7 @@ def test_with_the_switch_off_fallbacks_paint_from_images(world, monkeypatch):
     assert "fallback_painted_from_file_level" not in world.counted
 
 
-# ----------------------------------------------- level-0 builds and the file
+# ----------------------------------- consumed images, needed again downloaded
 
 
 def test_a_level0_build_needs_no_image_of_the_levels_the_file_holds(world):
@@ -488,6 +493,147 @@ def test_a_level0_build_needs_no_image_of_the_levels_the_file_holds(world):
         assert _tile_level(tile, level) == _file_level(world, tile, level)
     assert world.counted["live_file_level_installs_build"] == 1
     assert world.counted["native_mipmap_chain_ends_at_file_levels"] == 1
+
+
+def test_consumed_images_are_downloaded_again_only_without_the_file(world):
+    assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
+    assert [zoom for zoom, _kind in world.store.consumed] == [14, 13]
+    world.missing.update({14, 13})
+    # With the file: no image is needed.
+    reader = world.tile("b")
+    assert reader.get_mipmap(2) and not world.downloads
+    # The file is dropped: the next live build of level 2 needs the images
+    # consumed and downloads them (dl_redownload_* counts them, see
+    # test_download_counters.py), and its level store keeps them now.
+    world.cache.invalidate(TILE_ID, ZOOM)
+    again = world.tile("c")
+    again.get_mipmap(2, time_budget=getortho.TimeBudget(0.2))
+    assert {chunk.zoom for chunk in world.downloads} >= {14}
+    world.missing.clear()
+    third = world.tile("d")
+    assert third.build_level_in_background(2, thread_cap=2) == BUILT
+    assert [zoom for zoom, _kind in world.store.consumed] == [14, 13]
+    assert world.counted["saved_level_images_not_consumed_again"] == 16 + 4
+
+
+# ------------------------------------------------- held images, at hold end
+
+
+class _Cache:
+    def __init__(self, first):
+        self.first = first
+
+    def held_levels(self, row, col, maptype, tilename_zoom, max_zoom, expected_size=None):
+        if self.first is None:
+            return frozenset(), None
+        return frozenset(range(self.first, 13)), self.first
+
+    def finest_level(self, row, col, maptype, tilename_zoom, max_zoom):
+        return self.first
+
+
+@pytest.fixture
+def verdicts(monkeypatch):
+    cacher = SimpleNamespace(
+        tiles=OrderedDict(),
+        _get_target_zoom_level=lambda zoom, row=None, col=None: ZOOM,
+    )
+    monkeypatch.setattr(getortho, "spatial_prefetcher", SimpleNamespace(_tile_cacher=cacher))
+    monkeypatch.setattr(getortho, "tile_completion_tracker", None)
+    monkeypatch.setattr(getortho, "background_dds_builder", None)
+    monkeypatch.setattr(getortho, "level_build_queue", None)
+    monkeypatch.setattr(getortho, "tile_ledger", prefetch_ledger.PrefetchLedger())
+    monkeypatch.setattr(getortho, "_terrain_lookups", [])
+    monkeypatch.setattr(getortho, "disk_budget_manager", None)
+    monkeypatch.setattr(getortho, "_is_base_zoom", lambda zoom: int(zoom) <= 12)
+    monkeypatch.setattr(getortho, "_forget_saved_images", True)
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _Cache(2))
+    return cacher
+
+
+def test_a_prefetched_image_of_a_level_the_file_holds_is_dropped(verdicts, monkeypatch):
+    in_progress = getortho._texture_in_progress
+    assert in_progress((TILE_ID, 14)) is chunk_store.DROP_SAVED_LEVEL
+    # Level 1 is not in the file: the texture is partly built, kept.
+    assert in_progress((TILE_ID, 15)) is True
+    # The base zoom: never dropped this way.
+    assert in_progress((TILE_ID, 12)) is True
+    # Even while X-Plane has the texture open.
+    verdicts.tiles[TILE_ID] = SimpleNamespace(refs=1)
+    assert in_progress((TILE_ID, 13)) is chunk_store.DROP_SAVED_LEVEL
+    assert in_progress(TILE_ID) is True  # an owner without its zoom
+
+
+def test_protected_or_shared_images_of_a_held_level_stay(verdicts, monkeypatch):
+    in_progress = getortho._texture_in_progress
+    monkeypatch.setattr(getortho, "disk_budget_manager", SimpleNamespace(
+        protect_jpeg=lambda name: name.startswith(f"{COL >> 2}_{ROW >> 2}_14_")))
+    assert in_progress((TILE_ID, 14)) is True
+    monkeypatch.setattr(getortho, "disk_budget_manager", None)
+    monkeypatch.setattr(getortho, "_terrain_lookups", [SimpleNamespace(is_ready=False)])
+    assert in_progress((TILE_ID, 14)) is True
+    monkeypatch.setattr(getortho, "_terrain_lookups", [])
+    monkeypatch.setattr(getortho.CFG.autoortho, "max_zoom_mode", "dynamic", raising=False)
+    assert in_progress((TILE_ID, 14)) is True
+    monkeypatch.setattr(getortho.CFG.autoortho, "max_zoom_mode", "fixed", raising=False)
+    monkeypatch.setattr(getortho, "_consume_level_images", False)
+    assert in_progress((TILE_ID, 14)) is True
+    monkeypatch.setattr(getortho, "_consume_level_images", True)
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", _Cache(None))
+    assert in_progress((TILE_ID, 14)) is False  # no file: dropped as before
+
+
+def test_the_store_counts_images_dropped_for_a_saved_level(tmp_path):
+    now = [1000.0]
+    store = ChunkStore(str(tmp_path), batch_seconds=0.01, clock=lambda: now[0])
+    try:
+        store.set_write_policy(
+            delay_s=60.0, max_pending_bytes=1_000_000,
+            keep_predicate=lambda owner: (
+                chunk_store.DROP_SAVED_LEVEL if owner[1] == 14 else False
+            ),
+        )
+        data = b"\xff\xd8\xff" + b"x" * 97
+        store.put(1, 1, 14, "BI", data, hold=HOLD_DROP, owner=(TILE_ID, 14))
+        store.put(2, 2, 15, "BI", data, hold=HOLD_DROP, owner=(TILE_ID, 15))
+        now[0] += 61
+        store.release_due()
+        assert store.flush()
+        assert store.stats["writes_dropped_unconsumed"] == 2
+        assert store.stats["writes_dropped_saved_level"] == 1
+        assert store.stats["bytes_dropped_saved_level"] == len(data)
+        assert not list(store.iter_chunks())
+    finally:
+        store.close()
+
+
+def test_level_store_consumes_are_counted_apart(tmp_path):
+    store = ChunkStore(str(tmp_path), batch_seconds=0.01)
+    try:
+        data = b"\xff\xd8\xff" + b"y" * 97
+        store.put(1, 1, 14, "BI", data)
+        store.put(2, 2, 14, "BI", data)
+        assert store.flush()
+        store.consume("BI", 14, [(1, 1)], kind="level")
+        store.consume("BI", 14, [(2, 2)])
+        assert store.flush()
+        assert store.stats["rows_deleted_on_consume"] == 2
+        assert store.stats["rows_deleted_on_consume_level"] == 1
+        assert store.stats["bytes_deleted_on_consume_level"] == len(data)
+        assert store.stats["consumes_level"] == 1
+    finally:
+        store.close()
+
+
+def test_the_hold_owner_names_the_image_zoom():
+    chunk = SimpleNamespace(tile_id=TILE_ID, zoom=14)
+    assert getortho.Chunk._store_hold_owner(chunk) == (TILE_ID, 14)
+    assert getortho.Chunk._store_hold_owner(SimpleNamespace(tile_id=None, zoom=14)) is None
+
+
+def test_the_base_zoom_is_the_chunks_own_predicate(monkeypatch):
+    monkeypatch.setattr(getortho.Chunk, "_is_base_chunk", lambda self: self.zoom == 13)
+    assert getortho._is_base_zoom(13) and not getortho._is_base_zoom(12)
 
 
 # ---------------------------------------------------------------- the switches

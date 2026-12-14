@@ -5186,11 +5186,23 @@ def _texture_in_progress(tile_id):
     from the store once the tile has left memory. A texture with none of
     these was fetched for a read that did not come: its images are dropped.
     Plain lookups, no locks: a stale answer costs one image kept or fetched.
+
+    The store hands ``(tile_id, zoom)`` for images whose chunk named its
+    zoom (``Chunk._store_hold_owner``): an image of a level the texture's
+    file holds is dropped whatever the texture's progress
+    (``_saved_level_hold_verdict``).
     """
+    image_zoom = None
+    if isinstance(tile_id, tuple) and len(tile_id) == 2:
+        tile_id, image_zoom = tile_id
     parsed = _parse_tile_id(tile_id)
     if parsed is None:
         return True
     row, col, maptype, zoom = parsed
+    if image_zoom is not None:
+        verdict = _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom)
+        if verdict is not None:
+            return verdict
     tiles = getattr(getattr(spatial_prefetcher, "_tile_cacher", None), "tiles", None)
     if tiles is not None:
         tile = tiles.get(tile_id)
@@ -5209,8 +5221,9 @@ def _texture_in_progress(tile_id):
     has_jobs = getattr(level_build_queue, "has_jobs_for", None)
     if has_jobs is not None and has_jobs((row, col, maptype, zoom)):
         return True
-    # Partly built: the cache file holds some levels but not level 0 (a live
-    # open rebuilds those levels from their images).
+    # Partly built: the cache file holds some levels but not level 0. The
+    # images of the levels it lacks are still to be used (those of the
+    # levels it holds were dropped above, when the image named its zoom).
     cache = dynamic_dds_cache
     cacher = getattr(spatial_prefetcher, "_tile_cacher", None)
     if cache is not None and cacher is not None:
@@ -5222,6 +5235,62 @@ def _texture_in_progress(tile_id):
         except Exception:
             return True
     return False
+
+
+def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom):
+    """``chunk_store.DROP_SAVED_LEVEL`` for a prefetched image of a level the
+    texture's cache file holds, else None (the other checks decide).
+
+    Such an image builds nothing: a live tile reads that level from the file
+    and the fallbacks of finer levels paint from it (round 2, item 4). It
+    stays when the level is outside the file's run to the last level (the
+    prefetcher and the level builder still want that level), and under the
+    protections of ``_consume_saved_level_images``: base zooms, kept imagery,
+    images other tile-name zooms share (each image of the zoom is checked;
+    nothing goes before the terrain index is ready), dynamic zoom.
+    """
+    if not _consume_level_images or not _forget_saved_images:
+        return None
+    cache = dynamic_dds_cache
+    cacher = getattr(spatial_prefetcher, "_tile_cacher", None)
+    if cache is None or cacher is None or not hasattr(cache, "held_levels"):
+        return None
+    try:
+        if str(getattr(CFG.autoortho, "max_zoom_mode", "fixed")).lower() == "dynamic":
+            return None
+        image_zoom = int(image_zoom)
+        if _is_base_zoom(image_zoom):
+            return None
+        target = int(cacher._get_target_zoom_level(zoom, row=row, col=col))
+        level = target - image_zoom
+        if level < 1:
+            return None
+        _levels, first = cache.held_levels(row, col, maptype, zoom, target)
+        if first is None or level < first:
+            return None
+        from types import SimpleNamespace
+
+        texture = SimpleNamespace(
+            id=f"{row}_{col}_{maptype}_{zoom}", tilename_zoom=int(zoom),
+            row=int(row), col=int(col), width=16, height=16, maptype=maptype,
+        )
+        keys = _level_chunk_keys(texture, image_zoom)
+        if not keys:
+            return None
+        shared = _shared_with_other_zooms(texture)
+        if shared is None:
+            return None
+        protect = getattr(disk_budget_manager, "protect_jpeg", None) if disk_budget_manager else None
+        for c, r in keys:
+            if shared(image_zoom, c, r) or (
+                protect and protect(f"{c}_{r}_{image_zoom}_{maptype}.jpg")
+            ):
+                return None
+        bump("saved_image_holds_level_in_file")
+        return chunk_store.DROP_SAVED_LEVEL
+    except Exception as exc:
+        log.debug(f"Held image verdict for {row}_{col}@{image_zoom} failed: {exc}")
+        return None
 
 
 def _configure_saved_image_policy():
@@ -5239,11 +5308,19 @@ def _configure_saved_image_policy():
     )
 
 
+class _ZoomOnly:
+    """What ``Chunk._is_base_chunk`` reads of a chunk: its zoom."""
+
+    __slots__ = ("zoom",)
+
+    def __init__(self, zoom):
+        self.zoom = int(zoom)
+
+
 def _is_base_zoom(zoom):
-    """A zoom of the low-zoom base: its images are kept for good (FLAG_KEEP)."""
-    return streaming_options.flag("low_zoom_base") and int(zoom) <= int(
-        streaming_options.number("low_zoom_base_max_zoom")
-    )
+    """A zoom of the low-zoom base: its images are kept for good (FLAG_KEEP).
+    The chunks' own predicate, so the two never disagree."""
+    return bool(Chunk._is_base_chunk(_ZoomOnly(zoom)))
 
 
 def _level_chunk_keys(tile, zoom):
@@ -5331,6 +5408,44 @@ def _shared_with_other_zooms(tile):
     return shared
 
 
+# Levels whose images were consumed this session: (texture id, target zoom,
+# image zoom). A level consumed again was built again, from images fetched
+# again (its file was dropped, or a fallback could not read it): those are
+# kept, so the next need finds them instead of downloading them a third
+# time (round 2, item 4: the download-loop guard).
+_consumed_levels: "OrderedDict[tuple, bool]" = OrderedDict()
+_consumed_levels_lock = threading.Lock()
+_CONSUMED_LEVELS_MAX = 65536
+
+
+def _first_consumption(tile, zoom):
+    """Whether this is the first time ``tile``'s images at ``zoom`` are
+    consumed in this session (and remember it)."""
+    key = (str(getattr(tile, "id", "")), int(tile.max_zoom), int(zoom))
+    with _consumed_levels_lock:
+        if key in _consumed_levels:
+            _consumed_levels.move_to_end(key)
+            return False
+        _consumed_levels[key] = True
+        while len(_consumed_levels) > _CONSUMED_LEVELS_MAX:
+            _consumed_levels.popitem(last=False)
+    return True
+
+
+def _level_store_run_start(tile):
+    """The first level of the run to the last level that ``tile``'s cache
+    file holds and a live tile may read (None: none)."""
+    cache = dynamic_dds_cache
+    if cache is None or not hasattr(cache, "held_levels"):
+        return None
+    dds = getattr(tile, "dds", None)
+    size = getattr(dds, "total_size", None) if dds is not None else None
+    _levels, first = cache.held_levels(
+        tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom, size
+    )
+    return first
+
+
 def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
     """Levels of ``tile`` landed in its cache file: their images are not kept.
 
@@ -5339,16 +5454,21 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
     provider's image there; while any row of level 0 holds something else,
     the texture is not finished and the coarser levels keep their images
     (the lower-zoom fallbacks of its holes read them).
+    A level store (``levels`` given) consumes the images of the levels it
+    saved since a live tile reads those levels from the file and the
+    fallbacks of finer levels paint from them (round 2, item 4), but only of
+    levels in the file's run to the last level: the prefetcher and the level
+    builder want a level outside it, and would fetch its images again.
     Base zooms (kept for good), zooms outside the store and images shared
-    with neighbouring textures are left alone. Returns the images handed to
-    the store. Never raises: a failure keeps the images.
+    with neighbouring textures are left alone, and so are the images of a
+    level consumed before in this session (``_first_consumption``). Returns
+    the images handed to the store. Never raises: a failure keeps the images.
     """
     if not _forget_saved_images:
         return 0
-    if levels is not None:
-        # A level store: the texture is partly built, and a live open does
-        # not read the levels a partial file holds (it rebuilds them from
-        # their images), nor do the level-0 fallbacks: its images are kept.
+    if levels is not None and not _consume_level_images:
+        # A level store with the file's levels not read by live tiles or
+        # fallbacks: they rebuild those levels from their images.
         return 0
     try:
         if str(getattr(CFG.autoortho, "max_zoom_mode", "fixed")).lower() == "dynamic":
@@ -5392,6 +5512,16 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
                     # Not served as it is (healing rebuilds level 0 from
                     # images): all kept.
                     return 0
+        if not complete:
+            # A level store saves levels 1 and coarser; of those, only the
+            # run to the last level counts as held (see above).
+            first = _level_store_run_start(tile)
+            if first is None:
+                return 0
+            outside = [level for level in wanted if 1 <= level < first]
+            if outside:
+                bump("saved_level_images_kept_outside_run", len(outside))
+            wanted = [level for level in wanted if level >= max(1, first)]
         handed = 0
         for level in wanted:
             zoom = max_zoom - level
@@ -5415,7 +5545,19 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
             ]
             if not keys:
                 continue
-            store.consume(tile.maptype, zoom, keys)
+            if not _first_consumption(tile, zoom):
+                # Consumed before in this session: gone already (a complete
+                # store after a level store), or built again from images
+                # fetched again (dl_redownload_*), which stay this time.
+                bump("saved_level_images_not_consumed_again", len(keys))
+                continue
+            if complete:
+                store.consume(tile.maptype, zoom, keys)
+                bump("saved_level_images_consumed_complete_store", len(keys))
+            else:
+                store.consume(tile.maptype, zoom, keys, kind="level")
+                bump("saved_level_images_consumed_level_store", len(keys))
+                bump(f"saved_level_images_consumed_level_store_z{zoom}", len(keys))
             handed += len(keys)
         return handed
     except Exception as exc:
@@ -12469,7 +12611,7 @@ class Chunk(object):
                 keep = self._is_base_chunk()
                 if store.put(
                     self.col, self.row, self.zoom, self.maptype, data, keep=keep,
-                    hold=self._store_hold(), owner=self.tile_id,
+                    hold=self._store_hold(), owner=self._store_hold_owner(),
                 ):
                     if disk_budget_manager is not None and not keep:
                         disk_budget_manager.account_jpeg(len(data))
@@ -12516,6 +12658,16 @@ class Chunk(object):
             return chunk_store.HOLD_DROP
         return chunk_store.HOLD_PERSIST
 
+    def _store_hold_owner(self):
+        """Whose held image this is, for the store's keep predicate
+        (``_texture_in_progress``): its texture and its own zoom, so an image
+        of a level the texture's file holds can be told apart. None without
+        a texture."""
+        tile_id = getattr(self, "tile_id", None)
+        if not tile_id:
+            return None
+        return (tile_id, int(self.zoom))
+
     def save_cache(self, data=None):
         data = self.data if data is None else data
         if not data:
@@ -12531,7 +12683,7 @@ class Chunk(object):
             keep = self._is_base_chunk()
             if not store.put(
                 self.col, self.row, self.zoom, self.maptype, data, keep=keep,
-                hold=self._store_hold(), owner=self.tile_id,
+                hold=self._store_hold(), owner=self._store_hold_owner(),
             ):
                 bump("local_cache_write_backpressure")
                 return
