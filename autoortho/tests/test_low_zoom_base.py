@@ -55,3 +55,16 @@ def test_dds_store_cleanup_keeps_base_chunks(tmp_path, monkeypatch):
 
     assert base.exists()
     assert not detail.exists()
+
+
+def test_the_base_keeps_zl13_whatever_the_config_says(monkeypatch):
+    """A config of before 3.6.0 may still say 12: the four ZL13 images a
+    ZL16 texture's base is built from stay base images (gap plan, item 7)."""
+    monkeypatch.delenv(low_zoom_base.ZL12_BASE_ENV, raising=False)
+    assert low_zoom_base.base_max_zoom(12) == 13
+    assert low_zoom_base.base_max_zoom(11.0) == 13
+    assert low_zoom_base.base_max_zoom(13) == 13
+    assert low_zoom_base.base_max_zoom(14) == 14  # more is kept when asked
+    monkeypatch.setenv(low_zoom_base.ZL12_BASE_ENV, "1")
+    assert low_zoom_base.base_max_zoom(13) == 12
+    assert low_zoom_base.base_max_zoom(11) == 11

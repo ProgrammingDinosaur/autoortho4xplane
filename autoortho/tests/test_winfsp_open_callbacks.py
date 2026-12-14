@@ -8,6 +8,8 @@ getattr for every folder of the path, on every open: one Python callback
 each. mfusepy's readlink field is WinFsp's getdir slot, so the readlink
 AutoOrtho had offered never reached WinFsp; on Windows it offers none now,
 and getattr follows links instead, so links inside the root resolve.
+Nor does it offer opendir or releasedir there (they did nothing): WinFsp
+lists, stats and walks folders the same without them.
 
 Mounts, so opt-in: AO_TEST_WINFSP_MOUNT=1, on Windows with WinFsp.
 """
@@ -109,8 +111,11 @@ def _operations(mfusepy, fuse_module):
                     "f_namemax": 255}
 
     class AsAutoOrtho(Passthrough):
-        """readlink registered (or not) exactly as AutoOrtho's is."""
+        """readlink, opendir and releasedir registered (or not) exactly as
+        AutoOrtho's are."""
         readlink = fuse_module.AutoOrtho.readlink
+        opendir = fuse_module.AutoOrtho.opendir
+        releasedir = fuse_module.AutoOrtho.releasedir
 
         def _full_path(self, partial):
             return self.full(partial)
@@ -247,3 +252,20 @@ def test_links_inside_the_root_resolve(mfusepy, fuse_module, tmp_path):
         with open(os.path.join(mountpoint, "link_file.txt"), "rb") as f:
             assert f.read() == b"12345"
         assert os.stat(os.path.join(mountpoint, "link_file.txt")).st_size == 5
+
+
+def test_folders_list_stat_and_walk_without_folder_callbacks(mfusepy, fuse_module, tmp_path):
+    as_autoortho, _, _ = _operations(mfusepy, fuse_module)
+    ops = as_autoortho(_root(tmp_path / "root"))
+    mountpoint = str(tmp_path / "mnt")
+    with _mounted(mfusepy, ops, mountpoint):
+        assert sorted(os.listdir(mountpoint)) == ["Earth nav data", "terrain", "textures"]
+        assert os.listdir(os.path.join(mountpoint, "textures")) == ["24000_16000_BI16.dds"]
+        assert [e.name for e in os.scandir(os.path.join(mountpoint, "terrain"))] == [
+            "24000_16000_BI16.ter"]
+        assert stat.S_ISDIR(os.stat(os.path.join(mountpoint, "Earth nav data", "+40-080")).st_mode)
+        walked = sorted(os.path.relpath(d, mountpoint) for d, _, _ in os.walk(mountpoint))
+        assert walked == [".", "Earth nav data", os.path.join("Earth nav data", "+40-080"),
+                          "terrain", "textures"]
+        with open(os.path.join(mountpoint, *FILES["dds"].split("/")), "rb") as f:
+            assert f.read() == b"x" * 64

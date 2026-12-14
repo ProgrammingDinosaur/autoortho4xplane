@@ -1846,6 +1846,13 @@ def begin_shutdown(reason="shutdown"):
         chunk_getter.cancel_all_work(reason)
     except Exception:
         pass
+    try:
+        # The Windows timer request ends with the run (a later TileCacher
+        # asks again), and the counters summed locally are handed over.
+        release_windows_timer_settings(force=True)
+        flush_local_counters()
+    except Exception as exc:
+        log.debug(f"Shutdown: timer settings or counters: {exc}")
 
 
 def clear_shutdown_request():
@@ -2487,8 +2494,16 @@ def _env_int(name, default, low, high):
 WINDOWS_TIMER_MS = _env_int("AO_WINDOWS_TIMER_MS", 1, 0, 15)
 GIL_SWITCH_MS = _env_int("AO_GIL_SWITCH_MS", 2, 0, 50)
 GIL_PROBE = os.environ.get("AO_GIL_PROBE", "1").strip() != "0"
-_windows_timer_applied = False
+# What apply_windows_timer_settings changed, to undo (None: nothing applied),
+# how many tile caches use it, and which application of it (a cache's
+# release counts only against the one it asked for).
+_windows_timer_state = None
+_windows_timer_users = 0
+_windows_timer_generation = 0
+_windows_timer_lock = threading.Lock()
+_windows_timer_atexit = False
 _gil_probe_thread = None
+_gil_probe_stop = None
 
 # Upper bounds (ms) of the buckets of the row build and GIL histograms: 1 ms
 # wide from 2 to 26 ms, so 17 ms tells from 24.
@@ -2510,10 +2525,78 @@ def _ms_bucket(ms):
     return "ge1000"
 
 
-def _keep_timer_resolution_when_throttled():
+class _LocalCounters:
+    """Counters summed here and handed to STATS (``bump_many``) every
+    ``every`` adds or ``seconds``, whichever comes first: a row build's
+    stage timers or a GIL probe sample cost a few dict updates, not a STATS
+    add per key. ``flush()`` hands over what is left (shutdown, idle)."""
+
+    def __init__(self, every=64, seconds=2.0):
+        self.every = int(every)
+        self.seconds = float(seconds)
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._adds = 0
+        self._since = time.monotonic()
+
+    def add(self, counts):
+        with self._lock:
+            pending = self._pending
+            for key, n in counts.items():
+                pending[key] = pending.get(key, 0) + n
+            self._adds += 1
+            if (
+                self._adds < self.every
+                and time.monotonic() - self._since < self.seconds
+            ):
+                return
+            out = self._take_locked()
+        self._publish(out)
+
+    def flush(self, stale_only=False):
+        with self._lock:
+            if not self._pending:
+                return
+            if stale_only and time.monotonic() - self._since < self.seconds:
+                return
+            out = self._take_locked()
+        self._publish(out)
+
+    def _take_locked(self):
+        out, self._pending = self._pending, {}
+        self._adds = 0
+        self._since = time.monotonic()
+        return out
+
+    @staticmethod
+    def _publish(out):
+        try:
+            bump_many(out)
+        except Exception as exc:  # statistics only
+            log.debug(f"Publishing local counters failed: {exc}")
+
+
+# The row build timers' and the GIL probe's counters.
+_row_build_counters = _LocalCounters()
+_gil_probe_counters = _LocalCounters(every=50, seconds=5.0)
+
+
+def flush_local_counters(stale_only=False):
+    _row_build_counters.flush(stale_only)
+    _gil_probe_counters.flush(stale_only)
+
+
+def _win_dll(name):
+    """A handle of our own on a Windows DLL: argtypes set on it do not
+    change the functions ``ctypes.windll`` hands every other caller."""
+    return ctypes.WinDLL(name)
+
+
+def _set_timer_throttling(keep_resolution):
     """Windows 11 may ignore the timer request of a process it throttles for
-    power; ask it not to, for the timer only (PROCESS_POWER_THROTTLING_
-    IGNORE_TIMER_RESOLUTION in the control mask, clear in the state)."""
+    power. ``keep_resolution``: ask it not to, for the timer only
+    (PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION in the control mask,
+    clear in the state); otherwise give the policy back to the system."""
 
     class _PowerThrottlingState(ctypes.Structure):
         _fields_ = [
@@ -2522,49 +2605,104 @@ def _keep_timer_resolution_when_throttled():
             ("StateMask", ctypes.c_ulong),
         ]
 
-    kernel32 = ctypes.windll.kernel32
-    state = _PowerThrottlingState(1, 0x4, 0)
+    kernel32 = _win_dll("kernel32")
+    state = _PowerThrottlingState(1, 0x4 if keep_resolution else 0, 0)
     set_info = kernel32.SetProcessInformation
     set_info.argtypes = [
         ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong,
     ]
     set_info.restype = ctypes.c_int
+    get_process = kernel32.GetCurrentProcess
+    get_process.restype = ctypes.c_void_p
     # 4: ProcessPowerThrottling.
     return bool(set_info(
-        kernel32.GetCurrentProcess(), 4, ctypes.byref(state),
-        ctypes.sizeof(state),
+        get_process(), 4, ctypes.byref(state), ctypes.sizeof(state),
     ))
 
 
 def apply_windows_timer_settings():
     """Ask Windows for the finer tick and set the GIL switch interval (see
-    above). Once per process, Windows only; called when the tile cache
-    starts. Returns True when the tick was raised."""
-    global _windows_timer_applied
-    if _windows_timer_applied or sys.platform != "win32":
-        return False
-    _windows_timer_applied = True
-    raised = False
-    if WINDOWS_TIMER_MS > 0:
-        try:
-            _keep_timer_resolution_when_throttled()
-        except Exception as exc:
-            log.debug(f"Power throttling opt-out for the timer failed: {exc}")
-        try:
-            raised = ctypes.windll.winmm.timeBeginPeriod(WINDOWS_TIMER_MS) == 0
-        except Exception as exc:
-            log.debug(f"timeBeginPeriod({WINDOWS_TIMER_MS}) failed: {exc}")
-    if GIL_SWITCH_MS > 0:
-        sys.setswitchinterval(GIL_SWITCH_MS / 1000.0)
+    above), for as long as a tile cache runs: each TileCacher on Windows
+    asks when it starts and releases when it stops
+    (``release_windows_timer_settings``); shutdown (begin_shutdown) and the
+    process's exit undo whatever is left. Returns True when this call
+    raised the tick."""
+    return _apply_windows_timer()[0]
+
+
+def _apply_windows_timer():
+    """``(raised, generation)``: apply_windows_timer_settings, and the
+    application this caller holds (None off Windows), for its release."""
+    global _windows_timer_state, _windows_timer_users, _windows_timer_atexit
+    if sys.platform != "win32":
+        return False, None
+    with _windows_timer_lock:
+        _windows_timer_users += 1
+        generation = _windows_timer_generation
+        if _windows_timer_state is not None:
+            return False, generation
+        state = {"timer_ms": 0, "switch_before": None, "throttling": False}
+        if WINDOWS_TIMER_MS > 0:
+            try:
+                state["throttling"] = _set_timer_throttling(True)
+            except Exception as exc:
+                log.debug(f"Power throttling opt-out for the timer failed: {exc}")
+            try:
+                if _win_dll("winmm").timeBeginPeriod(WINDOWS_TIMER_MS) == 0:
+                    state["timer_ms"] = WINDOWS_TIMER_MS
+            except Exception as exc:
+                log.debug(f"timeBeginPeriod({WINDOWS_TIMER_MS}) failed: {exc}")
+        if GIL_SWITCH_MS > 0:
+            state["switch_before"] = sys.getswitchinterval()
+            sys.setswitchinterval(GIL_SWITCH_MS / 1000.0)
+        _windows_timer_state = state
+        if not _windows_timer_atexit:
+            _windows_timer_atexit = True
+            atexit.register(release_windows_timer_settings, True)
+        if GIL_PROBE:
+            _start_gil_probe()
+    raised = bool(state["timer_ms"])
     log.info(
         "Windows timer tick %s, GIL switch interval %.1f ms",
         f"{WINDOWS_TIMER_MS} ms" if raised else "left at the default",
         sys.getswitchinterval() * 1000.0,
     )
     bump("windows_timer_raised" if raised else "windows_timer_default")
-    if GIL_PROBE:
-        _start_gil_probe()
-    return raised
+    return raised, generation
+
+
+def release_windows_timer_settings(force=False, generation=None):
+    """A tile cache stopped (``force``: shutdown or exit, whoever is left;
+    ``generation``: the application it held, from _apply_windows_timer:
+    nothing to release when that one was undone already). When none is
+    left, end the timer request (timeEndPeriod), give the switch interval
+    and the throttling policy back and stop the GIL probe. Returns True
+    when the settings were undone."""
+    global _windows_timer_state, _windows_timer_users, _windows_timer_generation
+    with _windows_timer_lock:
+        if generation is not None and generation != _windows_timer_generation:
+            return False
+        _windows_timer_users = 0 if force else max(0, _windows_timer_users - 1)
+        if _windows_timer_users > 0 or _windows_timer_state is None:
+            return False
+        state, _windows_timer_state = _windows_timer_state, None
+        _windows_timer_generation += 1
+        # Undone under the lock: a cache starting meanwhile applies them
+        # again after this, not before.
+        _stop_gil_probe()
+        if state["timer_ms"]:
+            try:
+                _win_dll("winmm").timeEndPeriod(state["timer_ms"])
+            except Exception as exc:
+                log.debug(f"timeEndPeriod({state['timer_ms']}) failed: {exc}")
+        if state["throttling"]:
+            try:
+                _set_timer_throttling(False)
+            except Exception as exc:
+                log.debug(f"Giving the throttling policy back failed: {exc}")
+        if state["switch_before"] is not None:
+            sys.setswitchinterval(state["switch_before"])
+    return True
 
 
 def _start_gil_probe():
@@ -2572,29 +2710,45 @@ def _start_gil_probe():
     GIL: the wait to get it back is what every thread back from a native
     call waits at that moment. Published as ``gil_probe_n``,
     ``gil_probe_us_total`` and ``gil_probe_hist_<bucket>`` (see
-    ``_ms_bucket``): the next replay shows whether the tick fix held."""
-    global _gil_probe_thread
-    if _gil_probe_thread is not None or sys.platform != "win32":
+    ``_ms_bucket``): the next replay shows whether the tick fix held.
+    Stopped with the timer settings or by shutdown; started again with
+    them."""
+    global _gil_probe_thread, _gil_probe_stop
+    if sys.platform != "win32":
         return
-    probe = ctypes.windll.kernel32.GetCurrentThreadId
+    thread = _gil_probe_thread
+    if (
+        thread is not None
+        and thread.is_alive()
+        and _gil_probe_stop is not None
+        and not _gil_probe_stop.is_set()
+    ):
+        return
+    stop = threading.Event()
+    probe = _win_dll("kernel32").GetCurrentThreadId
 
     def run():
-        while not is_shutdown_requested():
-            time.sleep(0.1)
+        while not stop.wait(0.1) and not is_shutdown_requested():
             started = time.perf_counter()
             probe()
             seconds = time.perf_counter() - started
-            try:
-                bump_many({
-                    "gil_probe_n": 1,
-                    "gil_probe_us_total": int(seconds * 1e6),
-                    f"gil_probe_hist_{_ms_bucket(seconds * 1000.0)}": 1,
-                })
-            except Exception:  # statistics only
-                pass
+            _gil_probe_counters.add({
+                "gil_probe_n": 1,
+                "gil_probe_us_total": int(seconds * 1e6),
+                f"gil_probe_hist_{_ms_bucket(seconds * 1000.0)}": 1,
+            })
+            _row_build_counters.flush(stale_only=True)
+        _gil_probe_counters.flush()
 
+    _gil_probe_stop = stop
     _gil_probe_thread = threading.Thread(target=run, name="ao-gil-probe", daemon=True)
     _gil_probe_thread.start()
+
+
+def _stop_gil_probe():
+    stop = _gil_probe_stop
+    if stop is not None:
+        stop.set()
 
 
 # ---------------------------------------------------------------------------
@@ -2619,7 +2773,7 @@ _ROW_BUILD_HIST_STAGES = ("total", "native", "work")
 
 
 class _RowBuildTimer:
-    """The stage times of one row build, published once as STATS counters:
+    """The stage times of one row build, as STATS counters:
 
     * ``row_build_<lane>_n`` and ``row_build_<lane>_n_<outcome>``: builds;
     * ``row_build_<lane>_us_<stage>``: microseconds summed, and
@@ -2627,6 +2781,9 @@ class _RowBuildTimer:
     * for builds that reached the native call,
       ``row_build_<lane>_hist_<stage>_<bucket>`` for the stages in
       ``_ROW_BUILD_HIST_STAGES`` (buckets: ``_ms_bucket``).
+
+    Summed in ``_row_build_counters`` and handed to STATS every 64 builds
+    or 2 s, not per build (CPU).
 
     Lanes: ``live`` (an X-Plane read builds its row), ``ahead`` (the row
     scheduler), ``background`` (prefetch and exact-row builds).
@@ -2657,10 +2814,7 @@ class _RowBuildTimer:
             counts[f"{prefix}_n_{stage}"] = 1
             if reached_native and stage in _ROW_BUILD_HIST_STAGES:
                 counts[f"{prefix}_hist_{stage}_{_ms_bucket(seconds * 1000.0)}"] = 1
-        try:
-            bump_many(counts)
-        except Exception as exc:  # statistics only
-            log.debug(f"Row build timers failed: {exc}")
+        _row_build_counters.add(counts)
 
 
 def _row_build_lane(priority, lane=None):
@@ -2708,6 +2862,23 @@ ROW_AHEAD_IDLE_S = 30.0
 _READ_AHEAD_LIVE_QUEUE_ROWS = 4
 
 
+_ahead_rows_lock = threading.Lock()
+
+
+def _new_ahead_rows(tile, mipmap, rows):
+    """How many of ``rows`` of ``mipmap`` of ``tile`` were never scheduled
+    ahead before (by the row scheduler or the one-row read-ahead): the
+    scheduled-rows counters count each row once, not once per job."""
+    with _ahead_rows_lock:
+        seen = getattr(tile, "_ahead_rows_counted", None)
+        if seen is None:
+            seen = tile._ahead_rows_counted = {}
+        level = seen.setdefault(int(mipmap), set())
+        new = [row for row in rows if row not in level]
+        level.update(new)
+    return len(new)
+
+
 def _read_sequence_step(state, startrow, endrow, now):
     """``(direction, sequential)`` after a read of rows ``startrow`` ..
     ``endrow``, given the last state of the level (a dict or None).
@@ -2752,7 +2923,7 @@ class LevelBuildJob:
     def __init__(self, scheduler, tile, mipmap, rows, *, seq, priority,
                  chunk_priority, rest_priority, depth, window, max_lead,
                  follow_reads, reason, bytes_per_row, read_front, wait_seconds,
-                 timeout_seconds=None):
+                 timeout_seconds=None, purpose=None):
         self._scheduler = scheduler
         self.tile = tile
         self.mipmap = int(mipmap)
@@ -2765,6 +2936,9 @@ class LevelBuildJob:
         self.max_lead = max_lead
         self.follow_reads = bool(follow_reads)
         self.reason = reason
+        # The download purpose of its images (dl_* counters), None: the
+        # read-ahead's.
+        self.purpose = purpose
         self.bytes_per_row = bytes_per_row
         self.wait_seconds = wait_seconds
         self.order = list(rows)
@@ -2775,7 +2949,13 @@ class LevelBuildJob:
         self.fetch_left = {}
         self.fetch_chunks = {}
         self.in_flight = 0
+        # prepared: the request that queues the rest of the level was handed
+        # out; rest_queued: it queued it. marked_zoom: the zoom this job
+        # marked in tile._read_ahead_zooms (so the reads leave the rest of
+        # the level to it), unmarked if the job ends before queuing it.
         self.prepared = self.mipmap != 0
+        self.rest_queued = self.mipmap != 0
+        self.marked_zoom = None
         self.read_front = read_front if read_front is not None else -1
         self.read_rows = set()
         self.last_read = time.monotonic()
@@ -2863,7 +3043,8 @@ class RowAheadScheduler:
     def start(self, tile, mipmap, *, priority, first_row=0, chunk_priority=None,
               rest_priority=PRIORITY_READ_AHEAD, depth=None, window=None,
               max_lead=None, follow_reads=False, reason="level",
-              read_front=None, wait_seconds=None, timeout_seconds=None):
+              read_front=None, wait_seconds=None, timeout_seconds=None,
+              purpose=None):
         """The job building ``mipmap`` of ``tile`` from ``first_row``: a new
         one, or the one under way (made as urgent as this request). None
         when there is nothing to build or it cannot be built ahead."""
@@ -2901,17 +3082,23 @@ class RowAheadScheduler:
             if existing is not None and existing.end_reason is None:
                 self._merge_locked(existing, priority, chunk_priority, follow_reads, max_lead)
                 return existing
+        marked_zoom = None
         if mipmap == 0:
             # The job queues the rest of the level from its own thread: the
             # read that started it does not read ~1,000 images from the
-            # image store first (_read_ahead_level).
+            # image store first (_read_ahead_level). The job owns the mark
+            # and takes it back if it ends before queuing (_retire_locked).
             grid = tile._get_chunk_grid(tile.max_zoom)
             with tile._lock:
-                tile._read_ahead_zooms.add(grid.zoom)
+                if grid.zoom not in tile._read_ahead_zooms:
+                    tile._read_ahead_zooms.add(grid.zoom)
+                    marked_zoom = grid.zoom
         with self._cond:
             existing = self._jobs_of(tile).get(mipmap)
             if existing is not None and existing.end_reason is None:
                 self._merge_locked(existing, priority, chunk_priority, follow_reads, max_lead)
+                if marked_zoom is not None and existing.marked_zoom is None:
+                    existing.marked_zoom = marked_zoom
                 return existing
             job = LevelBuildJob(
                 self, tile, mipmap, rows,
@@ -2928,18 +3115,23 @@ class RowAheadScheduler:
                 read_front=read_front,
                 wait_seconds=wait_seconds,
                 timeout_seconds=timeout_seconds,
+                purpose=purpose,
             )
+            job.marked_zoom = marked_zoom
             self._jobs_of(tile)[mipmap] = job
             self._jobs.append(job)
             self._ensure_workers_locked()
             self._cond.notify_all()
-        bump_many({
-            "row_ahead_jobs_started": 1,
-            f"row_ahead_jobs_started_{reason}": 1,
-            "row_ahead_rows_scheduled": len(rows),
+        counts = {"row_ahead_jobs_started": 1, f"row_ahead_jobs_started_{reason}": 1}
+        # Rows a later job of the level schedules again are not counted again.
+        new = _new_ahead_rows(tile, mipmap, rows)
+        if new and mipmap == 0:
+            counts["row_ahead_rows_scheduled"] = new
             # The one-row read-ahead's counter, for scorecards that read it.
-            "partial_rows_extra_scheduled": len(rows),
-        })
+            counts["partial_rows_extra_scheduled"] = new
+        elif new:
+            counts["row_ahead_levels_scheduled"] = new
+        bump_many(counts)
         return job
 
     def note_read(self, tile, mipmap, startrow, endrow):
@@ -3136,6 +3328,13 @@ class RowAheadScheduler:
         jobs = self._jobs_of(job.tile)
         if jobs.get(job.mipmap) is job:
             del jobs[job.mipmap]
+        if job.marked_zoom is not None and not job.rest_queued:
+            # Ended before it queued the rest of the level: the reads queue
+            # it again (_read_ahead_level). One set operation, atomic: no
+            # tile lock under the scheduler's.
+            job.tile._read_ahead_zooms.discard(job.marked_zoom)
+            job.marked_zoom = None
+            counts["row_ahead_rest_left_to_reads"] = 1
         job.done.set()
 
     def _pick_locked(self, now, counts):
@@ -3163,12 +3362,8 @@ class RowAheadScheduler:
         return None
 
     def _task_for_locked(self, job):
-        if job.mipmap != 0:
-            row = job.order[0]
-            if job.state[row] == job.PENDING:
-                job.state[row] = job.BUILDING
-                return ("build", job, row)
-            return None
+        # A coarser level is one unit (row 0): its images are asked for and
+        # waited for as a row's are, then the level is built.
         limit = job.read_front + job.max_lead if job.max_lead else None
         request = []
         ready = None
@@ -3217,13 +3412,18 @@ class RowAheadScheduler:
             _native_team_mine.always_keep = True
         while True:
             counts = {}
+            idle = False
             with self._cond:
                 if self._stopped:
                     return
                 task = self._pick_locked(time.monotonic(), counts)
                 if task is None and not counts:
                     self._cond.wait(self.SWEEP_S if self._jobs else 5.0)
-                    continue
+                    idle = True
+            if idle:
+                # Timers summed locally reach STATS when builds pause.
+                _row_build_counters.flush(stale_only=True)
+                continue
             if counts:
                 bump_many(counts)
             if task is not None:
@@ -3275,18 +3475,34 @@ class RowAheadScheduler:
         """Ask for the images of ``rows`` at the job's priority and watch
         them; on the job's first request, the rest of the level too."""
         tile = job.tile
+        asked = 0
+        # Named only when the job has its own (the tests' tiles take none).
+        purpose = {} if job.purpose is None else {"purpose": job.purpose}
+        if job.mipmap != 0:
+            # The images the level is built from; none when it needs none
+            # (built, or read from the texture's cache file).
+            for row in rows:
+                chunks = tile._level_unit_chunks(job)
+                asked += tile._request_row_images(
+                    chunks, job.chunk_priority, **purpose
+                )
+                self._watch(job, row, chunks)
+            if asked:
+                bump("row_ahead_images_asked", asked)
+            return
         grid = tile._get_chunk_grid(tile.max_zoom - job.mipmap)
         if grid.closed:
             return
-        asked = 0
         for row in rows:
             chunks = grid.ensure_rows(row, row)
-            asked += tile._request_row_images(chunks, job.chunk_priority)
+            asked += tile._request_row_images(chunks, job.chunk_priority, **purpose)
             self._watch(job, row, chunks)
         if prepare and job.order:
             after = max(rows) + 1 if rows else job.order[0]
             if after < grid.height:
-                tile._queue_level_rows(grid, after, job.rest_priority)
+                tile._queue_level_rows(grid, after, job.rest_priority, **purpose)
+            with self._cond:
+                job.rest_queued = True
         if asked:
             bump("row_ahead_images_asked", asked)
 
@@ -3326,7 +3542,8 @@ row_ahead_scheduler = RowAheadScheduler()
 
 def build_level_ahead(tile, mipmap, *, priority, chunk_priority=None,
                       first_row=0, depth=None, rest_priority=PRIORITY_READ_AHEAD,
-                      wait_seconds=None, timeout_seconds=None, reason="level"):
+                      wait_seconds=None, timeout_seconds=None, reason="level",
+                      purpose=None):
     """Build all of ``mipmap`` of ``tile`` ahead of X-Plane's reads, in
     parallel, at ``priority``. For the start warm (second round, item 5).
 
@@ -3339,18 +3556,29 @@ def build_level_ahead(tile, mipmap, *, priority, chunk_priority=None,
     * Mipmap 0: its rows from ``first_row``, ``depth`` builds in flight
       (default ``ROW_AHEAD_DEPTH``), in row order as their images allow;
       the images of the next rows at ``chunk_priority`` (default
-      ``priority``), the rest of the level's at ``rest_priority``. Rows
-      with an image that did not come are left to the reads.
-    * A coarser level: one ``Tile.get_mipmap`` call on a scheduler thread,
-      with ``wait_seconds`` for its images (default the tile's maxwait).
-      It builds from images, whatever the tile's cache file holds.
+      ``priority``), the rest of the level's at ``rest_priority``.
+    * A coarser level: one unit. The level the texture's cache file holds
+      is read from it; one halved from a level already here (the built
+      base level, or an exact mipmap 0) needs no images; otherwise its
+      images (those of the base level for a level coarser than it) are
+      asked for at ``chunk_priority``. Then ``Tile.get_mipmap`` builds it
+      on a scheduler thread (``wait_seconds``: its budget, default the
+      tile's maxwait) once all of them came (Tile._level_unit_plan).
+
+    Whatever the priority, only exact rows and levels are committed: one
+    with an image missing, failed or corrupt is left to X-Plane's read,
+    which waits for it and fills in what did not come. A level built with
+    stand-ins would be answered as built and never waited for again.
 
     ``timeout_seconds``: the job ends (``end_reason`` ``timeout``) when it
     is not done by then; rows whose images never settled are otherwise
-    waited for as long as the tile stays.
+    waited for as long as the tile stays. ``purpose``: the download purpose
+    of the images it asks for (``dl_*:<purpose>:z<zoom>``; default the
+    read-ahead's).
 
-    ``priority`` orders native build slots (PRIORITY_LIVE: X-Plane's reads
-    go first at equal priority; PRIORITY_ROW_AHEAD: just after them) and
+    ``priority`` orders native build slots (PRIORITY_LIVE: as X-Plane's
+    reads, first come first served among them; PRIORITY_ROW_AHEAD: just
+    after them; a build a read waits for is raised to live) and
     the scheduler's jobs (lower first). The scheduler bounds the builds in
     flight over all jobs (``worker_count``); the caller bounds how many
     jobs it holds (``active_jobs(reason)``), e.g. about 8 heavy textures.
@@ -3370,6 +3598,7 @@ def build_level_ahead(tile, mipmap, *, priority, chunk_priority=None,
         reason=reason,
         wait_seconds=wait_seconds,
         timeout_seconds=timeout_seconds,
+        purpose=purpose,
     )
 
 
@@ -9544,6 +9773,7 @@ def start_prefetcher(tile_cacher, scenery_id="default"):
     spatial_prefetcher.start()
     live_settings.start()
     _start_terrain_load_ahead()
+    start_warm_state.start()
 
 
 def prefetch_dsf(
@@ -9826,16 +10056,36 @@ def _load_level_in_file(cacher, row, col, maptype, zoom, mip):
 
 
 # Where the aircraft is before X-Plane sends it, from the first sharp reads,
-# and one pass of warming around it (start_focus.py). AO_START_FOCUS=0: off.
+# and one pass of warming around it (start_focus.py): the old start focus,
+# with AO_START_WARM=0. AO_START_FOCUS=0: off.
 start_focus_state = start_focus.StartFocus()
 
 
 def _note_start_focus(row, col, tilename_zoom, width, mip):
-    """The first step of note_texture_wanted, until the first real position.
+    """The first step of note_texture_wanted, while the start lasts.
 
-    Python and native reads both report their wanted level there. Never
-    raises into the read.
+    Python and native reads both report their wanted level there: evidence
+    for the start warm's focus (``start_warm_state``), or with
+    ``AO_START_WARM=0`` for the old start focus until the first real
+    position. Never raises into the read.
     """
+    warm = start_warm_state
+    if warm.settings.on:
+        if (
+            warm.accepting
+            and row is not None
+            and col is not None
+            and tilename_zoom is not None
+            and mip is not None
+        ):
+            try:
+                if int(mip) <= start_focus.SHARP_LEVEL:
+                    warm.note_read(
+                        row, col, tilename_zoom, width, mip, _dds_block_bytes()
+                    )
+            except Exception as exc:
+                log.debug(f"Start focus failed: {exc}")
+        return
     state = start_focus_state
     if state.done:
         return
@@ -9879,6 +10129,277 @@ def _start_ring_prefetch(texture, level):
         row, col, zoom, maptype, first_mip=level, source="start",
         imminent=True, due_s=start_focus.RING_DUE_S.get(level),
     )
+
+
+class _StartLevelBuild:
+    """A whole build of a level above 0 for the start warm, on a thread of
+    its own: from the level's images in memory, or halved from an exact
+    mipmap 0 (``Tile._build_level_exact``), never with stand-ins or the
+    missing colour. To the warm it is a job like a LevelBuildJob: ``done``,
+    ``end_reason`` (``finished`` or ``unbuilt``), ``reason``, ``cancel()``.
+    """
+
+    reason = "start"
+
+    def __init__(self, tile, mipmap, priority):
+        self.tile = tile
+        self.mipmap = int(mipmap)
+        self.priority = priority
+        self.done = threading.Event()
+        self.end_reason = None
+        self._lock = threading.Lock()
+        self._cancelled = None
+        self._running = False
+
+    def cancel(self, reason="cancelled"):
+        """Not started yet: it never runs. Under way: it finishes."""
+        with self._lock:
+            if self._running or self.done.is_set():
+                return
+            self._cancelled = reason
+        self._end(reason)
+
+    def _end(self, reason):
+        with self._lock:
+            if self.end_reason is None:
+                self.end_reason = reason
+        self.done.set()
+
+    def run(self):
+        with self._lock:
+            if self._cancelled is not None or self.done.is_set():
+                return
+            self._running = True
+        built = False
+        try:
+            built = bool(self.tile._build_level_exact(self.mipmap, self.priority))
+        except Exception as exc:
+            log.debug(f"Start warm build of {self.tile} mm{self.mipmap} failed: {exc}")
+        finally:
+            self._end("finished" if built else "unbuilt")
+
+
+class _StartWarmGlue:
+    """What the start warm (start_focus.StartWarm) uses of the app."""
+
+    @staticmethod
+    def _cacher():
+        return spatial_prefetcher._tile_cacher
+
+    def textures(self):
+        """The textures whose .ter X-Plane opened (the load-ahead's)."""
+        queue = terrain_load_ahead
+        if queue is None or self._cacher() is None:
+            return []
+        return queue.textures()
+
+    def prepare(self, texture):
+        cacher = self._cacher()
+        if cacher is None:
+            return None
+        row, col, maptype, zoom = int(texture[0]), int(texture[1]), texture[2], int(texture[3])
+        maptype = cacher._resolve_maptype(row, col, maptype, zoom)
+        target_zoom = cacher._get_target_zoom_level(zoom, row=row, col=col)
+        width, _height = _tile_dimensions(zoom, target_zoom)
+        lat, lon = paging_model.tile_centre(row, col, zoom, Tile.width)
+        size_m = paging_model.tile_size_m(lat, zoom, Tile.width)
+        return start_focus.Prepared(
+            f"{row}_{col}_{maptype}_{zoom}", (row, col, maptype, zoom),
+            lat, lon, size_m, width, _dds_block_bytes(),
+            max_zoom=int(target_zoom),
+        )
+
+    def allowed(self):
+        return _prefetch_switched_on() and not is_shutdown_requested()
+
+    def starting(self):
+        return flight_is_starting()
+
+    def camera(self):
+        return current_camera()
+
+    def mip_for(self, distance_m, size_m):
+        return get_paging_model().mip_for(distance_m, size_m)
+
+    def memory_tight(self):
+        cacher = self._cacher()
+        return bool(cacher is not None and cacher.memory_tight())
+
+    def in_file(self, prep, level):
+        """The texture's cache file holds ``level`` and every coarser one:
+        X-Plane's open is served from it (two ``stat`` calls)."""
+        cache = dynamic_dds_cache
+        max_zoom = getattr(prep, "max_zoom", None)
+        if cache is None or max_zoom is None:
+            return False
+        row, col, maptype, zoom = prep.texture
+        try:
+            finest = cache.finest_level(row, col, maptype, zoom, max_zoom)
+        except Exception:
+            return False
+        return finest is not None and finest <= level
+
+    def acquire(self, prep):
+        """``(tile, held)``: the tile kept from eviction by a build hold,
+        or the tile X-Plane holds open (no hold then)."""
+        cacher = self._cacher()
+        if cacher is None:
+            return None, False
+        row, col, maptype, zoom = prep.texture
+        tile = cacher._hold_tile_for_build(row, col, maptype, zoom)
+        if tile is not None:
+            return tile, True
+        with cacher.tc_lock:
+            tile = cacher.tiles.get(prep.key)
+        return tile, False
+
+    def release(self, tile, built_level):
+        cacher = self._cacher()
+        if cacher is None:
+            return
+        cacher._release_build_hold(
+            tile, evict=False, built=built_level is not None, level=built_level
+        )
+
+    def gone(self, tile):
+        return tile is None or getattr(tile, "_closed", False) or tile.dds is None
+
+    def last_level(self, tile):
+        """The texture's base level: the coarser ones are halved from it."""
+        dds = tile.dds
+        base = int(tile.base_mipmap)
+        return max(0, min(base, len(dds.mipmap_list) - 1 if dds is not None else base))
+
+    def at_hand(self, tile, level):
+        """``level`` is built in the tile, or its cache file holds it (then
+        it goes into the tile where the tile reads file levels)."""
+        dds = tile.dds
+        if dds is None or level >= len(dds.mipmap_list):
+            return True
+        if dds.mipmap_list[level].retrieved:
+            return True
+        if level > 0:
+            try:
+                # Item 4: the levels the file holds go into the live tile.
+                if tile._install_file_levels(level, why="start"):
+                    return True
+            except Exception:
+                pass
+        cache = dynamic_dds_cache
+        if cache is None:
+            return False
+        try:
+            finest = cache.finest_level(
+                tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom
+            )
+        except Exception:
+            return False
+        return finest is not None and finest <= level
+
+    def level_images(self, tile, level):
+        return (
+            max(1, int(tile.chunks_per_row) >> level)
+            * max(1, int(tile.chunks_per_col) >> level)
+        )
+
+    def window_images(self, tile):
+        return ROW_AHEAD_WINDOW * max(1, int(tile.chunks_per_row))
+
+    def request(self, tile, level, priority, live):
+        """Ask for the images of ``level`` at ``priority`` in the live lane:
+        ``(chunks, pending)``. Not ``live`` (AO_START_WARM_LIVE=0): the old
+        start ring's prefetch, and None."""
+        if not live:
+            spatial_prefetcher._prefetch_tile(
+                tile.row, tile.col, tile.tilename_zoom, tile.maptype,
+                first_mip=level, source="start", imminent=True,
+                due_s=start_focus.RING_DUE_S.get(min(level, start_focus.RING_LEVEL)),
+            )
+            return None
+        grid = tile._get_chunk_grid(tile.max_zoom - level)
+        if grid.closed:
+            return None
+        chunks = grid.ensure_all()
+        pending = [
+            chunk for chunk in chunks
+            if not chunk.ready.is_set() and not chunk.permanent_failure
+        ]
+        if pending:
+            tile._request_row_images(pending, priority, purpose="start")
+        return chunks, pending
+
+    def whole_ready(self, tile, level):
+        """How ``level`` (1 or coarser) can be built whole now: ``derive``
+        (halved from an exact mipmap 0), ``images`` (all of them here) or
+        None."""
+        if level >= 1 and streaming_options.flag("real_from_index"):
+            try:
+                if tile._mm0_all_exact():
+                    return "derive"
+            except Exception:
+                pass
+        grid = tile._get_chunk_grid(tile.max_zoom - level)
+        if grid.closed:
+            return None
+        chunks = grid.materialized()
+        if len(chunks) < grid.width * grid.height:
+            return None
+        for chunk in chunks:
+            if not chunk.ready.is_set() or not chunk.data or chunk.permanent_failure:
+                return None
+        return "images"
+
+    def level_busy(self, tile, level):
+        """A build of rows of ``level`` is under way (a read's)."""
+        with tile._mipmap_builds_guard:
+            coordinator = tile._mipmap_builds.get(level)
+        return (
+            coordinator is not None
+            and coordinator.state == MipmapBuildCoordinator.PARTIAL_BUILDING
+        )
+
+    def start_job(self, tile, level, build_priority, chunk_priority, rest_priority):
+        """The whole build of ``level``. Never at PRIORITY_LIVE: a live
+        build paints the images that have not come; these commit exact rows
+        and levels only."""
+        build_priority = max(PRIORITY_ROW_AHEAD, int(build_priority))
+        if level == 0:
+            if not ROW_AHEAD:
+                return None
+            return build_level_ahead(
+                tile, 0, priority=build_priority, chunk_priority=chunk_priority,
+                rest_priority=rest_priority, reason="start", purpose="start",
+            )
+        job = _StartLevelBuild(tile, level, build_priority)
+        threading.Thread(target=job.run, name="ao-start-build", daemon=True).start()
+        return job
+
+
+# The start warm (start_focus.py; OrthoStreamXP gap plan, second round,
+# item 5): its thread runs from start_prefetcher to stop_prefetcher.
+start_warm_state = start_focus.StartWarm(
+    _StartWarmGlue(), metric=lambda name, n=1: bump(name, n)
+)
+
+
+def _note_start_level_read(tile, level, built, band):
+    """A live read starting on ``level`` (0 to 2) while the flight starts:
+    the start warm counts it and starts that level's work if it is not
+    built. Returns how the read found its level (``ready``, ``waited``,
+    ``unstarted``) or None."""
+    warm = start_warm_state
+    if not warm.accepting:
+        return None
+    try:
+        dds = tile.dds
+        whole = bool(dds is not None and dds.mipmap_list[level].retrieved)
+        priority = None
+        if band is not None:
+            priority = int(wait_bands.chunk_priority(band, level))
+        return warm.on_level_read(tile, level, built, whole, priority)
+    except Exception as exc:  # never into the read
+        log.debug(f"Start warm read note failed: {exc}")
+        return None
 
 
 def _load_ahead_aircraft():
@@ -10079,6 +10600,7 @@ def _stop_terrain_load_ahead():
 def stop_prefetcher():
     """Stop the spatial prefetcher."""
     global prefetch_coordinator
+    start_warm_state.stop()
     _stop_terrain_load_ahead()
     spatial_prefetcher.stop()
     tile_ledger.clear()
@@ -11958,6 +12480,7 @@ def _run_level_job(tile_cacher, job):
             ),
             built=built,
             level=job.level,
+            job=job,
         )
 
 
@@ -12992,7 +13515,8 @@ def _account_download(chunk, request):
       finer covering the image being in memory or in the image store when
       it started (``_finer_images_in_hand``): ``dl_derivable_chunks``,
       ``dl_derivable_bytes``, ``dl_derivable_chunks:<purpose>:z<zoom>`` and
-      ``dl_derivable_bytes:<purpose>:z<zoom>``;
+      ``dl_derivable_bytes:<purpose>:z<zoom>``; those the store decides
+      are counted by ``_derivable_lookups``, off this thread;
     * the chunk latency, from the first attempt of this download to its
       bytes, retries and backoffs included (the local queue before the first
       attempt is not): a histogram by lane, phase and zoom
@@ -13017,10 +13541,10 @@ def _account_download(chunk, request):
             f"dl_bytes:{purpose}:z{zoom}": nbytes,
         }
         if getattr(chunk, "_finer_in_hand", False):
-            counts["dl_derivable_chunks"] = 1
-            counts["dl_derivable_bytes"] = nbytes
-            counts[f"dl_derivable_chunks:{purpose}:z{zoom}"] = 1
-            counts[f"dl_derivable_bytes:{purpose}:z{zoom}"] = nbytes
+            _add_derivable(counts, purpose, zoom, nbytes)
+        elif getattr(chunk, "_finer_lookup", None) is not None:
+            # The image store answers off this thread (_DerivableLookups).
+            _derivable_lookups.finished(chunk._finer_lookup, purpose, zoom, nbytes)
         started = getattr(chunk, "starttime", 0)
         if started:
             ms = max(0.0, time.time() - started) * 1000.0
@@ -13079,17 +13603,22 @@ def _chunk_in_hand(chunk):
 
 
 def _finer_images_in_hand(chunk):
-    """Whether the four images one zoom finer covering ``chunk`` are in
-    memory (its tile's chunk grid) or in the image store, so halving them
-    would have given its pixels (``dl_derivable_*``). Never for the finest
-    zoom of its texture. Statistics only: never raises, never downloads,
-    and looks in the store only when memory does not have them all (one
-    indexed range read of four rows)."""
+    """Whether the four images one zoom finer covering ``chunk`` were at
+    hand when its download began, so halving them would have given its
+    pixels (``dl_derivable_*``). Never for the finest zoom of its texture.
+
+    Returns ``(True, None)`` when its tile's chunk grid in memory has all
+    four; ``(False, lookup)`` when the image store must say for the rest,
+    which ``_derivable_lookups`` answers off the download thread
+    (``_DerivableLookups``); ``(False, None)`` otherwise. On the download
+    thread this costs a few dictionary reads: statistics only, it never
+    raises and never downloads.
+    """
     try:
         top_zoom = getattr(chunk, "top_zoom", None)
         zoom = int(chunk.zoom)
         if top_zoom is None or zoom >= int(top_zoom):
-            return False
+            return False, None
         finer = zoom + 1
         missing = download_ledger.finer_keys(chunk.col, chunk.row)
         tile_id = getattr(chunk, "tile_id", None)
@@ -13099,13 +13628,147 @@ def _finer_images_in_hand(chunk):
         if isinstance(grid, ChunkGrid):
             missing = tuple(k for k in missing if not _chunk_in_hand(grid.peek(*k)))
             if not missing:
-                return True
-        store = chunk_store.store_for(getattr(chunk, "cache_dir", None))
-        if store is None:
-            return False
-        return len(store.contains_many(chunk.maptype, finer, missing)) == len(missing)
+                return True, None
+        if not chunk_store.enabled():
+            return False, None
+        return False, _derivable_lookups.ask(
+            getattr(chunk, "cache_dir", None), chunk.maptype, finer, missing
+        )
     except Exception:
-        return False
+        return False, None
+
+
+class _DerivableLookup:
+    """One download's question to the image store: are ``keys`` at
+    ``zoom`` there? ``found`` is None until ``_DerivableLookups`` answers."""
+
+    __slots__ = ("cache_dir", "maptype", "zoom", "keys", "found")
+
+    def __init__(self, cache_dir, maptype, zoom, keys):
+        self.cache_dir = cache_dir
+        self.maptype = maptype
+        self.zoom = int(zoom)
+        self.keys = tuple(keys)
+        self.found = None
+
+
+class _DerivableLookups:
+    """The image-store half of ``_finer_images_in_hand``, off the download
+    threads (``dl_derivable_*``, OrthoStreamXP gap plan, items 7 and 10).
+
+    A download whose four finer images were not all in memory queues its
+    lookup when it starts (``ask``) and its size when it ends
+    (``finished``). One thread answers the queued lookups about ``BATCH_S``
+    after they come, in batches: one ``contains_many`` per store, map type
+    and zoom for all of them. Then it counts the finished downloads whose
+    lookup found all four. An image that reaches the store within that
+    delay after the download began counts as at hand; nothing waits on the
+    answer. Beyond ``MAX_QUEUED`` lookups waiting, new ones are not asked
+    (``dl_derivable_lookups_dropped``).
+    """
+
+    BATCH_S = 0.05
+    MAX_QUEUED = 20000
+
+    def __init__(self, threaded=True):
+        self._threaded = threaded
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._asked = []
+        self._finished = []
+        self._thread = None
+
+    def ask(self, cache_dir, maptype, zoom, keys):
+        if not cache_dir:
+            return None
+        lookup = _DerivableLookup(cache_dir, maptype, zoom, keys)
+        with self._lock:
+            dropped = len(self._asked) >= self.MAX_QUEUED
+            if not dropped:
+                self._asked.append(lookup)
+                self._start_locked()
+        if dropped:
+            bump("dl_derivable_lookups_dropped")
+            return None
+        self._wake.set()
+        return lookup
+
+    def finished(self, lookup, purpose, zoom, nbytes):
+        with self._lock:
+            self._finished.append((lookup, purpose, int(zoom), int(nbytes)))
+            self._start_locked()
+        self._wake.set()
+
+    def _start_locked(self):
+        if not self._threaded or self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="derivable-lookups", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            self._wake.wait()
+            time.sleep(self.BATCH_S)  # let a batch gather
+            self._wake.clear()
+            self.run_once()
+
+    def run_once(self):
+        """Answer what is queued and send the counts it decides."""
+        try:
+            counts = self.drain()
+            if counts:
+                due = _dl_counts.add(counts, time.monotonic())
+                if due:
+                    bump_many(due)
+        except Exception as exc:
+            log.debug(f"Derivable lookups failed: {exc}")
+
+    def drain(self):
+        """Answer the queued lookups, and return the ``dl_derivable_*``
+        counts of the finished downloads that have their answer."""
+        with self._lock:
+            asked, self._asked = self._asked, []
+        groups = {}
+        for lookup in asked:
+            groups.setdefault(
+                (lookup.cache_dir, lookup.maptype, lookup.zoom), []
+            ).append(lookup)
+        for (cache_dir, maptype, zoom), lookups in groups.items():
+            try:
+                store = chunk_store.store_for(cache_dir)
+                present = (
+                    store.contains_many(
+                        maptype, zoom, {k for lookup in lookups for k in lookup.keys}
+                    )
+                    if store is not None else set()
+                )
+            except Exception:
+                present = set()
+            for lookup in lookups:
+                lookup.found = all(k in present for k in lookup.keys)
+        with self._lock:
+            finished, self._finished = self._finished, []
+            self._finished.extend(f for f in finished if f[0].found is None)
+        counts = {}
+        for lookup, purpose, zoom, nbytes in finished:
+            if lookup.found:
+                _add_derivable(counts, purpose, zoom, nbytes)
+        return counts
+
+
+def _add_derivable(counts, purpose, zoom, nbytes):
+    for name, n in (
+        ("dl_derivable_chunks", 1),
+        ("dl_derivable_bytes", nbytes),
+        (f"dl_derivable_chunks:{purpose}:z{zoom}", 1),
+        (f"dl_derivable_bytes:{purpose}:z{zoom}", nbytes),
+    ):
+        counts[name] = counts.get(name, 0) + n
+
+
+_derivable_lookups = _DerivableLookups()
 
 
 def _note_download_wanted(row, col, tilename_zoom, width, mip, tail=False):
@@ -13139,6 +13802,11 @@ def _settle_download_ledger(now=None, final=False):
         now = time.monotonic() if now is None else now
         settled = dl_ledger.settle(now, final=final)
         counts = _dl_counts.drain(now)
+        if final:
+            # The image store's answers still waiting (_DerivableLookups).
+            settled = dict(settled)
+            for name, n in _derivable_lookups.drain().items():
+                settled[name] = settled.get(name, 0) + n
         for name, n in settled.items():
             counts[name] = counts.get(name, 0) + n
         if counts and final:
@@ -13547,9 +14215,11 @@ class Chunk(object):
     
     # Parent tile ID for completion tracking (predictive DDS generation)
     tile_id = None
-    # The four images one zoom finer were at hand when this download began
-    # (_finer_images_in_hand, download accounting only).
+    # The four images one zoom finer were at hand when this download began,
+    # or the image store's lookup that says so (_finer_images_in_hand,
+    # download accounting only).
     _finer_in_hand = False
+    _finer_lookup = None
 
     serverlist=['a','b','c','d']
 
@@ -13970,7 +14640,7 @@ class Chunk(object):
         if not self.starttime:
             self.starttime = time.time()
             if download_ledger.ENABLED:
-                self._finer_in_hand = _finer_images_in_hand(self)
+                self._finer_in_hand, self._finer_lookup = _finer_images_in_hand(self)
 
         url, header, server, apple_token_generation = self._build_tile_url(idx)
         self.url = url
@@ -14845,6 +15515,8 @@ class Tile(object):
         # Levels being built ahead, by mipmap (RowAheadScheduler; changed
         # under its lock).
         self._row_ahead_jobs = {}
+        # Rows ever scheduled ahead, by mipmap: counted once (_new_ahead_rows).
+        self._ahead_rows_counted = {}
         # The DDS cache metadata last applied, and its file's stat signature
         # (see _dds_cache_metadata).
         self._dds_meta_signature = None
@@ -15381,17 +16053,56 @@ class Tile(object):
 
     def _unseal_green_mipmaps(self):
         """Mark lower mipmaps holding missing color unbuilt so the next read
-        composes them again from chunks that arrived since."""
+        composes them again from chunks that arrived since.
+
+        The base level and every coarser one are one group: those are halved
+        from the base, so when one of them holds missing color they are all
+        built again, from the base down (``_unseal_levels``).
+        """
         with self._lock:
-            levels = sorted(self._green_mipmaps)
-            for level in levels:
-                if level < len(self.dds.mipmap_list):
-                    self.dds.mipmap_list[level].retrieved = False
-        for level in levels:
-            self._forget_cached_image(level)
+            levels = set(self._green_mipmaps)
+        group = self._base_group(levels) if levels else ()
+        if group:
+            levels.update(group)
+            # This rebuild replaces the header chunk's (_rebuild_header_base).
+            self._header_painted_base = False
+        levels = sorted(levels)
+        self._unseal_levels(levels)
         if levels:
             bump("lower_mipmaps_unsealed_on_reopen", len(levels))
         return len(levels)
+
+    def _base_group(self, levels):
+        """The base level and every coarser one when ``levels`` holds one of
+        them, else nothing."""
+        dds = self.dds
+        if dds is None or not dds.mipmap_list:
+            return ()
+        last = len(dds.mipmap_list) - 1
+        base = min(self.base_mipmap, last)
+        if any(int(level) >= base for level in levels):
+            return range(base, last + 1)
+        return ()
+
+    def _unseal_levels(self, levels):
+        """Mark ``levels`` (above 0) unbuilt so the next read builds them
+        again: not retrieved, no cached image, and every row of their build
+        coordinators uncovered. A coordinator left complete answers the next
+        build at once, so the level would never be built again and its old
+        bytes would be served to the next open."""
+        dds = self.dds
+        if dds is None:
+            return
+        levels = [int(level) for level in levels if 0 < int(level) < len(dds.mipmap_list)]
+        with self._lock:
+            for level in levels:
+                dds.mipmap_list[level].retrieved = False
+        for level in levels:
+            self._forget_cached_image(level)
+            with self._mipmap_builds_guard:
+                coordinator = self._mipmap_builds.get(level)
+            if coordinator is not None:
+                coordinator.uncover(range(coordinator.total_rows))
 
     def _drain_deferred_healing(self, limit=2):
         with self._exact_row_lock:
@@ -15952,7 +16663,8 @@ class Tile(object):
                 self._read_ahead_state[key]["scheduled"].discard(candidate)
             return
 
-        bump("partial_rows_extra_scheduled")
+        if _new_ahead_rows(self, mipmap, [candidate]):
+            bump("partial_rows_extra_scheduled")
         try:
             _get_read_ahead_executor().submit(
                 self._run_read_ahead,
@@ -16075,11 +16787,50 @@ class Tile(object):
                 asked += 1
         return asked
 
+    def _level_unit_plan(self, job):
+        """How a coarser level of a LevelBuildJob is made, on a scheduler
+        thread: ``closed``; ``done`` (built, or read here from the texture's
+        cache file); ``base`` (halved from the built base level);
+        ``derive`` (halved from mipmap 0, exact and with all its images here:
+        get_mipmap derives it, real_from_index); ``images`` (from its own
+        images, the base level's for a level coarser than it)."""
+        dds = self.dds
+        if self._closed or dds is None:
+            return "closed"
+        mipmap = int(job.mipmap)
+        if dds.mipmap_list[mipmap].retrieved or self._install_file_levels(mipmap):
+            return "done"
+        base = int(self.base_mipmap)
+        if mipmap > base and (
+            dds.mipmap_list[base].retrieved
+            or (base > 0 and self._install_file_levels(base))
+        ):
+            return "base"
+        if (
+            streaming_options.flag("real_from_index")
+            and self._mm0_all_exact()
+            and self._probe_chunk_cache_ratio(self.max_zoom) >= 1.0
+        ):
+            return "derive"
+        return "images"
+
+    def _level_unit_chunks(self, job):
+        """The images a coarser level of a LevelBuildJob waits for: none
+        (an empty list) unless it is made from images (_level_unit_plan)."""
+        if self._level_unit_plan(job) != "images":
+            return []
+        level = min(int(job.mipmap), int(self.base_mipmap))
+        return self._get_chunk_grid(self.max_zoom - level).ensure_all()
+
     def _build_level_unit(self, job, row):
         """One unit of a LevelBuildJob, on a scheduler thread: row ``row``
         of mipmap 0, or all of a coarser level. Returns its outcome: built,
         covered (built already), taken (a read is building it), unbuilt
-        (an image missing or corrupt: left to the read), closed."""
+        (an image missing or corrupt: left to the read), closed.
+
+        Exact only, whatever the job's priority (its build slot's): a row
+        or level built with stand-ins would be answered as built, and the
+        reads would never wait for the real images (they paint their own)."""
         if job.mipmap == 0:
             info = {}
             built = self._try_native_partial_mipmap_build(
@@ -16092,6 +16843,7 @@ class Tile(object):
                 lane="ahead",
                 info=info,
                 urgent=job.urgent_event(row),
+                exact_only=True,
             )
             action = info.get("action")
             outcome = info.get("outcome")
@@ -16103,6 +16855,21 @@ class Tile(object):
             if action == "closed" or outcome == "closed":
                 return "closed"
             return "built" if built and outcome == "built" else "unbuilt"
+        plan = self._level_unit_plan(job)
+        if plan == "closed":
+            return "closed"
+        if plan == "done":
+            return "covered"
+        if plan == "images":
+            # Built only when every image it is built from came: get_mipmap
+            # paints what is missing at the end of its budget.
+            level = min(int(job.mipmap), int(self.base_mipmap))
+            chunks = self._get_chunk_grid(self.max_zoom - level).ensure_all()
+            if not chunks or not all(
+                chunk.ready.is_set() and chunk.data for chunk in chunks
+            ):
+                bump("row_ahead_level_incomplete_skip")
+                return "unbuilt"
         wait = job.wait_seconds
         if wait is None:
             wait = self.get_maxwait()
@@ -16111,6 +16878,58 @@ class Tile(object):
         if result and dds is not None and dds.mipmap_list[job.mipmap].retrieved:
             return "built"
         return "unbuilt"
+
+    def _build_level_exact(self, mipmap, build_priority=PRIORITY_ROW_AHEAD + 1):
+        """Build ``mipmap`` (1 or coarser) whole, for the start warm, from
+        what is here only: halved from an exact mipmap 0, or from all of the
+        level's own images (memory or the image store). Nothing is
+        downloaded, waited for or painted: without every image the level is
+        left to the reads, which have the fallbacks (``get_mipmap`` would
+        paint them after its budget). True when the level is built.
+
+        ``build_priority``: its place among the native builds (never
+        PRIORITY_LIVE: after X-Plane's reads)."""
+        dds = self.dds
+        if dds is None or getattr(self, "_closed", False):
+            return False
+        # Coarser than the base level: halved from it (_base_level).
+        mipmap = min(int(mipmap), int(self.base_mipmap))
+        if not 1 <= mipmap < len(dds.mipmap_list):
+            return False
+        if dds.mipmap_list[mipmap].retrieved:
+            return True
+        # A level the texture's cache file holds is read from it (item 4).
+        if self._install_file_levels(mipmap, why="start"):
+            return True
+        coordinator = self._get_mipmap_build_coordinator(mipmap)
+        action, revision = coordinator.begin_full(time.monotonic())
+        if action == "complete":
+            return True
+        if action != "build":
+            return False
+        success = False
+        try:
+            # The coarser levels the file holds come from it, as in
+            # _get_mipmap_inner, not from this build.
+            self._install_coarser_file_levels(mipmap)
+            built = self._try_native_mipmap_build(
+                mipmap,
+                TimeBudget(0.0),
+                maxwait=0.0,
+                build_priority=max(PRIORITY_ROW_AHEAD, int(build_priority)),
+            )
+            success = bool(
+                built
+                and self.dds is not None
+                and self.dds.mipmap_list[mipmap].retrieved
+            )
+            if success:
+                bump_many({f"mm_count:{mipmap}": 1})
+                self._try_incremental_dds_store(mipmap)
+                self._maybe_persist_complete_dds()
+            return success
+        finally:
+            coordinator.finish_full(revision, success)
 
     def _cache_image(self, mipmap: int, img_data: tuple) -> bool:
         """Retain fallback imagery within a byte budget, not an image count."""
@@ -18257,6 +19076,19 @@ class Tile(object):
             request_budget, read_band, read_starting = self._band_wait(
                 level, request_budget
             )
+        # The start warm: a read of level 0 to 2 while the flight starts
+        # finds its level built, being built, or not started; not built, its
+        # work starts now (start_focus.StartWarm.on_level_read).
+        start_read = None
+        if (
+            read_starting
+            and not header_chunk
+            and wanted is not None
+            and wanted <= start_focus.FINE_LEVEL
+        ):
+            start_read = _note_start_level_read(
+                self, wanted, built_at_arrival, read_band
+            )
         for mipmap in self.dds.mipmap_list:
             if mipmap.idx < first_needed:
                 continue
@@ -18360,6 +19192,11 @@ class Tile(object):
             kind = "built" if built_at_arrival else "waited"
         bump(f"live_reads_{kind}")
         bump(f"live_read_us_{kind}_total", int((time.monotonic() - read_started) * 1e6))
+        if start_read is not None:
+            bump(
+                f"start_read_us_{start_read}_l{wanted}",
+                int((time.monotonic() - read_started) * 1e6),
+            )
         self._note_read_outcome(
             kind, offset, offset + len(data), needed_start, first_needed,
             wanted, built_at_arrival, read_band, read_starting, read_started,
@@ -19105,20 +19942,10 @@ class Tile(object):
             return False  # finer levels only: the base is not needed yet
         self._header_painted_base = False
         with self._lock:
-            levels = sorted(
-                level for level in self._green_mipmaps if level >= base
-            )
-            if base not in levels:
-                return False
-            for level in levels:
-                if level < len(dds.mipmap_list):
-                    dds.mipmap_list[level].retrieved = False
-        for level in levels:
-            self._forget_cached_image(level)
-            with self._mipmap_builds_guard:
-                coordinator = self._mipmap_builds.get(level)
-            if coordinator is not None:
-                coordinator.uncover(range(coordinator.total_rows))
+            painted = base in self._green_mipmaps
+        if not painted:
+            return False
+        self._unseal_levels(self._base_group((base,)))
         bump("base_level_rebuilt_after_header")
         return True
 
@@ -22301,10 +23128,12 @@ class Tile(object):
             self._read_ahead_zooms.add(grid.zoom)
         self._queue_level_rows(grid, endrow + 1)
 
-    def _queue_level_rows(self, grid, first_row, priority=PRIORITY_READ_AHEAD):
+    def _queue_level_rows(self, grid, first_row, priority=PRIORITY_READ_AHEAD,
+                          purpose="read_ahead"):
         """Queue the images of ``grid``'s rows from ``first_row`` on that are
         not here or on their way (see ``_read_ahead_level``). Making the
-        rows reads the ones the image store holds."""
+        rows reads the ones the image store holds. ``purpose``: their
+        download purpose (the start warm's level builds name theirs)."""
         queued = 0
         for chunk in grid.ensure_rows(first_row, grid.height - 1):
             if chunk.ready.is_set() or chunk.permanent_failure:
@@ -22313,7 +23142,7 @@ class Tile(object):
                 continue
             chunk.priority = priority
             chunk.prefetch = False
-            chunk.fetch_purpose = "read_ahead"
+            chunk.fetch_purpose = purpose
             if chunk_getter.submit(chunk):
                 queued += 1
         if queued:
@@ -22509,6 +23338,7 @@ class Tile(object):
         lane=None,
         info=None,
         urgent=None,
+        exact_only=None,
     ) -> bool:
         """
         Try to build specific mipmap rows using native aopipeline.
@@ -22536,6 +23366,12 @@ class Tile(object):
             info: A dict given ``action`` (begin_partial's) and ``outcome``
             urgent: An Event set when a read waits for this build: from
                 then on it waits for a build slot as a live one
+            exact_only: Commit only rows whose every image is here and
+                sound; otherwise build nothing and leave the rows to the
+                read, which waits for the images and fills in what did not
+                come. Default: every build but a live read's (priority
+                PRIORITY_LIVE). The row scheduler passes True at any
+                priority: ``priority`` is then only its build slot's.
 
         Returns:
             True if native build succeeded and data written to DDS buffer
@@ -22560,6 +23396,13 @@ class Tile(object):
 
         # Calculate zoom for this mipmap
         zoom = self.max_zoom - mipmap
+        exact = priority != PRIORITY_LIVE if exact_only is None else bool(exact_only)
+        # A build that paints nothing is no live read's: its images are
+        # asked for as speculative work (no revival, fallback warm or rest
+        # of level), whatever its build slot priority.
+        collect_priority = (
+            PRIORITY_ROW_AHEAD if exact and priority == PRIORITY_LIVE else priority
+        )
         timer = _RowBuildTimer(_row_build_lane(priority, lane))
         if info is None:
             info = {}
@@ -22601,7 +23444,7 @@ class Tile(object):
                 endrow,
                 time_budget,
                 deadline=deadline,
-                priority=priority,
+                priority=collect_priority,
                 timer=timer,
             )
 
@@ -22625,7 +23468,7 @@ class Tile(object):
                 bump('native_partial_mipmap_threshold_miss')
                 bump("native_partial_strict_build")
                 return False
-            if valid_count < chunk_count and priority != PRIORITY_LIVE:
+            if valid_count < chunk_count and exact:
                 # Speculative builds commit exact rows only. A degraded row
                 # would be marked covered and later served to X-Plane without
                 # the live read ever waiting for the real chunks.
@@ -22667,7 +23510,7 @@ class Tile(object):
             generation = self._mm0_rows.next_generation()
             self._mm0_rows.mark_building(
                 range(startrow, endrow + 1),
-                prefetch=priority != PRIORITY_LIVE,
+                prefetch=exact,
             )
 
             def manifest_for(target_jpegs, provenance):
@@ -22800,7 +23643,7 @@ class Tile(object):
                 self._discard_corrupt_chunks(
                     zoom, startrow * chunks_width, corrupt
                 )
-                if priority != PRIORITY_LIVE or not (
+                if exact or not (
                     allow_incomplete
                     and hasattr(native_dds, "build_partial_mipmap_v2")
                 ):
@@ -23499,15 +24342,19 @@ class TileCacher(object):
             # Windows doesn't handle FS cache the same way so enable here.
             self.enable_cache = True
             self.cache_tile_lim = 50
-            # The finer timer tick and GIL switch interval (see
-            # apply_windows_timer_settings).
-            apply_windows_timer_settings()
+            # The finer timer tick and GIL switch interval while this cache
+            # runs (see apply_windows_timer_settings).
+            _raised, self._windows_timer_held = _apply_windows_timer()
 
     def stop(self):
         """Stop periodic work before clearing tile state or the stats manager."""
         self._clean_stop.set()
         if self.clean_t is not threading.current_thread():
             self.clean_t.join(timeout=1.0)
+        held = getattr(self, "_windows_timer_held", None)
+        if held is not None:
+            self._windows_timer_held = None
+            release_windows_timer_settings(generation=held)
 
     RADAR_EVERY_S = 10.0
     RADAR_RADIUS_NM = 60.0
@@ -24522,12 +25369,15 @@ class TileCacher(object):
         RAM brake halved it: what makes the clean thread poll fast."""
         return self._memory_tight
 
-    def _release_build_hold(self, tile, evict=False, built=False, level=None):
+    def _release_build_hold(
+        self, tile, evict=False, built=False, level=None, job=None
+    ):
         """End a level build's hold. ``evict``: the build's result is in the
         cache file, so the tile leaves memory unless something else needs it
         (an open, another hold, or downloads under way). ``built``: the hold
         built ``level``; a tile that stays is counted as kept after a build,
-        and the kept tiles are then held to their budget."""
+        and the kept tiles are then held to their budget. ``job``: the level
+        job that held it, not yet ended by the queue."""
         idx = f"{tile.row}_{tile.col}_{tile.maptype}_{tile.tilename_zoom}"
         # Outside tc_lock: takes tile-level locks.
         wanted = (evict or not self.enable_cache) and not tile._has_downloads_under_way()
@@ -24554,7 +25404,7 @@ class TileCacher(object):
         if kept is not None:
             if evict:
                 bump("level_build_kept_refused_stayed")
-            self._trim_kept_tiles()
+            self._trim_kept_tiles(own_job=job)
         if gone is None:
             return False
         bump("level_build_tiles_released")
@@ -24590,7 +25440,7 @@ class TileCacher(object):
     # Kept tiles the trim looks at before it reads the whole order.
     _TRIM_HEAD = 64
 
-    def _trim_kept_tiles(self):
+    def _trim_kept_tiles(self, own_job=None):
         """Hold the tiles kept after a build to their budget: the least
         useful leave memory first (level_builder.KeptTiles).
 
@@ -24598,7 +25448,10 @@ class TileCacher(object):
         stays for now, and no other tile leaves in its place: its bytes are
         let off until a later pass (the clean thread's, every 10 s) finds it
         free. Otherwise a tile refused while its downloads ran would send out
-        the load levels kept before it. Returns how many left."""
+        the load levels kept before it. ``own_job``: the job whose build just
+        ended. The queue ends it only after the build returns, so it is
+        still registered here; it does not keep its own tile. Returns how
+        many left."""
         kept = kept_built_tiles
         try:
             excess = kept.excess()
@@ -24610,9 +25463,18 @@ class TileCacher(object):
             log.debug(f"Kept-tile trim failed: {exc}")
             return 0
         queue = level_build_queue
+        own_key = tuple(own_job.key) if own_job is not None else None
         picked, stale = [], []
         freed = blocked = 0
         seen = set()
+
+        def has_jobs(tile):
+            if queue is None:
+                return False
+            key = (tile.row, tile.col, tile.maptype, tile.tilename_zoom)
+            if key == own_key:
+                return queue.has_other_jobs(own_job)
+            return queue.has_jobs_for(key)
 
         def walk(entries):
             nonlocal freed, blocked, excess
@@ -24630,12 +25492,7 @@ class TileCacher(object):
                     if (
                         tile.refs > 0
                         or getattr(tile, "_build_holds", 0) > 0
-                        or (
-                            queue is not None
-                            and queue.has_jobs_for(
-                                (tile.row, tile.col, tile.maptype, tile.tilename_zoom)
-                            )
-                        )
+                        or has_jobs(tile)
                         or tile._has_downloads_under_way()
                     ):
                         blocked += 1

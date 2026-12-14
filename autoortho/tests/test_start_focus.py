@@ -225,6 +225,11 @@ class _Queue:
 
 @pytest.fixture
 def glue(monkeypatch):
+    # The old start focus: AO_START_WARM=0 (test_start_warm.py has the new).
+    monkeypatch.setattr(
+        getortho, "start_warm_state",
+        start_focus.StartWarm(None, settings=start_focus.WarmSettings({"AO_START_WARM": "0"})),
+    )
     state = start_focus.StartFocus(on=True)
     monkeypatch.setattr(getortho, "start_focus_state", state)
     camera = {"value": None}

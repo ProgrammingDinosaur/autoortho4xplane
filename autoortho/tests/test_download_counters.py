@@ -6,6 +6,7 @@ Statistics only: nothing here touches the network.
 
 import logging
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -539,18 +540,33 @@ class _Store:
     def __init__(self, keys=()):
         self.keys = set(keys)
         self.asked = []
+        self.threads = []
 
     def contains_many(self, maptype, zoom, keys):
         keys = list(keys)
         self.asked.append((maptype, zoom, sorted(keys)))
+        self.threads.append(threading.get_ident())
         return {k for k in keys if (zoom, k) in self.keys}
 
 
 def _store(monkeypatch, store):
-    """``store`` is the image store the lookup sees; the download itself
-    saves nothing."""
+    """``store`` is the image store the lookups see (on when given); the
+    download itself saves nothing. The lookups are answered by
+    ``_answer()``, not by their thread."""
     monkeypatch.setattr(getortho.Chunk, "save_cache", lambda self, *a, **k: None)
     monkeypatch.setattr(getortho.chunk_store, "store_for", lambda cache_dir: store)
+    monkeypatch.setattr(getortho.chunk_store, "enabled", lambda: store is not None)
+    monkeypatch.setattr(
+        getortho, "_derivable_lookups", getortho._DerivableLookups(threaded=False)
+    )
+
+
+def _answer():
+    getortho._derivable_lookups.run_once()
+
+
+def _zl14(tmp_path, dc=0, dr=0):
+    return _chunk(tmp_path, col=ZL14[0] + dc, row=ZL14[1] + dr, zoom=14)
 
 
 def test_a_download_whose_finer_images_are_in_memory_is_derivable(
@@ -560,7 +576,8 @@ def test_a_download_whose_finer_images_are_in_memory_is_derivable(
     _finer_grid(tmp_path, monkeypatch, set(finer))
     store = _Store()
     _store(monkeypatch, store)
-    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    _download(_zl14(tmp_path))
+    # Counted with the download: memory had them all, no lookup.
     assert isolated["dl_derivable_chunks"] == 1
     assert isolated["dl_derivable_bytes"] == len(JPEG)
     assert _with_prefix(isolated, "dl_derivable_chunks:") == {
@@ -569,7 +586,9 @@ def test_a_download_whose_finer_images_are_in_memory_is_derivable(
     assert _with_prefix(isolated, "dl_derivable_bytes:") == {
         "dl_derivable_bytes:unknown:z14": len(JPEG)
     }
-    assert store.asked == []  # memory had them all
+    _answer()
+    assert store.asked == []
+    assert isolated["dl_derivable_chunks"] == 1
 
 
 def test_the_store_is_asked_only_for_the_images_memory_lacks(isolated, monkeypatch, tmp_path):
@@ -577,9 +596,14 @@ def test_the_store_is_asked_only_for_the_images_memory_lacks(isolated, monkeypat
     _finer_grid(tmp_path, monkeypatch, set(finer[:2]))
     store = _Store((15, k) for k in finer[2:])
     _store(monkeypatch, store)
-    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    _download(_zl14(tmp_path))
+    assert store.asked == []  # not on the download thread
+    assert not _with_prefix(isolated, "dl_derivable")
+    _answer()
     assert store.asked == [("BI", 15, sorted(finer[2:]))]
     assert isolated["dl_derivable_chunks"] == 1
+    assert isolated["dl_derivable_chunks:unknown:z14"] == 1
+    assert isolated["dl_derivable_bytes:unknown:z14"] == len(JPEG)
 
 
 @pytest.mark.parametrize("in_store", [0, 1, 2, 3])
@@ -587,9 +611,88 @@ def test_three_of_four_finer_images_are_not_enough(isolated, monkeypatch, tmp_pa
     finer = download_ledger.finer_keys(*ZL14)
     monkeypatch.setattr(getortho, "spatial_prefetcher", None)
     _store(monkeypatch, _Store((15, k) for k in finer[:in_store]))
-    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    _download(_zl14(tmp_path))
+    _answer()
     assert isolated["dl_chunks:unknown:z14"] == 1
     assert not _with_prefix(isolated, "dl_derivable")
+
+
+def test_lookups_are_answered_in_one_batch(isolated, monkeypatch, tmp_path):
+    """Several downloads: one store query for all their finer images."""
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    present = [(0, 0), (1, 0)]  # the first two ZL14 images have their four
+    keys = set()
+    for dc, dr in present:
+        keys.update(download_ledger.finer_keys(ZL14[0] + dc, ZL14[1] + dr))
+    store = _Store((15, k) for k in keys)
+    _store(monkeypatch, store)
+    for dc, dr in [(0, 0), (1, 0), (0, 1)]:
+        _download(_zl14(tmp_path, dc, dr))
+    _answer()
+    assert len(store.asked) == 1 and len(store.asked[0][2]) == 12
+    assert isolated["dl_derivable_chunks"] == 2
+    assert isolated["dl_derivable_bytes"] == 2 * len(JPEG)
+
+
+def test_the_lookup_is_asked_when_the_download_starts(isolated, monkeypatch, tmp_path):
+    """Answered before the download ends, it still counts at the end; an
+    image stored after the answer does not count."""
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    finer = download_ledger.finer_keys(*ZL14)
+    store = _Store((15, k) for k in finer)
+    _store(monkeypatch, store)
+    chunk = _zl14(tmp_path)
+    request = chunk.begin_network_attempt()
+    _answer()  # the lookup thread runs while the download is under way
+    assert len(store.asked) == 1
+    assert not _with_prefix(isolated, "dl_derivable")
+    chunk.finish_network_attempt(request, FakeResponse(200, JPEG))
+    _answer()
+    assert isolated["dl_derivable_chunks"] == 1
+    assert len(store.asked) == 1  # asked once
+
+    store.keys.clear()
+    late = _zl14(tmp_path, 1, 1)
+    request = late.begin_network_attempt()
+    _answer()
+    store.keys.update((15, k) for k in download_ledger.finer_keys(ZL14[0] + 1, ZL14[1] + 1))
+    late.finish_network_attempt(request, FakeResponse(200, JPEG))
+    _answer()
+    assert isolated["dl_derivable_chunks"] == 1
+
+
+def test_the_lookup_thread_answers_off_the_download_thread(isolated, monkeypatch, tmp_path):
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    finer = download_ledger.finer_keys(*ZL14)
+    store = _Store((15, k) for k in finer)
+    _store(monkeypatch, store)
+    lookups = getortho._DerivableLookups()  # with its thread
+    monkeypatch.setattr(getortho, "_derivable_lookups", lookups)
+    _download(_zl14(tmp_path))
+    deadline = time.monotonic() + 5.0
+    while "dl_derivable_chunks" not in isolated and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert isolated["dl_derivable_chunks"] == 1
+    assert store.threads and threading.get_ident() not in store.threads
+
+
+def test_the_last_settle_counts_lookups_still_waiting(isolated, monkeypatch, tmp_path):
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    finer = download_ledger.finer_keys(*ZL14)
+    _store(monkeypatch, _Store((15, k) for k in finer))
+    _download(_zl14(tmp_path))
+    assert not _with_prefix(isolated, "dl_derivable")
+    getortho._settle_download_ledger(final=True)
+    assert isolated["dl_derivable_chunks"] == 1
+
+
+def test_queued_lookups_are_capped(isolated, monkeypatch, tmp_path):
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    _store(monkeypatch, _Store())
+    monkeypatch.setattr(getortho._derivable_lookups, "MAX_QUEUED", 1)
+    _download(_zl14(tmp_path))
+    _download(_zl14(tmp_path, 1, 0))
+    assert isolated["dl_derivable_lookups_dropped"] == 1
 
 
 def test_the_finest_zoom_is_never_derivable(isolated, monkeypatch, tmp_path):
@@ -597,6 +700,7 @@ def test_the_finest_zoom_is_never_derivable(isolated, monkeypatch, tmp_path):
     _store(monkeypatch, store)
     monkeypatch.setattr(getortho, "spatial_prefetcher", None)
     _download(_chunk(tmp_path))  # ZL16 of a 4096 px texture
+    _answer()
     assert not _with_prefix(isolated, "dl_derivable")
     assert store.asked == []
 
@@ -606,8 +710,18 @@ def test_no_lookup_with_the_ledger_off(isolated, monkeypatch, tmp_path):
     store = _Store((15, k) for k in download_ledger.finer_keys(*ZL14))
     _store(monkeypatch, store)
     monkeypatch.setattr(getortho, "spatial_prefetcher", None)
-    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    _download(_zl14(tmp_path))
+    _answer()
     assert store.asked == []
+    assert not _with_prefix(isolated, "dl_derivable")
+
+
+def test_no_lookup_without_the_image_store(isolated, monkeypatch, tmp_path):
+    _store(monkeypatch, None)
+    monkeypatch.setattr(getortho, "spatial_prefetcher", None)
+    _download(_zl14(tmp_path))
+    _answer()
+    assert not getortho._derivable_lookups._asked
     assert not _with_prefix(isolated, "dl_derivable")
 
 
@@ -615,10 +729,11 @@ def test_a_failing_lookup_counts_nothing(isolated, monkeypatch, tmp_path):
     def broken(cache_dir):
         raise OSError("no store")
 
-    _store(monkeypatch, None)
+    _store(monkeypatch, _Store())
     monkeypatch.setattr(getortho.chunk_store, "store_for", broken)
     monkeypatch.setattr(getortho, "spatial_prefetcher", None)
-    _download(_chunk(tmp_path, col=ZL14[0], row=ZL14[1], zoom=14))
+    _download(_zl14(tmp_path))
+    _answer()
     assert isolated["dl_chunks:unknown:z14"] == 1
     assert not _with_prefix(isolated, "dl_derivable")
 

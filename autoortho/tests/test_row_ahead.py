@@ -34,6 +34,9 @@ def counts(monkeypatch):
 
     monkeypatch.setattr(getortho, "bump", bump)
     monkeypatch.setattr(getortho, "bump_many", bump_many)
+    # Fresh local sums: getortho.flush_local_counters() hands them over.
+    monkeypatch.setattr(getortho, "_row_build_counters", getortho._LocalCounters())
+    monkeypatch.setattr(getortho, "_gil_probe_counters", getortho._LocalCounters())
     return seen
 
 
@@ -127,6 +130,7 @@ class FakeTile:
         self.active = 0
         self.peak = 0
         self.gate = None
+        self.queue_error = False
         self.guard = threading.Lock()
 
     def _get_mipmap_build_coordinator(self, mipmap):
@@ -147,7 +151,13 @@ class FakeTile:
     def _queue_level_rows(self, grid, first_row, priority=getortho.PRIORITY_READ_AHEAD):
         with self.guard:
             self.queued_rest.append((first_row, priority))
+        if self.queue_error:
+            raise RuntimeError("queue failed")
         return 0
+
+    def _level_unit_chunks(self, job):
+        # A coarser level's images: row 0 of the fake grid stands for them.
+        return self.grid.ensure_rows(0, 0)
 
     def _build_level_unit(self, job, row):
         with self.guard:
@@ -235,6 +245,79 @@ def test_level_job_builds_every_row_in_order_with_bounded_depth(scheduler, count
     assert counts["row_ahead_rows_built"] == 12
     assert counts["row_ahead_jobs_finished"] == 1
     assert 16 in tile._read_ahead_zooms
+    assert counts["row_ahead_rest_left_to_reads"] == 0
+
+
+@pytest.fixture
+def idle_scheduler(native_present):
+    """A scheduler whose threads never start: jobs stay as they are."""
+    getortho.clear_shutdown_request()
+    instance = getortho.RowAheadScheduler(workers=1)
+    instance._ensure_workers_locked = lambda: None
+    yield instance
+    instance.stop()
+
+
+@pytest.mark.parametrize("how", ["cancel", "timeout"])
+def test_job_ending_before_its_first_request_leaves_the_rest_to_the_reads(
+    idle_scheduler, counts, how
+):
+    tile = FakeTile(rows=6)
+    job = idle_scheduler.start(
+        tile, 0, priority=1, timeout_seconds=0.01 if how == "timeout" else None,
+    )
+    assert 16 in tile._read_ahead_zooms  # the reads leave the rest to the job
+    if how == "cancel":
+        job.cancel()
+    else:
+        time.sleep(0.05)
+        with idle_scheduler._cond:
+            assert idle_scheduler._pick_locked(time.monotonic(), counts) is None
+    assert job.wait(1.0)
+    assert tile.requested == [] and tile.queued_rest == []
+    # The job never queued it: the next read does (_read_ahead_level).
+    assert 16 not in tile._read_ahead_zooms
+    assert counts["row_ahead_rest_left_to_reads"] == 1
+
+
+def test_job_whose_rest_queue_failed_leaves_it_to_the_reads(scheduler, counts):
+    tile = FakeTile(rows=6)
+    tile.queue_error = True
+    job = scheduler.start(tile, 0, priority=1)
+    assert job.wait(5.0)
+    assert tile.queued_rest  # tried
+    assert 16 not in tile._read_ahead_zooms
+    assert counts["row_ahead_request_errors"] == 1
+
+
+def test_mark_of_the_reads_is_never_taken_back(idle_scheduler):
+    tile = FakeTile(rows=6)
+    tile._read_ahead_zooms.add(16)  # a read queued the rest already
+    job = idle_scheduler.start(tile, 0, priority=1)
+    job.cancel()
+    assert job.wait(1.0)
+    assert 16 in tile._read_ahead_zooms
+
+
+def test_rows_are_counted_scheduled_once(scheduler, counts):
+    tile = FakeTile(rows=8, auto_settle=False)
+    first = scheduler.start(tile, 0, priority=1, first_row=2)
+    first.cancel()
+    assert first.wait(2.0)
+    second = scheduler.start(tile, 0, priority=1)
+    second.cancel()
+    assert second.wait(2.0)
+    assert counts["row_ahead_jobs_started"] == 2
+    # Rows 2-7, then only 0 and 1 are new.
+    assert counts["row_ahead_rows_scheduled"] == 8
+    assert counts["partial_rows_extra_scheduled"] == 8
+    level = scheduler.start(tile, 1, priority=1)
+    level.cancel()
+    level.wait(2.0)
+    again = scheduler.start(tile, 1, priority=1)
+    again.cancel()
+    again.wait(2.0)
+    assert counts["row_ahead_levels_scheduled"] == 1
 
 
 def test_rows_build_as_their_images_settle(scheduler):
@@ -421,7 +504,20 @@ def test_build_level_ahead_builds_a_coarser_level_once(scheduler, monkeypatch):
     assert tile.built == [(1, 0)]
     assert job.result() == {"built": 1}
     assert job.end_reason == "finished"
-    assert tile.requested == []
+    # Its images were asked for first, at the job's priority.
+    assert tile.requested == [([0], getortho.PRIORITY_LIVE)]
+    assert tile.queued_rest == []
+
+
+def test_coarser_level_waits_for_its_images(scheduler):
+    tile = FakeTile(rows=4, auto_settle=False)
+    job = scheduler.start(tile, 1, priority=getortho.PRIORITY_LIVE)
+    assert _until(lambda: tile.requested)
+    time.sleep(0.1)
+    assert tile.built == []
+    tile.grid.settle_row(0)
+    assert job.wait(3.0)
+    assert tile.built == [(1, 0)]
 
 
 def test_build_level_ahead_of_level_zero(scheduler, monkeypatch):
@@ -609,6 +705,7 @@ def test_rows_built_ahead_answer_the_reads(
         assert data == b"\x41" * 32768
         assert [c for c in collected if c[2] == getortho.PRIORITY_LIVE] == live_builds
         assert counts["row_ahead_rows_read_ready"] >= 1
+        getortho.flush_local_counters()
         assert counts["row_build_ahead_n_built"] >= lead
         assert counts["row_build_live_n_built"] == 1
         # The read moved the front: the lead moves with it.
@@ -682,6 +779,233 @@ def test_build_level_unit_outcomes(no_dynamic_cache, tmp_path, monkeypatch):
     assert tile._build_level_unit(job, 4) == "unbuilt"
     coordinator.close()
     assert tile._build_level_unit(job, 5) == "closed"
+
+
+class _SlotRecorder:
+    """_native_build_context that records the slot priority asked for."""
+
+    priorities = []
+
+    def __init__(self, threads=None, *, priority=getortho.PRIORITY_LIVE, cap=None, urgent=None):
+        self.priorities.append(priority)
+        self._threads = threads or 1
+
+    def __enter__(self):
+        return self._threads
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.fixture
+def slot_recorder(monkeypatch):
+    _SlotRecorder.priorities = []
+    monkeypatch.setattr(getortho, "_native_build_context", _SlotRecorder)
+    return _SlotRecorder.priorities
+
+
+def _live_job(row_bytes):
+    return types.SimpleNamespace(
+        mipmap=0, bytes_per_row=row_bytes, priority=getortho.PRIORITY_LIVE,
+        wait_seconds=None, urgent_event=lambda row: None,
+    )
+
+
+def test_ahead_rows_are_exact_at_live_priority(
+    no_dynamic_cache, tmp_path, monkeypatch, slot_recorder, counts
+):
+    """build_level_ahead at PRIORITY_LIVE (the start warm, or a live request
+    merged into a job): the priority is the build slot's only."""
+    tile = _tile(tmp_path)
+    collected, row_bytes = _fake_row_native(monkeypatch, tile)
+    resolved = []
+    monkeypatch.setattr(
+        tile, "_resolve_partial_sources", lambda *a, **k: resolved.append(a) or None
+    )
+    job = _live_job(row_bytes)
+    assert tile._build_level_unit(job, 2) == "built"
+    # A live build slot, but the images asked as speculative work.
+    assert slot_recorder == [getortho.PRIORITY_LIVE]
+    assert collected[-1] == (2, 2, getortho.PRIORITY_ROW_AHEAD)
+    # An image missing at PRIORITY_LIVE: nothing painted, nothing covered.
+    width = tile.chunks_per_row
+    monkeypatch.setattr(
+        tile, "_collect_row_chunk_jpegs",
+        lambda zoom, start, end, *a, **kw: ([None] + [b"j"] * (width - 1), width, 1),
+    )
+    assert tile._build_level_unit(job, 3) == "unbuilt"
+    assert resolved == []
+    coordinator = tile._get_mipmap_build_coordinator(0)
+    assert 3 not in coordinator.covered_snapshot()
+    assert coordinator.uncovered_span(3, 3) == (3, 3)  # the read builds it
+    assert counts["native_partial_speculative_incomplete_skip"] == 1
+    # A live read of the same row still paints what did not come.
+    assert tile._try_native_partial_mipmap_build(
+        0, 3, 3, row_bytes, getortho.TimeBudget(0.01)
+    ) is not None
+    assert len(resolved) == 1
+
+
+def test_ahead_row_with_a_corrupt_image_is_left_to_the_read(
+    no_dynamic_cache, tmp_path, monkeypatch, slot_recorder
+):
+    tile = _tile(tmp_path)
+    _collected, row_bytes = _fake_row_native(monkeypatch, tile)
+    monkeypatch.setattr(getortho, "painted_missing_chunks", lambda *a, **k: [0])
+    monkeypatch.setattr(tile, "_confirm_corrupt_chunks", lambda corrupt, get: corrupt)
+    monkeypatch.setattr(tile, "_discard_corrupt_chunks", lambda *a: None)
+    native = getortho._get_native_dds()
+    builds = []
+
+    def build_v2(**kw):
+        # The ABI that takes fallback pixels: a rebuild would paint them.
+        builds.append(kw["sources"])
+        return native.build_partial_mipmap(
+            jpeg_datas=kw["sources"], chunks_width=kw["chunks_width"],
+            chunks_height=kw["chunks_height"],
+        )
+
+    monkeypatch.setattr(
+        getortho, "_get_native_dds",
+        lambda: types.SimpleNamespace(
+            build_partial_mipmap=native.build_partial_mipmap,
+            build_partial_mipmap_v2=build_v2,
+        ),
+    )
+    assert tile._build_level_unit(_live_job(row_bytes), 1) == "unbuilt"
+    assert len(builds) == 1  # no second build with fallbacks
+    assert 1 not in tile._get_mipmap_build_coordinator(0).covered_snapshot()
+
+
+def test_live_request_merged_into_a_job_still_builds_exact_rows(
+    no_dynamic_cache, tmp_path, monkeypatch, slot_recorder
+):
+    tile = _tile(tmp_path)
+    _collected, row_bytes = _fake_row_native(monkeypatch, tile)
+    width = tile.chunks_per_row
+    # Row 2's images failed: settled without data.
+    monkeypatch.setattr(
+        tile, "_collect_row_chunk_jpegs",
+        lambda zoom, start, end, *a, **kw: (
+            ([None] if start == 2 else [bytes([0x40 + start])]) + [b"j"] * (width - 1),
+            width, 1,
+        ),
+    )
+
+    def settle(chunks, priority, purpose="read_ahead"):
+        for chunk in chunks:
+            chunk.data = b"jpeg"
+            chunk.ready.set()
+        return len(chunks)
+
+    monkeypatch.setattr(tile, "_request_row_images", settle)
+    monkeypatch.setattr(tile, "_queue_level_rows", lambda *a, **k: 0)
+    resolved = []
+    monkeypatch.setattr(
+        tile, "_resolve_partial_sources", lambda *a, **k: resolved.append(a) or None
+    )
+    instance = getortho.RowAheadScheduler(workers=2)
+    monkeypatch.setattr(getortho, "row_ahead_scheduler", instance)
+    monkeypatch.setattr(getortho, "_native_team_kept", 0)
+    instance._ensure_workers_locked = lambda: None  # merge before any build
+    try:
+        job = instance.start(
+            tile, 0, priority=getortho.PRIORITY_ROW_AHEAD, first_row=1,
+            follow_reads=True, reason="read", read_front=0, max_lead=3,
+        )
+        merged = getortho.build_level_ahead(tile, 0, priority=getortho.PRIORITY_LIVE)
+        assert merged is job and job.priority == getortho.PRIORITY_LIVE
+        del instance._ensure_workers_locked
+        with instance._cond:
+            instance._ensure_workers_locked()
+        assert job.wait(5.0)
+        assert job.outcome[2] == "unbuilt"
+        covered = tile._get_mipmap_build_coordinator(0).covered_snapshot()
+        assert 2 not in covered
+        assert {1, 3} <= covered
+        # Live build slots, but no stand-ins looked for.
+        assert slot_recorder and set(slot_recorder) == {getortho.PRIORITY_LIVE}
+        assert resolved == []
+    finally:
+        instance.stop()
+
+
+def test_coarser_level_is_built_only_from_all_its_images(
+    no_dynamic_cache, tmp_path, monkeypatch
+):
+    tile = _tile(tmp_path)
+    built = []
+
+    def get_mipmap(mipmap, time_budget=None):
+        built.append(mipmap)
+        tile.dds.mipmap_list[mipmap].retrieved = True
+        return True
+
+    monkeypatch.setattr(tile, "get_mipmap", get_mipmap)
+    job = types.SimpleNamespace(mipmap=1, wait_seconds=0.5, urgent_event=lambda row: None)
+    assert tile._level_unit_plan(job) == "images"
+    chunks = tile._level_unit_chunks(job)
+    assert len(chunks) == (tile.chunks_per_row // 2) * (tile.chunks_per_col // 2)
+    for chunk in chunks[1:]:
+        chunk.data = b"jpeg"
+        chunk.ready.set()
+    chunks[0].ready.set()  # settled without an image
+    assert tile._build_level_unit(job, 0) == "unbuilt"
+    assert built == []
+    chunks[0].data = b"jpeg"
+    assert tile._build_level_unit(job, 0) == "built"
+    assert built == [1]
+    assert tile._build_level_unit(job, 0) == "covered"
+    assert tile._level_unit_chunks(job) == []
+
+
+def test_coarser_level_halved_from_a_built_level_needs_no_images(
+    no_dynamic_cache, tmp_path, monkeypatch
+):
+    tile = _tile(tmp_path)
+    base = int(tile.base_mipmap)
+    assert base + 1 < len(tile.dds.mipmap_list)
+    built = []
+
+    def get_mipmap(mipmap, time_budget=None):
+        built.append(mipmap)
+        tile.dds.mipmap_list[mipmap].retrieved = True
+        return True
+
+    monkeypatch.setattr(tile, "get_mipmap", get_mipmap)
+    job = types.SimpleNamespace(mipmap=base + 1, wait_seconds=0.5, urgent_event=lambda row: None)
+    # Coarser than the base: the base level's images.
+    assert tile._level_unit_plan(job) == "images"
+    assert len(tile._level_unit_chunks(job)) == len(
+        tile._get_chunk_grid(tile.max_zoom - base).ensure_all()
+    )
+    tile.dds.mipmap_list[base].retrieved = True
+    assert tile._level_unit_plan(job) == "base"
+    assert tile._level_unit_chunks(job) == []
+    assert tile._build_level_unit(job, 0) == "built"
+    assert built == [base + 1]
+    # An exact mipmap 0 with its images here: derived, no images.
+    other = types.SimpleNamespace(mipmap=1, wait_seconds=0.5, urgent_event=lambda row: None)
+    monkeypatch.setattr(tile, "_mm0_all_exact", lambda: True)
+    monkeypatch.setattr(tile, "_probe_chunk_cache_ratio", lambda zoom: 1.0)
+    assert tile._level_unit_plan(other) == "derive"
+    assert tile._level_unit_chunks(other) == []
+
+
+def test_coarser_level_the_cache_file_holds_needs_no_images(tmp_path, monkeypatch):
+    tile = _tile(tmp_path)
+    installed = []
+
+    def install(level, why="read", held=None):
+        installed.append(level)
+        tile.dds.mipmap_list[level].retrieved = True
+        return True
+
+    monkeypatch.setattr(tile, "_install_file_levels", install)
+    job = types.SimpleNamespace(mipmap=2, wait_seconds=None, urgent_event=lambda row: None)
+    assert tile._level_unit_chunks(job) == []
+    assert installed == [2]
+    assert tile._build_level_unit(job, 0) == "covered"
 
 
 def test_should_start(no_dynamic_cache, tmp_path, monkeypatch, native_present):
@@ -787,11 +1111,33 @@ def test_one_row_read_ahead_runs_on_overlapping_reads(
     # Rows 1-2 after 0-1: in sequence; some live work queued is fine.
     tile._maybe_schedule_read_ahead(0, 1, 2, 1000)
     assert one_row_read_ahead == [3]
+    assert counts["partial_rows_extra_scheduled"] == 1
+    # Counted once, whichever path schedules the row again.
+    assert getortho._new_ahead_rows(tile, 0, [2, 3, 4]) == 2
+    assert getortho._new_ahead_rows(tile, 0, [3]) == 0
     # A long live queue still holds it back.
     depth["live"] = (getortho._READ_AHEAD_LIVE_QUEUE_ROWS + 1) * tile.chunks_per_row
     tile._maybe_schedule_read_ahead(0, 2, 3, 1000)
     assert one_row_read_ahead == [3]
     assert counts["partial_read_ahead_skipped_live"] == 1
+
+
+def test_rows_counted_once_across_threads():
+    tile = FakeTile(rows=4)
+    totals = []
+
+    def work():
+        totals.append(sum(
+            getortho._new_ahead_rows(tile, 0, [row]) for row in range(100)
+        ))
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sum(totals) == 100
+    assert getortho._new_ahead_rows(tile, 1, [0]) == 1  # per level
 
 
 def test_one_row_read_ahead_is_off_with_the_row_scheduler(tmp_path, monkeypatch, one_row_read_ahead):
@@ -821,6 +1167,9 @@ def test_row_build_timer_publishes_sums_counts_and_histograms(counts):
     timer.add("native", 0.0172)
     timer.add("native", 0.0)
     timer.publish("built")
+    # Summed locally: nothing reaches STATS per build.
+    assert not counts
+    getortho.flush_local_counters()
     assert counts["row_build_live_n"] == 1
     assert counts["row_build_live_n_built"] == 1
     assert counts["row_build_live_us_native"] == 17200
@@ -834,6 +1183,7 @@ def test_row_build_timer_publishes_sums_counts_and_histograms(counts):
     # Builds that never reached the native call: no histogram.
     timer = getortho._RowBuildTimer("ahead")
     timer.publish("covered")
+    getortho.flush_local_counters()
     assert counts["row_build_ahead_n_covered"] == 1
     assert not [k for k in counts if "_hist_" in k]
 
@@ -844,6 +1194,7 @@ def test_native_row_build_times_its_stages(no_dynamic_cache, tmp_path, monkeypat
     info = {}
     assert tile._try_native_partial_mipmap_build(0, 0, 0, row_bytes, None, info=info)
     assert info == {"action": "build", "outcome": "built"}
+    getortho.flush_local_counters()
     for stage in ("join", "slot", "native", "settle", "check", "commit", "finish", "total", "work"):
         assert counts[f"row_build_live_n_{stage}"] == 1, stage
     assert counts["row_build_live_n_built"] == 1
@@ -851,11 +1202,13 @@ def test_native_row_build_times_its_stages(no_dynamic_cache, tmp_path, monkeypat
     info = {}
     assert tile._try_native_partial_mipmap_build(0, 0, 0, row_bytes, None, info=info)
     assert info == {"action": "covered", "outcome": "covered"}
+    getortho.flush_local_counters()
     assert counts["row_build_live_n_covered"] == 1
     assert tile._try_native_partial_mipmap_build(
         0, 1, 1, row_bytes, None, priority=getortho.PRIORITY_ROW_AHEAD,
         wait=False, lane="ahead",
     )
+    getortho.flush_local_counters()
     assert counts["row_build_ahead_n_built"] == 1
 
 
@@ -965,58 +1318,231 @@ def test_scheduler_threads_keep_their_teams_and_count_them(team_state, monkeypat
 
 def _fake_windows(monkeypatch, platform="win32"):
     calls = []
-    fake_ctypes = types.SimpleNamespace(windll=types.SimpleNamespace(
-        winmm=types.SimpleNamespace(
-            timeBeginPeriod=lambda ms: calls.append(("timeBeginPeriod", ms)) or 0
+    probes = []
+    dlls = {
+        "winmm": types.SimpleNamespace(
+            timeBeginPeriod=lambda ms: calls.append(("timeBeginPeriod", ms)) or 0,
+            timeEndPeriod=lambda ms: calls.append(("timeEndPeriod", ms)) or 0,
         ),
-    ))
+        "kernel32": types.SimpleNamespace(
+            GetCurrentThreadId=lambda: probes.append(1) or 1,
+        ),
+    }
+    switch = [0.005]
+
+    def setswitchinterval(seconds):
+        calls.append(("switch", seconds))
+        switch[0] = seconds
+
     fake_sys = types.SimpleNamespace(
         platform=platform,
-        setswitchinterval=lambda seconds: calls.append(("switch", seconds)),
-        getswitchinterval=lambda: 0.002,
+        setswitchinterval=setswitchinterval,
+        getswitchinterval=lambda: switch[0],
     )
-    monkeypatch.setattr(getortho, "ctypes", fake_ctypes)
+    registered = []
     monkeypatch.setattr(getortho, "sys", fake_sys)
-    monkeypatch.setattr(getortho, "_windows_timer_applied", False)
-    monkeypatch.setattr(getortho, "GIL_PROBE", False)
+    monkeypatch.setattr(getortho, "_win_dll", lambda name: dlls[name])
     monkeypatch.setattr(
-        getortho, "_keep_timer_resolution_when_throttled",
-        lambda: calls.append(("throttling",)) or True,
+        getortho, "_set_timer_throttling",
+        lambda keep: calls.append(("throttling", keep)) or True,
     )
-    return calls
+    monkeypatch.setattr(getortho, "_windows_timer_state", None)
+    monkeypatch.setattr(getortho, "_windows_timer_users", 0)
+    monkeypatch.setattr(getortho, "_windows_timer_atexit", False)
+    monkeypatch.setattr(getortho, "_gil_probe_thread", None)
+    monkeypatch.setattr(getortho, "_gil_probe_stop", None)
+    monkeypatch.setattr(
+        getortho.atexit, "register", lambda fn, *args: registered.append((fn, args))
+    )
+    monkeypatch.setattr(getortho, "GIL_PROBE", False)
+    monkeypatch.setattr(getortho, "WINDOWS_TIMER_MS", 1)
+    monkeypatch.setattr(getortho, "GIL_SWITCH_MS", 2)
+    return types.SimpleNamespace(calls=calls, probes=probes, registered=registered)
 
 
-def test_windows_timer_settings_apply_once(monkeypatch, counts):
-    calls = _fake_windows(monkeypatch)
+def test_windows_timer_settings_last_while_a_cache_runs(monkeypatch, counts):
+    win = _fake_windows(monkeypatch)
     assert getortho.apply_windows_timer_settings() is True
-    assert calls == [("throttling",), ("timeBeginPeriod", 1), ("switch", 0.002)]
+    assert win.calls == [("throttling", True), ("timeBeginPeriod", 1), ("switch", 0.002)]
     assert counts["windows_timer_raised"] == 1
+    assert win.registered == [(getortho.release_windows_timer_settings, (True,))]
+    # A second tile cache: nothing more asked, nothing undone when one stops.
     assert getortho.apply_windows_timer_settings() is False
-    assert len(calls) == 3
+    assert getortho.release_windows_timer_settings() is False
+    assert len(win.calls) == 3
+    # The last one stops: everything given back.
+    assert getortho.release_windows_timer_settings() is True
+    assert win.calls[3:] == [("timeEndPeriod", 1), ("throttling", False), ("switch", 0.005)]
+    assert getortho.release_windows_timer_settings() is False
+    assert len(win.calls) == 6
+    # A later run asks again; the exit hook is registered once.
+    assert getortho.apply_windows_timer_settings() is True
+    assert win.calls[6:] == [("throttling", True), ("timeBeginPeriod", 1), ("switch", 0.002)]
+    assert len(win.registered) == 1
+    assert getortho.release_windows_timer_settings(force=True) is True
+
+
+def test_shutdown_undoes_the_timer_settings_and_hands_over_counters(monkeypatch, counts):
+    win = _fake_windows(monkeypatch)
+    monkeypatch.setattr(
+        getortho, "chunk_getter", types.SimpleNamespace(cancel_all_work=lambda reason: None)
+    )
+    monkeypatch.setattr(
+        getortho, "flight_runtime_gate", types.SimpleNamespace(stop=lambda: None)
+    )
+    getortho.apply_windows_timer_settings()
+    getortho.apply_windows_timer_settings()
+    getortho._row_build_counters.add({"row_build_live_n": 1})
+    assert counts["row_build_live_n"] == 0
+    try:
+        getortho.begin_shutdown("test")
+    finally:
+        getortho.clear_shutdown_request()
+    assert ("timeEndPeriod", 1) in win.calls
+    assert getortho._windows_timer_state is None
+    assert getortho._windows_timer_users == 0
+    assert counts["row_build_live_n"] == 1
+
+
+def test_a_cache_stopping_after_a_shutdown_leaves_the_next_run_alone(monkeypatch, counts):
+    win = _fake_windows(monkeypatch)
+    _raised, old = getortho._apply_windows_timer()
+    getortho.release_windows_timer_settings(force=True)  # shutdown
+    _raised, new = getortho._apply_windows_timer()  # the next run
+    assert new != old
+    calls = len(win.calls)
+    # The old cache stops late: the next run keeps its settings.
+    assert getortho.release_windows_timer_settings(generation=old) is False
+    assert len(win.calls) == calls
+    assert getortho._windows_timer_users == 1
+    assert getortho.release_windows_timer_settings(generation=new) is True
+    assert ("timeEndPeriod", 1) in win.calls[calls:]
+
+
+def test_tile_cacher_holds_the_settings_while_it_runs(monkeypatch, counts):
+    win = _fake_windows(monkeypatch)
+    cacher = getortho.TileCacher.__new__(getortho.TileCacher)
+    cacher._clean_stop = threading.Event()
+    cacher.clean_t = threading.current_thread()
+    _raised, cacher._windows_timer_held = getortho._apply_windows_timer()
+    cacher.stop()
+    assert ("timeEndPeriod", 1) in win.calls
+    assert cacher._windows_timer_held is None
+    calls = len(win.calls)
+    cacher.stop()  # twice: nothing more
+    assert len(win.calls) == calls
 
 
 def test_windows_timer_settings_can_be_turned_off(monkeypatch, counts):
-    calls = _fake_windows(monkeypatch)
+    win = _fake_windows(monkeypatch)
     monkeypatch.setattr(getortho, "WINDOWS_TIMER_MS", 0)
     monkeypatch.setattr(getortho, "GIL_SWITCH_MS", 0)
     assert getortho.apply_windows_timer_settings() is False
-    assert calls == []
     assert counts["windows_timer_default"] == 1
+    assert getortho.release_windows_timer_settings() is True
+    assert win.calls == []
 
 
 def test_windows_timer_settings_only_on_windows(monkeypatch, counts):
-    calls = _fake_windows(monkeypatch, platform="linux")
+    win = _fake_windows(monkeypatch, platform="linux")
     assert getortho.apply_windows_timer_settings() is False
-    assert calls == []
+    assert getortho.release_windows_timer_settings() is False
+    assert win.calls == [] and win.registered == []
     assert not counts
+
+
+def test_gil_probe_stops_with_the_settings_and_starts_again(monkeypatch, counts):
+    win = _fake_windows(monkeypatch)
+    monkeypatch.setattr(getortho, "GIL_PROBE", True)
+    getortho.apply_windows_timer_settings()
+    first = getortho._gil_probe_thread
+    assert first is not None and first.is_alive()
+    assert _until(lambda: win.probes)
+    getortho.release_windows_timer_settings()
+    first.join(2.0)
+    assert not first.is_alive()
+    # Its samples were handed over when it stopped.
+    assert counts["gil_probe_n"] == len(win.probes) >= 1
+    hist = sum(v for k, v in counts.items() if k.startswith("gil_probe_hist_"))
+    assert hist == counts["gil_probe_n"]
+    seen = len(win.probes)
+    getortho.apply_windows_timer_settings()
+    second = getortho._gil_probe_thread
+    assert second is not first and second.is_alive()
+    getortho._start_gil_probe()  # running: not started twice
+    assert getortho._gil_probe_thread is second
+    assert _until(lambda: len(win.probes) > seen)
+    getortho.release_windows_timer_settings(force=True)
+    second.join(2.0)
+    assert not second.is_alive()
+    assert counts["gil_probe_n"] == len(win.probes)
 
 
 @pytest.mark.skipif(not hasattr(__import__("ctypes"), "windll"), reason="Windows only")
 def test_gil_probe_publishes_its_waits(monkeypatch, counts):
     monkeypatch.setattr(getortho, "_gil_probe_thread", None)
+    monkeypatch.setattr(getortho, "_gil_probe_stop", None)
     answers = iter([False])
     monkeypatch.setattr(getortho, "is_shutdown_requested", lambda: next(answers, True))
     getortho._start_gil_probe()
     getortho._gil_probe_thread.join(5.0)
     assert counts["gil_probe_n"] == 1
     assert sum(v for k, v in counts.items() if k.startswith("gil_probe_hist_")) == 1
+
+
+@pytest.mark.skipif(not hasattr(__import__("ctypes"), "windll"), reason="Windows only")
+def test_timer_throttling_uses_a_kernel32_handle_of_its_own(monkeypatch):
+    import ctypes
+
+    shared = ctypes.windll.kernel32.SetProcessInformation
+    before = (shared.argtypes, shared.restype)
+    asked = []
+    real = getortho._win_dll
+    monkeypatch.setattr(getortho, "_win_dll", lambda name: asked.append(name) or real(name))
+    getortho._set_timer_throttling(True)
+    getortho._set_timer_throttling(False)  # the system's policy again
+    assert asked == ["kernel32", "kernel32"]
+    shared = ctypes.windll.kernel32.SetProcessInformation
+    assert (shared.argtypes, shared.restype) == before
+    assert real("kernel32") is not ctypes.windll.kernel32
+
+
+def test_local_counters_hand_over_every_n_adds_or_when_stale(counts):
+    local = getortho._LocalCounters(every=3, seconds=60.0)
+    local.add({"a": 1, "b": 2})
+    local.add({"a": 1})
+    assert not counts
+    local.flush(stale_only=True)  # not stale yet
+    assert not counts
+    local.add({"a": 1})
+    assert counts == {"a": 3, "b": 2}
+    local.add({"a": 5})
+    local.flush()
+    assert counts["a"] == 8
+    stale = getortho._LocalCounters(every=1000, seconds=0.0)
+    stale.add({"c": 1})
+    assert counts["c"] == 1
+
+
+def test_local_counters_lose_nothing_across_threads(counts):
+    local = getortho._LocalCounters(every=7, seconds=60.0)
+
+    def work():
+        for _ in range(500):
+            local.add({"n": 1, "us": 3})
+
+    threads = [threading.Thread(target=work) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    local.flush()
+    assert counts["n"] == 3000 and counts["us"] == 9000
+
+
+def test_row_build_timers_reach_stats_in_batches(counts):
+    for _ in range(getortho._row_build_counters.every - 1):
+        getortho._RowBuildTimer("ahead").publish("built")
+    assert not counts
+    getortho._RowBuildTimer("ahead").publish("built")
+    assert counts["row_build_ahead_n_built"] == getortho._row_build_counters.every
