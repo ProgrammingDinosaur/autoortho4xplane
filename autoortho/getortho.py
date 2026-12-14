@@ -21652,8 +21652,8 @@ class TileCacher(object):
         vms = getattr(mem_info, 'vms', 0)
         log.debug(f"Memory detail: RSS={cur_mem//(1024**2)}MB, VMS={vms//(1024**2)}MB, PID={os.getpid()}")
 
-        # Report per-process memory to shared store; parent will aggregate
-        update_process_memory_stat()
+        # The per-process memory for the parent's total was published by
+        # clean() just before (update_process_memory_stat): not twice a pass.
         # Report decode pool stats for native buffer monitoring
         update_decode_pool_stats()
         with self.tc_lock:
