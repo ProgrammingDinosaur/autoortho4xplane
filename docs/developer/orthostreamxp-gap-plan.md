@@ -641,6 +641,28 @@ builds of levels 0 to 2 while the start lasts, at most 8 heavy textures at once.
 never paints: a level missing an image is left to the reads. `AO_START_WARM=0` turns
 it off; the idle-gap download warm is a hook, off.
 
+Its review found that the warm still got in the reads' way, and all of it is fixed:
+
+- **The rest of each planned level 0:** it was queued in the live lane outside the
+  warm's image cap, about 7,000 images across 8 textures, ahead of the far-texture
+  prefetch and never withdrawn. Planned jobs now ask for their sliding window only.
+  The rest is queued when a read wants it, and the warm takes its queued images back
+  when a plan drops them.
+- **Coarser levels:** they were derived at X-Plane's own build priority with no thread
+  cap. They now take the warm's priority and a cap.
+- **Reads behind warm builds:** a read could wait behind a warm build of its level. The
+  build is now raised when a read waits on it, and it claims the level only when no
+  read is building rows of it.
+- **Painted levels:** a corrupt image could paint a level marked built. That level is
+  now refused.
+- **Order:** jobs go by plan rank, so the nearest texture is ready first.
+- **Read jobs:** jobs of reads the warm hurried get their old lead back when the start
+  ends.
+- **Planning:** switching prefetch off and on plans again, and textures that load after
+  the plan join it.
+- **Memory:** the budget counts the images held as well as the levels, and the warm
+  goes idle when memory is tight.
+
 **7. ZL12 dropped.** The base level is now the load level: four ZL13 images for a ZL16
 texture instead of one ZL12, with every coarser level halved from it. About -196 MB of
 downloads on ref1 before second-order effects. The paging prefetch already fetched
