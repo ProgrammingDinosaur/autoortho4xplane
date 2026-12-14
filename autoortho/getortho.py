@@ -11844,6 +11844,7 @@ def _run_level_job(tile_cacher, job):
             ),
             built=built,
             level=job.level,
+            job=job,
         )
 
 
@@ -24223,12 +24224,15 @@ class TileCacher(object):
         RAM brake halved it: what makes the clean thread poll fast."""
         return self._memory_tight
 
-    def _release_build_hold(self, tile, evict=False, built=False, level=None):
+    def _release_build_hold(
+        self, tile, evict=False, built=False, level=None, job=None
+    ):
         """End a level build's hold. ``evict``: the build's result is in the
         cache file, so the tile leaves memory unless something else needs it
         (an open, another hold, or downloads under way). ``built``: the hold
         built ``level``; a tile that stays is counted as kept after a build,
-        and the kept tiles are then held to their budget."""
+        and the kept tiles are then held to their budget. ``job``: the level
+        job that held it, not yet ended by the queue."""
         idx = f"{tile.row}_{tile.col}_{tile.maptype}_{tile.tilename_zoom}"
         # Outside tc_lock: takes tile-level locks.
         wanted = (evict or not self.enable_cache) and not tile._has_downloads_under_way()
@@ -24255,7 +24259,7 @@ class TileCacher(object):
         if kept is not None:
             if evict:
                 bump("level_build_kept_refused_stayed")
-            self._trim_kept_tiles()
+            self._trim_kept_tiles(own_job=job)
         if gone is None:
             return False
         bump("level_build_tiles_released")
@@ -24291,7 +24295,7 @@ class TileCacher(object):
     # Kept tiles the trim looks at before it reads the whole order.
     _TRIM_HEAD = 64
 
-    def _trim_kept_tiles(self):
+    def _trim_kept_tiles(self, own_job=None):
         """Hold the tiles kept after a build to their budget: the least
         useful leave memory first (level_builder.KeptTiles).
 
@@ -24299,7 +24303,10 @@ class TileCacher(object):
         stays for now, and no other tile leaves in its place: its bytes are
         let off until a later pass (the clean thread's, every 10 s) finds it
         free. Otherwise a tile refused while its downloads ran would send out
-        the load levels kept before it. Returns how many left."""
+        the load levels kept before it. ``own_job``: the job whose build just
+        ended. The queue ends it only after the build returns, so it is
+        still registered here; it does not keep its own tile. Returns how
+        many left."""
         kept = kept_built_tiles
         try:
             excess = kept.excess()
@@ -24311,9 +24318,18 @@ class TileCacher(object):
             log.debug(f"Kept-tile trim failed: {exc}")
             return 0
         queue = level_build_queue
+        own_key = tuple(own_job.key) if own_job is not None else None
         picked, stale = [], []
         freed = blocked = 0
         seen = set()
+
+        def has_jobs(tile):
+            if queue is None:
+                return False
+            key = (tile.row, tile.col, tile.maptype, tile.tilename_zoom)
+            if key == own_key:
+                return queue.has_other_jobs(own_job)
+            return queue.has_jobs_for(key)
 
         def walk(entries):
             nonlocal freed, blocked, excess
@@ -24331,12 +24347,7 @@ class TileCacher(object):
                     if (
                         tile.refs > 0
                         or getattr(tile, "_build_holds", 0) > 0
-                        or (
-                            queue is not None
-                            and queue.has_jobs_for(
-                                (tile.row, tile.col, tile.maptype, tile.tilename_zoom)
-                            )
-                        )
+                        or has_jobs(tile)
                         or tile._has_downloads_under_way()
                     ):
                         blocked += 1
