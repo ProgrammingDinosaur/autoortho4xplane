@@ -1,7 +1,8 @@
 # Ahead of OrthoStreamXP: the plan for 3.6.0, row by row
 
 Date: 2026-12-09. **Status: the first round of pieces was built and replayed on
-2026-12-10 ("The replay of 2026-12-10"); the second round is proposed there.**
+2026-12-10 ("The replay of 2026-12-10"). The second round was built and reviewed on
+2026-12-14 ("What the second round built"); its replay is next.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -496,6 +497,9 @@ the worker (the in-process downloader, parallel row builds).
      getattrs by kind (folder, real file, texture), so the replay shows zero Python
      calls per texture open.
    - Expected about 17 to 25 s and p95 0.8 to 1.2 ms: parity, not a lead.
+     *Withdrawn 2026-12-14: links were never enabled on WinFsp, so readlink was not
+     the cost. The real cause, and the native folder table we took after all, are in
+     "What the second round built".*
    - **Rejected:** a native table of folder paths in aofast. It gives the same gain, but
      needs a C change and three rebuilds; kept in reserve if links inside the root turn
      out to matter.
@@ -561,6 +565,121 @@ the worker (the in-process downloader, parallel row builds).
 
 Items 1, 2, 3 and 7 are small, and items 4 and 5 are the large ones. All of them can go
 into the next replay. The downloader run (item 6) needs its own run in the same session.
+
+### What the second round built (2026-12-14)
+
+Built by one builder per item, in parallel where the code allowed, merged on one
+branch, then read by three reviewers (the live-tile read path, the rest, the start
+warm). Everything below has unit tests; nothing is measured in a replay yet, so every
+gain named here is still an inference. Every piece has an internal `AO_*` switch for
+the A/B; none adds a user option.
+
+**1. Kept tiles held to their budget.** The cause was a bug: the tiles of load-level
+builds were always kept but still counted, so every finer build was refused (the 1,397
+over-budget) and only the 3,000-tile cap ever evicted. Kept tiles are now ranked and
+trimmed after each keep and on each clean pass, and closing a prefetch tile takes it
+out of the tally. `AO_LEVEL_BUILD_KEPT_TRIM=0` restores the old guard. With it, the
+profiler reads Windows' private working set directly (4 µs against 3 ms for psutil's
+walk); Linux and macOS keep their 10 s walk.
+
+**2. Opens.** The readlink idea was wrong: mfusepy lays out `fuse_operations` in
+libfuse 2's order, WinFsp's header in another, so our readlink sat in another slot and
+links were never on. The builder then found the real cause in a lab mount:
+
+- D: carries a file system filter (most likely Xbox's game filter: D: is a games
+  drive). Through it, every file opened via a mount point on D: first opens its folder:
+  one getattr, one opendir and one releasedir per open, 3,200 of 3,200 texture opens.
+  A mount point on C:, or the same mount opened by volume name, shows none.
+- Each of those calls is a Python callback, and each waits for the interpreter lock
+  behind whatever else is running: that is the serial stage, and why it grows with
+  Python work in flight. OrthoStreamXP gets the same folder opens but answers them
+  without a global lock.
+- More dispatcher threads change nothing (`AO_FUSE_THREAD_COUNT=96` in the lab).
+- **Built:** no opendir or releasedir on Windows, and a folder's getattr kept in
+  memory for a second. In the lab under load: open p50 -53 %, p99 -40 %; with one
+  thread holding the lock, p50 77 ms to 27 ms. `AO_FUSE_FOLDER_CALLBACKS=1` turns it
+  off.
+- **Being built:** aofast answers folder getattrs natively, which removes the last
+  Python call from an open. It needs a rebuilt native library.
+- Readlink is also off on Windows now (`AO_FUSE_READLINK=1` brings it back), and the
+  replay counts Python getattrs and opens by kind (`fuse_py_*`).
+- For benchmarks: where the mount point sits changes the open numbers.
+
+**3. Level-0 rows built ahead.** Two findings changed the estimate:
+
+- Each 1 MB read built two rows to serve one: X-Plane's reads overlap the row before,
+  and that row was rebuilt and thrown away. Rows already built are now trimmed from a
+  read's build (`AO_ROW_TRIM`).
+- Windows' 15.6 ms timer tick slows the handoff of Python's lock between threads,
+  which matches the 15.5 ms floor and the 34.5 to 36 ms bump in the read times.
+  AutoOrtho now asks for a 1 ms timer, hands the lock over every 2 ms and opts out of
+  power throttling while its tile cache runs, and undoes all three when it stops
+  (`AO_WINDOWS_TIMER_MS`, `AO_GIL_SWITCH_MS`). In a test with the same load the median
+  wait for the lock fell from 32 ms to 6 ms. The cost is a little more power use,
+  which matters on laptops.
+- The row scheduler builds level-0 rows ahead of the reads (3 in flight per texture,
+  up to 8 ahead), and the dead read-ahead is fixed. After review, work ahead commits
+  only rows whose images are all here, at any priority: only the row a read waits for
+  may be painted.
+
+**4. The cache file's levels in live tiles.** Live tiles read the levels a texture's
+cache file holds instead of building them, fallbacks paint from those levels, and
+level stores consume the images of the levels they wrote. A prefetched image of a
+level the file holds is dropped at the end of its hold. Switches: `AO_FILE_LEVELS`,
+`AO_FILE_LEVEL_FALLBACKS`, `AO_CONSUME_LEVEL_IMAGES`.
+
+**5. The start warm.** Built as planned: the focus from X-Plane's first level-0 read
+and a running mean, the plan from the paging model within a 1 GB budget, the list
+made in the idle gap, the live lane behind every read X-Plane waits on, and whole
+builds of levels 0 to 2 while the start lasts, at most 8 heavy textures at once. It
+never paints: a level missing an image is left to the reads. `AO_START_WARM=0` turns
+it off; the idle-gap download warm is a hook, off.
+
+**7. ZL12 dropped.** The base level is now the load level: four ZL13 images for a ZL16
+texture instead of one ZL12, with every coarser level halved from it. About -196 MB of
+downloads on ref1 before second-order effects. The paging prefetch already fetched
+those four ZL13 images for every texture it touched, so the base costs no extra
+download on ref1. `AO_ZL12_BASE=1` restores the old base. The counters item 10 needs
+are in: downloads whose four finer images were at hand (`dl_derivable_*`), native
+reads by level, and the reads of a file's last pages.
+
+- **A cost to decide before the release:** the base images are kept for good and do
+  not count against the cache size limit, as before, but there are now four per
+  texture. That is about 4 times the permanent disk use: roughly 0.6 GB per 8,000
+  textures of new ground against 0.16 GB. Options: count them in the limit, cap them,
+  or let base images of long-unvisited areas go.
+- **Writes:** the ZL13 base images are written at once and never consumed, about
+  0.27 GB more writes on ref1, against item 4's cut.
+
+**What the reviews changed.** Fixed and merged:
+
+- A reopen never rebuilt painted levels and served the same painted bytes again.
+  This predates the round; its build coordinators are now reset, the base and every
+  coarser level as one group.
+- A config written by 3.1.0 kept the old ZL12 base setting. The base zoom now never
+  goes below 13, and the old 12 is reset on load.
+- The row scheduler could lose the rest of level 0 when a job ended early, and
+  counted rows twice.
+- Timers and probes published about 20 counters per row build. They now sum locally.
+- The kept-tile budget could be exceeded until the next clean pass.
+- The image-store check behind `dl_derivable_*` ran on the download thread. It now
+  runs in batches on its own thread.
+
+Being fixed: a race that installs the base level from the file without its coarser
+levels, so they stay unbuilt while the texture is open; installing the levels of
+pre-3.6.0 cache files; a re-download guard that missed prefetched images; and the
+per-read cost of checking the file's levels.
+
+**The replay.** Same scenarios and settings as 2026-12-10:
+
+1. ref1 with round 2.
+2. ref1 with round 2 and the in-process downloader (item 6).
+3. heli1 with round 2.
+4. heli1 with OrthoStreamXP.
+
+About 7.5 hours, on an idle PC. The counter to check first is `fuse_py_getattr_folder`:
+close to the number of texture and .ter opens with item 2's first part only, and close
+to zero with the native folder table.
 
 ## Feasibility
 

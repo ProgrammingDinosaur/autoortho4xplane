@@ -388,6 +388,10 @@ Next, in this order. Problems reported from 3.5.0 come before all of it. The bar
       - the start warm rebuilt;
       - the in-process downloader replayed for the default;
       - ZL12 dropped, with the counters the level-1 skip needs.
+      Built and reviewed 2026-12-14 (the plan, "What the second round built"). The opens'
+      real cause was found on the way: a filter on D: opens each file's folder, and each
+      of those Python callbacks waited for the interpreter lock. Two of the three calls
+      are gone; aofast answering folder getattrs natively removes the last one.
       Then a replay session: round 2 on ref1, the downloader run, and the heli1 pair;
    4. a flight by the user, then the pull request into `develop`.
 2. Steps 4 and 5 (T1, T2), in 3.6.0 (decided 2026-12-09). The plan found they are not
