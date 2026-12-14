@@ -862,6 +862,503 @@ def test_peak_outstanding_never_exceeds_configured_admission(healthy_broker):
 
 
 # ---------------------------------------------------------------------------
+# Ordered admission, and the start warm's images as background work
+# (2026-12-14 smoke replay: reads at 13 waited 8.6 s at the start while the
+# workers admitted the warm's images at 36-47 into every slot that freed)
+# ---------------------------------------------------------------------------
+
+def _read_chunk(priority=13):
+    """X-Plane's read of a middle-distance texture."""
+    return _fake_chunk(priority=priority)
+
+
+def _warm_chunk(priority=36):
+    """An image of the start warm's plan (its band: 36 to 47, rest 50)."""
+    obj = _fake_chunk(priority=priority)
+    obj.fetch_purpose = getortho.START_WARM_PURPOSE
+    return obj
+
+
+class _PressureRecorder:
+    def __init__(self):
+        self.calls = []
+
+    def update_download_pressure(self, active, *, prefetch_in_flight=None,
+                                 slots=None):
+        self.calls.append((active, prefetch_in_flight, slots))
+
+
+def _until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
+
+
+def test_the_warms_planned_images_are_background_work():
+    _, stage = _make_stage(max_outstanding=8)
+    try:
+        floor = min(getortho.start_focus.PRIORITIES
+                    + (getortho.start_focus.RING_PRIORITY,))
+        assert floor == 36
+        assert getortho._start_warm_background_floor() == 36
+        for priority in (36, 40, 44, 47, getortho.PRIORITY_READ_AHEAD):
+            assert stage._is_background(_warm_chunk(priority)) is True
+            # Not prefetch: prefetch's cancellations leave them alone.
+            assert stage._is_prefetch(_warm_chunk(priority)) is False
+        # Raised by a read below the band, or a read the warm adopted (its
+        # priority + 1): live.
+        for priority in (35, 31, 21, 13, 1, 0):
+            assert stage._is_background(_warm_chunk(priority)) is False
+        # The same priorities for other work: live, as before.
+        for purpose in (None, "read_ahead", "fallback"):
+            obj = _fake_chunk(priority=40)
+            obj.fetch_purpose = purpose
+            assert stage._is_background(obj) is False
+        assert stage._is_background(_fake_chunk(prefetch=True)) is True
+        assert stage._is_prefetch(_fake_chunk(prefetch=True)) is True
+        assert stage._is_background(
+            _fake_chunk(priority=getortho.PRIORITY_PREFETCH)
+        ) is True
+    finally:
+        stage.stop(timeout=2.0)
+
+
+def test_the_warms_floor_never_reaches_a_rows_window(monkeypatch):
+    settings = getortho.start_warm_state.settings
+    monkeypatch.setattr(settings, "priorities", (5, 6, 7, 8))
+    monkeypatch.setattr(settings, "ring_priority", 9)
+    assert getortho._start_warm_background_floor() == (
+        getortho.ROW_AHEAD_WINDOW_PRIORITY + 1
+    )
+    monkeypatch.setattr(settings, "priorities", (40, 44, 45, 46))
+    monkeypatch.setattr(settings, "ring_priority", 38)
+    assert getortho._start_warm_background_floor() == 38
+
+
+def test_a_free_slot_goes_to_the_deferred_reads_not_the_warm(healthy_broker):
+    """The burst: reads at 13 deferred behind a full stage, then the warm
+    floods the workers. Each slot that frees goes to a read first, then the
+    warm takes the background budget only."""
+
+    _, stage = _make_stage(max_outstanding=8)
+    try:
+        started = []
+        stage._start = lambda obj, args, kwargs, idx: started.append(obj)
+        # Only the workers admit here: no drain on the scheduler thread.
+        stage._request_drain = lambda: None
+        held = _fill(stage, 8, prefetch=False)
+        reads = [_read_chunk(13) for _ in range(3)]
+        for obj in reads:
+            assert stage.dispatch(obj, (), {}, 0) is True
+        assert stage.deferred_depth() == 3 and started == []
+
+        warm = [_warm_chunk(36 + n % 12) for n in range(40)]
+        for n, obj in enumerate(warm):
+            if n < 6:
+                stage._release(held[n])
+            assert stage.dispatch(obj, (), {}, 0) is True
+        # The first three slots freed went to the reads; of the next three,
+        # the warm got one: its budget is 8 - 2 reserved, and five live
+        # downloads still held slots.
+        assert started[:3] == reads
+        assert all(obj in warm for obj in started[3:])
+        assert started[3] is warm[0]  # first by priority, then arrival
+        assert stage._background_outstanding == len(started) - 3
+        assert stage.outstanding() <= 8
+        # A later read goes at once, ahead of every deferred warm image.
+        late = _read_chunk(13)
+        stage._release(held[6])
+        assert stage.dispatch(late, (), {}, 0) is True
+        assert started[-1] is late
+        assert stage.deferred_depth() == len(warm) - (len(started) - 4)
+    finally:
+        stage.stop(timeout=2.0)
+
+
+def test_the_drain_serves_deferred_reads_before_the_warm(healthy_broker):
+    _, stage = _make_stage(max_outstanding=8)
+    try:
+        started = []
+        stage._start = lambda obj, args, kwargs, idx: started.append(obj)
+        held = _fill(stage, 8, prefetch=False)
+        warm = [_warm_chunk(36 + n % 12) for n in range(30)]
+        for obj in warm:
+            assert stage.dispatch(obj, (), {}, 0) is True
+        reads = [_read_chunk(13), _read_chunk(12), _read_chunk(14)]
+        for obj in reads:
+            assert stage.dispatch(obj, (), {}, 0) is True
+        assert started == []
+        assert stage.deferred_depth() == len(warm) + len(reads)
+
+        for obj in held:
+            stage._release(obj)
+        # 3 reads, then the warm up to its budget: 8 - 2 reserved.
+        assert _until(lambda: len(started) >= 6)
+        time.sleep(0.05)
+        assert len(started) == 6
+        assert started[:3] == [reads[1], reads[0], reads[2]]
+        assert started[3:] == [warm[0], warm[12], warm[24]]  # all at 36
+        assert stage._background_outstanding == 3
+    finally:
+        stage.stop(timeout=2.0)
+
+
+def test_the_reserved_live_slots_stay_free_of_the_warm(healthy_broker, monkeypatch):
+    pressure = _PressureRecorder()
+    monkeypatch.setattr(getortho, "live_pressure_controller", pressure)
+    _, stage = _make_stage(max_outstanding=8)
+    try:
+        started = []
+        stage._start = lambda obj, args, kwargs, idx: started.append(obj)
+        warm = [_warm_chunk(36 + n % 12) for n in range(20)]
+        for obj in warm:
+            assert stage.dispatch(obj, (), {}, 0) is True
+        assert started == warm[:6]
+        assert stage.outstanding() == 6
+        assert stage._background_outstanding == 6
+        assert stage.deferred_depth() == 14
+        assert stage._deferred.live_size() == 0
+        # The warm alone holds no live pressure (it gates prefetch and the
+        # load-ahead only as background work in flight).
+        active, in_flight, slots = pressure.calls[-1]
+        assert active is False and in_flight == 6 and slots == 8
+        # A read takes a reserved slot at once.
+        read = _read_chunk(13)
+        assert stage.dispatch(read, (), {}, 0) is True
+        assert started[-1] is read
+        assert pressure.calls[-1][0] is True
+    finally:
+        stage.stop(timeout=2.0)
+
+
+def test_a_warm_image_a_read_raises_becomes_live_work(healthy_broker):
+    _, stage = _make_stage(max_outstanding=4)
+    try:
+        started = []
+        stage._start = lambda obj, args, kwargs, idx: started.append(obj)
+        stage._request_drain = lambda: None
+        _fill(stage, 4, prefetch=False)
+        image = _warm_chunk(40)
+        image.chunk_id = "warm-image"
+        other = _warm_chunk(36)
+        other.chunk_id = "warm-other"
+        for obj in (other, image):
+            assert stage.dispatch(obj, (), {}, 0) is True
+        assert stage._deferred.live_size() == 0
+        assert stage._deferred.background_size() == 2
+        # ChunkGetter.promote sets the priority, then asks the stage.
+        image.priority = 13
+        assert stage.promote(image, 13) is True
+        assert stage._deferred.live_size() == 1
+        assert stage._deferred.head(False) is not None
+        assert stage._deferred.head(False).obj is image
+        assert stage._deferred.head(True).obj is other
+        # reprioritize_deferred re-keys by class too.
+        other.priority = 12
+        stage.reprioritize_deferred()
+        assert stage._deferred.live_size() == 2
+        assert stage._deferred.head(False).obj is other
+    finally:
+        stage.stop(timeout=2.0)
+
+
+def test_prefetch_cancellation_leaves_the_warms_images(healthy_broker):
+    _, stage = _make_stage(max_outstanding=4)
+    try:
+        stage._start = lambda obj, args, kwargs, idx: None
+        stage._request_drain = lambda: None
+        _fill(stage, 4, prefetch=False)
+        warm = _warm_chunk(40)
+        warm.chunk_id = "warm"
+        prefetch = _fake_chunk(prefetch=True, priority=getortho.PRIORITY_PREFETCH)
+        prefetch.chunk_id = "prefetch"
+        for obj in (warm, prefetch):
+            assert stage.dispatch(obj, (), {}, 0) is True
+        assert stage.deferred_depth() == 2
+        assert stage.cancel_deferred_chunks({"warm", "prefetch"}) == 1
+        assert stage.deferred_depth() == 1
+        assert stage.cancel_deferred(prefetch_only=True) == 0
+        assert stage.deferred_depth() == 1
+        assert stage.cancel_deferred(prefetch_only=False) == 1
+        assert stage.deferred_depth() == 0
+    finally:
+        stage.stop(timeout=2.0)
+
+
+def test_a_full_deferred_queue_drops_warm_images_for_a_read(healthy_broker):
+    getter, stage = _make_stage(max_outstanding=2)
+    try:
+        stage._max_deferred = 3
+        stage._start = lambda obj, args, kwargs, idx: None
+        stage._request_drain = lambda: None
+        _fill(stage, 2, prefetch=False)
+        warm = [_warm_chunk(36 + n) for n in range(3)]
+        for obj in warm:
+            assert stage.dispatch(obj, (), {}, 0) is True
+        assert stage.deferred_depth() == 3
+        read = _read_chunk(13)
+        assert stage.dispatch(read, (), {}, 0) is True
+        assert stage.deferred_depth() == 3
+        assert stage._deferred.live_size() == 1
+        # The last of the warm's went back to the work queue (quietly).
+        assert getter.settled == [(warm[2], False, None, True)]
+    finally:
+        stage.stop(timeout=2.0)
+
+
+def test_a_stage_full_of_background_work_still_drains(healthy_broker):
+    """No live work waits: background work (prefetch and the warm's) is
+    served as slots free, the warm's ahead of prefetch."""
+
+    getter, stage = _make_stage(max_outstanding=8)
+    try:
+        started = []
+        held = _fill(stage, 6, prefetch=True)  # the whole background budget
+
+        def _fake_start(obj, args, kwargs, idx):
+            started.append(obj)
+            stage._release(obj)  # a download that ends at once
+
+        stage._start = _fake_start
+        warm = [_warm_chunk(47 - n % 12) for n in range(24)]
+        prefetch = [
+            _fake_chunk(prefetch=True, priority=getortho.PRIORITY_PREFETCH)
+            for _ in range(24)
+        ]
+        for obj in prefetch[:12] + warm + prefetch[12:]:
+            assert stage.dispatch(obj, (), {}, 0) is True
+        assert started == []
+        assert stage.deferred_depth() == 48
+
+        for obj in held:
+            stage._release(obj)
+        assert _until(lambda: len(started) == 48)
+        assert stage.deferred_depth() == 0
+        assert _until(lambda: stage.outstanding() == 0)
+        assert stage._background_outstanding == 0
+        assert set(map(id, started[:24])) == set(map(id, warm))
+        assert set(map(id, started[24:])) == set(map(id, prefetch))
+        priorities = [obj.priority for obj in started[:24]]
+        assert priorities == sorted(priorities)
+        assert getter.settled == []
+    finally:
+        stage.stop(timeout=2.0)
+
+
+def test_ordered_admission_from_many_workers_loses_nothing(healthy_broker):
+    """Workers dispatch reads, the warm's images and prefetch while slots
+    free on another thread and a reader raises warm images: every chunk is
+    started once, nothing is left deferred, no thread hangs."""
+
+    import queue as queue_mod
+
+    max_outstanding = 8
+    getter = _RecordingGetter()
+    stage = getortho._BrokerDownloadStage(
+        getter, max_outstanding, workers=1, max_deferred=4096
+    )
+    inflight = queue_mod.Queue()
+    started = []
+    started_lock = threading.Lock()
+    done = threading.Event()
+
+    def _fake_start(obj, args, kwargs, idx):
+        with started_lock:
+            started.append(obj)
+        inflight.put(obj)
+
+    def _completer():
+        while not (done.is_set() and inflight.empty()):
+            try:
+                obj = inflight.get(timeout=0.01)
+            except queue_mod.Empty:
+                continue
+            stage._release(obj)
+
+    chunks = []
+    for n in range(900):
+        kind = n % 3
+        if kind == 0:
+            obj = _read_chunk(12 + n % 9)
+        elif kind == 1:
+            obj = _warm_chunk(36 + n % 12)
+        else:
+            obj = _fake_chunk(prefetch=True, priority=getortho.PRIORITY_PREFETCH)
+        obj.chunk_id = f"c{n}"
+        chunks.append(obj)
+    raised = [obj for obj in chunks[1::3]][::4]
+
+    def _worker(items):
+        for obj in items:
+            assert stage.dispatch(obj, (), {}, 0) is True
+
+    def _raiser():
+        for obj in raised:
+            obj.priority = 13
+            stage.promote(obj, 13)
+            stage.prefetch_capacity_snapshot(0, 0)
+
+    try:
+        stage._start = _fake_start
+        completers = [threading.Thread(target=_completer) for _ in range(2)]
+        workers = [
+            threading.Thread(target=_worker, args=(chunks[i::4],))
+            for i in range(4)
+        ]
+        threads = workers + [threading.Thread(target=_raiser)]
+        for t in completers + threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60.0)
+        assert not any(t.is_alive() for t in threads), "a worker hung"
+        assert _until(lambda: len(started) == len(chunks), timeout=30.0)
+        done.set()
+        for t in completers:
+            t.join(timeout=10.0)
+        assert not any(t.is_alive() for t in completers)
+
+        assert len(started) == len(chunks)
+        assert len({id(obj) for obj in started}) == len(chunks)
+        assert stage.deferred_depth() == 0
+        assert stage.outstanding() == 0
+        assert stage._background_outstanding == 0
+        assert stage.peak_outstanding() <= max_outstanding
+        assert getter.settled == []
+    finally:
+        done.set()
+        stage.stop(timeout=2.0)
+
+
+def test_one_dispatch_admits_a_bounded_batch_and_leaves_the_rest_to_the_drain(
+    healthy_broker,
+):
+    _, stage = _make_stage(max_outstanding=64)
+    try:
+        started = []
+        drains = []
+        stage._start = lambda obj, args, kwargs, idx: started.append(obj)
+        stage._request_drain = lambda: drains.append(1)
+        held = _fill(stage, 64, prefetch=False)
+        reads = [_read_chunk(13) for _ in range(20)]
+        for obj in reads:
+            assert stage.dispatch(obj, (), {}, 0) is True
+        assert started == []
+        for obj in held[:20]:
+            stage._release(obj)
+        drains.clear()
+        late = _read_chunk(14)
+        assert stage.dispatch(late, (), {}, 0) is True
+        assert started == reads[: stage._ADMIT_BATCH]
+        assert drains  # the drain admits the rest
+        assert stage.deferred_depth() == 20 - stage._ADMIT_BATCH + 1
+    finally:
+        stage.stop(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# Admission wait counters (dl_admit_wait)
+# ---------------------------------------------------------------------------
+
+def test_admission_bands():
+    band = getortho._admission_band
+    assert band(_fake_chunk(prefetch=True, priority=13)) == "prefetch"
+    assert band(_fake_chunk(priority=getortho.PRIORITY_PREFETCH)) == "prefetch"
+    assert band(_fake_chunk(priority=getortho.PRIORITY_NETWORK_HEALING)) == "prefetch"
+    assert band(_read_chunk(0)) == "near"
+    assert band(_read_chunk(6)) == "near"
+    assert band(_read_chunk(12)) == "middle"
+    assert band(_read_chunk(20)) == "middle"
+    assert band(_read_chunk(30)) == "far"
+    assert band(_read_chunk(36)) == "far"
+    window = getortho.ROW_AHEAD_WINDOW_PRIORITY
+    rows = _fake_chunk(priority=window)
+    rows.fetch_purpose = "read_ahead"
+    assert band(rows) == "row_ahead"
+    rows.priority = getortho.PRIORITY_READ_AHEAD
+    assert band(rows) == "row_ahead"
+    assert band(_warm_chunk(window)) == "row_ahead"  # a read raised it
+    assert band(_warm_chunk(36)) == "warm"
+    assert band(_warm_chunk(47)) == "warm"
+    assert band(_warm_chunk(getortho.PRIORITY_READ_AHEAD)) == "warm"
+    # A warm image a middle read waits for counts as that read's.
+    assert band(_warm_chunk(13)) == "middle"
+
+
+def test_admission_wait_buckets():
+    bucket = getortho._admit_wait_bucket
+    assert bucket(0) == "le10"
+    assert bucket(10) == "le10"
+    assert bucket(10.5) == "le50"
+    assert bucket(8000) == "le8000"
+    assert bucket(16000) == "le16000"
+    assert bucket(16001) == "gt16000"
+
+
+def test_admission_wait_is_counted_once_by_band(monkeypatch):
+    from download_ledger import CounterBuffer
+
+    counted = []
+    monkeypatch.setattr(getortho, "_dl_counts", CounterBuffer(every_s=0.0))
+    monkeypatch.setattr(getortho, "bump_many", counted.append)
+    monkeypatch.setattr(getortho, "_download_phase", lambda: "flight")
+    read = _read_chunk(13)
+    getortho._note_admission_asked(read, now=100.0)
+    getortho._account_admission(read, now=100.3)
+    assert counted == [{
+        "dl_admit_wait:middle:flight:le500": 1,
+        "dl_admit_wait_ms:middle:flight": 300,
+    }]
+    # Once per admission: the next start (a retry) counts nothing.
+    getortho._account_admission(read, now=101.0)
+    assert len(counted) == 1
+    assert read._admit_asked_at is None
+    # A chunk never asked through the getter (tests, healing) counts nothing.
+    getortho._account_admission(_read_chunk(13), now=101.0)
+    assert len(counted) == 1
+    warm = _warm_chunk(40)
+    getortho._note_admission_asked(warm, now=100.0)
+    getortho._account_admission(warm, now=109.0)
+    assert counted[-1] == {
+        "dl_admit_wait:warm:flight:le16000": 1,
+        "dl_admit_wait_ms:warm:flight": 9000,
+    }
+
+
+def test_the_stages_start_counts_the_admission_wait(monkeypatch):
+    from download_ledger import CounterBuffer
+
+    counted = []
+    monkeypatch.setattr(getortho, "_dl_counts", CounterBuffer(every_s=0.0))
+    monkeypatch.setattr(getortho, "bump_many", counted.append)
+    monkeypatch.setattr(getortho, "_download_phase", lambda: "load")
+    getter, stage = _make_stage(max_outstanding=4)
+    try:
+        obj = _read_chunk(2)
+
+        def _fail(**_kwargs):
+            raise RuntimeError("no network here")
+
+        obj.begin_network_attempt = _fail
+        getortho._note_admission_asked(obj)
+        assert stage._try_admit(obj)
+        stage._start(obj, (), {}, 0)
+        assert len(counted) == 1
+        (counts,) = counted
+        assert counts["dl_admit_wait_ms:near:load"] >= 0
+        assert sum(
+            n for name, n in counts.items()
+            if name.startswith("dl_admit_wait:near:load:")
+        ) == 1
+        assert stage.outstanding() == 0
+        assert getter.settled and getter.settled[0][0] is obj
+    finally:
+        stage.stop(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
 # Worker pool sizing
 # ---------------------------------------------------------------------------
 

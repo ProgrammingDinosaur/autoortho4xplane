@@ -479,6 +479,56 @@ def test_start_joins_the_job_under_way(scheduler):
     assert scheduler.active_jobs("warm") == 0
 
 
+def test_the_start_warm_on_a_reads_job_keeps_its_lead_and_window(scheduler):
+    """The start warm's whole-level request (reason "start") on the job of a
+    level X-Plane reads: the job stays the read's, behind the reads with its
+    lead and its rows' window priority; only its builds may go sooner."""
+    tile = FakeTile(rows=12, auto_settle=False)
+    window = getortho.ROW_AHEAD_WINDOW_PRIORITY
+    first = scheduler.start(
+        tile, 0, priority=getortho.PRIORITY_ROW_AHEAD, follow_reads=True,
+        max_lead=8, chunk_priority=window, reason="read",
+        rest_priority=getortho.PRIORITY_READ_AHEAD,
+    )
+    assert first is not None
+    second = scheduler.start(
+        tile, 0, priority=getortho.PRIORITY_LIVE, chunk_priority=1,
+        follow_reads=False, max_lead=None, reason="start", purpose="start",
+        rest_priority=getortho.PRIORITY_READ_AHEAD,
+    )
+    assert second is first
+    assert first.reason == "read"
+    assert first.follow_reads is True
+    assert first.max_lead == 8
+    assert first.chunk_priority == window
+    assert first.priority == getortho.PRIORITY_LIVE  # its builds: sooner
+    # Another whole-level request (not the warm's) still makes it whole.
+    third = scheduler.start(tile, 0, priority=1, chunk_priority=1, reason="warm")
+    assert third is first
+    assert first.follow_reads is False and first.max_lead is None
+    assert first.chunk_priority == 1
+    first.cancel()
+    first.wait(2.0)
+
+
+def test_the_start_warm_on_its_own_job_is_not_held_to_a_reads_lead(scheduler):
+    tile = FakeTile(rows=6, auto_settle=False)
+    first = scheduler.start(
+        tile, 0, priority=2, chunk_priority=38, reason="start",
+        purpose="start", rest_priority=None,
+    )
+    assert first is not None
+    again = scheduler.start(
+        tile, 0, priority=2, chunk_priority=36, reason="start",
+        purpose="start", rest_priority=None,
+    )
+    assert again is first
+    # Its planned rank offsets stay its own, inside the warm's band.
+    assert first.chunk_priority == 36
+    first.cancel()
+    first.wait(2.0)
+
+
 def test_nothing_to_build_returns_none(scheduler, monkeypatch):
     tile = FakeTile(rows=3)
     tile.coordinator.restore_coverage(range(3))
@@ -1035,13 +1085,25 @@ def test_chunk_priority_follows_the_band(tmp_path, monkeypatch):
         getortho.streaming_options, "flag",
         lambda name: flags[name] if name in flags else original(name),
     )
-    assert tile._row_ahead_chunk_priority() == getortho.PRIORITY_LIVE + 1
+    window = getortho.ROW_AHEAD_WINDOW_PRIORITY
+    assert window == 21
+    # After every middle read (10 + mip, mips up to 4, + up to 6.25 for
+    # distance and heading), before the far band and the start warm's.
+    worst_middle = getortho.wait_bands.chunk_priority(
+        getortho.wait_bands.MIDDLE, 4
+    ) + (100 * 1.0 + 50 * 0.5) / 20.0
+    assert worst_middle < window
+    assert window < getortho.wait_bands.chunk_priority(getortho.wait_bands.FAR, 0)
+    assert window < min(getortho.start_focus.PRIORITIES)
+    assert tile._row_ahead_chunk_priority() == window
     tile._read_band = getortho.wait_bands.MIDDLE
-    assert tile._row_ahead_chunk_priority() == 11
+    assert tile._row_ahead_chunk_priority() == window
     tile._read_band = getortho.wait_bands.NEAR
-    assert tile._row_ahead_chunk_priority() == 1
-    flags["band_priorities"] = False
+    assert tile._row_ahead_chunk_priority() == window
+    # A far texture's rows go after its own band's reads.
     tile._read_band = getortho.wait_bands.FAR
+    assert tile._row_ahead_chunk_priority() == 31
+    flags["band_priorities"] = False
     assert tile._row_ahead_chunk_priority() == getortho.PRIORITY_LIVE + 1
 
 

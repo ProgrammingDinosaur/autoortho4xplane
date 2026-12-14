@@ -2855,6 +2855,18 @@ ROW_AHEAD_KEEP_TEAMS = os.environ.get("AO_ROW_AHEAD_KEEP_TEAMS", "1").strip() !=
 ROW_TRIM_COVERED = os.environ.get("AO_ROW_TRIM", "1").strip() != "0"
 # Native build slots: after X-Plane's own reads, before everything else.
 PRIORITY_ROW_AHEAD = PRIORITY_LIVE + 1
+# Download priority of the images of the rows a level-0 job builds next (a
+# read's job, and the start warm's level 0 once X-Plane reads it): after
+# every read of the middle band, before the far band's. Middle reads ask at
+# 10 + mip (wait_bands.chunk_priority: mips 2 to 4 under a five-level
+# texture's base, 12 to 14) plus, once X-Plane flies, up to 6 for distance
+# and heading (_calculate_spatial_priority / 20, at most (100 + 25) / 20):
+# 20 at most. Far reads ask at 30 and more, the start warm's planned work
+# at 36 to 47. At 1 (just after the near band), a texture's next rows went
+# ahead of every middle read of the others: at the 2026-12-14 smoke
+# replay's start, 18 level-3 reads waited up to 8.6 s behind them and the
+# warm. AO_ROW_AHEAD_CHUNK_PRIORITY: an A/B switch (1 to 29).
+ROW_AHEAD_WINDOW_PRIORITY = _env_int("AO_ROW_AHEAD_CHUNK_PRIORITY", 21, 1, 29)
 # A job a read started ends when X-Plane has not read the level for this long.
 ROW_AHEAD_IDLE_S = 30.0
 # The live download queue the one-row read-ahead may add to (images of this
@@ -3089,7 +3101,7 @@ class RowAheadScheduler:
             if existing is not None and existing.end_reason is None:
                 self._merge_locked(
                     existing, priority, chunk_priority, follow_reads, max_lead,
-                    rest_priority, save=reason != existing.reason,
+                    rest_priority, save=reason != existing.reason, reason=reason,
                 )
                 return existing
         marked_zoom = None
@@ -3108,7 +3120,7 @@ class RowAheadScheduler:
             if existing is not None and existing.end_reason is None:
                 self._merge_locked(
                     existing, priority, chunk_priority, follow_reads, max_lead,
-                    rest_priority, save=reason != existing.reason,
+                    rest_priority, save=reason != existing.reason, reason=reason,
                 )
                 if marked_zoom is not None and existing.marked_zoom is None:
                     existing.marked_zoom = marked_zoom
@@ -3282,7 +3294,17 @@ class RowAheadScheduler:
 
     @staticmethod
     def _merge_locked(job, priority, chunk_priority, follow_reads, max_lead,
-                      rest_priority=None, save=False):
+                      rest_priority=None, save=False, reason=None):
+        if reason == "start" and job.reason == "read":
+            # The start warm's request on a read's job: the job stays the
+            # read's, its lead behind X-Plane's reads and its rows' window
+            # priority kept (Tile._row_ahead_chunk_priority). Made whole
+            # here, it streamed the whole level at the window priority,
+            # ahead of the other textures' middle reads (2026-12-14 smoke
+            # replay). Its builds may still go sooner.
+            chunk_priority = job.chunk_priority
+            follow_reads = job.follow_reads
+            max_lead = job.max_lead
         if save and job.saved is None and (
             priority < job.priority
             or chunk_priority < job.chunk_priority
@@ -4405,6 +4427,204 @@ class _DeferredDispatch(object):
         self.idx = idx
 
 
+# The download purpose of the start warm's images (_StartWarmGlue).
+START_WARM_PURPOSE = "start"
+
+
+def _start_warm_background_floor():
+    """The most urgent priority the start warm's planned work asks at (its
+    band: start_focus PRIORITIES and the ring's, 36 to 47 by default), but
+    never at or before a row-ahead window's: the reads it adopts (a read's
+    priority + 1) and the rows of the textures X-Plane reads stay live."""
+    try:
+        settings = start_warm_state.settings
+        floor = min(tuple(settings.priorities) + (settings.ring_priority,))
+    except Exception:
+        floor = min(start_focus.PRIORITIES + (start_focus.RING_PRIORITY,))
+    return max(int(floor), ROW_AHEAD_WINDOW_PRIORITY + 1)
+
+
+class _DeferredAdmissionQueue(object):
+    """The download stage's deferred chunks, one heap per admission class.
+
+    Live chunks and background chunks (prefetch, the start warm's planned
+    images: ``_BrokerDownloadStage._is_background``) wait in two
+    IndexedPriorityQueues, so the first of each is found in O(log n)
+    (``head``); one shared heap needed a scan of every entry for the first
+    live chunk behind a background head, at each admission. A chunk's class
+    is taken when it is put, and again when its priority changes
+    (``reprioritize``: a read that raises a warm image makes it live).
+
+    Unbounded: the stage holds the bound (``_max_deferred``). Thread-safe;
+    the lock order is the stage's lock, then ``lock``, then the heaps' own.
+    ``classify`` only reads the chunk.
+    """
+
+    def __init__(self, classify, on_compact=None):
+        self._classify = classify
+        self.lock = threading.RLock()
+        self._live = IndexedPriorityQueue(on_compact=on_compact)
+        self._background = IndexedPriorityQueue(on_compact=on_compact)
+
+    @staticmethod
+    def key_of(pending):
+        return getattr(pending.obj, "chunk_id", None) or id(pending.obj)
+
+    @staticmethod
+    def priority_of(pending):
+        return int(getattr(pending.obj, "priority", 0))
+
+    def _heap(self, background):
+        return self._background if background else self._live
+
+    def qsize(self):
+        with self.lock:
+            return self._live.qsize() + self._background.qsize()
+
+    def empty(self):
+        return self.qsize() == 0
+
+    def live_size(self):
+        return self._live.qsize()
+
+    def background_size(self):
+        return self._background.qsize()
+
+    def put_nowait(self, pending, *, item_key=None, item_priority=None):
+        key = self.key_of(pending) if item_key is None else item_key
+        priority = (
+            self.priority_of(pending) if item_priority is None else int(item_priority)
+        )
+        background = bool(self._classify(pending.obj))
+        with self.lock:
+            self._heap(not background).remove(key)
+            return self._heap(background).put_nowait(
+                pending, item_key=key, item_priority=priority
+            )
+
+    def head(self, background):
+        """The first deferred chunk of a class (``get`` order), left in
+        place, or None."""
+        return self._heap(background).peek_head()
+
+    def pop_head(self, background):
+        """Take the first deferred chunk of a class, or None."""
+        heap = self._heap(background)
+        with self.lock:
+            try:
+                pending = heap.get_nowait()
+            except Empty:
+                return None
+            heap.task_done()
+            return pending
+
+    def pop_worst_background(self):
+        """Take the last background chunk (room for a live one), or None."""
+        with self.lock:
+            return self._background.pop_worst()
+
+    def items(self):
+        with self.lock:
+            return self._live.items() + self._background.items()
+
+    def drain(self, predicate=None):
+        with self.lock:
+            return self._live.drain(predicate) + self._background.drain(predicate)
+
+    def reprioritize(self, key, priority):
+        """Re-key the chunk queued under ``key`` at ``priority``, in the heap
+        of its class now. True when it is here."""
+        priority = int(priority)
+        with self.lock:
+            for background in (False, True):
+                heap = self._heap(background)
+                pending = heap.payload(key)
+                if pending is not None:
+                    break
+            else:
+                return False
+            now_background = bool(self._classify(pending.obj))
+            if now_background == background:
+                return heap.reprioritize(key, priority)
+            heap.remove(key)
+            self._heap(now_background).put_nowait(
+                pending, item_key=key, item_priority=priority
+            )
+            return True
+
+
+# Time from a download's ask to its admission to the network (a slot of the
+# download stage), by whose ask it is: dl_admit_wait:<band>:<phase>:<bucket>
+# (a histogram) and dl_admit_wait_ms:<band>:<phase> (the total). Bands:
+# near, middle and far reads (by the priority they asked at), row_ahead
+# (the rows of a level a job builds ahead, and the rest of the level),
+# warm (the start warm's planned images), prefetch.
+_ADMIT_WAIT_BOUNDS_MS = (10, 50, 100, 250, 500, 1000, 2000, 4000, 8000, 16000)
+_ADMIT_WAIT_LABELS = tuple(f"le{bound}" for bound in _ADMIT_WAIT_BOUNDS_MS)
+_ADMIT_WAIT_OVER = f"gt{_ADMIT_WAIT_BOUNDS_MS[-1]}"
+
+
+def _admit_wait_bucket(ms):
+    for bound, label in zip(_ADMIT_WAIT_BOUNDS_MS, _ADMIT_WAIT_LABELS):
+        if ms <= bound:
+            return label
+    return _ADMIT_WAIT_OVER
+
+
+def _admission_band(chunk):
+    """Whose wait the admission of ``chunk`` ends (``dl_admit_wait``)."""
+    if getattr(chunk, "prefetch", False):
+        return "prefetch"
+    priority = int(getattr(chunk, "priority", 0) or 0)
+    if priority >= PRIORITY_PREFETCH:
+        return "prefetch"
+    if priority < wait_bands.chunk_priority(wait_bands.MIDDLE, 0):
+        return "near"
+    if priority < ROW_AHEAD_WINDOW_PRIORITY:
+        return "middle"
+    purpose = getattr(chunk, "fetch_purpose", None)
+    if purpose == START_WARM_PURPOSE and priority >= _start_warm_background_floor():
+        return "warm"
+    if purpose in ("read_ahead", START_WARM_PURPOSE):
+        return "row_ahead"
+    if priority >= wait_bands.chunk_priority(wait_bands.FAR, 0):
+        return "far"
+    return "middle"
+
+
+def _note_admission_asked(chunk, now=None):
+    """``chunk`` was asked for, or asked for sooner: its admission wait
+    (``dl_admit_wait``) counts from now. A chunk that waits for admission
+    already keeps its first ask unless this one raised it."""
+    try:
+        chunk._admit_asked_at = time.monotonic() if now is None else now
+    except Exception:
+        pass
+
+
+def _account_admission(chunk, now=None):
+    """``chunk`` was admitted to the network: count how long it waited for
+    that since its ask (``dl_admit_wait``). Once per admission; never raises."""
+    asked = getattr(chunk, "_admit_asked_at", None)
+    if asked is None:
+        return
+    try:
+        chunk._admit_asked_at = None
+        now = time.monotonic() if now is None else now
+        ms = max(0.0, (now - asked) * 1000.0)
+        band = _admission_band(chunk)
+        phase = _download_phase()
+        counts = {
+            f"dl_admit_wait:{band}:{phase}:{_admit_wait_bucket(ms)}": 1,
+            f"dl_admit_wait_ms:{band}:{phase}": int(round(ms)),
+        }
+        due = _dl_counts.add(counts, now)
+        if due:
+            bump_many(due)
+    except Exception as exc:
+        log.debug(f"Admission accounting for {chunk} failed: {exc}")
+
+
 class _BrokerDownloadStage(object):
     """Bounded asynchronous network stage backed by the shared HTTP/2 broker.
 
@@ -4420,13 +4640,17 @@ class _BrokerDownloadStage(object):
     * one scheduler thread owns every timed action (pre-request backoff, retry
       backoff, capacity re-admission).
 
-    Admission mirrors the broker: background/prefetch work may only use
-    ``max_outstanding - reserved_live`` slots, so prefetch can never starve
-    live requests.  A chunk that finds the stage full is **not** handed back
+    Admission mirrors the broker: background work (prefetch, the start warm's
+    planned images: :meth:`_is_background`) may only use
+    ``max_outstanding - reserved_live`` slots, so it can never starve live
+    requests.  A chunk that finds the stage full is **not** handed back
     to the worker for a synchronous download -- that would silently exceed
     ``provider_max_in_flight`` and burn the reserved live capacity.  It is
-    parked in a bounded, priority-ordered deferred queue instead and admitted
-    by :meth:`_release` as soon as a slot frees.  Only when that queue is also
+    parked in a bounded deferred queue instead, live work before background
+    work and each by priority, and admitted as soon as a slot frees
+    (:meth:`_release`).  A free slot always goes to the first deferred chunk:
+    a worker's chunk goes straight in only when none waits before it
+    (:meth:`_admit_in_order`).  Only when that queue is also
     full does the calling worker block (bounded by
     ``_BACKPRESSURE_TIMEOUT``); if capacity still has not appeared the chunk is
     quietly requeued, which throttles the feeders without ever bypassing the
@@ -4437,6 +4661,9 @@ class _BrokerDownloadStage(object):
     """
 
     _CAPACITY_RETRY_DELAY = 0.05
+    # The most deferred chunks one dispatch admits (and its worker starts)
+    # in its own chunk's place: the drain admits the rest.
+    _ADMIT_BATCH = 8
     # How long a worker thread may block when even the deferred queue is full.
     _BACKPRESSURE_TIMEOUT = 0.25
     _BACKPRESSURE_POLL = 0.05
@@ -4456,18 +4683,13 @@ class _BrokerDownloadStage(object):
         self._stopping = threading.Event()
 
         # Deferred admission queue: bounded so a stalled provider cannot grow
-        # the backlog without limit, ordered so live work overtakes prefetch.
+        # the backlog without limit (the bound is checked here, at each put),
+        # ordered so live work overtakes background work.
         if max_deferred is None:
             max_deferred = min(4096, max(64, 4 * self._max_outstanding))
         self._max_deferred = max(1, int(max_deferred))
-        self._deferred = IndexedPriorityQueue(
-            maxsize=self._max_deferred,
-            key=lambda pending: (
-                getattr(pending.obj, "chunk_id", None) or id(pending.obj)
-            ),
-            priority=lambda pending: int(
-                getattr(pending.obj, "priority", 0)
-            ),
+        self._deferred = _DeferredAdmissionQueue(
+            self._is_background,
             on_compact=lambda count: bump(
                 "download_stage_heap_compactions"
             ),
@@ -4498,10 +4720,32 @@ class _BrokerDownloadStage(object):
 
     # -- admission ---------------------------------------------------------
 
-    def _is_background(self, obj):
+    def _is_prefetch(self, obj):
+        """Prefetch: flagged so, or queued at prefetch's priority or later
+        (cache repair, network healing). What the prefetch cancellations
+        (``cancel_deferred``, ``cancel_deferred_chunks``) take back."""
         if getattr(obj, "prefetch", False):
             return True
         return int(getattr(obj, "priority", 0)) >= self._live_priority_threshold
+
+    def _is_background(self, obj):
+        """The admission class of ``obj``: background work may use only
+        ``max_outstanding - reserved_live`` slots and goes after every live
+        chunk deferred. Prefetch, and the start warm's planned images (its
+        purpose, at its band's priorities: 36 to 47, the rest of a level at
+        50): in the live lane they keep their place ahead of prefetch, but
+        they no longer take the slots kept for X-Plane's reads. A warm image
+        a read raised below the band, and the reads the warm adopts (a read's
+        priority + 1), are live."""
+        if getattr(obj, "prefetch", False):
+            return True
+        priority = int(getattr(obj, "priority", 0))
+        if priority >= self._live_priority_threshold:
+            return True
+        return (
+            getattr(obj, "fetch_purpose", None) == START_WARM_PURPOSE
+            and priority >= _start_warm_background_floor()
+        )
 
     def _try_admit(self, obj):
         background = self._is_background(obj)
@@ -4550,13 +4794,13 @@ class _BrokerDownloadStage(object):
             self._request_drain()
 
     def _publish_live_pressure(self):
+        # Live by admission class: the start warm's planned images in flight
+        # or deferred hold no live pressure (as in the first round, when the
+        # warm was prefetch); queued in the live lane they still do.
         with self._lock:
             background = self._background_outstanding
             live_outstanding = max(0, self._outstanding - background)
-        live_deferred = any(
-            not self._is_background(pending.obj)
-            for pending in self._deferred.items()
-        )
+        live_deferred = self._deferred.live_size() > 0
         live_queue = getattr(self._getter, "live_queue", None)
         live_queued = bool(live_queue.qsize()) if live_queue is not None else False
         live_pressure_controller.update_download_pressure(
@@ -4580,10 +4824,7 @@ class _BrokerDownloadStage(object):
         with self._lock:
             outstanding = self._outstanding
             background_outstanding = self._background_outstanding
-        deferred = self._deferred.items()
-        live_deferred = sum(
-            not self._is_background(pending.obj) for pending in deferred
-        )
+        live_deferred = self._deferred.live_size()
         stage_available = max(
             0,
             self._max_outstanding - self._reserved_live - outstanding,
@@ -4655,10 +4896,87 @@ class _BrokerDownloadStage(object):
             return False
         if _get_http2_client() is None:
             return False
-        if self._try_admit(obj):
-            self._start(obj, args, kwargs, idx)
+        pending = _DeferredDispatch(obj, args, kwargs, idx)
+        admitted, parked = self._admit_in_order(pending)
+        if admitted or parked:
+            self._publish_live_pressure()
+        own = False
+        for item in admitted:
+            if item is pending:
+                own = True
+                self._start(obj, args, kwargs, idx)
+            else:
+                self._start_deferred(item)
+        if own or parked:
             return True
-        return self._defer(_DeferredDispatch(obj, args, kwargs, idx))
+        return self._defer(pending)
+
+    def _admit_in_order(self, pending):
+        """Admit ``pending`` now if nothing deferred goes before it; else
+        park it and admit, in its place, what goes first.
+
+        A worker used to admit its chunk into any free slot without looking
+        at the deferred queue, which only the scheduler thread drained: at
+        the 2026-12-14 smoke replay's start, two thirds of the admissions
+        went to the start warm's images the workers took from the live lane
+        while 18 of X-Plane's middle reads, deferred when the stage was
+        full, waited 8 s. Now a free slot always goes to the first of the
+        deferred chunks and this one (``_take_admissible_locked``: live
+        before background, then by priority, then by arrival).
+
+        Returns ``(admitted, parked)``: the chunks admitted, in order
+        (``pending`` among them when it goes now), all to be started by the
+        caller, and whether ``pending`` now waits deferred. Neither: the
+        stage is full or stopping, and the deferred queue full or empty
+        (``_defer`` handles it).
+        """
+        obj = pending.obj
+        admitted = []
+        parked = False
+        others = 0
+        with self._admit_cv:
+            if self._stopping.is_set():
+                return admitted, parked
+            if self._deferred.empty():
+                background = self._is_background(obj)
+                if self._try_admit_locked(background):
+                    obj._stage_background_admitted = background
+                    admitted.append(pending)
+                return admitted, parked
+            if self._deferred.qsize() < self._max_deferred:
+                self._deferred.put_nowait(pending)
+                parked = True
+            # Until this chunk goes, or nothing more fits: what is admitted
+            # after it, or past the batch, the drain admits.
+            while len(admitted) < self._ADMIT_BATCH:
+                item = self._take_admissible_locked()
+                if item is None:
+                    break
+                admitted.append(item)
+                if item is pending:
+                    parked = False
+                    break
+                others += 1
+            if others:
+                # Deferred room freed: a worker held back by a full queue
+                # (_defer) may park its chunk now.
+                self._admit_cv.notify(others)
+            more = not self._deferred.empty()
+        if parked:
+            bump("download_stage_deferred")
+        if others:
+            bump("download_stage_admitted_in_order", others)
+        if more:
+            self._request_drain()
+        return admitted, parked
+
+    def _start_deferred(self, pending):
+        """Start a chunk taken from the deferred queue, admitted already."""
+        if self._stopping.is_set() or getattr(pending.obj, "cancelled", False):
+            self._release(pending.obj)
+            self._retire_deferred(pending)
+            return
+        self._start(pending.obj, pending.args, pending.kwargs, pending.idx)
 
     def _defer(self, pending):
         """Park a chunk until a slot frees, applying backpressure if needed."""
@@ -4674,33 +4992,15 @@ class _BrokerDownloadStage(object):
                     queued = False
                     expired = False
                 elif self._deferred.qsize() < self._max_deferred:
-                    self._deferred.put_nowait(
-                        pending,
-                        item_key=(
-                            getattr(pending.obj, "chunk_id", None)
-                            or id(pending.obj)
-                        ),
-                        item_priority=int(
-                            getattr(pending.obj, "priority", 0)
-                        ),
-                    )
+                    self._deferred.put_nowait(pending)
                     bump("download_stage_deferred")
                     queued = True
                 elif not pending_is_background:
-                    evicted_background = self._deferred.pop_worst(
-                        lambda item: self._is_background(item.obj)
-                    )
+                    # Background work (prefetch, the start warm's planned
+                    # images) makes room: it goes back to the work queue.
+                    evicted_background = self._deferred.pop_worst_background()
                     if evicted_background is not None:
-                        self._deferred.put_nowait(
-                            pending,
-                            item_key=(
-                                getattr(pending.obj, "chunk_id", None)
-                                or id(pending.obj)
-                            ),
-                            item_priority=int(
-                                getattr(pending.obj, "priority", 0)
-                            ),
-                        )
+                        self._deferred.put_nowait(pending)
                         bump("download_stage_live_displaced_prefetch")
                         queued = True
                     else:
@@ -4741,6 +5041,7 @@ class _BrokerDownloadStage(object):
     def _start(self, obj, args, kwargs, idx):
         """Begin one network attempt for an already-admitted chunk."""
 
+        _account_admission(obj)
         try:
             prepared = obj.begin_network_attempt(
                 idx=idx,
@@ -4802,44 +5103,35 @@ class _BrokerDownloadStage(object):
                     return
                 self._admit_cv.notify()
             self._publish_live_pressure()
-            if self._stopping.is_set() or getattr(pending.obj, "cancelled", False):
-                self._release(pending.obj)
-                self._retire_deferred(pending)
-                continue
-            self._start(pending.obj, pending.args, pending.kwargs, pending.idx)
+            self._start_deferred(pending)
 
     def _take_admissible_locked(self):
-        """Pop and admit the highest-priority deferred chunk that fits.
+        """Pop and admit the deferred chunk that goes next, if it fits.
 
-        The caller must hold ``_admit_cv``.  When the head of the queue is
-        background work that no longer fits its (smaller) budget, the queue is
-        scanned once for live work: the reserved live slots must stay usable
-        even while prefetch saturates the stage.
+        The first live chunk, else (none deferred) the first background
+        chunk: live work always goes before background work, and the
+        reserved live slots stay usable while background work saturates
+        its (smaller) budget. Within a class: by priority, then arrival.
+        The caller must hold ``_admit_cv``. O(log n): each class has its own
+        heap (_DeferredAdmissionQueue).
         """
 
-        if self._deferred.empty():
-            return None
-        head = self._deferred.peek()
-        if head is None:
-            return None
-        head_background = self._is_background(head.obj)
-        if self._try_admit_locked(head_background):
-            pending = self._deferred.get_nowait()
-            self._deferred.task_done()
-            pending.obj._stage_background_admitted = head_background
-            return pending
-        if not head_background:
-            return None
-        live = self._deferred.peek(
-            lambda pending: not self._is_background(pending.obj)
-        )
-        if live is None or not self._try_admit_locked(False):
-            return None
-        pending = self._deferred.get_nowait(
-            predicate=lambda item: not self._is_background(item.obj)
-        )
-        self._deferred.task_done()
-        pending.obj._stage_background_admitted = False
+        deferred = self._deferred
+        with deferred.lock:
+            background = deferred.head(False) is None
+            if background and deferred.head(True) is None:
+                return None
+            if not self._try_admit_locked(background):
+                return None
+            pending = deferred.pop_head(background)
+            if pending is None:  # never under the lock: undo, all the same
+                self._outstanding = max(0, self._outstanding - 1)
+                if background:
+                    self._background_outstanding = max(
+                        0, self._background_outstanding - 1
+                    )
+                return None
+        pending.obj._stage_background_admitted = background
         return pending
 
     def _requeue_deferred(self, pending):
@@ -5157,11 +5449,14 @@ class _BrokerDownloadStage(object):
             )
 
     def cancel_deferred(self, prefetch_only=True):
-        """Remove deferred work before it reaches provider admission."""
+        """Remove deferred work before it reaches provider admission.
+        ``prefetch_only``: prefetch's only (``_is_prefetch``); the start
+        warm's images, background for admission, are the warm's to take
+        back (ChunkGetter.withdraw)."""
         with self._admit_cv:
             removed = self._deferred.drain(
                 lambda pending: (not prefetch_only)
-                or self._is_background(pending.obj)
+                or self._is_prefetch(pending.obj)
             )
             self._admit_cv.notify_all()
         self._publish_live_pressure()
@@ -5177,7 +5472,7 @@ class _BrokerDownloadStage(object):
                     pending.obj, "chunk_id", None
                 )
                 in chunk_ids
-                and self._is_background(pending.obj)
+                and self._is_prefetch(pending.obj)
             )
             self._admit_cv.notify_all()
         self._publish_live_pressure()
@@ -5200,6 +5495,8 @@ class _BrokerDownloadStage(object):
         return moved
 
     def reprioritize_deferred(self):
+        # Re-keyed in the heap of the class each chunk has now (a prefetch
+        # or warm image a read asked for is live).
         for pending in self._deferred.items():
             key = getattr(pending.obj, "chunk_id", None) or id(pending.obj)
             self._deferred.reprioritize(
@@ -5359,6 +5656,8 @@ class Getter(object):
                     # in-flight bookkeeping and the eventual finalisation.
                     continue
 
+                # Fetched here (no download stage): no admission to wait for.
+                obj._admit_asked_at = None
                 try:
                     resolved = self.get(obj, *args, **kwargs)
                     error = None
@@ -5645,6 +5944,9 @@ class ChunkGetter(Getter):
         if int(getattr(chunk, "priority", priority)) <= priority:
             return False
         chunk.priority = priority
+        if getattr(chunk, "_admit_asked_at", None) is not None:
+            # Not admitted yet: its admission wait counts from this ask.
+            _note_admission_asked(chunk)
         chunk_id = getattr(chunk, "chunk_id", None)
         if chunk_id is None:
             return False
@@ -5695,6 +5997,7 @@ class ChunkGetter(Getter):
             self._queued_chunk_objs.pop(chunk_id, None)
         chunk.in_queue = False
         chunk._profile_queued_at = None
+        chunk._admit_asked_at = None  # the next ask's wait is its own
         if purpose is not None:
             # The next ask names its own purpose (dl_* counters).
             chunk.fetch_purpose = None
@@ -5910,6 +6213,10 @@ class ChunkGetter(Getter):
                             queued_obj.prefetch = False
                             reprioritize = True
                             bump('background_chunk_promoted_live')
+                        if reprioritize and getattr(queued_obj, "_admit_asked_at", None) is not None:
+                            # Not admitted yet: its admission wait counts
+                            # from this, more urgent, ask.
+                            _note_admission_asked(queued_obj)
                     obj.in_queue = True
                     self._queued_chunk_waiters.setdefault(chunk_id, []).append(obj)
                     bump('submit_skip_id_already_queued')
@@ -5919,8 +6226,12 @@ class ChunkGetter(Getter):
                 return True
 
         _begin_download_cycle(obj, revived)
+        if revived or getattr(obj, "_admit_asked_at", None) is None:
+            # Its admission wait (dl_admit_wait) counts from this ask; a
+            # chunk the download stage handed back unstarted keeps its own.
+            _note_admission_asked(obj)
         obj.in_queue = True
-        
+
         # Add to queue
         if chunk_id:
             with self._queued_lock:
@@ -5931,6 +6242,7 @@ class ChunkGetter(Getter):
         if not self._enqueue(obj, args, kwargs):
             obj.in_queue = False
             obj._profile_queued_at = None
+            obj._admit_asked_at = None
             if chunk_id:
                 with self._queued_lock:
                     self._queued_chunk_ids.discard(chunk_id)
@@ -10547,7 +10859,8 @@ class _StartWarmGlue:
             if not ROW_AHEAD:
                 return None
             return build_level_ahead(
-                tile, 0, priority=build_priority, chunk_priority=chunk_priority,
+                tile, 0, priority=build_priority,
+                chunk_priority=self._window_priority(tile, chunk_priority),
                 rest_priority=rest_priority, reason="start", purpose="start",
             )
         job = _StartLevelBuild(
@@ -10561,9 +10874,28 @@ class _StartWarmGlue:
         the textures ahead of it in the plan are done."""
         if isinstance(job, LevelBuildJob):
             return job._scheduler.raise_job(
-                job, max(PRIORITY_ROW_AHEAD, int(build_priority)), int(chunk_priority)
+                job, max(PRIORITY_ROW_AHEAD, int(build_priority)),
+                self._window_priority(job.tile, chunk_priority),
             )
         return False
+
+    @staticmethod
+    def _window_priority(tile, chunk_priority):
+        """The download priority of a level-0 job's next rows: the warm's
+        own (36 + plan rank for a planned level), never sooner than a read's
+        job's rows (Tile._row_ahead_chunk_priority). A level X-Plane reads
+        asks at the read's priority + 1 (StartWarm._take_adoptions): 1 for
+        a near read, which put the whole level ahead of the middle reads."""
+        if chunk_priority is None:
+            return None
+        floor = ROW_AHEAD_WINDOW_PRIORITY
+        window = getattr(tile, "_row_ahead_chunk_priority", None)
+        if window is not None:
+            try:
+                floor = int(window())
+            except Exception:
+                pass
+        return max(int(chunk_priority), floor)
 
     def hurry(self, job):
         """X-Plane reads a level the start builds whole: its build slot goes
@@ -14474,6 +14806,9 @@ class Chunk(object):
         # the zoom of its texture's level 0 (set by ChunkGrid).
         self.fetch_purpose = None
         self.top_zoom = None
+        # When the ask its admission to the network answers came (monotonic;
+        # None: not waiting for it): ChunkGetter.submit, _account_admission.
+        self._admit_asked_at = None
         self._broker_request_id = None
         self._settled = False
         self._settled_callbacks = []
@@ -17004,14 +17339,19 @@ class Tile(object):
 
     def _row_ahead_chunk_priority(self):
         """Download priority of the images of the rows a read's job builds
-        next: just after the reads of the band X-Plane reads this tile in
-        (wait_bands.chunk_priority), so the first reads of other textures in
-        that band still go first, ahead of the rest of the level at
-        PRIORITY_READ_AHEAD."""
+        next: after every near and middle read of the other textures
+        (ROW_AHEAD_WINDOW_PRIORITY), and after the reads of this tile's own
+        band when that is later (far: wait_bands.chunk_priority + 1), ahead
+        of the rest of the level at PRIORITY_READ_AHEAD and of the start
+        warm's planned work. Without band priorities every read asks at
+        PRIORITY_LIVE, and the rows go just after them."""
+        if not streaming_options.flag("band_priorities"):
+            return PRIORITY_LIVE + 1
+        priority = ROW_AHEAD_WINDOW_PRIORITY
         band = self._read_band
-        if band is not None and streaming_options.flag("band_priorities"):
-            return int(wait_bands.chunk_priority(band, 0)) + 1
-        return PRIORITY_LIVE + 1
+        if band is not None:
+            priority = max(priority, int(wait_bands.chunk_priority(band, 0)) + 1)
+        return priority
 
     def _request_row_images(self, chunks, priority, purpose="read_ahead"):
         """Ask for ``chunks`` at ``priority``: queued ones move up (never
