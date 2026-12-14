@@ -6739,38 +6739,49 @@ def tile_buffer_bytes(tiles):
     """(open, closed): texture bytes held in the buffers of these tiles'
     levels (``allocated_bytes``), split by whether X-Plane has the tile open
     (in-place texture plan, gate M)."""
+    open_bytes, closed_bytes, _kept = _tile_buffer_totals(tiles)
+    return open_bytes, closed_bytes
+
+
+def _tile_buffer_totals(tiles):
+    """One pass over the tiles: (open bytes, closed bytes, [(tile, bytes)]
+    of the tiles kept after a build)."""
     held = [0, 0]
+    kept_sizes = []
+    is_kept = level_builder.KeptTiles.is_kept
     for tile in tiles:
-        dds = getattr(tile, "dds", None)
-        levels = getattr(dds, "mipmap_list", None) if dds is not None else None
-        if not levels:
-            continue
-        total = 0
-        for level in levels:
-            try:
-                total += int(level.allocated_bytes())
-            except Exception:
-                pass
-        held[0 if getattr(tile, "refs", 0) > 0 else 1] += total
-    return held[0], held[1]
+        total = _tile_level_bytes(tile)
+        if is_kept(tile):
+            kept_sizes.append((tile, total))
+        if total:
+            held[0 if getattr(tile, "refs", 0) > 0 else 1] += total
+    return held[0], held[1], kept_sizes
 
 
 def _publish_tile_buffers(tiles):
     """Gauges and STATS of the texture bytes in tile buffers, beside
     ``process.memory_bytes`` (prediction plan, "P0 in detail")."""
     try:
-        open_bytes, closed_bytes = tile_buffer_bytes(tiles)
+        open_bytes, closed_bytes, kept_sizes = _tile_buffer_totals(tiles)
         profile_gauge("tile_buffers.open_bytes", open_bytes)
         profile_gauge("tile_buffers.closed_bytes", closed_bytes)
         pid = os.getpid()
         set_stat(f"tile_buffer_bytes_open:{pid}", open_bytes)
         set_stat(f"tile_buffer_bytes_closed:{pid}", closed_bytes)
         # Tiles left in memory after a level build (the guard on fix 2).
-        kept_bytes, kept_count = _kept_built_buffers(tiles)
-        set_stat(f"tile_buffer_bytes_kept_built:{pid}", kept_bytes)
-        set_stat(f"tile_count_kept_built:{pid}", kept_count)
+        set_stat(
+            f"tile_buffer_bytes_kept_built:{pid}",
+            sum(nbytes for _tile, nbytes in kept_sizes),
+        )
+        set_stat(f"tile_count_kept_built:{pid}", len(kept_sizes))
     except Exception as exc:
         log.debug(f"Tile buffer gauge failed: {exc}")
+        return
+    try:
+        # The budget holds what the buffers hold now, not at the build.
+        kept_built_tiles.refresh(kept_sizes)
+    except Exception as exc:  # the guard only
+        log.debug(f"Kept-tile refresh failed: {exc}")
 
 
 def _publish_dds_cache():
@@ -10646,8 +10657,8 @@ def _run_level_job(tile_cacher, job):
     counting as an open. After a build it stays in memory, as X-Plane often
     opens it soon after, unless memory is tight; it was let go after every
     job before, and 721 tiles just loaded left memory at once on ref1
-    (2026-12-09). It stays only after a job of a load level, or while the
-    kept tiles' bytes are within their budget (``kept_built_tiles``).
+    (2026-12-09). It stays while the kept tiles' bytes are within their
+    budget, a load level before a finer one (``kept_built_tiles``).
     """
     cache = dynamic_dds_cache
     if cache is None or not _persist_partial_dds or is_shutdown_requested():
@@ -10685,6 +10696,7 @@ def _run_level_job(tile_cacher, job):
                 or not _may_keep_built_tile(job, tile)
             ),
             built=built,
+            level=job.level,
         )
 
 
@@ -10711,11 +10723,11 @@ def _tile_level_bytes(tile):
 
 
 def _may_keep_built_tile(job, tile):
-    """The guard on fix 2: a tile stays after a build of a load level, or
-    while the kept tiles' bytes stay within their budget."""
+    """The guard on fix 2: a tile stays after a build while it fits in the
+    kept tiles' budget once the less useful kept tiles have left."""
     try:
         kept = kept_built_tiles
-        if job.level >= kept.keep_level_min:
+        if job.level >= kept.keep_level_min and not kept.trim:
             return True
         if kept.may_keep(job.level, tile, _tile_level_bytes(tile)):
             return True
@@ -10742,16 +10754,6 @@ def _kept_tile_evicted(tile):
             bump("level_build_kept_evicted_unopened")
     except Exception as exc:  # statistics only
         log.debug(f"Kept-tile eviction count failed: {exc}")
-
-
-def _kept_built_buffers(tiles):
-    """(bytes, count) of these tiles that are kept after a build."""
-    held, count = 0, 0
-    for tile in tiles:
-        if level_builder.KeptTiles.is_kept(tile):
-            held += _tile_level_bytes(tile)
-            count += 1
-    return held, count
 
 
 def _collect_healing_jpegs(tile, missing_indices):
@@ -21649,7 +21651,7 @@ class TileCacher(object):
         # Log detailed memory info for debugging discrepancies with Activity Monitor
         vms = getattr(mem_info, 'vms', 0)
         log.debug(f"Memory detail: RSS={cur_mem//(1024**2)}MB, VMS={vms//(1024**2)}MB, PID={os.getpid()}")
-        
+
         # Report per-process memory to shared store; parent will aggregate
         update_process_memory_stat()
         # Report decode pool stats for native buffer monitoring
@@ -21921,6 +21923,13 @@ class TileCacher(object):
             _publish_chunk_store()
             self._publish_radar()
 
+            # Kept tiles that could not leave at their build (downloads, a
+            # job, a lease), or grew since: back within their budget.
+            try:
+                self._trim_kept_tiles()
+            except Exception as exc:
+                log.debug(f"Kept-tile trim failed: {exc}")
+
             self.show_stats()
 
             if not self.enable_cache:
@@ -22187,6 +22196,8 @@ class TileCacher(object):
                 if evicted_at is not None:
                     bump('evict_reload_after_evict')
                     log.debug(f"Thrash: {idx} reloaded {time.monotonic() - evicted_at:.1f}s after eviction")
+                if by_xplane:
+                    self._note_trimmed_reopen(idx)
                 # Use target zoom level - supports both fixed and dynamic modes
                 # Pass row/col for dynamic zoom computation based on predicted altitude
                 tile = Tile(
@@ -22325,16 +22336,17 @@ class TileCacher(object):
         RAM brake halved it: what makes the clean thread poll fast."""
         return self._memory_tight
 
-    def _release_build_hold(self, tile, evict=False, built=False):
+    def _release_build_hold(self, tile, evict=False, built=False, level=None):
         """End a level build's hold. ``evict``: the build's result is in the
         cache file, so the tile leaves memory unless something else needs it
         (an open, another hold, or downloads under way). ``built``: the hold
-        built a level; a tile that stays is counted as kept after a build."""
+        built ``level``; a tile that stays is counted as kept after a build,
+        and the kept tiles are then held to their budget."""
         idx = f"{tile.row}_{tile.col}_{tile.maptype}_{tile.tilename_zoom}"
         # Outside tc_lock: takes tile-level locks.
         wanted = (evict or not self.enable_cache) and not tile._has_downloads_under_way()
         kept_bytes = _tile_level_bytes(tile) if built else 0
-        kept = False
+        kept = None
         gone = None
         with self.tc_lock:
             tile._build_holds = max(0, tile._build_holds - 1)
@@ -22346,9 +22358,17 @@ class TileCacher(object):
             ):
                 gone = self.tiles.pop(idx)
             elif built:
-                kept = self._keep_built_tile(tile, idx, kept_bytes)
+                # A tile the guard refused that could not leave (its
+                # downloads run) is kept as the least useful, to go first.
+                kept = self._keep_built_tile(
+                    tile, idx, kept_bytes, level=level, refused=evict
+                )
         if kept:
             bump("level_build_tiles_kept")
+        if kept is not None:
+            if evict:
+                bump("level_build_kept_refused_stayed")
+            self._trim_kept_tiles()
         if gone is None:
             return False
         bump("level_build_tiles_released")
@@ -22357,19 +22377,159 @@ class TileCacher(object):
             prefetch_coordinator.release_live_tile(gone)
         return True
 
-    def _keep_built_tile(self, tile, idx, nbytes):
+    def _keep_built_tile(self, tile, idx, nbytes, level=None, refused=False):
         """Under tc_lock: mark a tile that stays after its build, unopened
-        and unheld, as kept (``kept_built_tiles``). True when newly kept."""
+        and unheld, as kept (``kept_built_tiles``). True when newly kept,
+        False when kept again, None when not kept."""
         try:
             if (
                 tile._build_holds <= 0
                 and tile.refs <= 0
                 and self.tiles.get(idx) is tile
             ):
-                return kept_built_tiles.keep(tile, nbytes)
+                kept = kept_built_tiles
+                rank = (
+                    level_builder.RANK_REFUSED if refused
+                    else kept.rank_for(level)
+                )
+                return bool(kept.keep(tile, nbytes, rank))
         except Exception as exc:  # statistics only
             log.debug(f"Kept-tile note failed: {exc}")
-        return False
+        return None
+
+    # A texture X-Plane opens this soon after its kept tile was sent out
+    # counts as reopened (level_build_kept_trimmed_reopened).
+    _TRIMMED_REOPEN_S = 600.0
+    _TRIMMED_REMEMBERED = 4096
+    # Kept tiles the trim looks at before it reads the whole order.
+    _TRIM_HEAD = 64
+
+    def _trim_kept_tiles(self):
+        """Hold the tiles kept after a build to their budget: the least
+        useful leave memory first (level_builder.KeptTiles).
+
+        A tile that is open, held, has a level job or downloads under way
+        stays for now, and no other tile leaves in its place: its bytes are
+        let off until a later pass (the clean thread's, every 10 s) finds it
+        free. Otherwise a tile refused while its downloads ran would send out
+        the load levels kept before it. Returns how many left."""
+        kept = kept_built_tiles
+        try:
+            excess = kept.excess()
+            if excess <= 0:
+                return 0
+            # The head is enough unless most of it cannot leave now.
+            order = kept.eviction_order(limit=self._TRIM_HEAD)
+        except Exception as exc:  # the guard only
+            log.debug(f"Kept-tile trim failed: {exc}")
+            return 0
+        queue = level_build_queue
+        picked, stale = [], []
+        freed = blocked = 0
+        seen = set()
+
+        def walk(entries):
+            nonlocal freed, blocked, excess
+            for tile, nbytes in entries:
+                if freed >= excess:
+                    return
+                if id(tile) in seen:
+                    continue
+                seen.add(id(tile))
+                try:
+                    if getattr(tile, "_closed", False):
+                        stale.append(tile)  # it left by a path with no tally
+                        freed += nbytes
+                        continue
+                    if (
+                        tile.refs > 0
+                        or getattr(tile, "_build_holds", 0) > 0
+                        or (
+                            queue is not None
+                            and queue.has_jobs_for(
+                                (tile.row, tile.col, tile.maptype, tile.tilename_zoom)
+                            )
+                        )
+                        or tile._has_downloads_under_way()
+                    ):
+                        blocked += 1
+                        excess -= nbytes
+                        continue
+                except Exception:
+                    blocked += 1
+                    excess -= nbytes
+                    continue
+                picked.append((tile, nbytes))
+                freed += nbytes
+
+        try:
+            walk(order)
+            if freed < excess and len(order) >= self._TRIM_HEAD:
+                walk(kept.eviction_order())
+        except Exception as exc:  # the guard only
+            log.debug(f"Kept-tile trim walk failed: {exc}")
+        gone, gone_bytes, released = [], 0, 0
+        now = time.monotonic()
+        with self.tc_lock:
+            for tile, nbytes in picked:
+                idx = f"{tile.row}_{tile.col}_{tile.maptype}_{tile.tilename_zoom}"
+                if self.tiles.get(idx) is not tile:
+                    stale.append(tile)  # it left by a path with no tally
+                    continue
+                if tile.refs > 0 or getattr(tile, "_build_holds", 0) > 0:
+                    blocked += 1
+                    continue
+                gone.append((idx, self.tiles.pop(idx)))
+                gone_bytes += nbytes
+                trimmed = self.__dict__.get("_recently_trimmed")
+                if trimmed is None:
+                    trimmed = self._recently_trimmed = OrderedDict()
+                trimmed[idx] = now
+                trimmed.move_to_end(idx)
+                while len(trimmed) > self._TRIMMED_REMEMBERED:
+                    trimmed.popitem(last=False)
+            # Out of the tally before tc_lock is let go, so that a trim on
+            # another thread that picked the same tile finds it released.
+            for _idx, tile in gone:
+                try:
+                    released += bool(kept.release(tile))
+                except Exception:
+                    pass
+        stale_count = 0
+        try:
+            stale_count = sum(1 for tile in stale if kept.release(tile))
+            stale_count += kept.take_stale()
+        except Exception:
+            pass
+        if stale_count:
+            bump("level_build_kept_stale", stale_count)
+        if blocked:
+            bump("level_build_kept_trim_blocked", blocked)
+        if not gone:
+            return 0
+        self._close_evicted(gone)
+        bump("level_build_kept_trimmed", len(gone))
+        bump("level_build_kept_trimmed_bytes", gone_bytes)
+        if released:
+            # As any kept tile that leaves memory unopened (_close_evicted).
+            bump("level_build_kept_evicted_unopened", released)
+        if prefetch_coordinator is not None:
+            for _idx, tile in gone:
+                prefetch_coordinator.release_live_tile(tile)
+        return len(gone)
+
+    def _note_trimmed_reopen(self, idx):
+        """Under tc_lock, on X-Plane's open of a tile not in memory: count it
+        when its kept tile was sent out to hold the budget not long ago."""
+        trimmed = self.__dict__.get("_recently_trimmed")
+        if not trimmed:
+            return
+        left_at = trimmed.pop(idx, None)
+        if (
+            left_at is not None
+            and time.monotonic() - left_at <= self._TRIMMED_REOPEN_S
+        ):
+            bump("level_build_kept_trimmed_reopened")
 
     def _close_prefetch_tile(self, row, col, map_type, zoom):
         """Release a background lease and evict it unless live code owns it."""
@@ -22385,6 +22545,8 @@ class TileCacher(object):
         if tile is not None:
             if tile_completion_tracker is not None:
                 tile_completion_tracker.stop_tracking(tile_id)
+            # A kept tile a prefetch leased leaves here: out of the tally.
+            _kept_tile_evicted(tile)
             tile.close()
             if prefetch_coordinator is not None:
                 prefetch_coordinator.release_live_tile(tile)

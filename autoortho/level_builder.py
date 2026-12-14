@@ -29,6 +29,7 @@ import logging
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Dict, Hashable, Optional, Tuple
@@ -442,14 +443,22 @@ class LevelBuildQueue:
 # -- tiles kept in memory after a build ---------------------------------------
 
 # Levels this coarse or coarser are the load levels X-Plane reads first (level
-# 3 of 4096 px textures, 4 of 8192 px ones): their tiles are kept after a
-# build whatever the budget.
+# 3 of 4096 px textures, 4 of 8192 px ones): their tiles are kept first.
 KEEP_LEVEL_MIN = 3
-# The tiles of finer levels are kept while the kept tiles hold at most this
-# many bytes (AO_LEVEL_BUILD_KEPT_MB; MiB). Their levels are in the cache
-# file for X-Plane's next open anyway.
+# The kept tiles hold at most this many bytes (AO_LEVEL_BUILD_KEPT_MB; MiB).
+# Their levels are in the cache file for X-Plane's next open anyway.
 KEPT_MB_DEFAULT = 256
 _KEPT_ATTR = "_kept_after_build"
+
+# How useful a kept tile is, the least first. A tile the guard refused that
+# could not leave yet (its downloads were under way), a tile of a finer
+# level, a tile of a load level. Within a rank the tile kept longest ago is
+# the least useful: X-Plane opens a texture soon after its build or not at all
+# (on ref1, 2026-12-10, 160 of the 169 opens came in the first 14 minutes).
+RANK_REFUSED = 0
+RANK_FINE = 1
+RANK_LOAD = 2
+_RANKS = (RANK_REFUSED, RANK_FINE, RANK_LOAD)
 
 
 def kept_budget_bytes() -> int:
@@ -461,65 +470,180 @@ def kept_budget_bytes() -> int:
     return int(max(0.0, mb) * 1024 * 1024)
 
 
+def kept_trim_enabled() -> bool:
+    """AO_LEVEL_BUILD_KEPT_TRIM=0 goes back to the first guard: load levels
+    kept whatever the budget, nothing sent out to hold it."""
+    raw = os.environ.get("AO_LEVEL_BUILD_KEPT_TRIM", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 class KeptTiles:
     """Tiles left in memory after a level build, until opened or evicted.
 
     X-Plane often opens a texture soon after its level was built ahead, so
-    the tile stays in memory after the build (fix 2). 6a already sat at the
-    tile cap and our memory lead over OrthoStreamXP is 0.38 GB, so the kept
-    tiles have a budget (the guard): a tile is kept after a job of a load
-    level, or while the kept tiles' bytes stay within the budget; otherwise
-    it leaves memory as when memory is tight (OrthoStreamXP gap plan, memory
-    row). The tally holds the bytes each tile had when it was kept; the tile
-    carries them in ``_kept_after_build`` (None: not kept).
+    the tile stays in memory after the build (fix 2). The kept tiles have a
+    budget (the guard; OrthoStreamXP gap plan, memory row).
+
+    The first guard kept every tile of a load level whatever the budget, and
+    held only finer levels to it. On ref1 (2026-12-10) 8,929 of the 10,326
+    builds were load levels: their tiles alone held a median of 538 MB, and
+    every one of the 1,397 finer builds was refused. Now the budget holds for
+    every kept tile. A tile stays when it fits once the less useful tiles have
+    left (see the ranks above), so a load level always displaces a finer one
+    and a tile kept earlier; the tile cacher then sends the least useful out
+    until the bytes are within the budget (``TileCacher._trim_kept_tiles``).
+
+    The tally holds the bytes of each tile when it was kept, refreshed from
+    the buffers by the clean thread; the tile carries them in
+    ``_kept_after_build`` (None: not kept). Entries hold the tiles weakly.
     """
 
-    def __init__(self, max_bytes=None, keep_level_min=KEEP_LEVEL_MIN):
+    def __init__(self, max_bytes=None, keep_level_min=KEEP_LEVEL_MIN, trim=None):
         self.max_bytes = kept_budget_bytes() if max_bytes is None else int(max_bytes)
         self.keep_level_min = int(keep_level_min)
+        self.trim = kept_trim_enabled() if trim is None else bool(trim)
         self._lock = threading.Lock()
         self._bytes = 0
-        self._count = 0
+        # id(tile) -> [weakref to the tile, bytes], one map per rank, the
+        # tile kept longest ago first.
+        self._entries = tuple(OrderedDict() for _ in _RANKS)
+        self._rank_bytes = [0 for _ in _RANKS]
+        self.stale = 0  # entries found for tiles that had gone
 
     @staticmethod
     def is_kept(tile) -> bool:
         return getattr(tile, _KEPT_ATTR, None) is not None
 
-    def may_keep(self, level, tile, nbytes) -> bool:
-        """Whether a tile just built to ``level`` may stay, at ``nbytes``."""
-        if int(level) >= self.keep_level_min:
-            return True
-        with self._lock:
-            already = getattr(tile, _KEPT_ATTR, None) or 0
-            return self._bytes - already + int(nbytes) <= self.max_bytes
+    def rank_for(self, level) -> int:
+        """The rank of a tile kept after a build of ``level``."""
+        if level is None or int(level) >= self.keep_level_min:
+            return RANK_LOAD
+        return RANK_FINE
 
-    def keep(self, tile, nbytes) -> bool:
-        """The tile stays after a build. True when it was not kept before."""
-        nbytes = max(0, int(nbytes))
-        with self._lock:
-            old = getattr(tile, _KEPT_ATTR, None)
-            setattr(tile, _KEPT_ATTR, nbytes)
-            if old is None:
-                self._count += 1
-                self._bytes += nbytes
+    def may_keep(self, level, tile, nbytes) -> bool:
+        """Whether a tile just built to ``level`` may stay, at ``nbytes``:
+        it fits once every kept tile less useful than it has left."""
+        if not self.trim:
+            if int(level) >= self.keep_level_min:
                 return True
-            self._bytes += nbytes - old
-            return False
+            with self._lock:
+                already = getattr(tile, _KEPT_ATTR, None) or 0
+                return self._bytes - already + int(nbytes) <= self.max_bytes
+        rank = self.rank_for(level)
+        with self._lock:
+            above = sum(self._rank_bytes[rank + 1:])
+            found = self._find_locked(tile)
+            if found is not None and found[0] > rank:
+                above -= found[1][1]
+            return above + max(0, int(nbytes)) <= self.max_bytes
+
+    def keep(self, tile, nbytes, rank=RANK_LOAD) -> bool:
+        """The tile stays after a build, as the most recent of ``rank``.
+        True when it was not kept before."""
+        nbytes = max(0, int(nbytes))
+        rank = rank if rank in _RANKS else RANK_LOAD
+        key = id(tile)
+        with self._lock:
+            was_kept = getattr(tile, _KEPT_ATTR, None) is not None
+            found = self._find_locked(tile)
+            if found is not None:
+                self._drop_locked(found[0], key)
+            for other in _RANKS:
+                # A tile that went without a release, whose id came back.
+                if key in self._entries[other]:
+                    self._drop_locked(other, key)
+                    self.stale += 1
+            self._entries[rank][key] = [weakref.ref(tile), nbytes]
+            self._rank_bytes[rank] += nbytes
+            self._bytes += nbytes
+            setattr(tile, _KEPT_ATTR, nbytes)
+            return not (was_kept and found is not None)
 
     def release(self, tile) -> bool:
         """The tile was opened or left memory. True when it was kept."""
         if getattr(tile, _KEPT_ATTR, None) is None:
             return False
         with self._lock:
-            old = getattr(tile, _KEPT_ATTR, None)
-            if old is None:
+            if getattr(tile, _KEPT_ATTR, None) is None:
                 return False
             setattr(tile, _KEPT_ATTR, None)
-            self._count = max(0, self._count - 1)
-            self._bytes = max(0, self._bytes - old)
+            found = self._find_locked(tile)
+            if found is not None:
+                self._drop_locked(found[0], id(tile))
             return True
+
+    def refresh(self, sizes) -> None:
+        """The bytes the kept tiles' buffers hold now: ``(tile, bytes)``
+        pairs. A kept tile can grow after its build (a prefetch lease)."""
+        if not self.trim:
+            return
+        with self._lock:
+            for tile, nbytes in sizes:
+                if getattr(tile, _KEPT_ATTR, None) is None:
+                    continue
+                found = self._find_locked(tile)
+                if found is None:
+                    continue
+                rank, entry = found
+                nbytes = max(0, int(nbytes))
+                delta = nbytes - entry[1]
+                entry[1] = nbytes
+                self._rank_bytes[rank] += delta
+                self._bytes += delta
+                setattr(tile, _KEPT_ATTR, nbytes)
+
+    def excess(self) -> int:
+        """Bytes the kept tiles hold over the budget (0 when trimming is off)."""
+        if not self.trim:
+            return 0
+        with self._lock:
+            return max(0, self._bytes - self.max_bytes)
+
+    def eviction_order(self, limit=None):
+        """``(tile, bytes)`` of the kept tiles, the least useful first, at
+        most ``limit`` of them. Entries of tiles that are gone are dropped."""
+        out = []
+        with self._lock:
+            for rank in _RANKS:
+                entries = self._entries[rank]
+                dead = []
+                for key, (ref, nbytes) in entries.items():
+                    tile = ref()
+                    if tile is None or getattr(tile, _KEPT_ATTR, None) is None:
+                        dead.append(key)
+                        continue
+                    out.append((tile, nbytes))
+                    if limit is not None and len(out) >= limit:
+                        break
+                for key in dead:
+                    self._drop_locked(rank, key)
+                    self.stale += 1
+                if limit is not None and len(out) >= limit:
+                    break
+        return out
+
+    def take_stale(self) -> int:
+        """Entries dropped for tiles that had gone since the last call."""
+        with self._lock:
+            stale, self.stale = self.stale, 0
+            return stale
 
     def totals(self) -> Tuple[int, int]:
         """(bytes, tiles) kept, the bytes as they were when kept."""
         with self._lock:
-            return self._bytes, self._count
+            return self._bytes, sum(len(entries) for entries in self._entries)
+
+    def _find_locked(self, tile):
+        """(rank, entry) of this tile, or None."""
+        key = id(tile)
+        for rank in _RANKS:
+            entry = self._entries[rank].get(key)
+            if entry is not None and entry[0]() is tile:
+                return rank, entry
+        return None
+
+    def _drop_locked(self, rank, key):
+        entry = self._entries[rank].pop(key, None)
+        if entry is not None:
+            self._rank_bytes[rank] = max(0, self._rank_bytes[rank] - entry[1])
+            self._bytes = max(0, self._bytes - entry[1])
