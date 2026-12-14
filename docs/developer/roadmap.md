@@ -368,11 +368,11 @@ Next, in this order. Problems reported from 3.5.0 come before all of it. The bar
    never reads first). ref1 was replayed against OrthoStreamXP the same day. Four fixes
    followed (level 4, eviction, images that timed out, the `.ter` load-ahead on the
    loading screen), with R19's leftover and R23, committed on
-   `feature/rare-collections-stretched-levels` (`c2a7a243`, not pushed). In order:
+   `feature/rare-collections-stretched-levels` (`c2a7a243`, pushed 2026-12-10 with what follows, no pull request). In order:
    1. the pieces for the next replay (orthostreamxp-gap-plan.md, "What goes into the
       next replay"), built 2026-12-09 with their tests and the harness's same-boundary
       splits, with B1 and B2 (decided by the user), reviewed and fixed (the plan's "Built
-      and reviewed"); all on the local branch at `4ec9b278`, not pushed;
+      and reviewed"); all at `4ec9b278`;
    2. the session of 2026-12-10 (done, 00:42 to 04:55, from the frozen copy
       `D:/ao-bench/autoortho-p4` at `4ec9b278`): a smoke run, ref1 with the builder on,
       and OrthoStreamXP's ref1 again with the same harness. Ahead now on waits, p50,

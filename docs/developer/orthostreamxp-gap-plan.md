@@ -253,7 +253,7 @@ Built now, each with unit tests and counters, on top of the four fixes:
 
 ### Built and reviewed (2026-12-10)
 
-All of the above is on the local branch at 4ec9b278 (not pushed), in eight pieces built in parallel plus B1 and B2, each with its tests. The whole suite, run one file at a time, shows only the 89 known failures and two files that did not load before either. Two reviews read the merged code: eight reviewers by area, then five on B1 and B2.
+All of the above is on `feature/rare-collections-stretched-levels` at 4ec9b278 (pushed 2026-12-10, no pull request), in eight pieces built in parallel plus B1 and B2, each with its tests. The whole suite, run one file at a time, shows only the 89 known failures and two files that did not load before either. Two reviews read the merged code: eight reviewers by area, then five on B1 and B2.
 
 **What differs from the plan** (read the replay with these in mind):
 - **Load level:** it follows the texture's width (`paging_model.load_level_for_width`); BC3 is one level coarser.
