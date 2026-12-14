@@ -1,0 +1,361 @@
+"""The FUSE callbacks that reach Python, and readlink on Windows
+(OrthoStreamXP gap plan, round 2, item 2).
+
+mfusepy lays out struct fuse_operations in libfuse 2's order (getattr,
+readlink, getdir); WinFsp's header has getattr, getdir, readlink. On Windows
+the mount offers no readlink, so neither slot holds one, and getattr follows
+links. The callbacks left in Python are counted by kind for STATS.
+"""
+import importlib.util
+import os
+import re
+import stat
+import sys
+import threading
+import warnings
+from collections import OrderedDict
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+FUSE_PY = Path(__file__).resolve().parents[1] / "autoortho_fuse.py"
+WINFSP_DLL = r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll"
+
+
+class _FuseOSError(OSError):
+    def __init__(self, number):  # as mfusepy's
+        super().__init__(number, os.strerror(number))
+
+
+def _load(monkeypatch, system, env=None, library=WINFSP_DLL, stub=True):
+    """A fresh copy of autoortho_fuse as it imports on ``system``."""
+    from autoortho.utils import constants
+
+    if stub:
+        monkeypatch.setitem(sys.modules, "autoortho.mfusepy", SimpleNamespace(
+            FUSE=object, Operations=object, FuseOSError=_FuseOSError,
+            fuse_get_context=lambda: (0, 0, 0), _libfuse=SimpleNamespace(_name=library),
+        ))
+    monkeypatch.setattr(constants, "system_type", system)
+    for name in ("AO_FUSE_READLINK", "AO_FUSE_THREAD_COUNT", "AO_FUSE_FILE_INFO_TIMEOUT_MS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in (env or {}).items():
+        monkeypatch.setenv(name, value)
+    spec = importlib.util.spec_from_file_location(f"_test_fuse_py_calls_{system}", FUSE_PY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def windows(monkeypatch):
+    return _load(monkeypatch, "windows")
+
+
+def _registered(ops, name):
+    """mfusepy's rule: a method marked libfuse_ignore is left out."""
+    value = getattr(ops, name, None)
+    return value is not None and not getattr(value, "libfuse_ignore", False)
+
+
+def _bare(module, root):
+    """An AutoOrtho with what getattr and open need, without __init__."""
+    ao = module.AutoOrtho.__new__(module.AutoOrtho)
+    ao.root = os.path.abspath(root)
+    ao.dds_re = re.compile(r".*/(\d+)[-_](\d+)[-_]((?!ZL)\S*)(\d{2}).dds")
+    ao.dsf_re = re.compile(r".*/[-+]\d+[-+]\d+.dsf")
+    ao._negative_getattr_cache = OrderedDict()
+    ao._negative_getattr_cache_max = 16384
+    ao._negative_getattr_cache_lock = threading.Lock()
+    ao._stream = None
+    ao._read_trace = None
+    return ao
+
+
+def _counting(monkeypatch, module):
+    calls = module._PythonCalls(publish=lambda counts: None)
+    monkeypatch.setattr(module, "_PY_CALLS", calls)
+    return calls
+
+
+def _nonzero(totals):
+    return {kind: n for kind, n in totals.items() if n}
+
+
+# -- readlink and links ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("system, env, offered", [
+    ("linux", {}, True),
+    ("darwin", {}, True),
+    ("windows", {}, False),
+    ("windows", {"AO_FUSE_READLINK": "1"}, True),
+    ("windows", {"AO_FUSE_READLINK": "0"}, False),
+])
+def test_readlink_offered_everywhere_but_windows(windows, system, env, offered):
+    assert windows._readlink_offered(system, env) is offered
+
+
+def test_windows_mount_leaves_readlink_out_and_follows_links(windows):
+    ao = windows.AutoOrtho.__new__(windows.AutoOrtho)
+    assert not _registered(ao, "readlink")
+    assert ao._follow_links is True
+    assert _registered(ao, "getattr") and _registered(ao, "open")
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin"])
+def test_linux_and_macos_mounts_keep_readlink_and_links(monkeypatch, system):
+    module = _load(monkeypatch, system)
+    ao = module.AutoOrtho.__new__(module.AutoOrtho)
+    assert _registered(ao, "readlink")
+    assert ao._follow_links is False
+
+
+def test_switch_offers_readlink_on_windows_again(monkeypatch):
+    module = _load(monkeypatch, "windows", {"AO_FUSE_READLINK": "1"})
+    ao = module.AutoOrtho.__new__(module.AutoOrtho)
+    assert _registered(ao, "readlink")
+    assert ao._follow_links is False
+
+
+def _links(root):
+    (root / "folder").mkdir()
+    (root / "folder" / "f.txt").write_bytes(b"12345")
+    try:
+        os.symlink(root / "folder", root / "link_dir", target_is_directory=True)
+        os.symlink(root / "folder" / "f.txt", root / "link_file")
+        os.symlink(root / "gone", root / "dangling")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"no symbolic links here: {exc}")
+
+
+def test_getattr_follows_links_inside_the_root(windows, tmp_path):
+    _links(tmp_path)
+    ao = _bare(windows, tmp_path)
+    ao._follow_links = True
+    assert stat.S_ISDIR(ao.getattr("/link_dir")["st_mode"])
+    attrs = ao.getattr("/link_file")
+    assert stat.S_ISREG(attrs["st_mode"]) and attrs["st_size"] == 5
+    with pytest.raises(OSError) as err:
+        ao.getattr("/dangling")
+    assert err.value.errno == 2
+
+
+def test_getattr_reports_links_as_links_with_readlink(windows, tmp_path):
+    _links(tmp_path)
+    ao = _bare(windows, tmp_path)
+    ao._follow_links = False
+    for path in ("/link_dir", "/link_file", "/dangling"):
+        assert stat.S_ISLNK(ao.getattr(path)["st_mode"])
+
+
+# -- the negative cache ---------------------------------------------------------
+
+
+class _NoLock:
+    def __enter__(self):
+        raise AssertionError("the lock was taken")
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_cache_hits_and_existing_paths_take_no_lock(windows, tmp_path, monkeypatch):
+    (tmp_path / "plain.txt").write_bytes(b"x")
+    ao = _bare(windows, tmp_path)
+    with pytest.raises(OSError):
+        ao.getattr("/missing.png")  # remembered, under the lock
+    ao._negative_getattr_cache_lock = _NoLock()
+    stats = []
+    real_stat, real_lstat = os.stat, os.lstat
+    monkeypatch.setattr(os, "stat", lambda p, *a, **k: (stats.append(p), real_stat(p, *a, **k))[1])
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: (stats.append(p), real_lstat(p, *a, **k))[1])
+    with pytest.raises(OSError) as err:
+        ao.getattr("/missing.png")
+    assert err.value.errno == 2
+    assert not any("missing.png" in str(p) for p in stats)  # answered from the cache
+    assert ao.getattr("/plain.txt")["st_size"] == 1
+
+
+def test_cache_keeps_the_most_recently_asked(windows, tmp_path):
+    ao = _bare(windows, tmp_path)
+    ao._negative_getattr_cache_max = 2
+    for name in ("a", "b"):
+        with pytest.raises(OSError):
+            ao.getattr(f"/{name}.png")
+    with pytest.raises(OSError):
+        ao.getattr("/a.png")  # a hit: now the newest
+    with pytest.raises(OSError):
+        ao.getattr("/c.png")  # evicts b
+    keys = [os.path.basename(k) for k in ao._negative_getattr_cache]
+    assert keys == ["a.png", "c.png"]
+
+
+# -- the counts -----------------------------------------------------------------
+
+
+def test_python_getattrs_are_counted_by_kind(windows, tmp_path, monkeypatch):
+    calls = _counting(monkeypatch, windows)
+    (tmp_path / "terrain").mkdir()
+    (tmp_path / "plain.txt").write_bytes(b"x")
+    ao = _bare(windows, tmp_path)
+    ao._getattr_dds = lambda path, match, now: {"st_mode": 0o100666, "st_size": 1}
+    ao.getattr("/terrain")
+    ao.getattr("/plain.txt")
+    ao.getattr("/textures/24000_16000_BI16.dds")
+    ao.getattr("/textures/AOISWORKING")
+    for _ in range(2):  # the second from the negative cache
+        with pytest.raises(OSError):
+            ao.getattr("/nope.png")
+    assert _nonzero(calls.totals()) == {
+        "getattr_folder": 1, "getattr_file": 1, "getattr_dds": 1,
+        "getattr_other": 1, "getattr_missing": 2,
+    }
+
+
+def test_python_opens_are_counted_by_kind(windows, tmp_path, monkeypatch):
+    calls = _counting(monkeypatch, windows)
+    ao = _bare(windows, tmp_path)
+    ao._open_path = lambda path, flags: 7
+    for path in ("/textures/1_2_BI16.dds", "/textures/3_4_BI16.DDS", "/terrain/1_2_BI16.ter",
+                 "/Earth nav data/+40-080/+41-080.dsf", "/terrain/x.png", "/AOISWORKING"):
+        assert ao.open(path, 0) == 7
+    assert _nonzero(calls.totals()) == {
+        "open_dds": 2, "open_ter": 1, "open_dsf": 1, "open_other": 2,
+    }
+
+
+def test_counts_reach_stats_as_changes_at_most_once_a_second(windows):
+    sent, now = [], [100.0]
+    calls = windows._PythonCalls(publish=sent.append, clock=lambda: now[0])
+    calls.count("getattr_folder")
+    assert sent == [{"fuse_py_getattr_folder": 1}]
+    calls.count("getattr_folder")
+    calls.count("open_dds")
+    now[0] += 0.5
+    calls.count("open_dds")
+    assert len(sent) == 1  # not yet a second
+    now[0] += 0.6
+    calls.count("getattr_missing")
+    assert sent[1] == {"fuse_py_getattr_folder": 1, "fuse_py_open_dds": 2,
+                       "fuse_py_getattr_missing": 1}
+    calls.publish(force=True)  # nothing new
+    assert len(sent) == 2
+    calls.count("open_ter")  # counted, published on shutdown
+    calls.publish(force=True)
+    assert sent[2] == {"fuse_py_open_ter": 1}
+    assert _nonzero(calls.totals()) == {"getattr_folder": 2, "getattr_missing": 1,
+                                        "open_dds": 2, "open_ter": 1}
+
+
+def test_counting_from_many_threads_loses_nothing(windows):
+    sent = []
+    calls = windows._PythonCalls(publish=sent.append)
+    threads = [threading.Thread(target=lambda: [calls.count("getattr_folder") for _ in range(20000)])
+               for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    calls.publish(force=True)
+    assert calls.totals()["getattr_folder"] == 160000
+    assert sum(d.get("fuse_py_getattr_folder", 0) for d in sent) == 160000
+
+
+def test_shutdown_publishes_what_is_left(windows, monkeypatch):
+    sent = []
+    calls = windows._PythonCalls(publish=sent.append, clock=lambda: 0.0)
+    calls._next_publish = 10.0
+    monkeypatch.setattr(windows, "_PY_CALLS", calls)
+    calls.count("open_dsf")
+    ao = windows.AutoOrtho.__new__(windows.AutoOrtho)
+    ao._dsf_prefetch_scheduler = SimpleNamespace(shutdown=lambda: None)
+    ao._stream = None
+    ao.shutdown()
+    assert sent == [{"fuse_py_open_dsf": 1}]
+
+
+# -- WinFsp's options for an A/B replay -----------------------------------------
+
+
+def test_windows_options_are_unchanged_by_default(windows):
+    options = windows.fuse_option_profiles_by_os(False, "z_ao")
+    assert set(options) == {"nothreads", "foreground", "allow_other",
+                            "VolumeName", "FileSystemName"}
+
+
+def test_switches_set_winfsp_threads_and_file_info_timeout(monkeypatch):
+    module = _load(monkeypatch, "windows", {
+        "AO_FUSE_THREAD_COUNT": "96", "AO_FUSE_FILE_INFO_TIMEOUT_MS": "1000",
+    })
+    options = module.fuse_option_profiles_by_os(False, "z_ao")
+    assert options["ThreadCount"] == 96 and options["FileInfoTimeout"] == 1000
+
+
+@pytest.mark.parametrize("env", [
+    {"AO_FUSE_THREAD_COUNT": "lots"}, {"AO_FUSE_THREAD_COUNT": "0"},
+    {"AO_FUSE_THREAD_COUNT": "5000"}, {"AO_FUSE_FILE_INFO_TIMEOUT_MS": "-2"},
+])
+def test_bad_switch_values_are_ignored(windows, env):
+    assert windows._winfsp_ab_options(env, WINFSP_DLL) == {}
+
+
+def test_switches_need_winfsp(windows):
+    env = {"AO_FUSE_THREAD_COUNT": "96"}
+    assert windows._winfsp_ab_options(env, r"C:\Program Files\Dokan\dokanfuse2.dll") == {}
+    assert windows._winfsp_ab_options(env, WINFSP_DLL) == {"ThreadCount": 96}
+    assert windows._winfsp_ab_options({"AO_FUSE_FILE_INFO_TIMEOUT_MS": "-1"}, WINFSP_DLL) == {
+        "FileInfoTimeout": -1}
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin"])
+def test_switches_do_nothing_off_windows(monkeypatch, system):
+    module = _load(monkeypatch, system, {"AO_FUSE_THREAD_COUNT": "96"})
+    options = module.fuse_option_profiles_by_os(False, "z_ao")
+    assert "ThreadCount" not in options and "FileInfoTimeout" not in options
+
+
+# -- what mfusepy hands WinFsp ----------------------------------------------------
+
+
+def _operations_slots(module, ops):
+    """The non-empty fields of the fuse_operations mfusepy builds for ``ops``."""
+    import ctypes
+
+    mfusepy = sys.modules[module.FUSE.__module__]
+    seen = set()
+
+    def fake_main(argc, argv, pointer, size, ctx):
+        struct = pointer.contents
+        for name, *_ in mfusepy.fuse_operations._fields_:
+            value = getattr(struct, name)
+            if value and ctypes.cast(value, ctypes.c_void_p).value:
+                seen.add(name)
+        return 0
+
+    real = mfusepy.fuse_main_real
+    mfusepy.fuse_main_real = fake_main
+    try:
+        mfusepy.FUSE(ops, "Z:\\not-mounted", foreground=True)
+    finally:
+        mfusepy.fuse_main_real = real
+    return seen
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="WinFsp's layout")
+@pytest.mark.parametrize("env, readlink", [({}, False), ({"AO_FUSE_READLINK": "1"}, True)])
+def test_mfusepy_gives_winfsp_no_readlink(monkeypatch, env, readlink):
+    try:
+        module = _load(monkeypatch, "windows", env, stub=False)
+    except (ImportError, OSError, EnvironmentError) as exc:
+        pytest.skip(f"mfusepy does not load here: {exc}")
+    ao = module.AutoOrtho.__new__(module.AutoOrtho)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # use_ns, on a bare instance
+        slots = _operations_slots(module, ao)
+    assert {"getattr", "open", "read", "readdir"} <= slots
+    # mfusepy's readlink field is WinFsp's getdir slot, and its getdir field
+    # WinFsp's readlink slot: neither may hold a readlink unless asked for.
+    assert ("readlink" in slots) is readlink
+    assert "getdir" not in slots
