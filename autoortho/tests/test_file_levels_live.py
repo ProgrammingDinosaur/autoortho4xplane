@@ -631,9 +631,17 @@ def test_the_hold_owner_names_the_image_zoom():
     assert getortho.Chunk._store_hold_owner(SimpleNamespace(tile_id=None, zoom=14)) is None
 
 
-def test_the_base_zoom_is_the_chunks_own_predicate(monkeypatch):
-    monkeypatch.setattr(getortho.Chunk, "_is_base_chunk", lambda self: self.zoom == 13)
-    assert getortho._is_base_zoom(13) and not getortho._is_base_zoom(12)
+def test_the_chunks_base_predicate_is_the_base_zoom(monkeypatch):
+    """One rule for both (item 6 owns it): a chunk is a base image when its
+    zoom is a base zoom, so consumption and the store never disagree."""
+    monkeypatch.setattr(getortho, "_is_base_zoom", lambda zoom: int(zoom) == 11)
+
+    class _Zoom:
+        def __init__(self, zoom):
+            self.zoom = zoom
+
+    assert getortho.Chunk._is_base_chunk(_Zoom(11))
+    assert not getortho.Chunk._is_base_chunk(_Zoom(13))
 
 
 # ---------------------------------------------------------------- the switches
