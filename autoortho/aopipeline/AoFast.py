@@ -40,6 +40,8 @@ MAX_LEVELS = 24
 MAX_ROWS = 64
 MOUNTS = 32
 TABLES = 32
+STAT_MAX = 256  # AOFAST_STAT_MAX
+FOLDERS = 512  # AOFAST_FOLDERS, per mount
 ENV_LIB = "AO_TEST_AOFAST_LIB"
 
 
@@ -205,6 +207,10 @@ class NativeReads:
         self.opens_supported = hasattr(lib, "aofast_open_attach")
         if self.opens_supported:
             self._declare_opens(lib, register_args)
+        # Folder getattrs answered natively (aofast 1.4.0).
+        self.folders_supported = self.opens_supported and hasattr(lib, "aofast_folder_put")
+        if self.folders_supported:
+            self._declare_folders(lib)
         # Season tables in the library's entries: id(table) -> [entry, opens
         # using it, the table (kept so its id stays its own)].
         self._tables = {}
@@ -249,6 +255,17 @@ class NativeReads:
         bind.argtypes = [c_uint64, c_wchar_p if sys.platform == "win32" else c_char_p] + register_args
         bind.restype = c_int32
         self._bind = bind
+
+    @staticmethod
+    def _declare_folders(lib):
+        lib.aofast_folder_put.argtypes = [c_int32, c_char_p, c_char_p, c_int32, c_int64]
+        lib.aofast_folder_put.restype = c_int32
+        lib.aofast_folder_find.argtypes = [c_int32, c_char_p, c_void_p, c_int32]
+        lib.aofast_folder_find.restype = c_int32
+        lib.aofast_folder_clear.argtypes = [c_int32]
+        lib.aofast_folder_clear.restype = None
+        lib.aofast_folder_stats.argtypes = [POINTER(c_int64), POINTER(c_int64)]
+        lib.aofast_folder_stats.restype = None
 
     # -- install ----------------------------------------------------------
 
@@ -511,7 +528,40 @@ class NativeReads:
     def open_stats(self) -> dict:
         out = OpenStats()
         self._lib.aofast_get_open_stats(ctypes.byref(out))
-        return {name: int(getattr(out, name)) for name, _t in OpenStats._fields_}
+        stats = {name: int(getattr(out, name)) for name, _t in OpenStats._fields_}
+        stats.update(self.folder_stats())
+        return stats
+
+    # -- folders (aofast 1.4.0) ----------------------------------------------
+
+    def folder_put(self, mount: int, path: str, st: bytes, keep_s: float) -> bool:
+        """Let the mount's getattr answer folder ``path`` with ``st`` (the
+        struct stat mfusepy filled from Python's answer) for ``keep_s``."""
+        if not self.folders_supported:
+            return False
+        data = bytes(st)
+        return bool(self._lib.aofast_folder_put(
+            int(mount), _path_bytes(path), data, len(data), int(keep_s * 1e9)))
+
+    def folder_find(self, mount: int, path: str, size: int = STAT_MAX):
+        """The struct stat a getattr of ``path`` gets natively, or None."""
+        if not self.folders_supported:
+            return None
+        buf = ctypes.create_string_buffer(int(size))
+        n = self._lib.aofast_folder_find(int(mount), _path_bytes(path), buf, int(size))
+        return buf.raw[:n] if n > 0 else None
+
+    def folder_clear(self, mount: int) -> None:
+        if self.folders_supported:
+            self._lib.aofast_folder_clear(int(mount))
+
+    def folder_stats(self) -> dict:
+        """``folder_getattrs`` answered natively, ``folders`` kept now."""
+        if not self.folders_supported:
+            return {"folder_getattrs": 0, "folders": 0}
+        answered, kept = c_int64(), c_int64()
+        self._lib.aofast_folder_stats(ctypes.byref(answered), ctypes.byref(kept))
+        return {"folder_getattrs": int(answered.value), "folders": int(kept.value)}
 
     def mark_verified(self, handle, rows) -> bool:
         bits = 0

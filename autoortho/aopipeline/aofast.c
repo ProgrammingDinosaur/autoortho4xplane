@@ -140,8 +140,13 @@ AOFAST_API int32_t aofast_attach(aofast_read_fn python_read) {
     return -1;
 }
 
+static void folders_drop(int32_t mount);
+
 AOFAST_API void aofast_detach(int32_t mount) {
-    if (mount >= 0 && mount < AOFAST_MOUNTS) STORE(&g_python_read[mount], NULL);
+    if (mount >= 0 && mount < AOFAST_MOUNTS) {
+        folders_drop(mount);
+        STORE(&g_python_read[mount], NULL);
+    }
 }
 
 /* ------------------------------------------------------------------------
@@ -811,6 +816,11 @@ static SRWLOCK g_notes_lock = SRWLOCK_INIT;
   #define ROWS_WRITE_END() ReleaseSRWLockExclusive(&g_rows_lock)
   #define NOTES_LOCK() AcquireSRWLockExclusive(&g_notes_lock)
   #define NOTES_UNLOCK() ReleaseSRWLockExclusive(&g_notes_lock)
+static SRWLOCK g_folders_lock = SRWLOCK_INIT;
+  #define FOLDERS_READ() AcquireSRWLockShared(&g_folders_lock)
+  #define FOLDERS_READ_END() ReleaseSRWLockShared(&g_folders_lock)
+  #define FOLDERS_WRITE() AcquireSRWLockExclusive(&g_folders_lock)
+  #define FOLDERS_WRITE_END() ReleaseSRWLockExclusive(&g_folders_lock)
 static int64_t thread_id(void) { return (int64_t)GetCurrentThreadId(); }
 
 AOFAST_API int64_t aofast_now_ns(void) {
@@ -834,6 +844,11 @@ static pthread_mutex_t g_notes_lock = PTHREAD_MUTEX_INITIALIZER;
   #define ROWS_WRITE_END() pthread_rwlock_unlock(&g_rows_lock)
   #define NOTES_LOCK() pthread_mutex_lock(&g_notes_lock)
   #define NOTES_UNLOCK() pthread_mutex_unlock(&g_notes_lock)
+static pthread_rwlock_t g_folders_lock = PTHREAD_RWLOCK_INITIALIZER;
+  #define FOLDERS_READ() pthread_rwlock_rdlock(&g_folders_lock)
+  #define FOLDERS_READ_END() pthread_rwlock_unlock(&g_folders_lock)
+  #define FOLDERS_WRITE() pthread_rwlock_wrlock(&g_folders_lock)
+  #define FOLDERS_WRITE_END() pthread_rwlock_unlock(&g_folders_lock)
 static int64_t thread_id(void) { return (int64_t)(uintptr_t)pthread_self(); }
 
 AOFAST_API int64_t aofast_now_ns(void) {
@@ -1018,6 +1033,134 @@ AOFAST_API void aofast_ready_clear(void) {
     ROWS_WRITE_END();
 }
 
+/* -- folders (OrthoStreamXP gap plan, round 2, segment A) ----------------- */
+
+#define FOLDER_SLOTS (AOFAST_FOLDERS * 2)  /* a power of two, at most half full */
+#define FOLDER_MASK (FOLDER_SLOTS - 1)
+
+typedef struct {
+    int64_t deadline_ns;  /* answered here until then (aofast_now_ns) */
+    uint32_t hash;
+    int32_t st_size;      /* 0: an empty slot */
+    char path[AOFAST_PATH_MAX];
+    unsigned char st[AOFAST_STAT_MAX];
+} folder_t;
+
+/* One table per mount, from its first put on; changed under the write lock.
+ * The counts are read without the lock to skip a mount that keeps none. */
+static folder_t *g_folders[AOFAST_MOUNTS];
+static int32_t g_folder_count[AOFAST_MOUNTS];  /* atomic */
+static int64_t g_folder_answers, g_folders_kept;
+
+/* The slot of a path, or -1. Under either lock. A table is at most half
+ * full, so the search ends. */
+static int32_t folder_position(const folder_t *slots, const char *path, size_t length,
+                               uint32_t hash) {
+    for (uint32_t i = hash & FOLDER_MASK;; i = (i + 1) & FOLDER_MASK) {
+        const folder_t *f = &slots[i];
+        if (f->st_size == 0) return -1;
+        if (f->hash == hash && memcmp(f->path, path, length + 1) == 0) return (int32_t)i;
+    }
+}
+
+/* Under the write lock. */
+static void folders_empty(int32_t mount) {
+    if (g_folders[mount] != NULL) memset(g_folders[mount], 0, FOLDER_SLOTS * sizeof(folder_t));
+    SUB(&g_folders_kept, LOAD(&g_folder_count[mount]));
+    STORE(&g_folder_count[mount], 0);
+}
+
+static void folders_drop(int32_t mount) {
+    if (mount < 0 || mount >= AOFAST_MOUNTS) return;
+    FOLDERS_WRITE();
+    folders_empty(mount);
+    FOLDERS_WRITE_END();
+}
+
+AOFAST_API int32_t aofast_folder_put(int32_t mount, const char *path, const void *st,
+                                     int32_t st_size, int64_t keep_ns) {
+    size_t length = 0;
+    if (mount < 0 || mount >= AOFAST_MOUNTS || path == NULL || st == NULL) return 0;
+    if (st_size <= 0 || st_size > AOFAST_STAT_MAX || keep_ns <= 0) return 0;
+    uint32_t hash = hash_path(path, &length);
+    if (length == 0) return 0;
+    int64_t deadline = aofast_now_ns() + keep_ns;
+    int32_t ok = 0;
+    FOLDERS_WRITE();
+    folder_t *slots = g_folders[mount];
+    if (slots == NULL) {
+        slots = (folder_t *)calloc(FOLDER_SLOTS, sizeof(folder_t));
+        g_folders[mount] = slots;
+    }
+    if (slots != NULL) {
+        int32_t at = folder_position(slots, path, length, hash);
+        if (at < 0 && LOAD(&g_folder_count[mount]) >= AOFAST_FOLDERS) {
+            folders_empty(mount);  /* full: start over, as Python's memory does */
+        }
+        if (at < 0) {
+            uint32_t i = hash & FOLDER_MASK;
+            while (slots[i].st_size != 0) i = (i + 1) & FOLDER_MASK;
+            at = (int32_t)i;
+            slots[at].hash = hash;
+            memcpy(slots[at].path, path, length + 1);
+            ADD(&g_folder_count[mount], 1);
+            ADD(&g_folders_kept, 1);
+        }
+        folder_t *f = &slots[at];
+        memcpy(f->st, st, (size_t)st_size);
+        f->st_size = st_size;
+        f->deadline_ns = deadline;
+        ok = 1;
+    }
+    FOLDERS_WRITE_END();
+    return ok;
+}
+
+/* Copy a kept folder's struct stat to `st` (`cap` bytes of room): the bytes
+ * copied, or 0. */
+static int32_t folder_copy(int32_t mount, const char *path, void *st, int32_t cap) {
+    size_t length;
+    if (LOAD(&g_folder_count[mount]) == 0) return 0;
+    uint32_t hash = hash_path(path, &length);
+    if (length == 0) return 0;
+    int64_t now = aofast_now_ns();
+    int32_t copied = 0;
+    FOLDERS_READ();
+    const folder_t *slots = g_folders[mount];
+    if (slots != NULL) {
+        int32_t at = folder_position(slots, path, length, hash);
+        if (at >= 0 && slots[at].deadline_ns > now && slots[at].st_size <= cap) {
+            memcpy(st, slots[at].st, (size_t)slots[at].st_size);
+            copied = slots[at].st_size;
+        }
+    }
+    FOLDERS_READ_END();
+    return copied;
+}
+
+AOFAST_API int32_t aofast_folder_find(int32_t mount, const char *path, void *st,
+                                      int32_t st_size) {
+    if (mount < 0 || mount >= AOFAST_MOUNTS || path == NULL || st == NULL || st_size <= 0) {
+        return 0;
+    }
+    return folder_copy(mount, path, st, st_size);
+}
+
+AOFAST_API void aofast_folder_clear(int32_t mount) { folders_drop(mount); }
+
+AOFAST_API void aofast_folder_stats(int64_t *answered, int64_t *folders) {
+    if (answered != NULL) *answered = LOAD(&g_folder_answers);
+    if (folders != NULL) *folders = LOAD(&g_folders_kept);
+}
+
+/* A getattr of a folder Python put here: 1 when `st` holds the answer. The
+ * buffer FUSE gives is the struct stat Python's copy was made from. */
+static int answer_folder(int32_t mount, const char *path, void *st) {
+    if (folder_copy(mount, path, st, AOFAST_STAT_MAX) == 0) return 0;
+    ADD(&g_folder_answers, 1);
+    return 1;
+}
+
 /* -- the notes ------------------------------------------------------------ */
 
 /* Places hints may not take, so that a release finds room. */
@@ -1075,6 +1218,7 @@ AOFAST_API int32_t aofast_open_attach(int32_t mount, int32_t flags_offset,
     open_mount_t *m = &g_open[mount];
     STORE(&m->enabled, 0);
     m->st_size = 0;
+    folders_drop(mount);  /* a new mount starts with none */
     STORE(&m->getattr_fn, getattr_fn);
     STORE(&m->fgetattr_fn, fgetattr_fn);
     STORE(&m->open_fn, open_fn);
@@ -1148,10 +1292,13 @@ AOFAST_API int64_t aofast_slot_size(uint64_t handle) {
     return size;
 }
 
-/* Answer from the open's own size, or else from the table. 0: ask Python. */
+/* Answer from the open's own size, or else from the table, or else from the
+ * folders Python put here (whether or not textures are answered here now).
+ * 0: ask Python. */
 static int answer_getattr(int32_t mount, const char *path, void *st, void *fi) {
     open_mount_t *m = &g_open[mount];
-    if (st == NULL || path == NULL || !LOAD(&m->enabled)) return 0;
+    if (st == NULL || path == NULL) return 0;
+    if (!LOAD(&m->enabled)) return answer_folder(mount, path, st);
     int trace = LOAD(&g_open_trace);
     int64_t started = trace ? aofast_now_ns() : 0;
     int64_t size = -1, row_size = -1;
@@ -1164,7 +1311,7 @@ static int answer_getattr(int32_t mount, const char *path, void *st, void *fi) {
     if ((size < 0 || trace) && aofast_ready_find(path, &row_size, &id) && size < 0) {
         size = row_size;
     }
-    if (size < 0) return 0;
+    if (size < 0) return answer_folder(mount, path, st);
     unsigned char *out = (unsigned char *)st;
     memcpy(out, m->st, (size_t)m->st_size);
     memcpy(out + m->size_offset, &size, sizeof size);

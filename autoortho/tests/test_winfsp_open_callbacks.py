@@ -269,3 +269,99 @@ def test_folders_list_stat_and_walk_without_folder_callbacks(mfusepy, fuse_modul
                           "terrain", "textures"]
         with open(os.path.join(mountpoint, *FILES["dds"].split("/")), "rb") as f:
             assert f.read() == b"x" * 64
+
+
+# -- folder getattrs answered natively (aofast 1.4.0) ------------------------------
+
+FOLDERS = ("/", "/textures", "/terrain", "/Earth nav data", "/Earth nav data/+40-080")
+
+
+def _bare_autoortho(fuse_module, mfusepy, root):
+    """AutoOrtho's own getattr for the folders, without __init__."""
+    import re
+    ao = fuse_module.AutoOrtho.__new__(fuse_module.AutoOrtho)
+    ao.root = os.path.abspath(root)
+    ao.dds_re = re.compile(r".*/(\d+)[-_](\d+)[-_]((?!ZL)\S*)(\d{2}).dds")
+    ao.dsf_re = re.compile(r".*/[-+]\d+[-+]\d+.dsf")
+    ao._negative_getattr_cache = collections.OrderedDict()
+    ao._negative_getattr_cache_max = 16384
+    ao._negative_getattr_cache_lock = threading.Lock()
+    ao._stream = None
+    ao._read_trace = None
+    ao._folder_attrs_s = fuse_module._folder_attrs_seconds()
+    ao._folder_attrs = {}
+    ao.use_ns = False  # as AutoOrtho's mount: times in seconds
+    ao._fuse_module = mfusepy
+    return ao
+
+
+def _listing(mountpoint):
+    return (
+        sorted(os.listdir(mountpoint)),
+        os.listdir(os.path.join(mountpoint, "textures")),
+        [e.name for e in os.scandir(os.path.join(mountpoint, "terrain"))],
+        stat.S_ISDIR(os.stat(os.path.join(mountpoint, "Earth nav data", "+40-080")).st_mode),
+        sorted(os.path.relpath(d, mountpoint) for d, _, _ in os.walk(mountpoint)),
+    )
+
+
+def test_folders_answered_natively_list_stat_and_walk_the_same(mfusepy, fuse_module, tmp_path,
+                                                               monkeypatch):
+    from autoortho.aopipeline import AoFast
+    native = AoFast.load(os.environ.get(AoFast.ENV_LIB) or None)
+    if native is None or not native.folders_supported:
+        pytest.skip("aopipeline library without native folder getattrs (aofast 1.4.0)")
+    on = fuse_module._NATIVE_FOLDER_GETATTR  # AO_NATIVE_FOLDER_GETATTR=0: off
+    as_autoortho, _, _ = _operations(mfusepy, fuse_module)
+    root = _root(tmp_path / "root")
+    ao = _bare_autoortho(fuse_module, mfusepy, root)
+
+    class FoldersAsAutoOrtho(as_autoortho):
+        def getattr(self, path, fh=None):
+            if path in FOLDERS:
+                self.note("getattr", path)
+                attrs = dict(ao.getattr(path))
+                for key in ("st_atime", "st_mtime", "st_ctime"):  # this mount's are in ns
+                    attrs[key] = int(attrs[key] * 1e9)
+                return attrs
+            return super().getattr(path, fh)
+
+    real_main = mfusepy.fuse_main_real
+
+    def fuse_main_real(argc, argv, ops_pointer, size, ctx):
+        struct = ops_pointer.contents
+        mount = native.install(struct)
+        assert mount >= 0
+        assert native.install_opens(mount, struct, mfusepy.fuse_file_info.flags.offset,
+                                    lambda path, handle: 0)
+        ao._native, ao._native_mount, ao._native_folders = native, mount, on
+        try:
+            return real_main(argc, argv, ops_pointer, size, ctx)
+        finally:
+            ao._native_folders = False
+            native.uninstall(mount)
+
+    native.set_fh_offset(mfusepy.fuse_file_info.fh.offset)
+    monkeypatch.setattr(mfusepy, "fuse_main_real", fuse_main_real)
+    ops = FoldersAsAutoOrtho(root)
+    mountpoint = str(tmp_path / "mnt")
+    answered = native.folder_stats()["folder_getattrs"]
+    with _mounted(mfusepy, ops, mountpoint):
+        listings = [_listing(mountpoint) for _ in range(3)]
+        times = [os.stat(os.path.join(mountpoint, "textures")).st_mtime for _ in range(3)]
+        asked = ops.take()
+    real = os.stat(os.path.join(root, "textures")).st_mtime
+    assert all(abs(t - real) < 1e-3 for t in times), (times, real)
+    answered = native.folder_stats()["folder_getattrs"] - answered
+    assert listings[0] == listings[1] == listings[2] == (
+        ["Earth nav data", "terrain", "textures"], ["24000_16000_BI16.dds"],
+        ["24000_16000_BI16.ter"], True,
+        [".", "Earth nav data", os.path.join("Earth nav data", "+40-080"), "terrain", "textures"],
+    )
+    python = {path: asked.get(("getattr", path), 0) for path in FOLDERS}
+    if on:
+        assert answered > 0
+        assert all(n <= 1 for n in python.values()), python  # each once at most
+    else:
+        assert answered == 0
+        assert all(n >= 3 for n in python.values()), python
