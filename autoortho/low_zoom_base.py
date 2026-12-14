@@ -27,8 +27,11 @@ _CHUNK_NAME = re.compile(r"^-?\d+_-?\d+_(\d+)_[^.]+\.jpe?g$", re.IGNORECASE)
 # ZL16 texture, ZL14 for a ZL18 one), downloaded for it, and keeps ZL12 and
 # coarser only.
 ZL12_BASE_ENV = "AO_ZL12_BASE"
-# The coarsest zoom kept under that switch.
+# The finest zoom kept under that switch.
 ZL12 = 12
+# The zoom of the four images a ZL16 texture's base level is built from: the
+# base keeps at least these, whatever the config says.
+BASE_ZOOM = 13
 
 
 def zl12_base():
@@ -39,10 +42,20 @@ def zl12_base():
 
 def base_max_zoom(configured):
     """The finest zoom of the base images: ``[streaming]
-    low_zoom_base_max_zoom`` (13: the four ZL13 images of a ZL16 texture),
-    at most 12 under ``AO_ZL12_BASE``."""
+    low_zoom_base_max_zoom``, never below 13 (:data:`BASE_ZOOM`, the four
+    images a ZL16 texture's base level is built from); at most 12 under
+    ``AO_ZL12_BASE``.
+
+    The floor holds for configs that still say 12: the default until 3.6.0,
+    written into every full config before 3.2.0 and never offered in the
+    settings window, so a 12 there is not a choice. Below 13 the images the
+    base is built from would be neither kept nor safe from consumption, and
+    every base level would need the network again once its file was gone.
+    """
     configured = int(configured)
-    return min(configured, ZL12) if zl12_base() else configured
+    if zl12_base():
+        return min(configured, ZL12)
+    return max(configured, BASE_ZOOM)
 
 
 def chunk_zoom(filename):

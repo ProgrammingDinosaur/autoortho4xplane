@@ -12879,7 +12879,8 @@ def _account_download(chunk, request):
       finer covering the image being in memory or in the image store when
       it started (``_finer_images_in_hand``): ``dl_derivable_chunks``,
       ``dl_derivable_bytes``, ``dl_derivable_chunks:<purpose>:z<zoom>`` and
-      ``dl_derivable_bytes:<purpose>:z<zoom>``;
+      ``dl_derivable_bytes:<purpose>:z<zoom>``; those the store decides
+      are counted by ``_derivable_lookups``, off this thread;
     * the chunk latency, from the first attempt of this download to its
       bytes, retries and backoffs included (the local queue before the first
       attempt is not): a histogram by lane, phase and zoom
@@ -12904,10 +12905,10 @@ def _account_download(chunk, request):
             f"dl_bytes:{purpose}:z{zoom}": nbytes,
         }
         if getattr(chunk, "_finer_in_hand", False):
-            counts["dl_derivable_chunks"] = 1
-            counts["dl_derivable_bytes"] = nbytes
-            counts[f"dl_derivable_chunks:{purpose}:z{zoom}"] = 1
-            counts[f"dl_derivable_bytes:{purpose}:z{zoom}"] = nbytes
+            _add_derivable(counts, purpose, zoom, nbytes)
+        elif getattr(chunk, "_finer_lookup", None) is not None:
+            # The image store answers off this thread (_DerivableLookups).
+            _derivable_lookups.finished(chunk._finer_lookup, purpose, zoom, nbytes)
         started = getattr(chunk, "starttime", 0)
         if started:
             ms = max(0.0, time.time() - started) * 1000.0
@@ -12966,17 +12967,22 @@ def _chunk_in_hand(chunk):
 
 
 def _finer_images_in_hand(chunk):
-    """Whether the four images one zoom finer covering ``chunk`` are in
-    memory (its tile's chunk grid) or in the image store, so halving them
-    would have given its pixels (``dl_derivable_*``). Never for the finest
-    zoom of its texture. Statistics only: never raises, never downloads,
-    and looks in the store only when memory does not have them all (one
-    indexed range read of four rows)."""
+    """Whether the four images one zoom finer covering ``chunk`` were at
+    hand when its download began, so halving them would have given its
+    pixels (``dl_derivable_*``). Never for the finest zoom of its texture.
+
+    Returns ``(True, None)`` when its tile's chunk grid in memory has all
+    four; ``(False, lookup)`` when the image store must say for the rest,
+    which ``_derivable_lookups`` answers off the download thread
+    (``_DerivableLookups``); ``(False, None)`` otherwise. On the download
+    thread this costs a few dictionary reads: statistics only, it never
+    raises and never downloads.
+    """
     try:
         top_zoom = getattr(chunk, "top_zoom", None)
         zoom = int(chunk.zoom)
         if top_zoom is None or zoom >= int(top_zoom):
-            return False
+            return False, None
         finer = zoom + 1
         missing = download_ledger.finer_keys(chunk.col, chunk.row)
         tile_id = getattr(chunk, "tile_id", None)
@@ -12986,13 +12992,147 @@ def _finer_images_in_hand(chunk):
         if isinstance(grid, ChunkGrid):
             missing = tuple(k for k in missing if not _chunk_in_hand(grid.peek(*k)))
             if not missing:
-                return True
-        store = chunk_store.store_for(getattr(chunk, "cache_dir", None))
-        if store is None:
-            return False
-        return len(store.contains_many(chunk.maptype, finer, missing)) == len(missing)
+                return True, None
+        if not chunk_store.enabled():
+            return False, None
+        return False, _derivable_lookups.ask(
+            getattr(chunk, "cache_dir", None), chunk.maptype, finer, missing
+        )
     except Exception:
-        return False
+        return False, None
+
+
+class _DerivableLookup:
+    """One download's question to the image store: are ``keys`` at
+    ``zoom`` there? ``found`` is None until ``_DerivableLookups`` answers."""
+
+    __slots__ = ("cache_dir", "maptype", "zoom", "keys", "found")
+
+    def __init__(self, cache_dir, maptype, zoom, keys):
+        self.cache_dir = cache_dir
+        self.maptype = maptype
+        self.zoom = int(zoom)
+        self.keys = tuple(keys)
+        self.found = None
+
+
+class _DerivableLookups:
+    """The image-store half of ``_finer_images_in_hand``, off the download
+    threads (``dl_derivable_*``, OrthoStreamXP gap plan, items 7 and 10).
+
+    A download whose four finer images were not all in memory queues its
+    lookup when it starts (``ask``) and its size when it ends
+    (``finished``). One thread answers the queued lookups about ``BATCH_S``
+    after they come, in batches: one ``contains_many`` per store, map type
+    and zoom for all of them. Then it counts the finished downloads whose
+    lookup found all four. An image that reaches the store within that
+    delay after the download began counts as at hand; nothing waits on the
+    answer. Beyond ``MAX_QUEUED`` lookups waiting, new ones are not asked
+    (``dl_derivable_lookups_dropped``).
+    """
+
+    BATCH_S = 0.05
+    MAX_QUEUED = 20000
+
+    def __init__(self, threaded=True):
+        self._threaded = threaded
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._asked = []
+        self._finished = []
+        self._thread = None
+
+    def ask(self, cache_dir, maptype, zoom, keys):
+        if not cache_dir:
+            return None
+        lookup = _DerivableLookup(cache_dir, maptype, zoom, keys)
+        with self._lock:
+            dropped = len(self._asked) >= self.MAX_QUEUED
+            if not dropped:
+                self._asked.append(lookup)
+                self._start_locked()
+        if dropped:
+            bump("dl_derivable_lookups_dropped")
+            return None
+        self._wake.set()
+        return lookup
+
+    def finished(self, lookup, purpose, zoom, nbytes):
+        with self._lock:
+            self._finished.append((lookup, purpose, int(zoom), int(nbytes)))
+            self._start_locked()
+        self._wake.set()
+
+    def _start_locked(self):
+        if not self._threaded or self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="derivable-lookups", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            self._wake.wait()
+            time.sleep(self.BATCH_S)  # let a batch gather
+            self._wake.clear()
+            self.run_once()
+
+    def run_once(self):
+        """Answer what is queued and send the counts it decides."""
+        try:
+            counts = self.drain()
+            if counts:
+                due = _dl_counts.add(counts, time.monotonic())
+                if due:
+                    bump_many(due)
+        except Exception as exc:
+            log.debug(f"Derivable lookups failed: {exc}")
+
+    def drain(self):
+        """Answer the queued lookups, and return the ``dl_derivable_*``
+        counts of the finished downloads that have their answer."""
+        with self._lock:
+            asked, self._asked = self._asked, []
+        groups = {}
+        for lookup in asked:
+            groups.setdefault(
+                (lookup.cache_dir, lookup.maptype, lookup.zoom), []
+            ).append(lookup)
+        for (cache_dir, maptype, zoom), lookups in groups.items():
+            try:
+                store = chunk_store.store_for(cache_dir)
+                present = (
+                    store.contains_many(
+                        maptype, zoom, {k for lookup in lookups for k in lookup.keys}
+                    )
+                    if store is not None else set()
+                )
+            except Exception:
+                present = set()
+            for lookup in lookups:
+                lookup.found = all(k in present for k in lookup.keys)
+        with self._lock:
+            finished, self._finished = self._finished, []
+            self._finished.extend(f for f in finished if f[0].found is None)
+        counts = {}
+        for lookup, purpose, zoom, nbytes in finished:
+            if lookup.found:
+                _add_derivable(counts, purpose, zoom, nbytes)
+        return counts
+
+
+def _add_derivable(counts, purpose, zoom, nbytes):
+    for name, n in (
+        ("dl_derivable_chunks", 1),
+        ("dl_derivable_bytes", nbytes),
+        (f"dl_derivable_chunks:{purpose}:z{zoom}", 1),
+        (f"dl_derivable_bytes:{purpose}:z{zoom}", nbytes),
+    ):
+        counts[name] = counts.get(name, 0) + n
+
+
+_derivable_lookups = _DerivableLookups()
 
 
 def _note_download_wanted(row, col, tilename_zoom, width, mip, tail=False):
@@ -13026,6 +13166,11 @@ def _settle_download_ledger(now=None, final=False):
         now = time.monotonic() if now is None else now
         settled = dl_ledger.settle(now, final=final)
         counts = _dl_counts.drain(now)
+        if final:
+            # The image store's answers still waiting (_DerivableLookups).
+            settled = dict(settled)
+            for name, n in _derivable_lookups.drain().items():
+                settled[name] = settled.get(name, 0) + n
         for name, n in settled.items():
             counts[name] = counts.get(name, 0) + n
         if counts and final:
@@ -13434,9 +13579,11 @@ class Chunk(object):
     
     # Parent tile ID for completion tracking (predictive DDS generation)
     tile_id = None
-    # The four images one zoom finer were at hand when this download began
-    # (_finer_images_in_hand, download accounting only).
+    # The four images one zoom finer were at hand when this download began,
+    # or the image store's lookup that says so (_finer_images_in_hand,
+    # download accounting only).
     _finer_in_hand = False
+    _finer_lookup = None
 
     serverlist=['a','b','c','d']
 
@@ -13857,7 +14004,7 @@ class Chunk(object):
         if not self.starttime:
             self.starttime = time.time()
             if download_ledger.ENABLED:
-                self._finer_in_hand = _finer_images_in_hand(self)
+                self._finer_in_hand, self._finer_lookup = _finer_images_in_hand(self)
 
         url, header, server, apple_token_generation = self._build_tile_url(idx)
         self.url = url
@@ -15264,17 +15411,56 @@ class Tile(object):
 
     def _unseal_green_mipmaps(self):
         """Mark lower mipmaps holding missing color unbuilt so the next read
-        composes them again from chunks that arrived since."""
+        composes them again from chunks that arrived since.
+
+        The base level and every coarser one are one group: those are halved
+        from the base, so when one of them holds missing color they are all
+        built again, from the base down (``_unseal_levels``).
+        """
         with self._lock:
-            levels = sorted(self._green_mipmaps)
-            for level in levels:
-                if level < len(self.dds.mipmap_list):
-                    self.dds.mipmap_list[level].retrieved = False
-        for level in levels:
-            self._forget_cached_image(level)
+            levels = set(self._green_mipmaps)
+        group = self._base_group(levels) if levels else ()
+        if group:
+            levels.update(group)
+            # This rebuild replaces the header chunk's (_rebuild_header_base).
+            self._header_painted_base = False
+        levels = sorted(levels)
+        self._unseal_levels(levels)
         if levels:
             bump("lower_mipmaps_unsealed_on_reopen", len(levels))
         return len(levels)
+
+    def _base_group(self, levels):
+        """The base level and every coarser one when ``levels`` holds one of
+        them, else nothing."""
+        dds = self.dds
+        if dds is None or not dds.mipmap_list:
+            return ()
+        last = len(dds.mipmap_list) - 1
+        base = min(self.base_mipmap, last)
+        if any(int(level) >= base for level in levels):
+            return range(base, last + 1)
+        return ()
+
+    def _unseal_levels(self, levels):
+        """Mark ``levels`` (above 0) unbuilt so the next read builds them
+        again: not retrieved, no cached image, and every row of their build
+        coordinators uncovered. A coordinator left complete answers the next
+        build at once, so the level would never be built again and its old
+        bytes would be served to the next open."""
+        dds = self.dds
+        if dds is None:
+            return
+        levels = [int(level) for level in levels if 0 < int(level) < len(dds.mipmap_list)]
+        with self._lock:
+            for level in levels:
+                dds.mipmap_list[level].retrieved = False
+        for level in levels:
+            self._forget_cached_image(level)
+            with self._mipmap_builds_guard:
+                coordinator = self._mipmap_builds.get(level)
+            if coordinator is not None:
+                coordinator.uncover(range(coordinator.total_rows))
 
     def _drain_deferred_healing(self, limit=2):
         with self._exact_row_lock:
@@ -18975,20 +19161,10 @@ class Tile(object):
             return False  # finer levels only: the base is not needed yet
         self._header_painted_base = False
         with self._lock:
-            levels = sorted(
-                level for level in self._green_mipmaps if level >= base
-            )
-            if base not in levels:
-                return False
-            for level in levels:
-                if level < len(dds.mipmap_list):
-                    dds.mipmap_list[level].retrieved = False
-        for level in levels:
-            self._forget_cached_image(level)
-            with self._mipmap_builds_guard:
-                coordinator = self._mipmap_builds.get(level)
-            if coordinator is not None:
-                coordinator.uncover(range(coordinator.total_rows))
+            painted = base in self._green_mipmaps
+        if not painted:
+            return False
+        self._unseal_levels(self._base_group((base,)))
         bump("base_level_rebuilt_after_header")
         return True
 
