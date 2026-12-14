@@ -250,9 +250,15 @@ def test_stretched_levels_and_shared_images_are_kept(recorder, monkeypatch):
 
 def test_the_base_zooms_follow_the_streaming_options(monkeypatch):
     flags = {"low_zoom_base": True}
+    zoom = {"low_zoom_base_max_zoom": 14}
+    monkeypatch.delenv("AO_ZL12_BASE", raising=False)
     monkeypatch.setattr(getortho.streaming_options, "flag", lambda name: flags[name])
-    monkeypatch.setattr(getortho.streaming_options, "number", lambda name: 12)
-    assert getortho._is_base_zoom(12) and not getortho._is_base_zoom(13)
+    monkeypatch.setattr(getortho.streaming_options, "number", lambda name: zoom[name])
+    assert getortho._is_base_zoom(14) and not getortho._is_base_zoom(15)
+    # Never below ZL13, the images a ZL16 texture's base is built from
+    # (low_zoom_base.base_max_zoom): an old config's 12 keeps them too.
+    zoom["low_zoom_base_max_zoom"] = 12
+    assert getortho._is_base_zoom(13) and not getortho._is_base_zoom(14)
     flags["low_zoom_base"] = False
     assert not getortho._is_base_zoom(12)
 
