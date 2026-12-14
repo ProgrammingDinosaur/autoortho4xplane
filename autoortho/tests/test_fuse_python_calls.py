@@ -10,6 +10,7 @@ On Windows the mount also offers no opendir or releasedir and keeps a
 folder's attributes for a second: a filter on some volumes opens the folder
 of every file opened through the mount point (segment A of texture opens).
 """
+import ctypes
 import importlib.util
 import os
 import re
@@ -51,7 +52,7 @@ def _load(monkeypatch, system, env=None, library=WINFSP_DLL, stub=True):
         ))
     monkeypatch.setattr(constants, "system_type", system)
     for name in ("AO_FUSE_READLINK", "AO_FUSE_THREAD_COUNT", "AO_FUSE_FILE_INFO_TIMEOUT_MS",
-                 "AO_FUSE_FOLDER_CALLBACKS", "AO_TRACE_READS"):
+                 "AO_FUSE_FOLDER_CALLBACKS", "AO_TRACE_READS", "AO_NATIVE_FOLDER_GETATTR"):
         monkeypatch.delenv(name, raising=False)
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
@@ -434,6 +435,123 @@ def test_kept_folder_answers_from_many_threads(windows, tmp_path):
     for thread in threads:
         thread.join()
     assert not errors and len(seen) == 16000 and all(seen)
+
+
+# -- folders answered natively (lever 2) -----------------------------------------
+
+
+@pytest.mark.parametrize("env, offered, on", [
+    ({}, False, True),
+    ({"AO_NATIVE_FOLDER_GETATTR": "0"}, False, False),
+    ({"AO_NATIVE_FOLDER_GETATTR": "1"}, False, True),
+    ({}, True, False),  # folder callbacks offered: Python answers every folder
+])
+def test_native_folder_getattr_switch(windows, env, offered, on):
+    assert windows._native_folder_getattr_on(env, offered) is on
+
+
+@pytest.mark.parametrize("system, env, on", [
+    ("windows", {}, True),
+    ("windows", {"AO_NATIVE_FOLDER_GETATTR": "0"}, False),
+    ("windows", {"AO_FUSE_FOLDER_CALLBACKS": "1"}, False),
+    ("windows", {"AO_TRACE_READS": "1"}, False),
+    ("linux", {}, False),
+    ("darwin", {}, False),
+])
+def test_native_folder_getattr_only_on_windows_by_default(monkeypatch, system, env, on):
+    module = _load(monkeypatch, system, env)
+    assert module._NATIVE_FOLDER_GETATTR is on
+
+
+class _Stat(ctypes.Structure):
+    _fields_ = [("st_mode", ctypes.c_uint32), ("st_size", ctypes.c_int64)]
+
+
+def _fill(st, attrs, use_ns=False):
+    for key in ("st_mode", "st_size"):
+        if key in attrs:
+            setattr(st, key, attrs[key])
+
+
+class _FolderNative:
+    def __init__(self, fail=False):
+        self.put, self.cleared, self.fail = [], [], fail
+
+    def folder_put(self, mount, path, st, keep_s):
+        if self.fail:
+            raise OSError("no library")
+        self.put.append((mount, path, st, keep_s))
+        return True
+
+    def folder_clear(self, mount):
+        self.cleared.append(mount)
+
+
+def _native_folders(module, root, native=None):
+    ao = _keeping(module, root)
+    ao._native_folders = True
+    ao._native = native or _FolderNative()
+    ao._native_mount = 5
+    ao._fuse_module = SimpleNamespace(c_stat=_Stat, set_st_attrs=_fill)
+    return ao
+
+
+def test_folders_python_answered_go_to_native_getattr(windows, tmp_path):
+    (tmp_path / "textures").mkdir()
+    (tmp_path / "plain.txt").write_bytes(b"x")
+    ao = _native_folders(windows, tmp_path)
+    attrs = ao.getattr("/textures")
+    ao.getattr("/plain.txt")
+    with pytest.raises(OSError):
+        ao.getattr("/gone")
+    [(mount, path, st, keep_s)] = ao._native.put
+    assert (mount, path, keep_s) == (5, "/textures", windows.NATIVE_FOLDER_S)
+    expected = _Stat()
+    _fill(expected, attrs)
+    assert st == bytes(expected)
+
+
+def test_changes_through_the_mount_clear_native_folders(windows, tmp_path):
+    (tmp_path / "a").mkdir()
+    ao = _native_folders(windows, tmp_path)
+    ao.getattr("/a")
+    ao.mkdir("/b", 0o755)
+    ao.rename("/b", "/c")
+    ao.rmdir("/c")
+    assert ao._native.cleared == [5, 5, 5]
+
+
+def test_a_change_during_the_stat_keeps_no_folder(windows, tmp_path, monkeypatch):
+    (tmp_path / "textures").mkdir()
+    ao = _native_folders(windows, tmp_path)
+    real_stat, real_lstat = os.stat, os.lstat
+
+    def changing(real):
+        def call(p, *args, **kwargs):
+            ao._forget_folders()
+            return real(p, *args, **kwargs)
+        return call
+
+    monkeypatch.setattr(os, "stat", changing(real_stat))
+    monkeypatch.setattr(os, "lstat", changing(real_lstat))
+    assert stat.S_ISDIR(ao.getattr("/textures")["st_mode"])
+    assert ao._native.put == [] and ao._folder_attrs == {}
+
+
+def test_a_native_folder_that_cannot_be_kept_fails_no_getattr(windows, tmp_path):
+    (tmp_path / "textures").mkdir()
+    ao = _native_folders(windows, tmp_path, _FolderNative(fail=True))
+    assert stat.S_ISDIR(ao.getattr("/textures")["st_mode"])
+    assert "/textures" in ao._folder_attrs  # the memory still answers
+
+
+def test_without_native_folders_nothing_is_put(windows, tmp_path):
+    (tmp_path / "textures").mkdir()
+    ao = _native_folders(windows, tmp_path)
+    ao._native_folders = False
+    ao.getattr("/textures")
+    ao.mkdir("/b", 0o755)
+    assert ao._native.put == [] and ao._native.cleared == []
 
 
 # -- WinFsp's options for an A/B replay -----------------------------------------

@@ -317,6 +317,8 @@ class _NativeOpens:
         "releases_queued": "native_releases_queued", "notes_dropped": "native_notes_dropped",
         "puts_refused": "native_ready_puts_refused", "misses_dds": "native_ready_misses_dds",
         "no_slot": "native_open_no_slot",
+        # Folder getattrs answered natively (_native_folder_getattr_on).
+        "folder_getattrs": "native_folder_getattr",
         # The ready table's cold rows (ReadyTable.counts).
         "cold_puts": "native_cold_puts", "cold_refused": "native_cold_refused",
         "cold_upgrades": "native_cold_upgrades", "cold_downgrades": "native_cold_downgrades",
@@ -556,6 +558,30 @@ def _folder_attrs_seconds(offered=None):
     """How long a mount keeps a folder's attributes (0: not at all)."""
     offered = _FOLDER_CALLBACKS_OFFERED if offered is None else offered
     return 0.0 if offered else FOLDER_ATTRS_S
+
+
+# Native folder getattrs (round 2, segment A, lever 2). A folder getattr
+# answered in Python still waits for the interpreter lock once per open. So
+# where the folder callbacks are not offered, a folder Python answered as a
+# folder is also put in aofast's table of the mount, with the struct stat
+# mfusepy fills from that answer, and the mount's native getattr answers it
+# for NATIVE_FOLDER_S: a texture open then reaches no Python callback at all.
+# Paths Python never answered as folders are never answered there. Needs the
+# native open's getattr (aofast 1.4.0); without it the memory above answers.
+# AO_NATIVE_FOLDER_GETATTR=0 turns it off.
+NATIVE_FOLDER_S = 10.0
+
+
+def _native_folder_getattr_on(environ=None, offered=None):
+    """Whether mounts hand the folders Python answered to native getattr."""
+    environ = os.environ if environ is None else environ
+    offered = _FOLDER_CALLBACKS_OFFERED if offered is None else offered
+    if offered:
+        return False
+    return str(environ.get("AO_NATIVE_FOLDER_GETATTR", "")).strip() != "0"
+
+
+_NATIVE_FOLDER_GETATTR = _native_folder_getattr_on()
 
 
 def _bump_stats(counts):
@@ -1363,6 +1389,11 @@ class AutoOrtho(Operations):
     # kept ones: path -> (monotonic deadline, attrs). Set up by __init__.
     _folder_attrs_s = 0.0
     _folder_attrs = None
+    # Whether folders go to native getattr too (_native_folder_getattr_on),
+    # and a count that changes with every change through the mount: a folder
+    # stat taken before one is kept nowhere.
+    _native_folders = False
+    _folder_gen = 0
 
     def __init__(self, root, cache_dir='.cache', *args, **kwargs):
         log.info(f"ROOT: {root}")
@@ -2128,6 +2159,7 @@ class AutoOrtho(Operations):
 
         if TRACE_READS:
             log.debug(f"GETATTR FULLPATH {full_path}")
+        generation = self._folder_gen  # a change after this: keep nothing
         try:
             # Through links where readlink is not offered (Windows).
             st = os.stat(full_path) if self._follow_links else os.lstat(full_path)
@@ -2160,18 +2192,40 @@ class AutoOrtho(Operations):
         )}
         if TRACE_READS:
             log.debug(f"GETATTR: ATTRS: {attrs}")
-        if folder and self._folder_attrs_s:
-            kept = self._folder_attrs
-            if len(kept) >= FOLDER_ATTRS_MAX:
-                kept.clear()
-            kept[path] = (time.monotonic() + self._folder_attrs_s, attrs)
+        if folder and generation == self._folder_gen:
+            if self._folder_attrs_s:
+                kept = self._folder_attrs
+                if len(kept) >= FOLDER_ATTRS_MAX:
+                    kept.clear()
+                kept[path] = (time.monotonic() + self._folder_attrs_s, attrs)
+            if self._native_folders:
+                self._put_native_folder(path, attrs)
+            if generation != self._folder_gen:
+                self._forget_folders()  # a change came between the check and here
         return attrs
+
+    def _put_native_folder(self, path, attrs):
+        """Let the mount's native getattr answer this folder with the
+        struct stat mfusepy fills from ``attrs``, for NATIVE_FOLDER_S."""
+        try:
+            module = self._fuse_module
+            st = module.c_stat()
+            module.set_st_attrs(st, attrs, use_ns=getattr(self, "use_ns", False))
+            self._native.folder_put(self._native_mount, path, bytes(st), NATIVE_FOLDER_S)
+        except Exception as exc:  # the memory above still answers
+            log.debug(f"Native folder getattr not kept for {path}: {exc}")
 
     def _forget_folders(self):
         """Drop the kept folder attributes once a change through the mount
         is done (before it, a getattr meanwhile could keep the old ones)."""
+        self._folder_gen += 1
         if self._folder_attrs:
             self._folder_attrs.clear()
+        if self._native_folders:
+            try:
+                self._native.folder_clear(self._native_mount)
+            except Exception as exc:
+                log.debug(f"Native folders not cleared: {exc}")
 
     def _getattr_redirected_dsf(self, redirect_path):
         """Get attributes for a DSF file redirected to global scenery.
@@ -2559,6 +2613,12 @@ class AutoOrtho(Operations):
         _start_native_drain(native)
 
     def _detach_native(self):
+        if self._native_folders:
+            self._native_folders = False
+            try:
+                self._native.folder_clear(self._native_mount)
+            except Exception:
+                pass  # the library empties them at detach too
         opens, self._native_opens = self._native_opens, None
         if opens is not None:
             opens.detach(self._native_mount)
@@ -2589,6 +2649,9 @@ class AutoOrtho(Operations):
             opens = _native_opens
         opens.attach(mount, self)
         self._native_opens = opens
+        if _NATIVE_FOLDER_GETATTR and getattr(native, "folders_supported", False):
+            self._native_folders = True
+            log.info(f"Native folder getattrs on for {self.root}")
 
     def _stat_template(self):
         """A texture's ``struct stat`` as mfusepy fills it."""
