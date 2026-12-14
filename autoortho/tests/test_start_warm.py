@@ -989,7 +989,17 @@ def test_a_start_build_is_never_a_live_build(monkeypatch):
     assert glue.start_job(object(), 0, getortho.PRIORITY_LIVE, 0, 45) == "job"
     assert seen["priority"] == getortho.PRIORITY_ROW_AHEAD
     assert seen["reason"] == "start" and seen["purpose"] == "start"
-    assert seen["chunk_priority"] == 0 and seen["rest_priority"] == 45
+    # Its rows never go ahead of a read's job's rows (behind the middle
+    # reads): asked for at 0 (a near read + 1 was 1), they go at the window's.
+    assert seen["chunk_priority"] == getortho.ROW_AHEAD_WINDOW_PRIORITY
+    assert seen["rest_priority"] == 45
+    # A planned level keeps its rank inside the warm's band.
+    assert glue.start_job(object(), 0, 2, 38, None) == "job"
+    assert seen["chunk_priority"] == 38 and seen["rest_priority"] is None
+    # A far texture's rows: after its own band's reads.
+    far = types.SimpleNamespace(_row_ahead_chunk_priority=lambda: 31)
+    assert glue.start_job(far, 0, 2, 1, 50) == "job"
+    assert seen["chunk_priority"] == 31
 
 
 def test_a_cancelled_start_build_never_runs():
@@ -1175,22 +1185,42 @@ def test_a_window_only_job_that_ends_leaves_the_rest_to_the_reads(level0_schedul
     assert 17 not in tile._read_ahead_zooms
 
 
-def test_a_reads_job_the_warm_made_whole_gets_its_lead_back(level0_scheduler):
+def test_the_warm_on_a_reads_job_keeps_its_lead_and_window(level0_scheduler):
     scheduler = level0_scheduler
     tile = _Level0Tile([])
     job = scheduler.start(tile, 0, priority=getortho.PRIORITY_ROW_AHEAD, chunk_priority=10,
                           max_lead=4, follow_reads=True, reason="read", read_front=0)
     glue = getortho._StartWarmGlue()
-    # The warm's request (build_level_ahead): whole, more urgent.
+    # The warm's request (build_level_ahead): whole and at 1, it streamed the
+    # whole level ahead of the other textures' middle reads. The job stays
+    # the read's: its lead behind the reads and its rows' priority.
     assert scheduler.start(tile, 0, priority=1, chunk_priority=1, rest_priority=50,
                            follow_reads=False, reason="start") is job
-    assert (job.follow_reads, job.max_lead, job.chunk_priority) == (False, None, 1)
+    assert (job.follow_reads, job.max_lead, job.chunk_priority) == (True, 4, 10)
+    assert job.priority == getortho.PRIORITY_ROW_AHEAD
+    assert job.reason == "read"
+    # Nothing was changed, nothing to give back.
+    assert job.saved is None
+    assert glue.give_back(job) is False
+    assert glue.give_back(object()) is False
+
+
+def test_a_reads_job_the_warm_made_sooner_gets_its_priority_back(level0_scheduler):
+    scheduler = level0_scheduler
+    tile = _Level0Tile([])
+    job = scheduler.start(tile, 0, priority=3, chunk_priority=10,
+                          max_lead=4, follow_reads=True, reason="read", read_front=0)
+    glue = getortho._StartWarmGlue()
+    assert scheduler.start(tile, 0, priority=1, chunk_priority=1, rest_priority=50,
+                           follow_reads=False, reason="start") is job
+    assert (job.follow_reads, job.max_lead, job.priority, job.chunk_priority) == (
+        True, 4, 1, 10
+    )
     assert glue.give_back(job)  # through the job's own scheduler
     assert (job.follow_reads, job.max_lead, job.priority, job.chunk_priority) == (
-        True, 4, getortho.PRIORITY_ROW_AHEAD, 10
+        True, 4, 3, 10
     )
     assert not scheduler.restore(job)  # once
-    assert glue.give_back(object()) is False
 
 
 def test_a_planned_level0_job_moves_up_but_never_down(level0_scheduler):
