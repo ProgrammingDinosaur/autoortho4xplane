@@ -323,9 +323,10 @@ def test_kernel_read_crossing_served_row_builds_new_row(
 
     def compressed(row_count):
         calls.append(row_count)
-        return b"\x11" * row_bytes if row_count == 1 else (
-            b"\x99" * row_bytes + b"\x22" * row_bytes
-        )
+        if len(calls) == 1:
+            return b"\x11" * row_bytes * row_count
+        # A rebuilt row zero (\x99) must never reach X-Plane.
+        return b"\x99" * row_bytes * (row_count - 1) + b"\x22" * row_bytes
 
     if native:
         monkeypatch.setattr(
@@ -369,7 +370,8 @@ def test_kernel_read_crossing_served_row_builds_new_row(
     assert tile._mm0_rows.manifest(0) == first_manifest
     assert tile._mm0_rows.state(1) == RowState.SERVED_EXACT
     assert tile.dds.read_at(mm.startpos + row_bytes, row_bytes) == b"\x22" * row_bytes
-    assert calls == [1, 2]
+    # The second read builds only the row not built yet (AO_ROW_TRIM).
+    assert calls == ([1, 1] if getortho.ROW_TRIM_COVERED else [1, 2])
     assert [r.manifest.row_index for r in queued] == [0, 1]
 
 
