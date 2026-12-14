@@ -15,7 +15,7 @@ _TRUE = ("true", "1", "yes", "on")
 DEFAULTS = {
     "read_classifier": True,
     "low_zoom_base": True,
-    "low_zoom_base_max_zoom": 12,
+    "low_zoom_base_max_zoom": 13,
     "paging_prefetch": True,
     "paging_k": 0.0,
     "paging_lead_seconds": 90.0,

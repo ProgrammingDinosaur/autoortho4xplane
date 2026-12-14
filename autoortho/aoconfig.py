@@ -499,10 +499,11 @@ missing_color = [66, 77, 55]
 # bytes are answered from what is at hand instead of downloading max-zoom rows.
 read_classifier = True
 # Keep the low-zoom chunks (this zoom and coarser) on disk for good and never
-# evict them. One ZL12 chunk covers a whole ZL16 tile, so far scenery and
-# placeholders always have real imagery after the first visit.
+# evict them. The four ZL13 chunks of a ZL16 tile make its coarsest levels,
+# so far scenery and placeholders always have real imagery after the first
+# visit.
 low_zoom_base = True
-low_zoom_base_max_zoom = 12
+low_zoom_base_max_zoom = 13
 # Prefetch each tile only to the mipmap X-Plane will want at its distance,
 # instead of every mipmap. Far tiles then cost one low-zoom chunk.
 paging_prefetch = True

@@ -273,7 +273,7 @@ def test_part_of_the_base_level_built_whole_still_waits(quiet, monkeypatch, tmp_
     bumps = _bumps(monkeypatch)
     tile = getortho.Tile(0, 0, "BI", 16, cache_dir=str(tmp_path), max_zoom=16)
     try:
-        base = min(tile.max_mipmap, len(tile.dds.mipmap_list) - 1)
+        base = tile.base_mipmap
         mm = tile.dds.mipmap_list[base]
         started = time.monotonic()
         tile.get_bytes(mm.startpos, max(1, mm.length // 2),

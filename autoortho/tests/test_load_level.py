@@ -135,8 +135,10 @@ def test_a_4096_px_texture_from_the_ter_load_ahead_gets_level_3(world):
     p = world.prefetcher()
     submitted, complete = p._prefetch_tile(ROW, COL, 16, "BI", first_mip=4, source="ter",
                                            imminent=True)
-    assert complete and submitted == 4 + 1  # ZL13 and ZL12
-    assert world.registry.calls == [((ROW, COL, "BI", 16), 3, 5)]
+    # ZL13 only: level 3 is this texture's base level, level 4 is halved
+    # from it (getortho._base_level), so no ZL12 image is fetched.
+    assert complete and submitted == 4
+    assert world.registry.calls == [((ROW, COL, "BI", 16), 3, 4)]
     assert "load_ahead_level_3" in world.bumps
 
 
@@ -144,7 +146,7 @@ def test_an_8192_px_texture_still_gets_level_4(world):
     p = world.prefetcher(max_zoom_for=lambda zoom: zoom + 1)
     p._prefetch_tile(ROW, COL, 16, "BI", first_mip=4, source="ter", imminent=True)
     ((_key, level, chunks),) = world.registry.calls
-    assert level == 4 and chunks == 4 + 1
+    assert level == 4 and chunks == 4  # ZL13; level 5 is halved from it
     assert "load_ahead_level_4" in world.bumps
 
 
@@ -160,7 +162,7 @@ def test_a_finer_level_asked_is_kept(world):
     p = world.prefetcher()
     p._prefetch_tile(ROW, COL, 16, "BI", first_mip=2, source="dsf", due_s=float("inf"))
     ((_key, level, chunks),) = world.registry.calls
-    assert level == 2 and chunks == 16 + 4 + 1
+    assert level == 2 and chunks == 16 + 4
 
 
 def test_the_start_focus_source_is_capped_too(world):
@@ -175,7 +177,9 @@ def test_other_sources_are_unchanged(world, source):
     p = world.prefetcher()
     p._prefetch_tile(ROW, COL, 16, "BI", first_mip=4, source=source)
     ((_key, level, chunks),) = world.registry.calls
-    assert level == 4 and chunks == 1
+    # Level 4 of a 4096 px texture is halved from its base level 3
+    # (getortho._base_level), so these fetch the base: not a load level.
+    assert level == 3 and chunks == 4
     assert not any(b.startswith("load_ahead_level_") for b in world.bumps)
 
 

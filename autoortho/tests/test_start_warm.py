@@ -1128,3 +1128,30 @@ def test_the_glue_prepares_a_loaded_texture(monkeypatch):
     assert prep.texture == (ROW, COL, "EOX", ZOOM)
     assert prep.width == 8192 and prep.max_zoom == 17
     assert (prep.lat, prep.lon) == pytest.approx(_centre())
+
+
+def test_the_warm_goes_to_the_base_level_only(real_tile):
+    """Item 6: the levels coarser than the base (the load level) are halved
+    from it, so the warm asks for nothing past it."""
+    glue = getortho._StartWarmGlue()
+    assert glue.last_level(real_tile) == real_tile.base_mipmap == 3
+
+
+def test_levels_the_file_holds_are_installed_not_built(real_tile, monkeypatch):
+    """Item 4: a level the texture's cache file holds goes into the tile."""
+    tile = real_tile
+    installed = []
+
+    def install(level, why="read", held=None):
+        installed.append((level, why))
+        tile.dds.mipmap_list[level].retrieved = True
+        return True
+
+    monkeypatch.setattr(tile, "_install_file_levels", install)
+    monkeypatch.setattr(
+        tile, "_try_native_mipmap_build",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("built")),
+    )
+    assert getortho._StartWarmGlue().at_hand(tile, 2)
+    assert tile._build_level_exact(1, 2)
+    assert installed == [(2, "start"), (1, "start")]

@@ -10,18 +10,35 @@ feeds :class:`DownloadLedger`, which answers the rest:
 * :meth:`DownloadLedger.note_downloaded` keeps one bit per image of each
   texture and says when an image comes down a second time in the session
   (a refetch, ``dl_redownload_*``);
+* getortho counts the downloads of an image whose four images one zoom finer
+  were already in memory or in the image store when it started
+  (``dl_derivable_chunks``, ``dl_derivable_bytes``, and the same with
+  ``:<purpose>:z<zoom>``): it could have been made by halving those
+  (:func:`finer_keys`; OrthoStreamXP gap plan, item 10);
 * :meth:`DownloadLedger.settle` sorts the downloads of a texture X-Plane has
   left alone for ``idle_s`` (no download, no read) by how X-Plane used their
   level (``dl_class_chunks:<class>``, ``dl_class_bytes:<class>`` and
   ``dl_class_chunks:<class>:<purpose>``):
 
-  - ``wanted``: X-Plane read that level;
+  - ``wanted``: X-Plane read that level, or it is the texture's base level
+    and X-Plane read a coarser one (those are halved from the base);
   - ``skipped``: coarser than the finest level it read, never read itself;
   - ``too_fine``: finer than every level it read;
   - ``unread``: it read no level of the texture;
-  - ``below_base``: coarser than the base level and not read (ZL12 of an
-    8192 px texture);
+  - ``below_base``: coarser than the base level and not read (the ZL12 of
+    an 8192 px texture: since 3.6.0 the base level is the load level,
+    getortho's ``_base_level``, so these are only fetched with
+    ``AO_ZL12_BASE=1``);
   - ``no_level``: the zoom of the texture's level 0 was never known.
+
+  A read that only shows the end of the file (Windows reads the last 16
+  pages ahead, read_pattern.py) is not placed by the read classifier, and
+  X-Plane's own read of a level inside those pages is then answered from
+  Windows' cache and never seen: most ZL18 airport textures, read at level
+  4, were counted ``unread``. Such a read is noted as a *tail* read of the
+  level after the one it starts in (:meth:`DownloadLedger.note_wanted` with
+  ``tail``), which stands for the levels read only when the texture has no
+  placed read.
 
   After a settle the counts start again but the bits and the levels read
   stay, so a later refetch of the texture is still seen.
@@ -56,8 +73,12 @@ ENABLED = _env_flag("AO_DOWNLOAD_LEDGER", True)
 
 # Images per side of a texture at its file zoom.
 GRID = 16
-# The coarsest level X-Plane reads first (paging_model.BASE_LEVEL).
+# The coarsest level X-Plane reads first (paging_model.BASE_LEVEL), and the
+# base level of a texture whose download did not say its own.
 BASE_LEVEL = 4
+# Levels of tail reads are kept in the wanted mask this many bits up.
+TAIL_SHIFT = 32
+_LEVEL_MASK = (1 << TAIL_SHIFT) - 1
 # Textures remembered, each about 200 bytes plus 32 bytes to 2 KB of bits
 # per zoom downloaded: a few MB at most.
 MAX_KEYS = 20000
@@ -121,6 +142,18 @@ def latency_bucket(ms) -> str:
     return _LATENCY_OVER
 
 
+def finer_keys(col, row) -> Tuple[Tuple[int, int], ...]:
+    """``(col, row)`` of the four images one zoom finer covering an image."""
+    col, row = 2 * int(col), 2 * int(row)
+    return ((col, row), (col + 1, row), (col, row + 1), (col + 1, row + 1))
+
+
+def levels_read(mask) -> int:
+    """The levels read of a wanted mask: its placed reads, else its tail reads."""
+    mask = int(mask)
+    return (mask & _LEVEL_MASK) or (mask >> TAIL_SHIFT)
+
+
 def grid_index(key: Key, zoom, col, row) -> Optional[Tuple[int, int]]:
     """``(bit index, images per side)`` of image ``(col, row)`` at ``zoom`` in
     texture ``key``, or None when it lies outside the texture."""
@@ -154,6 +187,9 @@ def classify(top_zoom, zoom, wanted: int, base_level: int = BASE_LEVEL) -> str:
     if not wanted:
         return "unread"
     if read:
+        return "wanted"
+    if level == base_level and wanted >> level:
+        # A coarser level was read: it is halved from this one.
         return "wanted"
     finest = (wanted & -wanted).bit_length() - 1
     if level > finest:
@@ -205,14 +241,17 @@ class CounterBuffer:
 
 
 class _Entry:
-    __slots__ = ("top_zoom", "wanted", "last_seen", "bitmaps", "pending")
+    __slots__ = ("top_zoom", "wanted", "last_seen", "bitmaps", "pending", "base")
 
     def __init__(self, top_zoom, wanted, now):
         self.top_zoom = top_zoom
-        self.wanted = wanted            # bit n set: X-Plane read level n
+        # Bit n set: X-Plane read level n; bit TAIL_SHIFT + n: a tail read
+        # stands for level n (see the module doc).
+        self.wanted = wanted
         self.last_seen = now            # last download or read
         self.bitmaps = {}               # zoom -> bytearray, a bit per image
         self.pending = {}               # zoom -> [chunks, bytes, {purpose: chunks}]
+        self.base = None                # the texture's base level, if known
 
 
 class DownloadLedger:
@@ -261,8 +300,13 @@ class DownloadLedger:
 
     # -- notes ------------------------------------------------------------
 
-    def note_downloaded(self, key, top_zoom, zoom, col, row, nbytes, purpose, now):
+    def note_downloaded(
+        self, key, top_zoom, zoom, col, row, nbytes, purpose, now, base_level=None
+    ):
         """Image ``(col, row)`` at ``zoom`` of texture ``key`` came down.
+
+        ``base_level``: the texture's base level (getortho's
+        ``_base_level``), else the ledger's.
 
         True: it had come down before in this session (a refetch). False:
         the first time. None: it lies outside the texture (not counted).
@@ -282,6 +326,8 @@ class DownloadLedger:
                 self._entries.move_to_end(key)
             if top_zoom is not None:
                 entry.top_zoom = int(top_zoom)
+            if base_level is not None:
+                entry.base = int(base_level)
             entry.last_seen = now
             bitmap = entry.bitmaps.get(zoom)
             if bitmap is None:
@@ -299,12 +345,13 @@ class DownloadLedger:
             self._pending_chunks += 1
         return seen
 
-    def note_wanted(self, key, level, top_zoom, now) -> None:
-        """X-Plane read level ``level`` of texture ``key``."""
+    def note_wanted(self, key, level, top_zoom, now, tail=False) -> None:
+        """X-Plane read level ``level`` of texture ``key``. ``tail``: a read
+        of the file's end stands for that level (see the module doc)."""
         level = int(level)
-        if not 0 <= level < 32:
+        if not 0 <= level < TAIL_SHIFT:
             return
-        bit = 1 << level
+        bit = 1 << (level + (TAIL_SHIFT if tail else 0))
         with self._lock:
             entry = self._entries.get(key)
             if entry is not None:
@@ -351,8 +398,10 @@ class DownloadLedger:
         return out
 
     def _classify_locked(self, entry, out):
+        base = self.base_level if entry.base is None else entry.base
+        wanted = levels_read(entry.wanted)
         for zoom, (chunks, nbytes, purposes) in entry.pending.items():
-            cls = classify(entry.top_zoom, zoom, entry.wanted, self.base_level)
+            cls = classify(entry.top_zoom, zoom, wanted, base)
             _add(out, f"dl_class_chunks:{cls}", chunks)
             _add(out, f"dl_class_bytes:{cls}", nbytes)
             for purpose, n in purposes.items():

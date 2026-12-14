@@ -89,6 +89,27 @@ FLAG_KEEP = 4
 HOLD_PERSIST = "persist"
 HOLD_DROP = "drop"
 
+
+class _DropVerdict:
+    """A keep predicate's "drop", with the reason counted beside it."""
+
+    __slots__ = ("reason",)
+
+    def __init__(self, reason):
+        self.reason = reason
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return f"DROP({self.reason})"
+
+
+# The keep predicate's answer for a HOLD_DROP image whose texture level is
+# already in its cache file: dropped, and counted as
+# ``writes_dropped_saved_level`` / ``bytes_dropped_saved_level`` too.
+DROP_SAVED_LEVEL = _DropVerdict("saved_level")
+
 STORE_DIRNAME = "chunks"
 # Present while ``<cache_dir>`` may still hold chunk files of the old layout.
 LEGACY_MARKER = "legacy-files-pending"
@@ -497,12 +518,13 @@ class _Write:
 class _Consume:
     """Queued for the writer: delete the stored rows of a saved level."""
 
-    __slots__ = ("maptype", "zoom", "keys")
+    __slots__ = ("maptype", "zoom", "keys", "kind")
 
-    def __init__(self, maptype, zoom, keys):
+    def __init__(self, maptype, zoom, keys, kind=None):
         self.maptype = maptype
         self.zoom = zoom
         self.keys = keys
+        self.kind = kind
 
 
 class ChunkStore:
@@ -990,13 +1012,15 @@ class ChunkStore:
             except Exception:
                 log.debug("Chunk store release callback failed", exc_info=True)
 
-    def consume(self, maptype: str, zoom: int, keys: Iterable[tuple[int, int]]) -> int:
+    def consume(self, maptype: str, zoom: int, keys: Iterable[tuple[int, int]],
+                kind: Optional[str] = None) -> int:
         """The level these images make up is saved: they are not kept.
 
         Their pending writes are forgotten (never written; kept writes and
         "no imagery" marks still land), and their stored rows that are not
         kept are deleted by the writer thread, never on the caller's.
-        Returns how many pending writes were forgotten.
+        Returns how many pending writes were forgotten. ``kind`` (a word)
+        counts them a second time under ``<counter>_<kind>``.
         """
         maptype = str(maptype)
         zoom = int(zoom)
@@ -1034,13 +1058,16 @@ class ChunkStore:
                     # Queued, perhaps in a commit's hands already: that
                     # commit skips it, or lands it before the delete below.
                     write.forgotten = True
-        self._queue.put(_Consume(maptype, zoom, keys))
+        self._queue.put(_Consume(maptype, zoom, keys, kind))
         self._ensure_writer()
-        self._count({
+        counts = {
             "consumes": 1,
             "writes_forgotten": forgotten,
             "bytes_forgotten": forgotten_bytes,
-        })
+        }
+        if kind:
+            counts.update({f"{name}_{kind}": value for name, value in list(counts.items())})
+        self._count(counts)
         self._release(released)
         return forgotten
 
@@ -1107,6 +1134,14 @@ class ChunkStore:
                     counts["writes_dropped_unconsumed"] = (
                         counts.get("writes_dropped_unconsumed", 0) + 1
                     )
+                    if isinstance(kept, _DropVerdict):
+                        name = kept.reason
+                        counts[f"writes_dropped_{name}"] = (
+                            counts.get(f"writes_dropped_{name}", 0) + 1
+                        )
+                        counts[f"bytes_dropped_{name}"] = (
+                            counts.get(f"bytes_dropped_{name}", 0) + size
+                        )
         counts["bytes_dropped_unconsumed"] = dropped_bytes
         for write in persisted:
             self._queue.put(write)
@@ -1122,10 +1157,12 @@ class ChunkStore:
         if predicate is None:
             return False
         try:
-            return bool(predicate(owner))
+            verdict = predicate(owner)
         except Exception:
             log.debug("Chunk store keep predicate failed", exc_info=True)
             return True
+        # A drop with its reason (DROP_SAVED_LEVEL) stays as it is.
+        return verdict if isinstance(verdict, _DropVerdict) else bool(verdict)
 
     def _update_rows(self, maptype, zoom, keys, sql_for_ids) -> int:
         """Run ``sql_for_ids(conn, ids)`` per band; returns rows changed."""
@@ -1292,7 +1329,9 @@ class ChunkStore:
                     with self._commit_lock:
                         self._commit(writes)
                     writes = []
-                consumed.setdefault((item.maptype, item.zoom), set()).update(item.keys)
+                consumed.setdefault(
+                    (item.maptype, item.zoom, item.kind), set()
+                ).update(item.keys)
                 continue
             if consumed:
                 self._apply_consume(consumed)
@@ -1308,8 +1347,20 @@ class ChunkStore:
         """Delete the stored rows of saved levels that are not kept.
 
         Only bands whose file exists are opened: a delete must not create
-        one. "No imagery" rows stay.
+        one. "No imagery" rows stay. ``groups`` is keyed ``(maptype, zoom)``
+        or ``(maptype, zoom, kind)`` (see :meth:`consume`): each kind is
+        deleted and counted on its own.
         """
+        by_kind: dict = {}
+        for group, keys in groups.items():
+            kind = group[2] if len(group) > 2 else None
+            by_kind.setdefault(kind, {}).setdefault(tuple(group[:2]), set()).update(keys)
+        for kind, kind_groups in by_kind.items():
+            self._delete_consumed(kind_groups, kind)
+
+    def _delete_consumed(self, groups: dict, kind=None) -> None:
+        """Delete the rows of ``groups`` (keyed ``(maptype, zoom)``); ``kind``
+        counts them a second time under ``<counter>_<kind>``."""
         by_band: dict[str, list] = {}
         for (maptype, zoom), keys in groups.items():
             for col, row in keys:
@@ -1356,10 +1407,14 @@ class ChunkStore:
             found, freed = band.run(apply, (0, 0)) or (0, 0)
             rows += found
             size += freed
-        self._count({
+        counts = {
             "rows_deleted_on_consume": rows,
             "bytes_deleted_on_consume": size,
-        })
+        }
+        if kind:
+            counts[f"rows_deleted_on_consume_{kind}"] = rows
+            counts[f"bytes_deleted_on_consume_{kind}"] = size
+        self._count(counts)
         self._release(size)
 
     def _drain(self) -> None:

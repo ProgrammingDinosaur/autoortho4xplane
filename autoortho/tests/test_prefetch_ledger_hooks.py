@@ -116,7 +116,8 @@ def test_prefetch_tile_orders_by_deadline_and_counts_its_chunks(real_prefetcher,
     assert chunks and {c.priority for c in chunks} == {110}
     assert all(c.prefetch and c.prefetch_imminent for c in chunks)
     entry = ledger.get(prefetch_ledger.ledger_key(22880, 34320, 16))
-    assert entry.queued_chunks == {2: 16, 3: 4, 4: 1}
+    # To the base level (3 of 4096 px): level 4 is halved from it.
+    assert entry.queued_chunks == {2: 16, 3: 4}
 
 
 def test_coordinator_chunks_reach_the_ledger(ledger):
