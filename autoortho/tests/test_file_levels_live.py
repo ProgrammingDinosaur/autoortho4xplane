@@ -744,6 +744,84 @@ def test_with_the_switch_off_fallbacks_paint_from_images(world, monkeypatch):
     assert "fallback_painted_from_file_level" not in world.counted
 
 
+# ------------------------------------- the fallback warm, with a level in hand
+# A live level-0 read that must wait warms the fallback level (level 2, ZL14
+# here). Its images were consumed by the level's store, so the warm fetched
+# them again (ref1, round 2: 16,108 refetches, 311 MB). With a real level
+# from 1 to 2 in the tile or its file, the fallbacks paint from that level.
+
+
+def _warm(tile, monkeypatch):
+    monkeypatch.setattr(tile, "get_fallback_level", lambda: 1)
+    tile._is_live = True
+    return tile._warm_fallback_mipmap_chunks()
+
+
+def _fetched(world, zoom):
+    return [chunk for chunk in world.downloads if chunk.zoom == zoom]
+
+
+def test_the_fallback_warm_fetches_nothing_the_file_holds(world, monkeypatch):
+    assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
+    # Level 1's images were never fetched, level 2's were consumed by its store.
+    world.missing.update({15, 14})
+    tile = world.tile("b")
+    _warm(tile, monkeypatch)
+    assert not _fetched(world, 14)
+    assert world.counted["fallback_warm_skipped_file"] == 1
+    assert world.counted["fallback_warm_skipped_images"] == 16
+    # Asked again: still nothing fetched, counted once per tile.
+    _warm(tile, monkeypatch)
+    assert not world.downloads
+    assert world.counted["fallback_warm_skipped_file"] == 1
+    # And a chunk that misses its deadline paints from the file's level 2.
+    col, row = COL + 5, ROW + 7
+    rgba = _resolver_image(tile, col, row)
+    assert rgba is not None
+    assert _close(rgba[0:3], _colour_of(f"{col >> 2}_{row >> 2}_14_BI.jpg"))
+    assert world.counted["fallback_painted_from_file_level_l2"] == 1
+
+
+def test_the_fallback_warm_runs_when_the_file_lost_the_level(world, monkeypatch):
+    assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
+    world.missing.update({14})
+    world.cache.invalidate(TILE_ID, ZOOM)
+    tile = world.tile("b")
+    _warm(tile, monkeypatch)
+    assert len(_fetched(world, 14)) == 16
+    assert not any(k.startswith("fallback_warm_skipped") for k in world.counted)
+
+
+@pytest.mark.parametrize("painted", [False, True])
+def test_a_real_level_in_the_tile_leaves_the_warm_out(world, monkeypatch, painted):
+    world.missing.update({14})
+    tile = world.tile("b")
+    # Level 1, finer than the warm's level 2, built (no cache file).
+    level = tile.dds.mipmap_list[1]
+    tile.dds.replace_mipmap_dense(1, b"\0" * level.length)
+    if painted:
+        tile._green_mipmaps.add(1)
+    _warm(tile, monkeypatch)
+    if painted:
+        # A painted level is no fallback source: the warm runs.
+        assert len(_fetched(world, 14)) == 16
+        assert "fallback_warm_skipped_memory" not in world.counted
+    else:
+        assert not _fetched(world, 14)
+        assert world.counted["fallback_warm_skipped_memory"] == 1
+
+
+@pytest.mark.parametrize("switch", ["_skip_held_fallback_warm", "_file_level_fallbacks"])
+def test_with_a_switch_off_the_warm_fetches_the_held_level(world, monkeypatch, switch):
+    assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
+    world.missing.update({14})
+    monkeypatch.setattr(getortho, switch, False)
+    tile = world.tile("b")
+    _warm(tile, monkeypatch)
+    assert len(_fetched(world, 14)) == 16
+    assert not any(k.startswith("fallback_warm_skipped") for k in world.counted)
+
+
 # ----------------------------------- consumed images, needed again downloaded
 
 

@@ -6753,6 +6753,12 @@ def _env_on(name):
 _file_levels_live = _env_on("AO_FILE_LEVELS")
 _file_level_fallbacks = _file_levels_live and _env_on("AO_FILE_LEVEL_FALLBACKS")
 _consume_level_images = _file_level_fallbacks and _env_on("AO_CONSUME_LEVEL_IMAGES")
+# A live read's warm of the fallback level (Tile._warm_fallback_mipmap_chunks)
+# is left out while a real level from 1 to that one is in the tile or its
+# cache file: the fallbacks paint from it (AO_FALLBACK_WARM_SKIP_HELD=0: the
+# warm runs as before). The level stores consume those images, so the warm
+# fetched them again (ref1, round 2: 311 MB of refetches, 14 painted chunks).
+_skip_held_fallback_warm = _env_on("AO_FALLBACK_WARM_SKIP_HELD")
 # How long a tile remembers which levels its cache file holds
 # (Tile._file_held_levels).
 _FILE_HELD_TTL_S = 5.0
@@ -16047,6 +16053,8 @@ class Tile(object):
         # to "live" mode: apply time budget, boost chunk priorities
         self._is_live = False                           # True when X-Plane requests via FUSE
         self._fallback_warm_requested = False
+        # A warm left out for a level in hand was counted (_warm_fallback_mipmap_chunks).
+        self._fallback_warm_skip_counted = False
         # Mipmaps above 0 whose pixels include missing color. They are never
         # persisted and are rebuilt when the texture is opened again.
         self._green_mipmaps = set()
@@ -21758,13 +21766,35 @@ class Tile(object):
         chunks means a row that misses its deadline can be upscaled from
         cached lower-zoom imagery instead of being served as missing color.
         Runs once per tile; reads served entirely from cache never pay for it.
+
+        Not while the texture holds a real level from 1 to the fallback's,
+        in memory or in its cache file (``_fallback_level_in_hand``): the
+        fallbacks paint from it, at that level or finer, and its images are
+        consumed (round 2, item 4), so the warm downloaded them again (ref1,
+        round 2: 16,108 of 16,316 such images were refetches, 311 MB, and
+        14 of them painted anything). Asked again on the next call, so a
+        level let go meanwhile still gets its warm.
         """
         if self._fallback_warm_requested or self.get_fallback_level() < 1:
             return 0
-        self._fallback_warm_requested = True
         target_mipmap = min(2, self.max_mipmap)
         if target_mipmap <= 0 or target_mipmap in self.imgs:
+            self._fallback_warm_requested = True
             return 0
+        source = self._fallback_level_in_hand(target_mipmap)
+        if source is not None:
+            if not self._fallback_warm_skip_counted:
+                self._fallback_warm_skip_counted = True
+                skipped = (
+                    (self.chunks_per_row >> target_mipmap)
+                    * (self.chunks_per_col >> target_mipmap)
+                )
+                bump_many({
+                    f"fallback_warm_skipped_{source}": 1,
+                    "fallback_warm_skipped_images": max(1, skipped),
+                })
+            return 0
+        self._fallback_warm_requested = True
         grid = self._get_chunk_grid(self.max_zoom - target_mipmap)
         submitted = 0
         for chunk in grid.ensure_all():
@@ -21781,6 +21811,31 @@ class Tile(object):
                 submitted += 1
         bump("fallback_mipmap_warm_chunks", submitted)
         return submitted
+
+    def _fallback_level_in_hand(self, target_mipmap):
+        """``"memory"`` or ``"file"`` when a real level from 1 to
+        ``target_mipmap`` is in this tile (built, not painted) or in its
+        cache file, else None. The fallback resolver's level reader paints
+        from either (``_level_square``), finest first, so the fallback is as
+        sharp as the warm's images would make it, or sharper. None with the
+        level reader off (AO_FILE_LEVEL_FALLBACKS=0) or the switch off
+        (AO_FALLBACK_WARM_SKIP_HELD=0)."""
+        if not (_file_level_fallbacks and _skip_held_fallback_warm):
+            return None
+        dds = self.dds
+        if dds is None or not dds.mipmap_list:
+            return None
+        levels = range(1, min(int(target_mipmap), len(dds.mipmap_list) - 1) + 1)
+        with self._lock:
+            painted = set(self._green_mipmaps) | set(self._standin_mipmaps)
+        for level in levels:
+            mm = dds.mipmap_list[level]
+            if mm.retrieved and mm.buffer is not None and level not in painted:
+                return "memory"
+        held, _first = self._file_held_levels()
+        if any(level in held for level in levels):
+            return "file"
+        return None
 
     def _try_lazy_build_fallback_mipmap(self, time_budget=None):
         """
@@ -24861,6 +24916,7 @@ class Tile(object):
         # 6) Reset state flags for potential tile reuse
         self._lazy_build_attempted = False
         self._fallback_warm_requested = False
+        self._fallback_warm_skip_counted = False
         self._green_mipmaps.clear()
         self._standin_mipmaps.clear()
         self._standin_images.clear()
