@@ -21,6 +21,7 @@ import time
 import pytest
 
 from autoortho import getortho
+from autoortho.aopipeline import dynamic_dds_cache as ddc
 from autoortho.dds_manifest import (
     CompressedRowResult,
     MipmapSource,
@@ -117,6 +118,8 @@ def test_levels_read_from_the_file_after_level0_store_the_texture_whole(world, m
 
 def test_with_the_switch_off_the_texture_stays_in_parts(world, monkeypatch):
     monkeypatch.setattr(getortho, "_complete_after_file_levels", False)
+    # Row records, as round 2 wrote them (rows written into the file: below).
+    monkeypatch.setattr(ddc, "ROWS_IN_PLACE", False)
     tile = _levels_in_file_then_level0(world, monkeypatch)
     mm1 = tile.dds.mipmap_list[1]
     assert tile.read_dds_bytes(mm1.startpos, 65536)
@@ -133,6 +136,7 @@ def test_level0_in_row_records_and_levels_in_the_file_are_stored_whole_next_open
     # The textures round 2 left in parts: level 0 in row records, the other
     # levels in the file. The next open stores them whole, from no image.
     monkeypatch.setattr(getortho, "_complete_after_file_levels", False)
+    monkeypatch.setattr(ddc, "ROWS_IN_PLACE", False)
     tile = _levels_in_file_then_level0(world, monkeypatch)
     level0 = _tile_level(tile, 0)
     assert world.cache.flush_partial_rows(timeout=10)
@@ -149,6 +153,52 @@ def test_level0_in_row_records_and_levels_in_the_file_are_stored_whole_next_open
     assert again._dds_persistence_accepted
     assert 0 in _meta(world)["populated_mipmaps"]
     assert _file_level(world, again, 0) == level0
+    assert not os.path.exists(_rows_file(world))
+    assert not world.downloads
+
+
+def test_level0_rows_in_the_file_and_levels_in_the_file_are_stored_whole_next_open(
+        world, monkeypatch):
+    # Write-once rows (item 8): the rows of a texture whose file holds its
+    # other levels go into that file, not a row file. The next open reads
+    # them from it, and its complete store keeps them there (they are not
+    # written again), from no image.
+    monkeypatch.setattr(ddc, "ROWS_IN_PLACE", True)
+    monkeypatch.setattr(getortho, "_complete_after_file_levels", False)
+    tile = _levels_in_file_then_level0(world, monkeypatch)
+    level0 = _tile_level(tile, 0)
+    assert world.cache.flush_partial_rows(timeout=10)
+    assert not os.path.exists(_rows_file(world))
+    entry = _meta(world)["partial_mipmaps"]["0"]
+    assert entry["in_file"] == entry["covered"] == list(range(entry["total"]))
+    # The rows are at their places in the file already.
+    assert _file_level(world, tile, 0) == level0
+    tile.refs = 0
+    tile.close()
+    monkeypatch.setattr(getortho, "_complete_after_file_levels", True)
+    world.missing.update({ZOOM, ZOOM - 1, ZOOM - 2, ZOOM - 3, ZOOM - 4})
+    kept = []
+    real = ddc.DynamicDDSCache._write_level0_around_rows
+
+    def around(*args):
+        written, kept_bytes = real(*args)
+        kept.append((written, kept_bytes))
+        return written, kept_bytes
+
+    monkeypatch.setattr(ddc.DynamicDDSCache, "_write_level0_around_rows",
+                        staticmethod(around))
+    again = world.tile("c")
+    again.refs = 1
+    assert _read_level(again, 0) == level0
+    mm1 = again.dds.mipmap_list[1]
+    assert again.read_dds_bytes(mm1.startpos, 65536)
+    assert again._dds_persistence_accepted
+    meta = _meta(world)
+    assert 0 in meta["populated_mipmaps"]
+    assert meta["partial_mipmaps"] == {}
+    assert _file_level(world, again, 0) == level0
+    # Level 0 was not written again: every row was kept.
+    assert kept == [(0, again.dds.mipmap_list[0].length)]
     assert not os.path.exists(_rows_file(world))
     assert not world.downloads
 
