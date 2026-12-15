@@ -749,3 +749,71 @@ def test_the_ledger_gets_the_textures_own_base_level(isolated, monkeypatch, tmp_
     getortho.dl_ledger.note_wanted(key, 3, 16, time.monotonic())
     out = getortho.dl_ledger.settle(time.monotonic() + 3600.0)
     assert out["dl_class_chunks:below_base"] == 1
+
+
+# ---------------------------------------------------------------------------
+# finer images on their way (item 10a: level 1 with level 0 safely queued)
+# ---------------------------------------------------------------------------
+
+
+def _on_their_way(grid, keys, how="in_queue"):
+    for chunk in grid.materialized():
+        if (chunk.col, chunk.row) in keys:
+            setattr(chunk, how, True)
+
+
+@pytest.mark.parametrize("how", ["in_queue", "in_flight"])
+def test_a_download_whose_finer_images_are_on_their_way_is_counted(
+    isolated, monkeypatch, tmp_path, how
+):
+    finer = download_ledger.finer_keys(*ZL14)
+    grid = _finer_grid(tmp_path, monkeypatch, set(finer[:2]))
+    _on_their_way(grid, set(finer[2:]), how)
+    _store(monkeypatch, _Store())
+    _download(_zl14(tmp_path))
+    assert isolated["dl_finer_queued_chunks"] == 1
+    assert isolated["dl_finer_queued_bytes"] == len(JPEG)
+    assert isolated["dl_finer_queued_chunks:unknown:z14"] == 1
+    assert isolated["dl_finer_queued_bytes:unknown:z14"] == len(JPEG)
+    _answer()
+    assert not _with_prefix(isolated, "dl_derivable")
+
+
+def test_finer_images_all_here_are_derivable_not_queued(isolated, monkeypatch, tmp_path):
+    finer = download_ledger.finer_keys(*ZL14)
+    _finer_grid(tmp_path, monkeypatch, set(finer))
+    _store(monkeypatch, _Store())
+    _download(_zl14(tmp_path))
+    assert isolated["dl_derivable_chunks"] == 1
+    assert not _with_prefix(isolated, "dl_finer_queued")
+
+
+@pytest.mark.parametrize("gap", ["absent", "cancelled"])
+def test_one_finer_image_not_on_its_way_is_not_queued(isolated, monkeypatch, tmp_path, gap):
+    finer = download_ledger.finer_keys(*ZL14)
+    grid = _finer_grid(tmp_path, monkeypatch, set(finer[:2]))
+    _on_their_way(grid, {finer[2]})
+    if gap == "cancelled":
+        _on_their_way(grid, {finer[3]})
+        _on_their_way(grid, {finer[3]}, "cancelled")
+    _store(monkeypatch, _Store())
+    _download(_zl14(tmp_path))
+    assert isolated["dl_chunks:unknown:z14"] == 1
+    assert not _with_prefix(isolated, "dl_finer_queued")
+
+
+def test_an_earlier_downloads_answer_is_not_kept(isolated, monkeypatch, tmp_path):
+    finer = download_ledger.finer_keys(*ZL14)
+    grid = _finer_grid(tmp_path, monkeypatch, set(finer[:2]))
+    _on_their_way(grid, set(finer[2:]))
+    _store(monkeypatch, _Store())
+    chunk = _zl14(tmp_path)
+    _download(chunk)
+    assert isolated["dl_finer_queued_chunks"] == 1
+    # The same image again, its finer images no longer on their way.
+    for found in grid.materialized():
+        found.in_queue = False
+    chunk.starttime = 0
+    chunk.ready.clear()
+    _download(chunk)
+    assert isolated["dl_finer_queued_chunks"] == 1

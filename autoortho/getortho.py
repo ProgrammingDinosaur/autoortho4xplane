@@ -14077,6 +14077,10 @@ def _account_download(chunk, request):
       ``dl_derivable_bytes``, ``dl_derivable_chunks:<purpose>:z<zoom>`` and
       ``dl_derivable_bytes:<purpose>:z<zoom>``; those the store decides
       are counted by ``_derivable_lookups``, off this thread;
+    * those whose four finer images were each at hand or on their way
+      (queued or downloading) when it started: ``dl_finer_queued_chunks``,
+      ``dl_finer_queued_bytes`` and the same with ``:<purpose>:z<zoom>``
+      (item 10a: level 1 with level 0 safely queued);
     * the chunk latency, from the first attempt of this download to its
       bytes, retries and backoffs included (the local queue before the first
       attempt is not): a histogram by lane, phase and zoom
@@ -14105,6 +14109,14 @@ def _account_download(chunk, request):
         elif getattr(chunk, "_finer_lookup", None) is not None:
             # The image store answers off this thread (_DerivableLookups).
             _derivable_lookups.finished(chunk._finer_lookup, purpose, zoom, nbytes)
+        if getattr(chunk, "_finer_queued", False):
+            # Each of the four finer images was here or on its way: halving
+            # would have given it once they arrived (item 10a). May overlap
+            # the image store's dl_derivable_* answer.
+            counts["dl_finer_queued_chunks"] = 1
+            counts["dl_finer_queued_bytes"] = nbytes
+            counts[f"dl_finer_queued_chunks:{purpose}:z{zoom}"] = 1
+            counts[f"dl_finer_queued_bytes:{purpose}:z{zoom}"] = nbytes
         started = getattr(chunk, "starttime", 0)
         if started:
             ms = max(0.0, time.time() - started) * 1000.0
@@ -14162,6 +14174,15 @@ def _chunk_in_hand(chunk):
     return chunk is not None and chunk.ready.is_set() and bool(chunk.data)
 
 
+def _chunk_on_its_way(chunk):
+    """Queued or downloading, not cancelled."""
+    return (
+        chunk is not None
+        and not getattr(chunk, "cancelled", False)
+        and (getattr(chunk, "in_queue", False) or getattr(chunk, "in_flight", False))
+    )
+
+
 def _finer_images_in_hand(chunk):
     """Whether the four images one zoom finer covering ``chunk`` were at
     hand when its download began, so halving them would have given its
@@ -14175,6 +14196,8 @@ def _finer_images_in_hand(chunk):
     raises and never downloads.
     """
     try:
+        if getattr(chunk, "_finer_queued", False):
+            chunk._finer_queued = False  # an earlier download's answer
         top_zoom = getattr(chunk, "top_zoom", None)
         zoom = int(chunk.zoom)
         if top_zoom is None or zoom >= int(top_zoom):
@@ -14186,9 +14209,16 @@ def _finer_images_in_hand(chunk):
         tile = tiles.get(tile_id) if tile_id and tiles is not None else None
         grid = tile.chunks.get(finer) if tile is not None else None
         if isinstance(grid, ChunkGrid):
-            missing = tuple(k for k in missing if not _chunk_in_hand(grid.peek(*k)))
+            finer_chunks = [grid.peek(*k) for k in missing]
+            missing = tuple(
+                k for k, found in zip(missing, finer_chunks) if not _chunk_in_hand(found)
+            )
             if not missing:
                 return True, None
+            chunk._finer_queued = all(
+                _chunk_in_hand(found) or _chunk_on_its_way(found)
+                for found in finer_chunks
+            )
         if not chunk_store.enabled():
             return False, None
         return False, _derivable_lookups.ask(
@@ -14780,6 +14810,9 @@ class Chunk(object):
     # download accounting only).
     _finer_in_hand = False
     _finer_lookup = None
+    # Each of the four was at hand or on its way (queued or downloading),
+    # not all at hand: ``dl_finer_queued_*`` (item 10a's other half).
+    _finer_queued = False
 
     serverlist=['a','b','c','d']
 
