@@ -923,8 +923,16 @@ compare; the race does.
 |---|---|---|
 | Read from disk | fix 2 should put it ahead (estimate: about 18.7 GiB against 19.0, plus about 0.1 with the idle warm); not measured over a flight | ref1 on R6 |
 | Loading screen | ahead with the idle warm (29.6 against 35.6 s), behind without it (53.0 s) | the user decides its default, or it is narrowed first |
-| Downloaded | 0.27 GB behind, and the idle warm adds 0.14 | `AO_SKIP_LEVEL1_WITH_LEVEL0` (built, off, not replayed); fewer unread images in the idle warm |
+| Downloaded | 0.27 GB behind, and the idle warm adds 0.14 | fewer prefetched images that are never read, and fewer in the idle warm (below) |
 | All others | ahead on ref1 | keep, and confirm on heli1 |
+
+**The downloads row needs a new piece.** The level-1 skip (`AO_SKIP_LEVEL1_WITH_LEVEL0`,
+built, off) would save nothing on ref1: its counters in R4 and R5 show that all 656 and
+655 prefetch jobs it could act on found no level 0 at hand or on its way
+(`prefetch_l1_jobs:none`). All images that finer ones at hand could have replaced come to
+0.04 GB in R5 (`dl_derivable_bytes`). What is left to cut is prefetch that nobody reads:
+22,699 images in R5 (`prefetch_ledger_unread_chunks`; R3 45,088 before the tight rings),
+about 0.42 GB at the average image size, which is an estimate.
 
 Further pieces, sized from the same analysis and not built: the ZL13 base images kept out
 of the database's write-ahead log (0.57 GiB less written, 0.5 to 0.7 GiB less read);

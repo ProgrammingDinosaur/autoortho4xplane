@@ -352,7 +352,7 @@ ran with two switches on that are off by default in the code (`AO_PAGING_TIGHT`,
 | Memory median / peak | 2.19 / 3.80 | 1.76 / 2.30 | ahead | |
 | Written | 20.1 | 18.5 | ahead | |
 | Read from disk | 19.0 | 19.7 | **behind, 4 %** | DSF files read only as far as needed (in R6, about 1.0 less) |
-| Downloaded | 9.48 GB | 9.75 GB | **behind, 3 %** | level 1 left to level 0 (built, off, not replayed) |
+| Downloaded | 9.48 GB | 9.75 GB | **behind, 3 %** | fewer prefetched images that are never read (22,699 on R5, about 0.4 GB); not designed yet |
 | Quality, wanted levels not real | 4 of 13,326 | 0 of 346 (Python reads only) | ahead | |
 
 *R6, the same day:* the fixes for those rows (`c9333f5d`, local) on the short replays
@@ -372,8 +372,10 @@ In order now:
 2. **Decide the idle warm** (`AO_START_IDLE_WARM`): on by default, or first made to fetch
    fewer images that nobody reads. It closes the loading-screen row and costs downloads,
    which is the other row still behind. The user decides.
-3. **Close the downloads row:** replay `AO_SKIP_LEVEL1_WITH_LEVEL0`, then pick defaults for
-   it, `AO_PAGING_TIGHT` and `AO_CORRIDOR_DROP_REST`. The results above need the last two on.
+3. **Close the downloads row** with less prefetch that nobody reads (the plan, "What is
+   left, row by row"). The level-1 skip, the piece meant for it, would save nothing on
+   ref1: its counters found no case. Then pick the defaults of `AO_PAGING_TIGHT` and
+   `AO_CORRIDOR_DROP_REST`, which the results above need on.
 4. **heli1, on R6 and on OrthoStreamXP 2.2.1.** Neither has run it. With the flight it is
    the final validation (the user, 2026-12-14); problems found before it come first.
 5. **A flight by the user,** then the push and the pull request into `develop`. Everything
