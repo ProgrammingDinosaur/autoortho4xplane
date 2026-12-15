@@ -351,6 +351,14 @@ class RowStateCoordinator:
         with self._condition:
             return self._states[int(row)]
 
+    def any_served(self) -> bool:
+        """Whether a row was served in this open, or the rows are closed:
+        a commit that may not replace served rows is refused then."""
+        with self._condition:
+            return self._closed or any(
+                state in _SERVED_STATES for state in self._states.values()
+            )
+
     def close(self) -> None:
         with self._condition:
             self._closed = True
