@@ -8831,6 +8831,9 @@ class SpatialPrefetcher:
         # cache holds (inf: none), each with the time until it counts.
         self._fetched_levels = OrderedDict()
         self._cached_levels = OrderedDict()
+        # Levels the tight rule (AO_PAGING_TIGHT) left for later, by texture
+        # tuple: {level: (when, images)}, followed for the counters.
+        self._tight_deferred = OrderedDict()
         self._waste_settled_at = 0.0
         self._last_simbrief_signature = None
         self._shared_simbrief_generation = None
@@ -9595,6 +9598,12 @@ class SpatialPrefetcher:
     # Textures the download queue may refuse before a batch ends.
     MAX_REFUSED = 3
     MAX_KNOWN_LEVELS = 20000
+    # A level the tight rule left for later is followed this long (the
+    # download ledger settles a texture after 600 s alone), for this many
+    # textures at most; asked for with less than this to go, it was late.
+    TIGHT_FOLLOW_S = 600.0
+    MAX_TIGHT_DEFERRED = 4096
+    TIGHT_LATE_S = 20.0
 
     def _do_velocity_prefetch_cycle(self, lat: float, lon: float):
         """Fetch what X-Plane will ask for along the current path.
@@ -9669,8 +9678,12 @@ class SpatialPrefetcher:
 
         tiles = self._corridor_tiles(corridor_for)
         lead_s = max(1.0, streaming_options.number("paging_lead_seconds"))
-        k = get_paging_model().k * prefetch_corridor.RING_MARGIN
+        model_k = get_paging_model().k
+        k = model_k * prefetch_corridor.RING_MARGIN
         by_level = streaming_options.flag("paging_prefetch")
+        tight = _paging_tight() if by_level else None
+        if self._tight_deferred:
+            self._follow_tight(now)
         ahead = []
         needs = []
         for tile, (tile_lat, tile_lon) in tiles.items():
@@ -9681,6 +9694,11 @@ class SpatialPrefetcher:
             wanted = prefetch_corridor.needs(along, across, size_m, speed, lead_s, k)
             if not by_level:
                 wanted = (prefetch_corridor.Need(0, wanted[-1].when_s),)
+            elif tight is not None:
+                wanted = self._tight_needs(
+                    tile, wanted, (along, across, size_m, speed, lead_s, model_k),
+                    tight, now,
+                )
             for need in wanted:
                 if not self._level_at_hand(tile, need.level, now):
                     needs.append((need.when_s, need.level, tile))
@@ -9748,6 +9766,84 @@ class SpatialPrefetcher:
             self._velocity_generation,
             evidence,
         )
+
+    def _tight_needs(self, tile, wanted, geometry, tight, now):
+        """The needs of ``tile`` under the tight rule (``_paging_tight``)
+        in place of ``wanted``, today's. The levels it leaves for later are
+        noted (``paging_tight_deferred_*``), and those it asks for now
+        that it left before are let go (``paging_tight_wanted_later_*``)."""
+        along, across, size_m, speed, lead_s, model_k = geometry
+        margin, coarse_lead = tight
+        planned = prefetch_corridor.tight_needs(
+            along, across, size_m, speed, lead_s, model_k,
+            margin=margin, coarse_lead_s=coarse_lead,
+        )
+        try:
+            followed = self._tight_deferred.get(tile)
+            if followed:
+                for need in planned:
+                    # Paging fetches its level and the coarser ones, the
+                    # full-detail prefetch level 0 only.
+                    asked = [
+                        lv for lv in followed
+                        if (lv == 0 if need.level <= 0 else lv >= need.level)
+                    ]
+                    for level in asked:
+                        _when, images = followed.pop(level)
+                        counts = {"paging_tight_wanted_later_images": images}
+                        if need.when_s < self.TIGHT_LATE_S:
+                            counts["paging_tight_wanted_late"] = 1
+                        bump_many(counts)
+                if not followed:
+                    self._tight_deferred.pop(tile, None)
+            for level in prefetch_corridor.deferred_levels(wanted, planned):
+                followed = self._tight_deferred.get(tile)
+                if followed and level in followed:
+                    continue
+                if self._level_at_hand(tile, level, now):
+                    continue
+                images = _level_images(self._target_key(tile), level)
+                if followed is None:
+                    followed = self._tight_deferred[tile] = {}
+                    while len(self._tight_deferred) > self.MAX_TIGHT_DEFERRED:
+                        _tile, dropped = self._tight_deferred.popitem(last=False)
+                        bump("paging_tight_untracked", len(dropped))
+                followed[level] = (now, images)
+                bump_many({
+                    f"paging_tight_deferred_l{level}": 1,
+                    "paging_tight_deferred_images": images,
+                })
+        except Exception as exc:  # statistics only
+            log.debug(f"Tight plan counters for {tile} failed: {exc}")
+        return planned
+
+    def _follow_tight(self, now):
+        """Settle the levels the tight rule left for later: X-Plane read
+        them (or finer) before prefetch asked for them, so they were fetched
+        live (``paging_tight_read_first_*``), or nobody asked for them in
+        TIGHT_FOLLOW_S (``paging_tight_saved_images``)."""
+        try:
+            for tile in list(self._tight_deferred):
+                followed = self._tight_deferred[tile]
+                row, col, _maptype, zoom = tile
+                read = tile_ledger.read_level(
+                    prefetch_ledger.ledger_key(row, col, zoom), now
+                )
+                for level in list(followed):
+                    when, images = followed[level]
+                    if read is not None and read <= level:
+                        del followed[level]
+                        bump_many({
+                            f"paging_tight_read_first_l{level}": 1,
+                            "paging_tight_read_first_images": images,
+                        })
+                    elif now - when > self.TIGHT_FOLLOW_S:
+                        del followed[level]
+                        bump("paging_tight_saved_images", images)
+                if not followed:
+                    del self._tight_deferred[tile]
+        except Exception as exc:  # statistics only
+            log.debug(f"Tight plan follow-up failed: {exc}")
 
     def _submit_corridor(self, now):
         """Queue the next batch of the plan's coarse levels."""
@@ -10428,6 +10524,45 @@ def _base_level(tile):
 _skip_level1_with_level0 = os.environ.get(
     "AO_SKIP_LEVEL1_WITH_LEVEL0", ""
 ).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _paging_tight():
+    """``(ring margin, coarse lead in s)`` of the tight corridor rule, or
+    None (the default).
+
+    OrthoStreamXP gap plan, levers 2 and 4: the paging and full-detail
+    prefetch fetched levels X-Plane never read (ref1 round 2: 22,153 and
+    17,734 images). With ``AO_PAGING_TIGHT=1`` the corridor plans with the
+    rings as measured, not widened by RING_MARGIN (``AO_PAGING_TIGHT_MARGIN``,
+    default 1.0), and plans the coarse levels at most
+    ``AO_PAGING_TIGHT_LEAD`` seconds ahead (default 45; level 0 keeps
+    ``paging_lead_seconds``): prefetch_corridor.tight_needs. Off by default,
+    for an A/B replay; read at each plan.
+    """
+    if os.environ.get("AO_PAGING_TIGHT", "").strip().lower() not in (
+        "1", "true", "yes", "on",
+    ):
+        return None
+
+    def number(name, default, low, high):
+        try:
+            value = float(os.environ.get(name, "").strip() or default)
+        except ValueError:
+            value = default
+        return max(low, min(high, value))
+
+    return (
+        number("AO_PAGING_TIGHT_MARGIN", prefetch_corridor.TIGHT_MARGIN, 0.9, 1.2),
+        number("AO_PAGING_TIGHT_LEAD", prefetch_corridor.TIGHT_LEAD_S, 10.0, 300.0),
+    )
+
+
+def _level_images(target_key, level):
+    """Images of ``level`` of the texture ``(row, col, maptype, zoom,
+    target zoom)``: it spans 16 x 16 tiles at its file zoom."""
+    _row, _col, _maptype, zoom, target_zoom = target_key
+    side = 16 << max(0, int(target_zoom) - int(zoom))
+    return max(1, side >> max(0, int(level))) ** 2
 
 
 def _level0_state(tile):

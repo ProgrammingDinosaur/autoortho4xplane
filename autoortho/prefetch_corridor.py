@@ -110,6 +110,49 @@ def needs(along_m, across_m, size_m, speed_mps, lead_s, k):
     return (soon, sharpest)
 
 
+# The tight rule (AO_PAGING_TIGHT=1 in getortho; OrthoStreamXP gap plan,
+# levers 2 and 4: images finer than X-Plane read). The rings are not
+# widened, and the coarse levels are planned at most TIGHT_LEAD_S ahead;
+# level 0 keeps the whole lead. Run over ref1's positions and reads with the
+# k of its round-2 replay, no level X-Plane read in flight loses its
+# prefetch, and 4 of 2,805 get less than 20 s of lead where they had more;
+# the images of levels it never read fall by a quarter. OrthoStreamXP plans
+# every level 60 s ahead, without a margin (MipWarmer.LeadSeconds).
+TIGHT_MARGIN = 1.0
+TIGHT_LEAD_S = 45.0
+
+
+def tight_needs(along_m, across_m, size_m, speed_mps, lead_s, k,
+                margin=TIGHT_MARGIN, coarse_lead_s=TIGHT_LEAD_S):
+    """:func:`needs` under the tight rule.
+
+    ``k`` is the ring model's own constant, not widened by
+    :data:`RING_MARGIN`: the rings are widened by ``margin`` instead. Level
+    0 is planned ``lead_s`` ahead, the coarser levels ``min(lead_s,
+    coarse_lead_s)`` ahead. The coarse needs come first.
+    """
+    k_tight = k * margin
+    sharp = tuple(
+        n for n in needs(along_m, across_m, size_m, speed_mps, lead_s, k_tight)
+        if n.level <= 0
+    )
+    coarse_lead = min(lead_s, coarse_lead_s)
+    coarse = tuple(
+        n for n in needs(along_m, across_m, size_m, speed_mps, coarse_lead, k_tight)
+        if n.level > 0
+    )
+    return coarse + sharp
+
+
+def deferred_levels(wanted, tight):
+    """The levels the plan ``wanted`` asks for now that the plan ``tight``
+    leaves for later: from the finest level of ``wanted`` to the one before
+    the finest of ``tight``. Both are tuples of :class:`Need`."""
+    if not wanted or not tight:
+        return ()
+    return tuple(range(min(n.level for n in wanted), min(n.level for n in tight)))
+
+
 @dataclass(frozen=True)
 class Corridor:
     """The ground within ``radius_m`` of the path flown in ``lookahead_s``."""
