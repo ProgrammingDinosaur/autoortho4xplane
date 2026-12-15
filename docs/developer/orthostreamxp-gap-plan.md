@@ -2,7 +2,8 @@
 
 Date: 2026-12-09. **Status: the first round of pieces was built and replayed on
 2026-12-10 ("The replay of 2026-12-10"). The second round was built and reviewed on
-2026-12-14 ("What the second round built"); its replay is next.**
+2026-12-14 ("What the second round built"), replayed on ref1 the same day, and two
+regressions it showed were fixed ("The replay of 2026-12-14"); ref1 again is next.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -711,6 +712,93 @@ reads by level, and the reads of a file's last pages.
 
 About 7.5 hours, on an idle PC. The counters to check first are `fuse_py_getattr_folder`, close
 to zero, and `native_folder_getattr`, close to the number of texture and .ter opens.
+
+## The replay of 2026-12-14
+
+Round 2 at 24de2ff4 (R2) on ref1, cold, with the pins of 2026-12-10 and the locally
+built aofast 1.4.0. The user stopped the session after this run, so that the
+in-process downloader and heli1 are measured on the fixed code. Against round 1
+(P4on) and OrthoStreamXP (OSXP2):
+
+| Row | OSXP2 | P4on | R2 |
+|---|---:|---:|---:|
+| CPU, all | 1,789 s | 1,867 s | 1,733 s |
+| Read p50 / p95 / p99 | 0.31 / 9.62 / 368 ms | 0.13 / 19.8 / 89 ms | 0.13 / 3.70 / 111 ms |
+| Read wait, total | 1,056 s | 459 s | 474 s |
+| Loading-screen wait | 64 s | 150 s | 220 s |
+| Flight wait | 992 s | 309 s | 253 s |
+| Flight reads over 1 s | 21 | 1 | 13 |
+| Slowest read | 6.3 s | 3.2 s | 10.6 s |
+| Unread open p95 / total | 0.82 ms / 16.7 s | 3.58 ms / 59.1 s | 0.58 ms / 11.8 s |
+| Memory median / peak | 2.17 / 4.05 GB | 2.16 / 2.53 GB | 6.96 / 8.33 GB |
+| Written | 20.1 GB | 26.7 GB | 31.6 GB |
+| Read from disk | 18.7 GB | 21.9 GB | 35.7 GB |
+| Downloaded | 9.44 GB | 10.39 GB | 10.43 GB |
+
+Opens are now ahead: `fuse_py_getattr_folder` was 634 against 154,855
+`native_folder_getattr`, so the folder getattrs no longer reach Python. CPU, read
+p95 and p99 and the flight wait are ahead too. Two regressions came with the round;
+both are fixed (below) and wait for the next replay.
+
+**The loading-screen burst (item 5 against the download stage).** About 120 s into
+the start, the start warm queued 1,430 images just as X-Plane read levels 1 to 3 of
+about a dozen 8192 px textures. Those reads waited 6 to 10 s for 16 ZL14 images each
+(0.16 s in round 1). The images were not slow to arrive: they waited for admission
+into the download stage.
+
+- The warm asked at live priorities (36 to 47), so the stage counted it as live. It
+  could take every slot, including the 80 kept back for live work.
+- A worker admitted whatever it held whenever a slot was free, and never looked at
+  the ordered deferred queue. About 5,000 warm images that ranked below the reads,
+  and came later, went in ahead of them.
+
+The fix:
+
+- The warm's planned images count as background at the stage. Images a read raised,
+  and the read work the warm adopted, stay live.
+- Admission takes the best deferred image first, in every phase. The deferred queue
+  is two heaps with an O(log n) head.
+- Row-ahead windows go at 21, behind the middle band (reads ask at up to 20.25 there).
+  A merge with the warm keeps the read job's lead limit.
+- A new counter, `dl_admit_wait:<band>:<phase>:<bucket>`, records each image's wait
+  for admission.
+
+**Textures not stored whole (item 4 against the complete store).** Memory rose by
+about 200 MB a minute to the 8 GB limit, row files grew from 0.63 to 8.19 GiB, and
+images released after a build fell from 5.03 to 0.25 GB.
+
+- A texture is stored whole only when a level build finds every level present.
+- Item 4 fills coarser levels from the cache file, or halves them from the base,
+  without a build. X-Plane reads level 0 first, so on every reopen the coarser levels
+  arrived last, and nothing asked for the store.
+- 46 textures were stored whole against 304 in round 1. Another 255 were left with
+  all of level 0 in row records. Their images were never consumed or released, and
+  their tiles never left memory.
+- Each read after a store made in the middle of an open loaded the whole file to an
+  install that is always refused: 229 loads, 9.7 GB of the 13.8 GB rise in disk reads.
+  Item 4's own file-level reads, 5.25 GB, are meant (round 1 rebuilt those levels
+  from images).
+
+The fix:
+
+- The store check runs after file levels are installed, after halving, and after the
+  row-record promotion.
+- One store at a time per tile.
+- A read skips the whole-file load once a row of level 0 was served in the open.
+- The next flight also completes the textures a run left in rows.
+- Switches: `AO_COMPLETE_AFTER_FILE_LEVELS`, `AO_SKIP_FUTILE_CACHE_LOADS`.
+
+**Not explained yet:** ZL15 downloads rose by 0.30 GB, and `chunk_promoted` rose
+from 1,407 to 16,377. Both may fall with fewer reopens.
+
+**The next replay:** ref1 with both fixes (R3), then ref1 with the in-process
+downloader (R3inproc). Check these first:
+
+- `dl_admit_wait` for near and middle reads in the load phase;
+- the number of complete stores, against about 300 in round 1;
+- memory against round 1.
+
+heli1 waits for these results.
 
 ## Feasibility
 
