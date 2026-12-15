@@ -243,14 +243,8 @@ def _texture_centre(row: int, col: int, zoom: int) -> Tuple[float, float]:
 def tile_textures(pkg_root: str, cell: Cell) -> List[Tuple[int, int, str, int]]:
     """Textures a stored DSF uses (empty if the tile isn't stored)."""
     path = os.path.join(pkg_root, *tile_stream.dsf_rel(*cell).split("/"))
-    try:
-        with open(path, "rb") as fh:
-            data = fh.read()
-    except OSError:
-        return []
-    if data.startswith(tile_stream.SEVENZIP_MAGIC):
-        data = tile_stream.unpack_7z_dsf(path) or b""
-    return tile_stream.terrain_tiles(tile_stream.dsf_terrain_names(data) or [])
+    data = tile_stream.dsf_definitions(path)
+    return tile_stream.terrain_tiles(tile_stream.dsf_terrain_names(data or b"") or [])
 
 
 @dataclass

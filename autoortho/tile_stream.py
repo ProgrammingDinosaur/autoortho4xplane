@@ -538,6 +538,66 @@ def dsf_raster_names(data: bytes) -> Optional[List[str]]:
     return _defn_table(data, b"NMED")
 
 
+def _read_to_defn(stream, head: bytes = b"") -> Optional[bytes]:
+    """A DSF read from ``stream`` up to the end of its DEFN atom, or None.
+
+    The atoms before it keep their headers only, so the result is a short
+    DSF :func:`_defn_table` reads like the whole one. ``head``: what was read
+    of the stream already (at most the DSF's 12 header bytes).
+    """
+    def take(count: int) -> Optional[bytes]:
+        data = stream.read(count)
+        return data if len(data) == count else None
+
+    rest = take(12 - len(head))
+    if rest is None or not (head + rest).startswith(b"XPLNEDSF"):
+        return None
+    kept = [head + rest]
+    while True:
+        header = take(8)
+        if header is None:
+            return None
+        length = struct.unpack_from("<I", header, 4)[0]
+        if length < 8:
+            return None
+        if header[:4] == b"NFED":
+            body = take(length - 8)
+            if body is None:
+                return None
+            return b"".join(kept + [header, body, bytes(16)])  # 16: the MD5
+        left = length - 8
+        while left:  # GEOD before DEFN would be megabytes: never held whole
+            skipped = len(stream.read(min(left, 1 << 20)))
+            if not skipped:
+                return None
+            left -= skipped
+        kept.append(header[:4] + struct.pack("<I", 8))
+
+
+def dsf_definitions(path: str) -> Optional[bytes]:
+    """The start of the DSF file ``path``, plain or 7z-compressed, through its
+    definitions: enough for :func:`dsf_terrain_names` and
+    :func:`dsf_raster_names`. None when it is no DSF or can't be read.
+
+    X-Plane's tools write the definitions first: some KB of a DSF of many MB.
+    Reading (and unpacking) whole DSFs for them read 1.1 GB in a two-hour
+    flight replay (ref1, 2026-12-15), the 7-Zip pipe included.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(len(SEVENZIP_MAGIC))
+            if head != SEVENZIP_MAGIC:
+                return _read_to_defn(fh, head)
+        with _sevenzip_file()(path) as archive, archive.stream() as stream:
+            found = _read_to_defn(stream)
+        if found is None:
+            log.debug("Tile stream: could not unpack %s", path)
+        return found
+    except Exception as exc:
+        log.debug("Tile stream: no definitions read from %s: %s", path, exc)
+        return None
+
+
 # X-Plane 12 seasonal rasters are named spr1, sum1, fal1, win1, ...
 _SEASON_RASTERS = ("spr", "sum", "fal", "win")
 
@@ -589,28 +649,26 @@ NATIVE_SEASONS_CACHE = ".ao_native_seasons.json"
 
 
 def _dsf_has_seasons(path: str) -> bool:
-    try:
-        with open(path, "rb") as fh:
-            data = fh.read()
-    except OSError:
-        return False
-    if data.startswith(SEVENZIP_MAGIC):
-        data = unpack_7z_dsf(path) or b""
-    rasters = dsf_raster_names(data) or []
+    rasters = dsf_raster_names(dsf_definitions(path) or b"") or []
     return any(name.startswith(_SEASON_RASTERS) for name in rasters)
 
 
 SEVENZIP_MAGIC = b"7z\xbc\xaf\x27\x1c"
 
 
-def unpack_7z_dsf(path: str) -> Optional[bytes]:
-    """The DSF inside a 7z-compressed DSF file, using the bundled 7-Zip."""
+def _sevenzip_file():
     try:
-        try:
-            from autoortho.utils.sevenzip import SevenZipFile
-        except ImportError:
-            from utils.sevenzip import SevenZipFile
-        with SevenZipFile(path) as archive:
+        from autoortho.utils.sevenzip import SevenZipFile
+    except ImportError:
+        from utils.sevenzip import SevenZipFile
+    return SevenZipFile
+
+
+def unpack_7z_dsf(path: str) -> Optional[bytes]:
+    """The whole DSF inside a 7z-compressed DSF file, using the bundled 7-Zip.
+    For its definitions alone, :func:`dsf_definitions` unpacks far less."""
+    try:
+        with _sevenzip_file()(path) as archive:
             names = archive.getnames()
             return archive.extract_to_bytes(names[0]) if names else None
     except Exception as exc:
@@ -1498,15 +1556,8 @@ class StreamPackage:
 
     def tile_masks(self, lat: int, lon: int) -> List[str]:
         """Water masks the stored DSF of a tile needs (package-relative)."""
-        local = self.local_path(dsf_rel(lat, lon))
-        try:
-            with open(local, "rb") as fh:
-                data = fh.read()
-        except OSError:
-            return []
-        if data.startswith(SEVENZIP_MAGIC):
-            data = unpack_7z_dsf(local) or b""
-        return self.mask_rels(dsf_terrain_names(data) or [])
+        data = dsf_definitions(self.local_path(dsf_rel(lat, lon)))
+        return self.mask_rels(dsf_terrain_names(data or b"") or [])
 
     def mask_rels(self, names: Iterable[str]) -> List[str]:
         """Water masks named by the overlay .ter files in a terrain list."""
@@ -1641,11 +1692,7 @@ class StreamPackage:
             self._noted.add(key)
 
         def work():
-            try:
-                with open(local_path, "rb") as fh:
-                    self._after_dsf(fh.read(), local_path, urgent=True)
-            except OSError as exc:
-                log.debug("Tile stream: could not read %s: %s", local_path, exc)
+            self._after_dsf(dsf_definitions(local_path) or b"", urgent=True)
         try:
             self._mask_pool.submit(self.MASK_URGENT, work)
         except RuntimeError:
@@ -1655,7 +1702,7 @@ class StreamPackage:
                    urgent: bool = False) -> None:
         """Queue the tile's water masks and report its textures."""
         if data.startswith(SEVENZIP_MAGIC) and path:
-            data = unpack_7z_dsf(path) or b""
+            data = dsf_definitions(path) or b""
         names = dsf_terrain_names(data)
         if names is None:
             return
@@ -2063,15 +2110,8 @@ def carry_kept_tiles(ao_scenery_dir: str, old_name: str, new_name: str,
     old = StreamPackage(old_root, old_marker, remote=RemoteAssets())
     try:
         def terrain_of(cell):
-            path = old.local_path(dsf_rel(*cell))
-            try:
-                with open(path, "rb") as fh:
-                    data = fh.read()
-            except OSError:
-                return cell, None
-            if data.startswith(SEVENZIP_MAGIC):
-                data = unpack_7z_dsf(path) or b""
-            return cell, dsf_terrain_names(data)
+            data = dsf_definitions(old.local_path(dsf_rel(*cell)))
+            return cell, dsf_terrain_names(data or b"")
 
         with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix="carry-tiles") as pool:

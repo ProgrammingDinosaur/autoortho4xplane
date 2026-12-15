@@ -111,6 +111,42 @@ class TestGet7ZipBinary:
 
 
 # =============================================================================
+# Tests for SevenZipFile.stream()
+# =============================================================================
+
+class TestStream:
+    """Tests for reading the start of an archive's first file."""
+    
+    def test_starts_with_the_first_file(self, temp_archive):
+        """Should give the first file's bytes, as listed."""
+        archive_path, expected = temp_archive
+        with SevenZipFile(str(archive_path)) as archive:
+            listed = os.path.basename(archive.getnames()[0])
+            first = next(data for name, data in expected.items()
+                         if os.path.basename(name) == listed)
+            with archive.stream() as stream:
+                assert stream.read(len(first)) == first
+    
+    def test_stops_7zip_when_the_block_ends(self, sevenzip_binary, tmp_path, monkeypatch):
+        """Should not unpack the rest of a large file, nor hold the archive."""
+        large = tmp_path / "large.bin"
+        large.write_bytes(os.urandom(1 << 20) * 16)
+        archive_path = tmp_path / "large.7z"
+        subprocess.run([sevenzip_binary, "a", "-t7z", "-mx=1", str(archive_path), str(large)],
+                       capture_output=True, check=True)
+        started = []
+        popen = subprocess.Popen
+        monkeypatch.setattr(
+            subprocess, "Popen",
+            lambda *args, **kwargs: started.append(popen(*args, **kwargs)) or started[-1])
+        with SevenZipFile(str(archive_path)) as archive, archive.stream() as stream:
+            assert stream.read(100) == large.read_bytes()[:100]
+            assert started[0].poll() is None  # held back by the full pipe
+        assert started[0].returncode is not None
+        archive_path.unlink()
+
+
+# =============================================================================
 # Tests for SevenZipFileInfo
 # =============================================================================
 
