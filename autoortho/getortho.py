@@ -17188,6 +17188,13 @@ class Tile(object):
         ):
             return
         total_rows = self._get_mipmap_build_coordinator(0).total_rows
+        # Write-once rows: the cache holds them past their grace while level
+        # 0 is on its way to the complete store (a cache that takes it).
+        hold = (
+            {"hold_while": self._level0_on_its_way}
+            if getattr(dynamic_dds_cache, "row_holds", False) is True
+            else {}
+        )
         for result in row_results:
             manifest = result.manifest
             if not manifest.is_exact:
@@ -17209,6 +17216,7 @@ class Tile(object):
                         row_manifest,
                     )
                 ),
+                **hold,
             ):
                 self._exact_row_enqueue_failed.discard(manifest.row_index)
                 bump(
@@ -17241,6 +17249,38 @@ class Tile(object):
                 }:
                     self._exact_row_states[row_index] = "unbuilt"
                 bump("partial_dds_exact_row_persist_failed")
+
+    def _level0_on_its_way(self):
+        """Whether this texture's level 0 is on its way to the complete
+        store, whose file will hold the rows queued for it: then they need
+        not go to disk first (write-once rows, OrthoStreamXP gap plan item 8;
+        dynamic_dds_cache.ROW_HOLD_WHILE_LEVEL0_QUEUED). That is: the
+        complete store is queued, a job builds the rest of level 0 (a read's
+        or the start warm's), or level 0 is whole here while X-Plane has the
+        texture open (its coarser levels, read next, complete it). Never for
+        a closed tile, nor while level 0 needs healing (it is not stored
+        whole then).
+
+        Called under the row queue's lock: plain reads, no lock taken. A
+        stale answer costs one grace more in memory, or one row written.
+        """
+        try:
+            if self._closed or self._dds_persisted:
+                return False
+            dds = self.dds
+            if dds is None:
+                return False
+            if self._dds_persistence_accepted:
+                return True
+            if self._dds_needs_healing:
+                return False
+            jobs = getattr(self, "_row_ahead_jobs", None)
+            job = jobs.get(0) if jobs else None
+            if job is not None and job.end_reason is None:
+                return True
+            return bool(dds.mipmap_list[0].retrieved) and (self.refs or 0) > 0
+        except Exception:
+            return False
 
     def _store_if_complete(self, how):
         """Store the texture whole when a level put in without a build

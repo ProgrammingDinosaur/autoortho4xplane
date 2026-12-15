@@ -210,7 +210,9 @@ def test_a_different_header_is_written_too(cache, tile, counted):
     assert counted["cache_write_bytes_complete"] == 128 + new
 
 
-def test_rows_of_the_entry_are_retired(cache, tile, counted):
+def test_rows_of_the_entry_are_retired(cache, tile, counted, monkeypatch):
+    # Row records (rows written into the file: test_rows_in_place.py).
+    monkeypatch.setattr(ddc, "ROWS_IN_PLACE", False)
     _store_levels(cache, tile)
     data, manifests = _whole(tile)
     mm0 = tile.dds.mipmap_list[0]
