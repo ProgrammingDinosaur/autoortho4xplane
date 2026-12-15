@@ -10946,6 +10946,11 @@ def note_start_focus_read(row, col, tilename_zoom, width, mip):
             return
         if mip is None or int(mip) > start_focus.SHARP_LEVEL:
             return
+        if warm.estimate.planned is not None:
+            # Until the first plan only: its moves keep the drain's timing,
+            # as in the fast runs this repeats (their moves came at the
+            # drain's passes, 4 and 5 s after the first read).
+            return
         bump("start_focus_evidence_at_once")
         _note_start_focus(row, col, tilename_zoom, width, mip)
     except Exception as exc:

@@ -226,6 +226,23 @@ def test_note_start_focus_read_places_the_focus_at_once(monkeypatch):
     assert counted == ["start_focus_evidence_at_once"]
 
 
+def test_after_the_first_plan_moves_are_left_to_the_drain(monkeypatch):
+    clock = Clock()
+    glue = FakeGlue(_ring(2))
+    warm = _warm(glue, clock)
+    monkeypatch.setattr(getortho, "start_warm_state", warm)
+    counted = []
+    monkeypatch.setattr(getortho, "bump", lambda name, n=1: counted.append(name))
+    getortho.note_start_focus_read(ROW, COL, ZOOM, 8192, 0)
+    warm.run_once()
+    clock.now += 1.0
+    warm.run_once()
+    assert warm.plans == 1
+    getortho.note_start_focus_read(ROW, COL + 32, ZOOM, 8192, 0)
+    assert warm.estimate.focus == pytest.approx(_centre())
+    assert counted == ["start_focus_evidence_at_once"]
+
+
 def test_note_start_focus_read_with_the_switch_off_leaves_it_to_the_drain(monkeypatch):
     clock = Clock()
     warm = _warm(FakeGlue([]), clock, AO_START_FOCUS_AT_ONCE=0)
