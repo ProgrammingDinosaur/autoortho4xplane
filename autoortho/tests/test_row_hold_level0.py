@@ -390,3 +390,124 @@ def test_a_slow_answer_only_delays_an_enqueue(make_cache, counted):
 def test_the_switch_stays_on_for_true_values(monkeypatch, value):
     monkeypatch.setenv("AO_ROW_HOLD_WHILE_LEVEL0_QUEUED", value)
     assert ddc._env_flag("AO_ROW_HOLD_WHILE_LEVEL0_QUEUED", True) is True
+
+
+# ------------------------------------------------ memory and shutdown (review)
+
+def test_no_hold_above_half_the_soft_limit(make_cache, counted):
+    tile = _Tile()
+    row = _row_bytes(tile)
+    cache = make_cache(partial_row_queue_bytes=8 * row,
+                       partial_row_queue_soft_bytes=4 * row)
+    assert cache._partial_row_hold_bytes == 2 * row
+    callbacks = _Callbacks(3)
+    for index in range(3):
+        assert _enqueue(cache, tile, index, index + 1, callbacks, hold=lambda: True)
+    # Three rows queued: under the soft limit, above half of it.
+    _advance(cache, 61)
+    assert callbacks.done.wait(5)
+    assert counted["partial_rows_hold_refused_queue"] == 1
+    assert counted["partial_rows_persisted_after_grace"] == 3
+    assert "partial_rows_held_level0_queued" not in counted
+    assert "partial_rows_persisted_early_pressure" not in counted
+
+
+def test_the_hold_limit_can_be_set(make_cache):
+    cache = make_cache(partial_row_queue_bytes=800, partial_row_queue_soft_bytes=400,
+                       partial_row_hold_queue_bytes=100)
+    assert cache._partial_row_hold_bytes == 100
+    assert make_cache(partial_row_queue_bytes=800)._partial_row_hold_bytes == 200
+
+
+def test_no_hold_while_the_ram_brake_is_on(make_cache, counted, monkeypatch):
+    monkeypatch.setattr(ddc, "memory_tight", lambda: True)
+    cache = make_cache()
+    tile = _Tile()
+    callbacks = _Callbacks(1)
+    assert _enqueue(cache, tile, 0, 1, callbacks, hold=lambda: True)
+    _advance(cache, 61)
+    assert callbacks.done.wait(5)
+    assert counted["partial_rows_hold_refused_memory"] == 1
+    assert counted["partial_rows_persisted_after_grace"] == 1
+    assert "partial_rows_held_level0_queued" not in counted
+
+
+def test_memory_tight_is_off_by_default():
+    assert ddc._memory_tight_default() is False
+
+
+def test_a_failed_complete_store_writes_the_held_rows_at_once(make_cache, counted, monkeypatch):
+    cache = make_cache()
+    tile = _Tile()
+    callbacks = _Callbacks(1)
+    assert _enqueue(cache, tile, 0, 1, callbacks, hold=lambda: True)
+    _advance(cache, 61)
+    _held(counted)
+    _settle()
+    assert callbacks.results == []
+    # The disk brake refuses the complete store: the rows go now, not at the
+    # end of the five minutes.
+    monkeypatch.setattr(ddc, "writes_allowed", lambda: False)
+    data, manifests = _whole(tile)
+    assert not cache.store(tile.id, tile.max_zoom, data, tile, mm0_manifest=manifests)
+    assert callbacks.done.wait(5)
+    assert callbacks.results == [(0, True)]
+    assert counted["partial_rows_hold_released"] == 1
+    assert counted["partial_rows_persisted_hold_released"] == 1
+    assert "row_servable_count" not in counted
+    # Not held again in this session: the tile still says level 0 is on its
+    # way, but its store failed.
+    more = _Callbacks(1)
+    assert _enqueue(cache, tile, 1, 2, more, hold=lambda: True)
+    _advance(cache, 61)
+    assert more.done.wait(5)
+    assert counted["partial_rows_hold_refused_store_failed"] == 1
+    assert counted["partial_rows_persisted_after_grace"] == 1
+    # A store that lands allows holds again.
+    monkeypatch.setattr(ddc, "writes_allowed", lambda: True)
+    assert cache.store(tile.id, tile.max_zoom, data, tile, mm0_manifest=manifests)
+    assert not cache._partial_row_no_hold
+
+
+def test_a_failed_store_from_a_file_releases_the_rows_too(make_cache, counted, monkeypatch):
+    cache = make_cache()
+    tile = _Tile()
+    callbacks = _Callbacks(1)
+    assert _enqueue(cache, tile, 0, 1, callbacks, hold=lambda: True)
+    _advance(cache, 61)
+    _held(counted)
+    monkeypatch.setattr(cache, "_store_from_file_whole", lambda *args: False)
+    assert not cache.store_from_file(tile.id, tile.max_zoom, "staged.dds", tile)
+    assert callbacks.done.wait(5)
+    assert counted["partial_rows_persisted_hold_released"] == 1
+
+
+def test_a_failed_store_without_held_rows_only_stops_later_holds(make_cache, counted, monkeypatch):
+    cache = make_cache()
+    tile = _Tile()
+    monkeypatch.setattr(ddc, "writes_allowed", lambda: False)
+    data, manifests = _whole(tile)
+    assert not cache.store(tile.id, tile.max_zoom, data, tile, mm0_manifest=manifests)
+    assert "partial_rows_hold_released" not in counted
+    callbacks = _Callbacks(1)
+    assert _enqueue(cache, tile, 0, 1, callbacks, hold=lambda: True)
+    _advance(cache, 61)
+    assert callbacks.done.wait(5)
+    assert counted["partial_rows_hold_refused_store_failed"] == 1
+
+
+def test_a_shutdown_writes_held_rows_before_the_others(make_cache, counted):
+    held_tile, other_tile = _Tile(row=21728), _Tile(row=21744)
+    cache = make_cache()
+    order = _Callbacks(2)
+    assert _enqueue(cache, held_tile, 0, 1, order, hold=lambda: True)
+    _advance(cache, 10)
+    assert _enqueue(cache, other_tile, 1, 2, order)
+    _advance(cache, 51)
+    _held(counted)
+    _settle()
+    # The held texture went to the end of the queue; the other's grace has
+    # not ended. The shutdown writes the held rows first.
+    assert order.results == []
+    cache.close()
+    assert order.results == [(0, True), (1, True)]

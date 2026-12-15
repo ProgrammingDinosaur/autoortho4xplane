@@ -221,6 +221,16 @@ def _writes_allowed_default() -> bool:
 # skipped while the cache drive is nearly full.
 writes_allowed = _writes_allowed_default
 
+
+def _memory_tight_default() -> bool:
+    return False
+
+
+# Replaced by getortho with the RAM brake's last state (no new sample): no
+# rows are held in memory past their grace while it is on. Called under the
+# row queue's lock: it must take no lock of the cache's.
+memory_tight = _memory_tight_default
+
 # Current DDM schema version. Bump when the metadata format changes
 # in a backwards-incompatible way.
 # v2 -> v3: added "populated_mipmaps" for incremental DDS persistence
@@ -452,6 +462,7 @@ class DynamicDDSCache:
         partial_row_queue_soft_bytes: Optional[int] = None,
         partial_row_grace_s: Optional[float] = None,
         partial_row_hold_max_s: Optional[float] = None,
+        partial_row_hold_queue_bytes: Optional[int] = None,
     ):
         """
         Args:
@@ -470,6 +481,9 @@ class DynamicDDSCache:
             partial_row_hold_max_s: How long after a texture's first queued
                          row its rows may still be held while its level 0
                          is on its way (``ROW_PERSIST_HOLD_MAX_S``).
+            partial_row_hold_queue_bytes: Above this many queued bytes no
+                         rows are held past their grace (default: half the
+                         soft limit).
         """
         self._cache_dir = cache_dir
         self._dds_root = os.path.join(cache_dir, "dds_cache")
@@ -505,10 +519,20 @@ class DynamicDDSCache:
             ROW_PERSIST_HOLD_MAX_S if partial_row_hold_max_s is None
             else partial_row_hold_max_s
         ))
+        self._partial_row_hold_bytes = (
+            self._partial_row_queue_soft // 2
+            if partial_row_hold_queue_bytes is None
+            else max(0, int(partial_row_hold_queue_bytes))
+        )
         # Graces a texture's rows were held for (write-once rows), and the
         # counters of those holds waiting for the worker to send them.
         self._partial_row_held = 0
         self._partial_row_hold_counts: Dict[str, int] = {}
+        # Queue keys whose complete store failed or was refused in this
+        # session: never held again (their tile still says level 0 is on
+        # its way), and those whose held rows are written next.
+        self._partial_row_no_hold: OrderedDict = OrderedDict()
+        self._partial_row_released: OrderedDict = OrderedDict()
         # The grace's clock (tests replace it).
         self._partial_row_clock = time.monotonic
         # Callers of flush_partial_rows waiting: the worker skips the grace.
@@ -2166,18 +2190,35 @@ class DynamicDDSCache:
         ended (``after_grace``; ``after_hold`` when they were held for one
         more grace at least once), or when the queue holds its soft limit or
         more (``early_pressure``). A texture whose grace ended while its
-        level 0 is on its way is held instead (``_hold_rows_locked``).
+        level 0 is on its way is held instead (``_hold_rows_locked``). Held
+        rows whose complete store failed go first (``hold_released``), and
+        on a flush or shutdown the held rows go before the others.
         """
         queue = self._partial_row_queue
+        released = self._partial_row_released
+        while released:
+            # Held rows whose complete store failed: written now.
+            key, _ = released.popitem(last=False)
+            pending = queue.pop(key, None)
+            if pending is not None:
+                self._partial_row_queue_bytes -= sum(
+                    len(item["data"]) for item in pending["rows"].values())
+                return key, pending, "hold_released"
         looked = 0
         while queue and looked <= len(queue):
             looked += 1
             key = next(iter(queue))
             pending = queue[key]
             if self._partial_row_stop or self._partial_row_flushers:
+                # Held rows first: they have waited longest, and a shutdown
+                # may end before the queue is empty.
+                for queued_key, queued in queue.items():
+                    if queued.get("held"):
+                        key, pending = queued_key, queued
+                        break
                 reason = "on_flush"
             elif self._partial_row_clock() >= pending["since"] + self._partial_row_grace:
-                if self._hold_rows_locked(pending):
+                if self._hold_rows_locked(key, pending):
                     # One more grace, at the end of the queue.
                     del queue[key]
                     pending["since"] = self._partial_row_clock()
@@ -2194,14 +2235,18 @@ class DynamicDDSCache:
             return key, pending, reason
         return None
 
-    def _hold_rows_locked(self, pending) -> bool:
+    def _hold_rows_locked(self, key, pending) -> bool:
         """Whether a texture whose grace ended keeps its rows queued for one
         more grace: its level 0 is on its way to the complete store, which
         will hold them (write-once rows, ``ROW_HOLD_WHILE_LEVEL0_QUEUED``).
 
         Not with the switch off or no grace, without the tile's answer
         (``hold_while``), at the queue's soft limit, nor past
-        ``ROW_PERSIST_HOLD_MAX_S`` after the texture's first row. The caller
+        ``ROW_PERSIST_HOLD_MAX_S`` after the texture's first row. Nor, when
+        the tile says to hold (counted as ``partial_rows_hold_refused_*``):
+        above half the soft limit (``_partial_row_hold_bytes``), while the
+        RAM brake is on (``memory_tight``), or once the texture's complete
+        store failed or was refused (``_release_held_rows``). The caller
         holds the queue's condition; the counters wait in
         ``_partial_row_hold_counts`` for the worker.
         """
@@ -2225,6 +2270,21 @@ class DynamicDDSCache:
         except Exception:
             wait = False
         if not wait:
+            return False
+        refused = None
+        if key in self._partial_row_no_hold:
+            refused = "store_failed"
+        elif self._partial_row_queue_bytes > self._partial_row_hold_bytes:
+            refused = "queue"
+        else:
+            try:
+                if memory_tight():
+                    refused = "memory"
+            except Exception:
+                refused = "memory"
+        if refused is not None:
+            name = f"partial_rows_hold_refused_{refused}"
+            counts[name] = counts.get(name, 0) + 1
             return False
         pending["held"] = pending.get("held", 0) + 1
         self._partial_row_held += 1
@@ -2305,7 +2365,7 @@ class DynamicDDSCache:
                         # Queue to file, by why the row was written.
                         self._bump(f"row_file_ms_total_{reason}", waited_ms)
                         self._bump(f"row_file_count_{reason}")
-                        if reason not in ("after_grace", "after_hold"):
+                        if reason not in ("after_grace", "after_hold", "hold_released"):
                             # Row built to servable from the file (prediction
                             # plan, "P0 in detail"). A row held for its grace
                             # (or longer) was servable from the queue all
@@ -2368,6 +2428,40 @@ class DynamicDDSCache:
         for row_index, item in items:
             self._call_row_callback(item.get("completion_callback"), exact, row_index)
         return len(items)
+
+    def _release_held_rows(self, tile_id: str, max_zoom: int, tile) -> None:
+        """A complete store of the texture failed or was refused (the disk
+        brake, ``real_only``, an error): its rows are not held again in this
+        session, and those held now are written at once rather than at the
+        end of their cap. STATS ``partial_rows_hold_released``."""
+        try:
+            key = (tile_id, max_zoom, tile.row, tile.col, tile.maptype,
+                   tile.tilename_zoom)
+        except AttributeError:
+            return
+        released = False
+        with self._partial_row_condition:
+            self._partial_row_no_hold[key] = True
+            self._partial_row_no_hold.move_to_end(key)
+            while len(self._partial_row_no_hold) > _COMPLETE_KEYS_MAX:
+                self._partial_row_no_hold.popitem(last=False)
+            pending = self._partial_row_queue.get(key)
+            if pending is not None and pending.get("held"):
+                self._partial_row_released[key] = True
+                released = True
+                self._partial_row_condition.notify_all()
+        if released:
+            self._bump("partial_rows_hold_released")
+
+    def _allow_row_holds(self, tile_id: str, max_zoom: int, tile) -> None:
+        """A complete store of the texture landed: holds are allowed again."""
+        try:
+            key = (tile_id, max_zoom, tile.row, tile.col, tile.maptype,
+                   tile.tilename_zoom)
+        except AttributeError:
+            return
+        with self._partial_row_condition:
+            self._partial_row_no_hold.pop(key, None)
 
     def _forget_complete_key(self, key) -> None:
         """The entry is gone: rows queued for it are written again."""
@@ -3214,6 +3308,23 @@ class DynamicDDSCache:
               mm0_missing_indices: Optional[List[int]] = None,
               mm0_fallback_indices: Optional[List[int]] = None,
               mm0_manifest=None) -> bool:
+        """``_store_whole``; a failed or refused store lets the texture's
+        held rows go (``_release_held_rows``)."""
+        stored = self._store_whole(
+            tile_id, max_zoom, dds_bytes, tile, mm0_missing_indices,
+            mm0_fallback_indices, mm0_manifest)
+        if self._enabled:
+            if stored:
+                self._allow_row_holds(tile_id, max_zoom, tile)
+            else:
+                self._release_held_rows(tile_id, max_zoom, tile)
+        return stored
+
+    def _store_whole(self, tile_id: str, max_zoom: int, dds_bytes: bytes,
+                     tile,
+                     mm0_missing_indices: Optional[List[int]] = None,
+                     mm0_fallback_indices: Optional[List[int]] = None,
+                     mm0_manifest=None) -> bool:
         """
         Store a DDS build result in the persistent cache.
         
@@ -3826,6 +3937,23 @@ class DynamicDDSCache:
                         mm0_missing_indices: Optional[List[int]] = None,
                         mm0_fallback_indices: Optional[List[int]] = None,
                         mm0_manifest=None) -> bool:
+        """``_store_from_file_whole``; a failed or refused store lets the
+        texture's held rows go (``_release_held_rows``)."""
+        stored = self._store_from_file_whole(
+            tile_id, max_zoom, source_path, tile, mm0_missing_indices,
+            mm0_fallback_indices, mm0_manifest)
+        if self._enabled:
+            if stored:
+                self._allow_row_holds(tile_id, max_zoom, tile)
+            else:
+                self._release_held_rows(tile_id, max_zoom, tile)
+        return stored
+
+    def _store_from_file_whole(self, tile_id: str, max_zoom: int,
+                               source_path: str, tile,
+                               mm0_missing_indices: Optional[List[int]] = None,
+                               mm0_fallback_indices: Optional[List[int]] = None,
+                               mm0_manifest=None) -> bool:
         """
         Store a DDS build result from an existing file on disk.
         

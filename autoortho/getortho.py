@@ -13822,6 +13822,8 @@ def start_predictive_dds(tile_cacher=None) -> None:
         except ImportError:
             from aopipeline import dynamic_dds_cache as _ddc_module
         _ddc_module.writes_allowed = disk_brake.writes_allowed
+        # No rows held in memory past their grace while the RAM brake is on.
+        _ddc_module.memory_tight = lambda: ram_brake.engaged_now
         _ddc_module.bump_stat = bump
         dynamic_dds_cache = DynamicDDSCache(
             cache_dir=cache_dir,

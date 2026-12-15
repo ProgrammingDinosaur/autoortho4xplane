@@ -153,6 +153,12 @@ class RamBrake:
     def engaged(self) -> bool:
         return self.sample()
 
+    @property
+    def engaged_now(self) -> bool:
+        """The state the last sample left, without sampling again: no lock
+        taken and no memory read, for callers holding locks of their own."""
+        return self.enabled and self._engaged
+
     def cache_limit(self, limit_bytes: int) -> int:
         """The memory cache limit to enforce now."""
         if self.sample():
