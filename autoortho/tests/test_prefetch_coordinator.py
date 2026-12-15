@@ -1202,6 +1202,98 @@ def test_built_tile_that_needs_healing_is_still_prefetched():
 # ------------------------------------------- fewer downloads (gap plan, item 10)
 
 
+def _with_metrics(count=8):
+    cacher = FakeCacher(count)
+    getter = FakeGetter(8)
+    metrics = {}
+
+    def metric(name, value=1):
+        metrics[name] = metrics.get(name, 0) + value
+
+    coordinator = PrefetchCoordinator(
+        tile_cacher=cacher,
+        chunk_getter=getter,
+        scenery_id="test",
+        admission_burst=4,
+        max_candidates=16,
+        max_tile_leases=4,
+        max_materialized_chunks=4,
+        max_jpeg_bytes=64 * 1024 * 1024,
+        metric=metric,
+    )
+    return coordinator, cacher, getter, metrics
+
+
+def _leave_the_corridor_part_fetched(coordinator):
+    key = publish(coordinator, generation=1)
+    candidate = coordinator._candidates[key]
+    coordinator._admit(candidate)
+    candidate.exact_coverage.add(0)
+    coordinator.replace_generation(
+        PrefetchSource.VELOCITY,
+        2,
+        [{"key": coordinator.make_key(9, 2, 17, 17, "BI")}],
+    )
+    return key, candidate
+
+
+def test_leaving_the_corridor_part_fetched_keeps_fetching_by_default(monkeypatch):
+    monkeypatch.delenv("AO_CORRIDOR_DROP_REST", raising=False)
+    coordinator, _, getter, metrics = _with_metrics()
+    key, candidate = _leave_the_corridor_part_fetched(coordinator)
+    assert coordinator._candidates.get(key) is candidate
+    assert candidate.state == CandidateState.PARTIAL_EXACT
+    assert candidate.sources == {PrefetchSource.PARTIAL_CACHE_PROMOTION}
+    assert metrics["prefetch_candidates_retained_exact_progress"] == 1
+    assert not getter.cancelled
+    assert "prefetch_candidates_dropped_with_progress" not in metrics
+
+
+def test_with_the_drop_on_a_candidate_leaving_part_fetched_fetches_no_more(monkeypatch):
+    monkeypatch.setenv("AO_CORRIDOR_DROP_REST", "1")
+    coordinator, _, getter, metrics = _with_metrics()
+    key, candidate = _leave_the_corridor_part_fetched(coordinator)
+    assert key not in coordinator._candidates
+    assert candidate.state == CandidateState.STALE
+    # Its queued images go; the one fetched stays where it is.
+    assert len(getter.cancelled) == 4
+    assert metrics["prefetch_candidates_dropped_with_progress"] == 1
+    assert metrics["prefetch_dropped_rest_images"] == 7
+    assert "prefetch_candidates_retained_exact_progress" not in metrics
+
+
+def test_a_candidate_leaving_with_nothing_fetched_goes_either_way(monkeypatch):
+    monkeypatch.setenv("AO_CORRIDOR_DROP_REST", "1")
+    coordinator, _, _, metrics = _with_metrics()
+    key = publish(coordinator, generation=1)
+    coordinator.replace_generation(
+        PrefetchSource.VELOCITY, 2, [{"key": coordinator.make_key(9, 2, 17, 17, "BI")}]
+    )
+    assert key not in coordinator._candidates
+    assert "prefetch_candidates_dropped_with_progress" not in metrics
+    assert metrics["prefetch_candidates_stale"] == 1
+
+
+def test_a_dropped_texture_x_plane_reads_later_is_counted_once(monkeypatch):
+    monkeypatch.setenv("AO_CORRIDOR_DROP_REST", "1")
+    coordinator, _, _, metrics = _with_metrics()
+    _key, candidate = _leave_the_corridor_part_fetched(coordinator)
+    tile = candidate.lease.tile if candidate.lease is not None else FakeTile(1, 2, "BI", 17, 17)
+    assert coordinator.promote_tile(tile) is False
+    assert metrics["prefetch_dropped_then_opened"] == 1
+    coordinator.promote_tile(tile)
+    assert metrics["prefetch_dropped_then_opened"] == 1
+
+
+def test_a_retained_texture_x_plane_reads_later_is_counted(monkeypatch):
+    monkeypatch.delenv("AO_CORRIDOR_DROP_REST", raising=False)
+    coordinator, _, _, metrics = _with_metrics()
+    _key, candidate = _leave_the_corridor_part_fetched(coordinator)
+    assert coordinator.promote_tile(candidate.lease.tile) is True
+    assert metrics["prefetch_retained_then_read"] == 1
+    assert "prefetch_dropped_then_opened" not in metrics
+
+
 def test_downloads_level0_of_answers_for_a_leased_tile_only():
     coordinator, _, _ = make_coordinator()
     key = publish(coordinator)

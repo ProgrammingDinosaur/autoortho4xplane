@@ -12,6 +12,7 @@ import heapq
 import itertools
 import logging
 import math
+import os
 import queue
 import random
 import threading
@@ -35,6 +36,29 @@ _REPORT_INTERVAL_SECONDS = 0.25
 # A deferred pass keeps its lease at most this long for the exact row builds
 # it queued (performance plan, item 7).
 _ROW_BUILD_HOLD_SECONDS = 10.0
+
+
+def _drop_rest_on_corridor_exit() -> bool:
+    """Whether a candidate that leaves the corridor part fetched is dropped
+    (``AO_CORRIDOR_DROP_REST=1``; OrthoStreamXP gap plan, item 10) instead of
+    kept fetching the rest of its level 0 at a 600 s ETA. Off by default: a
+    texture X-Plane reads at level 0 after all then fetches the rest on its
+    reads (``prefetch_dropped_then_opened`` bounds them). Read at each use."""
+    return os.environ.get("AO_CORRIDOR_DROP_REST", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _rest_of(candidate: Any) -> int:
+    """Images of ``candidate``'s level 0 not fetched yet."""
+    order = getattr(candidate, "chunk_order", None)
+    total = len(order.indices) if order is not None else 0
+    if not total:
+        tile = getattr(getattr(candidate, "lease", None), "tile", None)
+        chunks = getattr(tile, "chunks", None)
+        grid = chunks.get(tile.max_zoom) if chunks else None
+        total = int(getattr(grid, "logical_length", 0) or 0)
+    return max(0, total - len(getattr(candidate, "exact_coverage", ()) or ()))
 
 
 def _rows_in_flight(tile: Any) -> int:
@@ -993,6 +1017,10 @@ class PrefetchCoordinator:
             PrefetchKey, tuple[PrefetchSource, Hashable, float, float]
         ] = OrderedDict()
         self._rediscovery_limit = max(64, self.max_candidates * 4)
+        # Textures (row, col, terrain zoom) that left the corridor part
+        # fetched and were dropped (the AO_CORRIDOR_DROP_REST lever), for
+        # prefetch_dropped_then_opened.
+        self._dropped: OrderedDict[tuple[int, int, int], float] = OrderedDict()
         self._rediscovery_ttl = 120.0
         self._materialized_chunks = 0
         self._resident_jpeg_bytes = 0
@@ -1226,6 +1254,27 @@ class PrefetchCoordinator:
                             if (
                                 candidate.exact_coverage
                                 or candidate.persisted_exact_rows
+                            ) and _drop_rest_on_corridor_exit():
+                                # Left the corridor part fetched: what it has
+                                # stays (the images in the store, the rows in
+                                # the texture's file), the rest is not
+                                # fetched, and its queued images go.
+                                self._metric(
+                                    "prefetch_candidates_dropped_with_progress"
+                                )
+                                self._metric(
+                                    "prefetch_dropped_rest_images",
+                                    _rest_of(candidate),
+                                )
+                                self._dropped[
+                                    (key.tile_row, key.tile_col, key.terrain_zoom)
+                                ] = time.monotonic()
+                                while len(self._dropped) > self._rediscovery_limit:
+                                    self._dropped.popitem(last=False)
+                                self._stale_locked(candidate)
+                            elif (
+                                candidate.exact_coverage
+                                or candidate.persisted_exact_rows
                             ):
                                 candidate.evidence[
                                     PrefetchSource.PARTIAL_CACHE_PROMOTION
@@ -1327,7 +1376,11 @@ class PrefetchCoordinator:
                 )
             candidate = self._candidates.get(key) if key is not None else None
             if candidate is None or candidate.terminal:
+                self._note_dropped_read_locked(tile)
                 return False
+            if candidate.sources == {PrefetchSource.PARTIAL_CACHE_PROMOTION}:
+                # Kept fetching after it left the corridor, and read.
+                self._metric("prefetch_retained_then_read")
             eta_at_promotion = candidate.eta_seconds
             grid = tile.chunks.get(tile.max_zoom)
             logical_length = getattr(grid, "logical_length", 0)
@@ -1425,6 +1478,24 @@ class PrefetchCoordinator:
         self._metric(f"prefetch_live_exact_coverage_pct:{coverage_bucket}")
         self._wake.set()
         return True
+
+    def _note_dropped_read_locked(self, tile: Any) -> None:
+        """X-Plane read a texture dropped part fetched when it left the
+        corridor (AO_CORRIDOR_DROP_REST), at any level, the first time:
+        ``prefetch_dropped_then_opened``, an upper bound of the textures
+        whose level-0 reads that lever may have made wait."""
+        if not self._dropped:
+            return
+        try:
+            texture = (
+                int(getattr(tile, "row", -1)),
+                int(getattr(tile, "col", -1)),
+                int(getattr(tile, "tilename_zoom", -1)),
+            )
+        except (TypeError, ValueError):
+            return
+        if self._dropped.pop(texture, None) is not None:
+            self._metric("prefetch_dropped_then_opened")
 
     def release_live_tile(self, tile: Any) -> None:
         with self._lock:
