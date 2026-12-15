@@ -73,6 +73,7 @@ import math
 import os
 import queue
 import sqlite3
+import struct
 import threading
 import time
 from collections import OrderedDict, deque
@@ -122,6 +123,7 @@ def is_drop_verdict(verdict) -> bool:
     """Whether a predicate's answer is a drop with its reason."""
     return isinstance(verdict, _DropVerdict)
 
+
 STORE_DIRNAME = "chunks"
 # Present while ``<cache_dir>`` may still hold chunk files of the old layout.
 LEGACY_MARKER = "legacy-files-pending"
@@ -135,6 +137,51 @@ _BUSY_TIMEOUT_MS = 10_000
 # Rows read again after this long have their ``fetched`` time refreshed, so
 # eviction drops what has not been used, not what was downloaded first.
 _TOUCH_AFTER_SECONDS = 6 * 3600
+# WAL frames each band's database appends and checkpoints into the database
+# file (fewer-writes round, item 3): every page a commit writes is written
+# twice, once to the WAL and once more when SQLite's automatic checkpoint
+# (1000 pages, run inside a commit) copies it back. The store makes no
+# checkpoint calls of its own, and adding some would change when and how
+# often SQLite checkpoints and syncs, so the counts are read, after each
+# write transaction, from the wal-index header SQLite keeps in the
+# database's "-shm" file (sqlite.org/walformat.html, "The WAL-Index
+# Header": native byte order, two copies of 48 bytes, then nBackfill). STATS
+# chunk_store_wal_frames_appended, _wal_bytes_appended, _wal_frames_
+# checkpointed and _wal_bytes_checkpointed; chunk_store_wal_index_unread
+# counts the looks that found no header. Only the first 100 bytes are read:
+# SQLite's locks on Windows are byte ranges from offset 120 on. Internal
+# switch AO_CHUNK_STORE_WAL_COUNTERS (0: off).
+WAL_COUNTERS = os.environ.get("AO_CHUNK_STORE_WAL_COUNTERS", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+_WAL_INDEX_VERSION = 3007000
+_WAL_INDEX_BYTES = 100
+
+
+def _read_wal_index(shm_path: str):
+    """``(salt, mxFrame, nBackfill, page size)`` from the wal-index header in
+    ``shm_path``, or None: no file, not initialised, or changing under three
+    looks in a row (its two copies differ)."""
+    try:
+        with open(shm_path, "rb") as f:
+            for _look in range(3):
+                f.seek(0)
+                raw = f.read(_WAL_INDEX_BYTES)
+                if len(raw) < _WAL_INDEX_BYTES:
+                    return None
+                if raw[:48] != raw[48:96]:
+                    continue  # a writer is changing it
+                (version,) = struct.unpack_from("=I", raw, 0)
+                if version != _WAL_INDEX_VERSION or raw[12] != 1:
+                    return None
+                (page,) = struct.unpack_from("=H", raw, 14)
+                (frames,) = struct.unpack_from("=I", raw, 16)
+                (backfill,) = struct.unpack_from("=I", raw, 96)
+                return bytes(raw[32:40]), frames, backfill, (65536 if page == 1 else page)
+    except OSError:
+        return None
+    return None
+
+
 # A provider's "no imagery here" is trusted this long, then asked again:
 # providers add coverage.
 NO_IMAGERY_TTL_SECONDS = 30 * 24 * 3600
@@ -342,6 +389,10 @@ class _Band:
         self._maptypes: dict[str, int] = {}
         self._maptype_names: dict[int, str] = {}
         self.recreated = 0
+        # The wal-index header last seen (salt, frames, backfilled): see
+        # WAL_COUNTERS.
+        self._wal_last = None
+        self._wal_lock = threading.Lock()
 
     def _connect(self) -> sqlite3.Connection:
         os.makedirs(self.store.directory, exist_ok=True)
@@ -368,7 +419,42 @@ class _Band:
             # A connection left open keeps a damaged file from being moved.
             conn.close()
             raise
+        if WAL_COUNTERS and self._wal_last is None:
+            self.note_wal(first=True)
         return conn
+
+    def note_wal(self, first: bool = False) -> None:
+        """Count the WAL frames appended and checkpointed since the last look
+        (``WAL_COUNTERS``). Within one WAL the frame count and the backfill
+        only grow; when SQLite starts the WAL over (new salt), the last one
+        had been checkpointed whole first. ``first``: a baseline, nothing
+        counted. Never raises."""
+        try:
+            with self._wal_lock:
+                sample = _read_wal_index(self.path + "-shm")
+                if sample is None:
+                    if not first:
+                        self.store._count({"wal_index_unread": 1})
+                    return
+                salt, frames, backfill, page = sample
+                last, self._wal_last = self._wal_last, (salt, frames, backfill)
+            if last is None:
+                return
+            last_salt, last_frames, last_backfill = last
+            if salt == last_salt:
+                appended = max(0, frames - last_frames)
+                checkpointed = max(0, backfill - last_backfill)
+            else:
+                appended = frames
+                checkpointed = max(0, last_frames - last_backfill) + backfill
+            self.store._count({
+                "wal_frames_appended": appended,
+                "wal_bytes_appended": appended * page,
+                "wal_frames_checkpointed": checkpointed,
+                "wal_bytes_checkpointed": checkpointed * page,
+            })
+        except Exception:
+            log.debug("Chunk store band %s: WAL not counted", self.name, exc_info=True)
 
     def checkout(self) -> Optional[sqlite3.Connection]:
         with self._lock:
@@ -453,7 +539,12 @@ class _Band:
             return default
         error = None
         try:
-            return function(conn)
+            changes = conn.total_changes if WAL_COUNTERS else None
+            result = function(conn)
+            if changes is not None and conn.total_changes != changes:
+                # A write transaction: how far the WAL moved (WAL_COUNTERS).
+                self.note_wal()
+            return result
         except sqlite3.Error as exc:
             error = exc
             if not _is_corruption(exc):

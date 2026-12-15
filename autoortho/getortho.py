@@ -6792,6 +6792,16 @@ _skip_futile_cache_loads = _env_on("AO_SKIP_FUTILE_CACHE_LOADS")
 # no file level: held_levels gives nothing while it heals); those downloads
 # are counted (held_level_drop_refetched_*).
 _drop_held_level_images = _consume_level_images and _env_on("AO_DROP_HELD_LEVEL_IMAGES")
+# Levels put into a live tile from its cache file that X-Plane never read
+# before the tile closed (fewer-writes round, item 3): what installing a
+# file level only when it is read would save (the install takes the coarser
+# levels the file holds with the one read). STATS at each close of a tile
+# that holds file levels: live_file_levels_unread, live_file_level_unread_
+# bytes (and _l<level>, and _read, _start or _build: what installed it),
+# live_file_levels_read and live_file_level_unread_tiles. Reads native code
+# answered from the cache file before the open went live are not reads of
+# the tile. AO_FILE_LEVEL_UNREAD_COUNTER=0: off.
+_file_level_unread_counter = _env_on("AO_FILE_LEVEL_UNREAD_COUNTER")
 
 
 def _release_jpeg_budget(nbytes):
@@ -16442,6 +16452,11 @@ class Tile(object):
         # Levels above 0 installed from the texture's cache file, byte for
         # byte (round 2, item 4): no build replaces them.
         self._file_levels = frozenset()
+        # Levels X-Plane's reads touched while the tile was open: those of
+        # _file_levels outside it are counted as unread at close (item 3),
+        # by what installed them (level -> why).
+        self._levels_read = set()
+        self._file_levels_why = {}
         # (levels, first, until) of DynamicDDSCache.held_levels for this
         # texture: two stat calls a lookup, asked on every read of a level
         # above 0 not built yet (_file_held_levels).
@@ -19388,6 +19403,47 @@ class Tile(object):
                 return m.idx
         return self.dds.mipmap_list[-1].idx
 
+    def _note_levels_read(self, offset, length):
+        """The levels a read of X-Plane's touches (item 3: file levels never
+        read). A set's update, safe for concurrent reads."""
+        try:
+            end = offset + length
+            touched = []
+            for mm in self.dds.mipmap_list:
+                if mm.endpos <= offset:
+                    continue
+                if mm.startpos >= end:
+                    break
+                touched.append(mm.idx)
+            self._levels_read.update(touched)
+        except Exception:
+            pass
+
+    def _count_unread_file_levels(self):
+        """At close: the levels put in from the cache file that no read of
+        X-Plane's touched while the tile was open (item 3)."""
+        try:
+            dds = self.dds
+            levels = [i for i in self._file_levels if 0 <= i < len(dds.mipmap_list)]
+            if not levels:
+                return
+            read = getattr(self, "_levels_read", ())
+            unread = [i for i in levels if i not in read]
+            counts = {"live_file_levels_read": len(levels) - len(unread)}
+            if unread:
+                sizes = {i: int(dds.mipmap_list[i].length) for i in unread}
+                counts["live_file_level_unread_tiles"] = 1
+                counts["live_file_levels_unread"] = len(unread)
+                counts["live_file_level_unread_bytes"] = sum(sizes.values())
+                why = getattr(self, "_file_levels_why", None) or {}
+                for i, size in sizes.items():
+                    counts[f"live_file_level_unread_bytes_l{i}"] = size
+                    name = f"live_file_level_unread_bytes_{why.get(i, 'read')}"
+                    counts[name] = counts.get(name, 0) + size
+            bump_many({name: n for name, n in counts.items() if n})
+        except Exception as exc:
+            log.debug(f"Unread file levels of {self} not counted: {exc}")
+
     def _partial_row_range(self, mipmap, offset, length):
         mm = self.dds.mipmap_list[mipmap]
         height_px = max(4, int(self.dds.height) >> mipmap)
@@ -20086,6 +20142,8 @@ class Tile(object):
                 return b""
             if offset + length > total:
                 length = total - offset
+        if _file_level_unread_counter:
+            self._note_levels_read(offset, length)
 
         # Signal that a live tile read is in progress.
         # While any live reads are active, prefetching and background DDS
@@ -23333,6 +23391,11 @@ class Tile(object):
                                 # Replaced whole, under the write lock that
                                 # the builds' installs read it under.
                                 self._file_levels = self._file_levels | frozenset(installed)
+                                if _file_level_unread_counter:
+                                    self._file_levels_why = {
+                                        **getattr(self, "_file_levels_why", {}),
+                                        **dict.fromkeys(installed, why),
+                                    }
                         finally:
                             self.ready.set()
         finally:
@@ -25289,6 +25352,14 @@ class Tile(object):
         # 1) Free any cached AoImage instances (RGBA pixel buffers)
         self._release_composition_images()
 
+        # The levels put in from the cache file that X-Plane never read.
+        if (
+            _file_level_unread_counter
+            and getattr(self, "_file_levels", None)
+            and self.dds is not None
+        ):
+            self._count_unread_file_levels()
+
         # 2) Release DDS mip-map ByteIO buffers so the underlying bytes
         #    are no longer referenced from Python.
         if self.dds is not None:
@@ -25352,6 +25423,8 @@ class Tile(object):
         self._standin_mipmaps.clear()
         self._standin_images.clear()
         self._file_levels = frozenset()
+        self._levels_read = set()
+        self._file_levels_why = {}
         self._file_held_cache = None
         self._aopipeline_attempted = False
         self._tile_time_budget = None
