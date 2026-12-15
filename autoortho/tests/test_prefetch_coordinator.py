@@ -1197,3 +1197,22 @@ def test_built_tile_that_needs_healing_is_still_prefetched():
 
     assert result.submitted == 4
     assert not candidate.terminal
+
+
+# ------------------------------------------- fewer downloads (gap plan, item 10)
+
+
+def test_downloads_level0_of_answers_for_a_leased_tile_only():
+    coordinator, _, _ = make_coordinator()
+    key = publish(coordinator)
+    candidate = coordinator._candidates[key]
+    assert not coordinator.downloads_level0_of(FakeTile(1, 2, "BI", 17, 17))
+    coordinator._admit(candidate)
+    tile = candidate.lease.tile
+    assert coordinator.downloads_level0_of(tile)
+    # Another zoom of the texture is another level 0.
+    assert not coordinator.downloads_level0_of(
+        type("Other", (), {"id": tile.id, "max_zoom": 18})()
+    )
+    coordinator._finish_candidate(candidate, CandidateState.COMPLETE)
+    assert not coordinator.downloads_level0_of(tile)

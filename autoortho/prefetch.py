@@ -1463,6 +1463,26 @@ class PrefetchCoordinator:
                 or key in self._live_owned
             )
 
+    def downloads_level0_of(self, tile: Any) -> bool:
+        """Whether a candidate holds ``tile`` and is downloading its level 0:
+        it holds the tile's lease, is not finished, and targets the tile's
+        zoom. getortho's paging prefetch then need not fetch level 1, which
+        the level-0 build halves from level 0 (OrthoStreamXP gap plan, item
+        10a). Reads the coordinator's state only."""
+        with self._lock:
+            mapped = self._tile_keys.get(getattr(tile, "id", ""))
+            if mapped is None:
+                return False
+            key, sequence = mapped
+            candidate = self._candidates.get(key)
+            return (
+                candidate is not None
+                and candidate.sequence == sequence
+                and not candidate.terminal
+                and candidate.lease is not None
+                and key.target_zoom == int(getattr(tile, "max_zoom", -1))
+            )
+
     def stop(self, timeout: float = 5.0) -> None:
         with self._lock:
             if self._stop.is_set() and self._thread is None:

@@ -822,6 +822,24 @@ def test_with_a_switch_off_the_warm_fetches_the_held_level(world, monkeypatch, s
     assert not any(k.startswith("fallback_warm_skipped") for k in world.counted)
 
 
+# A paging prefetch left level 1 to level 0 (item 10a, test_fewer_downloads.py)
+# and X-Plane read level 1 first: the read fetches the images, counted.
+
+
+@pytest.mark.parametrize("skipped", [True, False])
+def test_a_level1_read_after_the_level1_skip_counts_its_downloads(world, skipped):
+    world.missing.update({15})
+    tile = world.tile("b")
+    tile._level1_skipped = skipped
+    tile._is_live = True
+    tile.get_mipmap(1, time_budget=getortho.TimeBudget(0.2))
+    assert _fetched(world, 15)
+    if skipped:
+        assert 1 <= world.counted["level1_skip_then_fetched"] <= len(_fetched(world, 15))
+    else:
+        assert "level1_skip_then_fetched" not in world.counted
+
+
 # ----------------------------------- consumed images, needed again downloaded
 
 

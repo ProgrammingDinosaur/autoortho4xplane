@@ -10004,6 +10004,8 @@ class SpatialPrefetcher:
             base = _base_level(tile)
             start_mip = min(max(0, int(first_mip)), base)
             start_mip = _load_ahead_start_level(tile, start_mip, source)
+            if start_mip == 1 and base >= 2 and source == "paging":
+                start_mip = _level1_start(tile, start_mip)
             # =========================================================================
             # Download chunks for every mipmap level from start_mip to the base
             # This ensures prebuilt DDS matches on-demand behavior where X-Plane
@@ -10407,6 +10409,71 @@ def _base_level(tile):
     except Exception:
         return max_mipmap
     return max(0, min(max_mipmap, int(level)))
+
+
+# Level 1 not fetched while level 0 is at hand or on its way (OrthoStreamXP
+# gap plan, item 10a; AO_SKIP_LEVEL1_WITH_LEVEL0=1: on, default off). A
+# paging prefetch that would start at level 1 starts at level 2 instead when
+# every level-0 image of the texture is here, or the full-detail prefetch
+# holds the texture and is downloading its level 0: the level-0 build then
+# halves level 1 from level 0 (its native chain stops at a level whose images
+# are not all here, ``native_chain_derived_l<n>``), as OrthoStreamXP does.
+# Off by default: X-Plane reads level 1 about 50 s before level 0 (ref1: 232
+# of 243 textures read at level 0, median 52 s), so a level 0 still on its
+# way then leaves the level-1 read to fetch its images itself
+# (``level1_skip_then_fetched``). The state of level 0 at those paging jobs
+# is counted with the switch off too (``prefetch_l1_jobs:<state>``,
+# ``prefetch_l1_images:<state>``), so a replay shows what the lever would
+# save.
+_skip_level1_with_level0 = os.environ.get(
+    "AO_SKIP_LEVEL1_WITH_LEVEL0", ""
+).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _level0_state(tile):
+    """``"ready"`` when every level-0 image of ``tile`` is here, ``"sharp"``
+    when the full-detail prefetch (prefetch.py) holds the texture and is
+    downloading its level 0, else ``"none"``. Reads only what is in memory:
+    the tile's chunk grid and the coordinator's leases."""
+    grid = tile.chunks.get(tile.max_zoom) if tile.chunks else None
+    if isinstance(grid, ChunkGrid):
+        total = grid.width * grid.height
+        ready = sum(1 for chunk in grid.materialized() if _chunk_in_hand(chunk))
+        if total and ready >= total:
+            return "ready"
+    coordinator = prefetch_coordinator
+    probe = getattr(coordinator, "downloads_level0_of", None)
+    if probe is not None:
+        try:
+            if probe(tile):
+                return "sharp"
+        except Exception:
+            pass
+    return "none"
+
+
+def _level1_start(tile, start_mip):
+    """The level a paging prefetch of ``tile`` that would start at level 1
+    starts at (see ``_skip_level1_with_level0``): 2 when level 0 is at hand
+    or on its way and the switch is on, else ``start_mip``. Counts the state
+    of level 0 either way, and the images left out."""
+    try:
+        state = _level0_state(tile)
+        images = max(1, (int(tile.chunks_per_row) >> 1) * (int(tile.chunks_per_col) >> 1))
+        counts = {
+            f"prefetch_l1_jobs:{state}": 1,
+            f"prefetch_l1_images:{state}": images,
+        }
+        skip = _skip_level1_with_level0 and state != "none"
+        if skip:
+            counts["level1_skipped_jobs"] = 1
+            counts["level1_skipped_images"] = images
+            tile._level1_skipped = True
+        bump_many(counts)
+        return 2 if skip else start_mip
+    except Exception as exc:
+        log.debug(f"Level-1 skip check for {getattr(tile, 'id', '?')} failed: {exc}")
+        return start_mip
 
 
 def _load_ahead_start_level(tile, start_mip, source, count=True):
@@ -16088,6 +16155,9 @@ class Tile(object):
         self._fallback_warm_requested = False
         # A warm left out for a level in hand was counted (_warm_fallback_mipmap_chunks).
         self._fallback_warm_skip_counted = False
+        # A paging prefetch left level 1 to be halved from level 0
+        # (_level1_start, item 10a); for level1_skip_then_fetched.
+        self._level1_skipped = False
         # Mipmaps above 0 whose pixels include missing color. They are never
         # persisted and are rebuilt when the texture is opened again.
         self._green_mipmaps = set()
@@ -21115,6 +21185,10 @@ class Tile(object):
                     )
 
                 want = chunk.priority
+                if mipmap == 1 and self._level1_skipped and self._is_live:
+                    # Level 1 was left to be halved from level 0 (item 10a),
+                    # which is not here yet: this read fetches it.
+                    bump("level1_skip_then_fetched")
                 chunk_getter.submit(chunk)
                 if self._is_live and (
                     getattr(chunk, "in_queue", False) or getattr(chunk, "in_flight", False)
@@ -23530,6 +23604,8 @@ class Tile(object):
                                      f"truncating chain at mm{mm}")
                             jpeg_datas_per_zoom.append([])
                             chain_truncated = True
+                            # Halved from the level before it (item 10a).
+                            bump(f"native_chain_derived_l{mm}")
                 
                 build_fn = native_dds.build_all_mipmaps_native
                 build_args = (jpeg_datas_per_zoom,)
@@ -23864,6 +23940,13 @@ class Tile(object):
                 if not getattr(chunk, 'in_queue', False) and not getattr(chunk, 'in_flight', False):
                     chunk.priority = priority
                     chunk.prefetch = priority != PRIORITY_LIVE
+                    if (
+                        self._level1_skipped
+                        and priority == PRIORITY_LIVE
+                        and zoom == self.max_zoom - 1
+                    ):
+                        # Level 1 left to level 0 (item 10a), not here yet.
+                        bump("level1_skip_then_fetched")
                     chunk_getter.submit(chunk)
                 elif promote is not None:
                     # Queued ahead of need (read-ahead, prefetch): this read
@@ -24950,6 +25033,7 @@ class Tile(object):
         self._lazy_build_attempted = False
         self._fallback_warm_requested = False
         self._fallback_warm_skip_counted = False
+        self._level1_skipped = False
         self._green_mipmaps.clear()
         self._standin_mipmaps.clear()
         self._standin_images.clear()
