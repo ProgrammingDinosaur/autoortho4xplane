@@ -580,19 +580,25 @@ class FocusEstimate:
 
     def note_read(self, row, col, zoom, width_px, level, block_bytes=8):
         """X-Plane wants ``level`` of a texture. True when the focus moved."""
+        return self.note_evidence(row, col, zoom, width_px, level, block_bytes)[1]
+
+    def note_evidence(self, row, col, zoom, width_px, level, block_bytes=8):
+        """As :meth:`note_read`, returning ``(taken, moved)``: ``taken`` when
+        the read counts as evidence (not too coarse, past its first read,
+        no position yet, a texture not sampled already)."""
         if level is None:
-            return False
+            return False, False
         level = int(level)
         if level > SHARP_LEVEL or not reaches_past_first_read(width_px, level, block_bytes):
-            return False
+            return False, False
         key = (int(row), int(col), int(zoom))
         now = self._clock()
         with self._lock:
             if self.source == "position":
-                return False
+                return False, False
             if level == 0 and self.level0:
                 if not self.mean and self.source == "level0":
-                    return False
+                    return False, False
                 lat, lon = paging_model.tile_centre(*key)
                 self._level0[key] = (now, lat, lon)
                 cutoff = now - self.window_s
@@ -608,20 +614,20 @@ class FocusEstimate:
                 if not -180.0 <= lon < 180.0:
                     lon = ((lon + 180.0) % 360.0) - 180.0
                 focus = (sum(p[1] for p in points) / len(points), lon)
-                return self._set_locked(focus, "level0", key, now)
+                return True, self._set_locked(focus, "level0", key, now)
             if self.focus is not None:
-                return False  # the old rule only places a first focus
+                return False, False  # the old rule only places a first focus
             if any(sample[0] == key for sample in self._sharp):
-                return False
+                return False, False
             lat, lon = paging_model.tile_centre(*key)
             self._sharp.append((key, lat, lon))
             if len(self._sharp) < SAMPLES:
-                return False
+                return True, False
             focus = (
                 statistics.median(sample[1] for sample in self._sharp),
                 statistics.median(sample[2] for sample in self._sharp),
             )
-            return self._set_locked(focus, "sharp", key, now)
+            return True, self._set_locked(focus, "sharp", key, now)
 
     def _set_locked(self, focus, source, key, now):
         if focus == self.focus and source == self.source:
@@ -897,16 +903,23 @@ class StartWarm:
     def note_read(self, row, col, zoom, width_px, level, block_bytes=8):
         """X-Plane wants ``level`` of a texture (any read, Python or native).
         True when the focus moved."""
+        return self.note_evidence(row, col, zoom, width_px, level, block_bytes)[1]
+
+    def note_evidence(self, row, col, zoom, width_px, level, block_bytes=8):
+        """As :meth:`note_read`: ``(taken, moved)``, see
+        :meth:`FocusEstimate.note_evidence`."""
         if not self.accepting:
-            return False
+            return False, False
         try:
-            moved = self.estimate.note_read(row, col, zoom, width_px, level, block_bytes)
+            taken, moved = self.estimate.note_evidence(
+                row, col, zoom, width_px, level, block_bytes
+            )
         except Exception as exc:  # never into the read
             log.debug(f"Start focus note failed: {exc}")
-            return False
+            return False, False
         if moved:
             self._wake.set()
-        return moved
+        return taken, moved
 
     def on_level_read(self, tile, level, built, whole=None, priority=None):
         """A read starting on ``level`` (0 to 2) of a live tile, during the
@@ -1999,7 +2012,9 @@ class IdleGapWarm:
     (``IDLE_PRIORITY``), ``IDLE_CAP`` outstanding. Those are the far
     textures' first reads in the burst after the first level-0 read: their
     images are on disk by then. Levels the texture's cache file holds are
-    not asked for.
+    not asked for. While memory is tight (the glue's ``memory_tight()``) no
+    texture is taken (``start_idle_warm_memory_tight``, per round); those
+    past the radius are judged again when the centre moves.
 
     When the first focus is set, the textures farther than
     ``AO_START_IDLE_WARM_KEEP_KM`` (66, the level-3 band) from it are taken
@@ -2040,7 +2055,9 @@ class IdleGapWarm:
     def reset(self):
         with self._lock:
             self._warmed = {}  # (row, col, zoom) -> _IdleEntry
-        self._seen = set()
+        self._seen = set()  # queued or taken: never again this start
+        self._far = set()  # past the radius from _far_for, judged again
+        self._far_for = None  # when the centre moves
         self._queue = []  # (distance, sequence, prep), nearest first
         self._sequence = 0
         self._active = []  # entries with images still to come
@@ -2097,13 +2114,31 @@ class IdleGapWarm:
 
     def _add(self, prepared, centre):
         radius = self.settings.idle_radius_m
+        if centre != self._far_for:
+            # The centre moved: what was past the radius may be in reach,
+            # and the queue goes by the new distances (what is past the
+            # radius now leaves it, and may come back).
+            self._far = set()
+            self._far_for = centre
+            queue = []
+            for _distance, sequence, prep in self._queue:
+                distance = paging_model.ground_distance_m(
+                    centre[0], centre[1], prep.lat, prep.lon
+                )
+                if distance > radius:
+                    self._seen.discard(prep.key)
+                    self._far.add(prep.key)
+                    continue
+                queue.append((distance, sequence, prep))
+            self._queue = queue
         for prep in prepared:
-            if prep is None or prep.key in self._seen:
+            if prep is None or prep.key in self._seen or prep.key in self._far:
                 continue
-            self._seen.add(prep.key)
             distance = paging_model.ground_distance_m(centre[0], centre[1], prep.lat, prep.lon)
             if distance > radius:
+                self._far.add(prep.key)
                 continue
+            self._seen.add(prep.key)
             self._sequence += 1
             self._queue.append((distance, self._sequence, prep))
         self._queue.sort(key=lambda entry: (entry[0], entry[1]))
@@ -2113,9 +2148,19 @@ class IdleGapWarm:
         side2 = max(1, (prep.width // 256) >> 2)
         return prep.level_images(RING_LEVEL) + min(rows, side2) * side2
 
+    def _memory_tight(self):
+        try:
+            return bool(self.glue.memory_tight())
+        except Exception:
+            return False
+
     def _dispatch(self):
         glue = self.glue
         acquired = 0
+        if self._queue and self._budget > 0 and self._memory_tight():
+            # A hold keeps a tile in memory: none taken while it is tight.
+            self._count("start_idle_warm_memory_tight")
+            return
         while (
             self._queue
             and acquired < IDLE_ACQUIRE_PER_CALL

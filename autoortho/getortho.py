@@ -10973,8 +10973,13 @@ def note_start_focus_read(row, col, tilename_zoom, width, mip):
             # as in the fast runs this repeats (their moves came at the
             # drain's passes, 4 and 5 s after the first read).
             return
-        bump("start_focus_evidence_at_once")
-        _note_start_focus(row, col, tilename_zoom, width, mip)
+        if row is None or col is None or tilename_zoom is None:
+            return
+        taken, _moved = warm.note_evidence(
+            row, col, tilename_zoom, width, mip, _dds_block_bytes()
+        )
+        if taken:
+            bump("start_focus_evidence_at_once")
     except Exception as exc:
         log.debug(f"Start focus evidence failed: {exc}")
 

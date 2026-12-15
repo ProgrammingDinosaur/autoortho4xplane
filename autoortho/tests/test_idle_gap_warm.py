@@ -181,6 +181,45 @@ def test_holds_are_let_go_once_the_images_came():
     assert glue.let_go == [preps[4].key]
 
 
+def test_memory_tight_takes_no_texture_until_it_eases():
+    clock = Clock()
+    glue = IdleGlue(_ring(1))
+    glue.tight = True
+    warm = _idle(glue, clock)
+    _settle(warm, clock)
+    # A hold keeps a tile in memory: none is taken while memory is tight.
+    assert _idle_requests(glue) == [] and glue.tails == []
+    assert glue.tiles == {}
+    assert warm.counts["start_idle_warm_memory_tight"] == 1
+    clock.now += 1.0
+    warm.run_once()
+    assert warm.counts["start_idle_warm_memory_tight"] == 2  # per round
+    glue.tight = False
+    clock.now += 1.0
+    warm.run_once()
+    assert len(_idle_requests(glue)) == 9
+
+
+def test_textures_past_the_radius_come_back_when_the_centre_moves():
+    clock = Clock()
+    glue = IdleGlue(_ring(2))
+    warm = _idle(glue, clock, AO_START_IDLE_WARM_RADIUS_KM=11)
+    _settle(warm, clock)
+    first = {r[0] for r in _idle_requests(glue)}
+    assert len(first) == 9
+    # More DSFs opened east: the centre moves two textures east.
+    lat, lon = _centre(col=COL + 32)
+    glue.dsf = (lat, lon, 14, 14)
+    clock.now += 1.0
+    warm.run_once()  # the settle starts again
+    clock.now += 10.0
+    warm.run_once()
+    later = {r[0] for r in _idle_requests(glue)} - first
+    # The column at the new centre, past the radius from the old one.
+    assert later == {f"{ROW + 16 * dr}_{COL + 32}_BI_{ZOOM}" for dr in (-1, 0, 1)}
+    assert warm.counts["start_idle_warm_textures"] == 12
+
+
 def test_the_focus_takes_back_what_is_far_from_it():
     clock = Clock()
     glue = IdleGlue(_ring(2))

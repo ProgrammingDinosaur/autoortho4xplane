@@ -243,6 +243,35 @@ def test_after_the_first_plan_moves_are_left_to_the_drain(monkeypatch):
     assert counted == ["start_focus_evidence_at_once"]
 
 
+def test_the_at_once_evidence_is_counted_only_when_the_estimate_takes_it(monkeypatch):
+    clock = Clock()
+    warm = _warm(FakeGlue([]), clock)
+    monkeypatch.setattr(getortho, "start_warm_state", warm)
+    counted = []
+    monkeypatch.setattr(getortho, "bump", lambda name, n=1: counted.append(name))
+    # A small texture's level 0 is its first read: no evidence.
+    getortho.note_start_focus_read(ROW, COL, ZOOM, 256, 0)
+    assert warm.estimate.focus is None and counted == []
+    getortho.note_start_focus_read(ROW, COL, ZOOM, 8192, 0)
+    assert counted == ["start_focus_evidence_at_once"]
+    # After a real position the estimate takes no read.
+    other = _warm(FakeGlue([]), clock)
+    monkeypatch.setattr(getortho, "start_warm_state", other)
+    other.estimate.note_position(*_centre())
+    getortho.note_start_focus_read(ROW, COL, ZOOM, 8192, 0)
+    assert counted == ["start_focus_evidence_at_once"]
+
+
+def test_note_evidence_says_what_was_taken():
+    estimate = start_focus.FocusEstimate(level0=False, clock=Clock())
+    # The old rule: three sharp textures; the first two are taken, unmoved.
+    assert estimate.note_evidence(ROW, COL, ZOOM, 8192, 1) == (True, False)
+    assert estimate.note_evidence(ROW, COL, ZOOM, 8192, 1) == (False, False)
+    assert estimate.note_evidence(ROW, COL + 16, ZOOM, 8192, 1) == (True, False)
+    assert estimate.note_evidence(ROW, COL + 32, ZOOM, 8192, 1) == (True, True)
+    assert estimate.note_evidence(ROW, COL, ZOOM, 8192, 3) == (False, False)
+
+
 def test_note_start_focus_read_with_the_switch_off_leaves_it_to_the_drain(monkeypatch):
     clock = Clock()
     warm = _warm(FakeGlue([]), clock, AO_START_FOCUS_AT_ONCE=0)
