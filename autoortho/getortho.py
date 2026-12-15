@@ -6756,6 +6756,23 @@ _consume_level_images = _file_level_fallbacks and _env_on("AO_CONSUME_LEVEL_IMAG
 # How long a tile remembers which levels its cache file holds
 # (Tile._file_held_levels).
 _FILE_HELD_TTL_S = 5.0
+# A texture made whole by a level put in without a build (read from the
+# cache file, or halved from the base) is stored whole, as a build that
+# completes it is (Tile._store_if_complete; AO_COMPLETE_AFTER_FILE_LEVELS=0:
+# off). X-Plane reads level 0 before the coarser levels, so on every open
+# after the first one level 0 was built first and the levels from the file
+# came last: the texture was never stored whole (ref1, round 2: 46 textures
+# stored whole instead of 304, 255 left with all of level 0 in row records),
+# its rows went to row files after their grace, its level-0 images were
+# never consumed nor its sources let go, and memory filled to its limit.
+_complete_after_file_levels = _env_on("AO_COMPLETE_AFTER_FILE_LEVELS")
+# A live read does not load the texture's whole cache file when installing
+# it must fail: a row of level 0 was served in this open, and the install
+# may not replace it (Tile._cache_load_futile; AO_SKIP_FUTILE_CACHE_LOADS=0:
+# off). After a complete store in the middle of an open, each later read
+# loaded the whole file again to that refusal (ref1, round 2: 229 loads,
+# 9.7 GB read for nothing).
+_skip_futile_cache_loads = _env_on("AO_SKIP_FUTILE_CACHE_LOADS")
 
 
 def _release_jpeg_budget(nbytes):
@@ -16071,7 +16088,11 @@ class Tile(object):
         self._dds_populated_mipmaps = None
         self._dds_persisted = False
         self._dds_persistence_accepted = False
-        
+        # One complete store at a time: the levels from the cache file and
+        # the build that completes level 0 can finish together on two
+        # threads, and each would store the whole texture.
+        self._complete_store_lock = threading.Lock()
+
         # === BATCH-TO-STREAMING DATA REUSE ===
         # When batch aopipeline collects data but fails (ratio below threshold),
         # store the collected data for streaming builder to reuse
@@ -16890,17 +16911,23 @@ class Tile(object):
         self._get_mipmap_build_coordinator(0).restore_coverage(restored_rows)
         self._dds_coverage_revision = int(entry.get("revision", 0))
         sparse = self.dds.mipmap_list[0].buffer
+        promoted = False
         if sparse.is_complete() and not self._dds_needs_healing:
             with self._dds_write_lock:
                 dense = sparse.read_at(0, mm.length)
                 self.dds.replace_mipmap_dense(0, dense, complete=True)
                 sparse = self.dds.mipmap_list[0].buffer
                 bump("sparse_to_dense_promotions")
+                promoted = True
         bump("partial_dds_cache_rows_loaded", len(restored_rows))
         profile_gauge(
             "dds.sparse_allocated_bytes",
             sparse.allocated_bytes(),
         )
+        if promoted:
+            # Level 0 made whole from its row records: the last level the
+            # texture lacked, when the others are here.
+            self._store_if_complete("row_records")
         return True
 
     def _queue_partial_rows(self, row_results):
@@ -16969,6 +16996,31 @@ class Tile(object):
                     self._exact_row_states[row_index] = "unbuilt"
                 bump("partial_dds_exact_row_persist_failed")
 
+    def _store_if_complete(self, how):
+        """Store the texture whole when a level put in without a build
+        (``how``: ``file_levels`` read from the cache file, ``halved`` from
+        the base, ``row_records`` level 0 from its row records) made it
+        complete, as the build that completes a texture does (see
+        ``_complete_after_file_levels``). Never raises."""
+        if not _complete_after_file_levels:
+            return False
+        try:
+            dds = self.dds
+            if (
+                dds is None
+                or self._dds_persisted
+                or self._dds_persistence_accepted
+                or not all(mm.retrieved for mm in dds.mipmap_list)
+            ):
+                return False
+            stored = self._maybe_persist_complete_dds()
+        except Exception as exc:
+            log.debug(f"Complete store of {self.id} after {how}: {exc}")
+            return False
+        if stored:
+            bump(f"dds_complete_store_after_{how}")
+        return stored
+
     def _maybe_persist_complete_dds(self):
         if (
             dynamic_dds_cache is None
@@ -16980,32 +17032,37 @@ class Tile(object):
             return False
         if not all(mm.retrieved for mm in self.dds.mipmap_list):
             return False
-        if self._green_mipmaps:
-            # Lower mipmaps with missing color would be replayed in later
-            # sessions; they are rebuilt on the next open instead.
-            bump("dds_persist_skipped_green_lower_mipmap")
-            return False
-        if self._standin_mipmaps and self._stretched_levels_to_leave_out():
-            # A level stretched because its images were late would stay
-            # blurry in later sessions (R23); the levels that are right are
-            # saved one by one (_try_incremental_dds_store).
-            bump("dds_persist_skipped_stretched_lower_mipmap")
-            return False
-        dds_bytes = self.dds.read_at(0, self.dds.total_size)
-        if len(dds_bytes) != self.dds.total_size:
-            return False
-        manifests = self._mm0_manifest_rows()
-        if set(manifests) != set(range(self.chunks_per_col)):
-            return False
-        self._dds_persistence_accepted = self._enqueue_dds_persistence(
-            dds_bytes,
-            manifests,
-        )
-        if self._dds_persistence_accepted:
+        with self._complete_store_lock:
+            dds = self.dds
+            if self._dds_persisted or self._dds_persistence_accepted or dds is None:
+                return False  # stored meanwhile by another thread, or closed
+            if self._green_mipmaps:
+                # Lower mipmaps with missing color would be replayed in later
+                # sessions; they are rebuilt on the next open instead.
+                bump("dds_persist_skipped_green_lower_mipmap")
+                return False
+            if self._standin_mipmaps and self._stretched_levels_to_leave_out():
+                # A level stretched because its images were late would stay
+                # blurry in later sessions (R23); the levels that are right are
+                # saved one by one (_try_incremental_dds_store).
+                bump("dds_persist_skipped_stretched_lower_mipmap")
+                return False
+            dds_bytes = dds.read_at(0, dds.total_size)
+            if len(dds_bytes) != dds.total_size:
+                return False
+            manifests = self._mm0_manifest_rows()
+            if set(manifests) != set(range(self.chunks_per_col)):
+                return False
+            accepted = self._enqueue_dds_persistence(
+                dds_bytes,
+                manifests,
+            )
+            self._dds_persistence_accepted = accepted
+        if accepted:
             # Before the images' bytes are let go.
             _count_consumed_chunks(self, self.max_zoom)
             self._release_completed_sources()
-        return self._dds_persistence_accepted
+        return accepted
 
     def _holes_are_no_imagery(self):
         """Mipmap 0's only holes are lower-zoom fallbacks for chunks the
@@ -18975,6 +19032,20 @@ class Tile(object):
         bump("partial_mm0_promotion_deferred_to_live_rows")
         return False
 
+    def _cache_load_futile(self):
+        """Whether loading the texture's whole cache file into this tile
+        must fail (see ``_skip_futile_cache_loads``): a row of level 0 was
+        served in this open, and the install of the file's level 0 may not
+        replace a served row (``_commit_mm0_rows``), so it is refused and
+        the next read would load the file again. A new open releases the
+        rows (``unseal_for_reopen``) and the file is loaded then."""
+        if not _skip_futile_cache_loads:
+            return False
+        try:
+            return self._mm0_rows.any_served()
+        except Exception:
+            return False
+
     def get_bytes(self, offset, length, time_budget=None):
         """
         Get bytes from DDS at specified offset.
@@ -19025,6 +19096,9 @@ class Tile(object):
             except Exception:
                 cache_has_requested_mipmap = False
 
+            if cache_has_requested_mipmap and self._cache_load_futile():
+                cache_has_requested_mipmap = False
+                bump("dynamic_dds_cache_load_skipped_rows_served")
             cached_bytes = (
                 dynamic_dds_cache.load(self.id, self.max_zoom, self)
                 if cache_has_requested_mipmap else None
@@ -22804,6 +22878,7 @@ class Tile(object):
             counts[f"live_file_level_installs_l{i}"] = 1
             counts[f"live_file_level_bytes_l{i}"] = len(data[i])
         bump_many(counts)
+        self._store_if_complete("file_levels")
         return level in installed
 
     def _halve_from_base(self, mipmap):
@@ -22886,6 +22961,7 @@ class Tile(object):
             standin = base in self._standin_mipmaps
         self._note_mipmaps_built(written, set(written) if green else set(), standin=standin)
         bump("coarser_levels_halved_from_base", len(written))
+        self._store_if_complete("halved")
         return dds.mipmap_list[mipmap].retrieved
 
     def _install_coarser_file_levels(self, mipmap):
