@@ -1308,3 +1308,60 @@ def test_downloads_level0_of_answers_for_a_leased_tile_only():
     )
     coordinator._finish_candidate(candidate, CandidateState.COMPLETE)
     assert not coordinator.downloads_level0_of(tile)
+
+
+def test_whole_grid_has_one_bounded_reservation_and_one_build():
+    coordinator, _, getter = make_coordinator(count=8, burst=4)
+    coordinator.whole_tile_chunks = 8
+    rows, built = [], []
+
+    class Builder:
+        def submit(self, tile, priority, completion_callback, exact_target):
+            assert exact_target
+            built.append(tile.id)
+            completion_callback(True)
+            return True
+
+    coordinator.set_builder(Builder())
+    one, two = (coordinator._candidates[publish(coordinator, row=row)] for row in (1, 2))
+    assert coordinator._admit(one).submitted == 4
+    assert coordinator._whole_candidate is one
+    one.lease.tile.schedule_exact_prefetch_row = rows.append
+    assert coordinator._admit(two).submitted == 4
+    assert coordinator._chunk_room(two) == 0
+    assert coordinator._chunk_room(one) == 4
+    assert coordinator._admit(one).reason == PrefetchBatchReason.DOWNLOADING
+    assert len(getter.submitted) == 12
+    assert len(one.lease.chunks) == 8
+    assert coordinator._materialized_chunks == 12
+    for chunk in list(one.lease.chunks.values()):
+        chunk.in_queue = False
+        chunk.data = b"jpeg"
+        chunk.ready.set()
+    assert len(built) == 1 and not rows
+    assert coordinator._whole_candidate is None
+    assert coordinator._materialized_chunks == 4
+    coordinator.stop(timeout=0)
+
+
+def test_whole_pass_stays_within_the_byte_budget_and_releases_on_drop():
+    coordinator, _, _ = make_coordinator(count=8, burst=4)
+    coordinator.whole_tile_chunks = 8
+    coordinator.max_jpeg_bytes = 2 * 256 * 1024
+    coordinator.set_builder(object())
+    one = coordinator._candidates[publish(coordinator)]
+    assert coordinator._admit(one).submitted == 2
+    assert coordinator._whole_candidate is one
+    coordinator.replace_generation(PrefetchSource.VELOCITY, 2, [])
+    assert coordinator._whole_candidate is None
+    assert coordinator._materialized_chunks == 0
+
+
+def test_no_reservation_without_an_exact_builder():
+    coordinator, _, _ = make_coordinator(count=8, burst=4)
+    coordinator.whole_tile_chunks = 8
+    coordinator.set_builder(False)
+    one = coordinator._candidates[publish(coordinator)]
+    coordinator._admit(one)
+    assert not coordinator.whole_tile_enabled and coordinator._whole_candidate is None
+    assert coordinator._chunk_room(one) == 0

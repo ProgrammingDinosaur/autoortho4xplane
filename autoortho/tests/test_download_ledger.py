@@ -375,3 +375,22 @@ def test_the_textures_own_base_level_decides_below_base():
             f"dl_class_bytes:{expected}": 50,
             f"dl_class_chunks:{expected}:ter": 1,
         }
+
+
+def test_unused_bytes_split_by_actual_level_and_source(monkeypatch):
+    monkeypatch.setenv("AO_DL_LEVEL_STATS", "1")
+    ledger = dl.DownloadLedger(idle_s=1)
+    row, col, _ = KEY
+    ledger.note_downloaded(KEY, 17, 16, col, row, 123, "paging", 0)
+    ledger.note_downloaded(KEY, 17, 16, col + 1, row, 345, "start", 0)
+    ledger.note_downloaded(KEY, 17, 16, col + 2, row, 222, "start", 0)
+    ledger.note_downloaded(KEY, 17, 15, col >> 1, row >> 1, 50, "paging", 0)
+    ledger.note_wanted(KEY, 2, 17, 0)
+    out = ledger.settle(1)
+    assert {k: v for k, v in out.items() if k.startswith("dl_unused_bytes:")} == {
+        "dl_unused_bytes:too_fine:paging:l1": 123,
+        "dl_unused_bytes:too_fine:start:l1": 567,
+    }
+    assert out["dl_class_bytes:too_fine"] == 690
+    assert out["dl_class_chunks:too_fine:start"] == 2
+    assert ledger.settle(2, final=True) == {}

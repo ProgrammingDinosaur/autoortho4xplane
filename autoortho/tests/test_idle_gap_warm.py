@@ -399,3 +399,30 @@ def test_reads_reach_the_idle_warm(monkeypatch):
     hook.active = True
     hook.note_read = broken
     getortho._note_idle_warm_read(ROW, COL, ZOOM, 3)  # never raises
+
+
+def test_selective_warm_keeps_outer_level3_but_spends_no_tail_budget():
+    clock = Clock()
+    near, far = _ring(0)[0], _ring(1)[0]
+    lat, lon = _centre()
+    near.lat, near.lon = lat + 0.50, lon
+    far.lat, far.lon = lat + 0.70, lon
+    glue = IdleGlue([far, near])
+    warm = _idle(glue, clock, AO_START_IDLE_SELECTIVE=1, AO_START_IDLE_WARM_IMAGES=56)
+    _settle(warm, clock)
+    assert [r[0] for r in _idle_requests(glue)] == [near.key, far.key]
+    assert [r[0] for r in glue.tails] == [near.key]
+    assert warm.counts["start_idle_warm_images_l3"] == 32
+    assert warm.counts["start_idle_warm_images_l2"] == 24
+    assert warm.counts["start_idle_warm_images"] == 56
+
+
+def test_selective_outer_level_already_in_file_needs_no_hold():
+    clock = Clock()
+    far = _ring(0)[0]
+    far.lat += 0.70
+    glue = IdleGlue([far])
+    glue.files[far.key] = 3
+    warm = _idle(glue, clock, AO_START_IDLE_SELECTIVE=1)
+    _settle(warm, clock)
+    assert not glue.tails and not glue.tiles and not _idle_requests(glue)

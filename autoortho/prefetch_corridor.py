@@ -144,6 +144,48 @@ def tight_needs(along_m, across_m, size_m, speed_mps, lead_s, k,
     return coarse + sharp
 
 
+# Optional adaptive timing for the tight plan. Keep every ring. A straight
+# path nearly through the centre can justify fetching level 0 while there
+# is still time to build level 1 from it. Else limit the expensive guess
+# to the coarse lookahead. Leave at least four planning cycles for level 1.
+LEVEL1_RECHECK_S = 28.0
+STEADY_TURN_DEG_S = 0.05
+
+
+def adaptive_needs(planned, across_m, size_m, speed_mps, turn_rate, k, lead_s):
+    """Return (needs, level 1 deferred) for a full-detail capable worker.
+
+    A straight path through both rings may reach level 1 in the plan
+    one or two cycles before level 0. Hold that first request too, but
+    only if there will be time for a full build before the fallback.
+    Do not ask for level 0 any earlier than the configured lead.
+    """
+    sharp = next((n for n in planned if n.level == 0), None)
+    if not planned or planned[-1].level > 1:
+        return planned, False
+    if sharp is not None and sharp.when_s <= TIGHT_LEAD_S:
+        return planned, False
+    ring = ring_m(k, size_m, 0)
+    across = abs(across_m)
+    steady = abs(turn_rate) <= STEADY_TURN_DEG_S and across + size_m / 4 <= ring
+    if steady:
+        # Flight distance between the two ring crossings on this track.
+        gap = (math.sqrt(ring_m(k, size_m, 1) ** 2 - across ** 2)
+               - math.sqrt(ring ** 2 - across ** 2))
+        window = lead_s - LEVEL1_RECHECK_S - 2 * PLAN_EVERY_S
+        steady = speed_mps * window >= gap
+    if not steady:
+        # A custom coarse lead may also reach level 0. Never remove
+        # the only request for this texture.
+        coarse = tuple(n for n in planned if n.level != 0)
+        return (coarse or planned), False
+    # The nearer coarser ring (if any) is still needed. Reconsider
+    # level 1 every plan, even if the full-detail builder was busy.
+    without_one = tuple(n for n in planned
+                        if n.level != 1 or n.when_s <= LEVEL1_RECHECK_S)
+    return without_one, len(without_one) != len(planned)
+
+
 def deferred_levels(wanted, tight):
     """The levels the plan ``wanted`` asks for now that the plan ``tight``
     leaves for later: from the finest level of ``wanted`` to the one before

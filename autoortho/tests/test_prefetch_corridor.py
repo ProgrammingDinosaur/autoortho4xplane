@@ -631,3 +631,50 @@ def test_every_ring_crossed_was_prefetched_before_under_the_tight_rule(flight, m
                 assert (planned if level == 0 else flight.coarse.get(tile, 99) <= level), (
                     second, level, along, across)
     assert asked > 50
+
+
+def test_adaptive_lead_keeps_near_deadlines_and_rechecks_level1():
+    early = (Need(2, 0), Need(1, 36), Need(0, 74))
+    def adjust(plan, across, size, speed, turn, k, lead=90):
+        return prefetch_corridor.adaptive_needs(plan, across, size, speed, turn, k, lead)
+
+    # Level 1 can arrive one cycle before the full-detail plan.
+    first = (Need(1, 45),)
+    assert adjust(first, 0, SIZE_M, 125, 0, K) == ((), True)
+    assert adjust(first, 0, SIZE_M, 125, 0, K, 60) == (first, False)
+    assert adjust(first, 0, SIZE_M, 50, 0, K) == (first, False)
+    assert adjust(first, 0, SIZE_M, 125, 1, K) == (first, False)
+    assert adjust(early, 0, SIZE_M, 170, 0, K) == ((early[0], early[2]), True)
+    due = (Need(1, 28), Need(0, 66))
+    assert adjust(due, 0, SIZE_M, 170, 0, K) == (due, False)
+    for speed, across, turn in [(60, 0, 0), (170, -8400, 0), (170, 0, -0.6)]:
+        assert adjust(early, across, SIZE_M, speed, turn, K) == (early[:2], False)
+        soon = (Need(1, 5), Need(0, 43))
+        assert adjust(soon, across, SIZE_M, speed, turn, K) == (soon, False)
+    assert adjust((early[2],), 0, SIZE_M, 100, 1, K) == ((early[2],), False)
+
+
+@pytest.mark.parametrize("built", [False, True])
+def test_adaptive_level1_checks_the_file_again_before_its_deadline(flight, monkeypatch, built):
+    monkeypatch.setenv("AO_PAGING_TIGHT", "1")
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", object())
+    flight.coordinator.whole_tile_enabled = True
+    pf = flight.prefetcher
+    tile = next(iter(flight.tiles))
+    speed = 200.0
+    lat = LAT + 0.2
+    size = paging_model.tile_size_m(lat, tile[3])
+    ahead = paging_model.ring_m(K, size, 1) + speed * 35
+    aircraft = lat - ahead / 111320.0
+    monkeypatch.setattr(pf, "_corridor_tiles", lambda _: {tile: (lat, LON)})
+    finest = [2]
+    monkeypatch.setattr(pf, "_cached_level", lambda *a: finest[0])
+    pf._plan_corridor(aircraft, LON, 0, speed, flight.now)
+    assert tile in pf._level1_recheck
+    assert not pf._corridor_queue
+    assert tile in flight.coordinator.plans[-1]
+    if built:
+        finest[0] = 0
+    pf._plan_corridor(aircraft + speed * 12 / 111320.0, LON, 0, speed, flight.now + 12)
+    assert tile not in pf._level1_recheck
+    assert [level for _, level, _ in pf._corridor_queue] == ([] if built else [1])

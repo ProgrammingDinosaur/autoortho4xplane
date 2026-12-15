@@ -9224,6 +9224,7 @@ class SpatialPrefetcher:
         # Levels the tight rule (AO_PAGING_TIGHT) left for later, by texture
         # tuple: {level: (when, images)}, followed for the counters.
         self._tight_deferred = OrderedDict()
+        self._level1_recheck = set()
         self._waste_settled_at = 0.0
         self._last_simbrief_signature = None
         self._shared_simbrief_generation = None
@@ -10072,6 +10073,10 @@ class SpatialPrefetcher:
         k = model_k * prefetch_corridor.RING_MARGIN
         by_level = streaming_options.flag("paging_prefetch")
         tight = _paging_tight() if by_level else None
+        adaptive = (tight is not None and dynamic_dds_cache is not None
+                    and getattr(self._coordinator, "whole_tile_enabled", False))
+        turn = float(getattr(datareftracker, "turn_rate", None) or 0.0) if adaptive else None
+        recheck, self._level1_recheck = self._level1_recheck, set()
         if self._tight_deferred:
             self._follow_tight(now)
         ahead = []
@@ -10087,8 +10092,12 @@ class SpatialPrefetcher:
             elif tight is not None:
                 wanted = self._tight_needs(
                     tile, wanted, (along, across, size_m, speed, lead_s, model_k),
-                    tight, now,
+                    tight, now, turn,
                 )
+            if tile in recheck:
+                # A negative cache answer can live for 60 s, longer than
+                # this deferral. Look again for the finished texture.
+                self._cached_levels.pop(self._target_key(tile), None)
             for need in wanted:
                 if not self._level_at_hand(tile, need.level, now):
                     needs.append((need.when_s, need.level, tile))
@@ -10157,7 +10166,7 @@ class SpatialPrefetcher:
             evidence,
         )
 
-    def _tight_needs(self, tile, wanted, geometry, tight, now):
+    def _tight_needs(self, tile, wanted, geometry, tight, now, turn=None):
         """The needs of ``tile`` under the tight rule (``_paging_tight``)
         in place of ``wanted``, today's. The levels it leaves for later are
         noted (``paging_tight_deferred_*``), and those it asks for now
@@ -10168,6 +10177,13 @@ class SpatialPrefetcher:
             along, across, size_m, speed, lead_s, model_k,
             margin=margin, coarse_lead_s=coarse_lead,
         )
+        if turn is not None and planned and planned[-1].level <= 1:
+            planned, deferred = prefetch_corridor.adaptive_needs(
+                planned, across, size_m, speed, turn, model_k * margin, lead_s
+            )
+            if deferred:
+                self._level1_recheck.add(tile)
+                bump("paging_level1_rechecks")
         try:
             followed = self._tight_deferred.get(tile)
             if followed:
@@ -10694,6 +10710,9 @@ def start_prefetcher(tile_cacher, scenery_id="default"):
                 max_tile_leases=min(96, max(16, provider_capacity)),
                 max_materialized_chunks=max(
                     64, min(512, 2 * provider_capacity)
+                ),
+                whole_tile_chunks=(
+                    1024 if _env_switch("AO_PAGING_ADAPTIVE") and _paging_tight() else 0
                 ),
                 max_jpeg_bytes=max(
                     64 * 1024 * 1024,

@@ -966,6 +966,7 @@ class PrefetchCoordinator:
         max_candidates: int = 256,
         max_tile_leases: int = 96,
         max_materialized_chunks: int = 512,
+        whole_tile_chunks: int = 0,
         max_jpeg_bytes: int = 512 * 1024 * 1024,
         metric: Optional[Callable[[str, int], None]] = None,
         gauge: Optional[Callable[[str, int], None]] = None,
@@ -986,6 +987,11 @@ class PrefetchCoordinator:
         self.max_candidates = max(1, int(max_candidates))
         self.max_tile_leases = max(1, int(max_tile_leases))
         self.max_materialized_chunks = max(1, int(max_materialized_chunks))
+        # One velocity candidate can finish an entire grid without losing
+        # its first rows to a pass boundary. It still competes for the
+        # same JPEG byte, download queue, lease and admission budgets.
+        self.whole_tile_chunks = max(0, int(whole_tile_chunks))
+        self._whole_candidate = None
         self.max_jpeg_bytes = max(1, int(max_jpeg_bytes))
         self._metric_cb = metric or (lambda _name, _value=1: None)
         self._gauge_cb = gauge or (lambda _name, _value: None)
@@ -2045,6 +2051,23 @@ class PrefetchCoordinator:
                 result[index] = chunk
         return result
 
+    @property
+    def whole_tile_enabled(self) -> bool:
+        return bool(self.whole_tile_chunks and self._builder)
+
+    def _chunk_room(self, candidate):
+        """The extra slots belong to just one leased grid. The ordinary
+        pool stays available to other candidates, even if its builder waits.
+        """
+        if not self.whole_tile_chunks:
+            return self.max_materialized_chunks - self._materialized_chunks
+        with self._lock:
+            owner = self._whole_candidate
+            reserved = len(owner.lease.chunks) if owner is not None else 0
+            if owner is candidate:
+                return self.whole_tile_chunks - reserved
+            return self.max_materialized_chunks - (self._materialized_chunks - reserved)
+
     def _admit_candidate(
         self, candidate: PrefetchCandidate
     ) -> PrefetchBatchResult:
@@ -2090,10 +2113,7 @@ class PrefetchCoordinator:
         scan_budget = min(
             self.admission_burst,
             snapshot.admission_available,
-            max(
-                0,
-                self.max_materialized_chunks - self._materialized_chunks,
-            ),
+            max(0, self._chunk_room(candidate)),
             max(
                 0,
                 (self.max_jpeg_bytes - self._resident_jpeg_bytes)
@@ -2145,6 +2165,15 @@ class PrefetchCoordinator:
                 cursor,
                 PrefetchBatchReason.STALE,
             )
+        if (
+            self.whole_tile_enabled
+            and self.max_materialized_chunks < grid.logical_length <= self.whole_tile_chunks
+            and PrefetchSource.VELOCITY in candidate.sources
+        ):
+            with self._lock:
+                if self._whole_candidate is None and candidate.lease is lease:
+                    self._whole_candidate = candidate
+                    self._metric("prefetch_whole_passes")
         order = self._ensure_candidate_order(candidate, grid)
         now = time.monotonic()
         due_retries = [
@@ -2564,7 +2593,10 @@ class PrefetchCoordinator:
                     )
             self._report()
             return
-        if row_to_schedule is not None and tile is not None:
+        # A whole pass submits one exact build. Avoid building and
+        # persisting every row too, including on the cache-hit path below.
+        if (row_to_schedule is not None and tile is not None
+                and self._whole_candidate is not candidate):
             schedule_row = getattr(tile, "schedule_exact_prefetch_row", None)
             if schedule_row is not None:
                 schedule_row(row_to_schedule)
@@ -2619,7 +2651,7 @@ class PrefetchCoordinator:
                     )
                 ):
                     row_index = None
-        if tile is not None and row_index is not None:
+        if tile is not None and row_index is not None and self._whole_candidate is not candidate:
             schedule_row = getattr(tile, "schedule_exact_prefetch_row", None)
             if schedule_row is not None:
                 schedule_row(row_index)
@@ -2970,6 +3002,8 @@ class PrefetchCoordinator:
         self, candidate: PrefetchCandidate
     ) -> Optional[PrefetchLease]:
         with self._lock:
+            if self._whole_candidate is candidate:
+                self._whole_candidate = None
             lease, candidate.lease = candidate.lease, None
             candidate.rows_hold_started_at = 0.0
             if lease is None:

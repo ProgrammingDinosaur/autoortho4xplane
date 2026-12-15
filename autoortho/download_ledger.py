@@ -40,6 +40,10 @@ feeds :class:`DownloadLedger`, which answers the rest:
   ``tail``), which stands for the levels read only when the texture has no
   placed read.
 
+  With AO_DL_LEVEL_STATS=1, dl_unused_bytes:<class>:<purpose>:l<level>
+  splits non-wanted bytes by dispatch source and texture level at settle.
+  These are historical observations, not necessarily avoidable downloads.
+
   After a settle the counts start again but the bits and the levels read
   stay, so a later refetch of the texture is still seen.
 
@@ -250,7 +254,7 @@ class _Entry:
         self.wanted = wanted
         self.last_seen = now            # last download or read
         self.bitmaps = {}               # zoom -> bytearray, a bit per image
-        self.pending = {}               # zoom -> [chunks, bytes, {purpose: chunks}]
+        self.pending = {}               # zoom -> counts, purpose counts, optional bytes
         self.base = None                # the texture's base level, if known
 
 
@@ -263,7 +267,10 @@ class DownloadLedger:
         idle_s: float = IDLE_S,
         base_level: int = BASE_LEVEL,
         max_read_keys: int = MAX_READ_KEYS,
+        level_stats: Optional[bool] = None,
     ):
+        self.level_stats = (_env_flag("AO_DL_LEVEL_STATS", False)
+                            if level_stats is None else level_stats)
         self.max_keys = max(1, int(max_keys))
         self.idle_s = float(idle_s)
         self.base_level = int(base_level)
@@ -342,6 +349,10 @@ class DownloadLedger:
             pending[1] += nbytes
             purposes = pending[2]
             purposes[purpose] = purposes.get(purpose, 0) + 1
+            if self.level_stats:
+                if len(pending) == 3:
+                    pending.append({})
+                _add(pending[3], purpose, nbytes)
             self._pending_chunks += 1
         return seen
 
@@ -400,11 +411,16 @@ class DownloadLedger:
     def _classify_locked(self, entry, out):
         base = self.base_level if entry.base is None else entry.base
         wanted = levels_read(entry.wanted)
-        for zoom, (chunks, nbytes, purposes) in entry.pending.items():
+        for zoom, pending in entry.pending.items():
+            chunks, nbytes, purposes = pending[:3]
             cls = classify(entry.top_zoom, zoom, wanted, base)
             _add(out, f"dl_class_chunks:{cls}", chunks)
             _add(out, f"dl_class_bytes:{cls}", nbytes)
             for purpose, n in purposes.items():
                 _add(out, f"dl_class_chunks:{cls}:{purpose}", n)
+            if self.level_stats and cls != "wanted":
+                label = "unknown" if entry.top_zoom is None else f"l{entry.top_zoom - zoom}"
+                for purpose, size in pending[3].items():
+                    _add(out, f"dl_unused_bytes:{cls}:{purpose}:{label}", size)
             self._pending_chunks -= chunks
         entry.pending = {}

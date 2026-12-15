@@ -347,6 +347,9 @@ IDLE_IMAGES = 12_000  # the most images it asks for in a start
 IDLE_RADIUS_M = 87_000.0  # the level-3 band (about 62 km) and the guess's error
 IDLE_KEEP_M = 66_000.0  # at the focus: farther textures are taken back
 IDLE_L2_ROWS = 3  # the tail of level 2: X-Plane's level-3 reads start in it
+# The loaded DSFs place the aircraft only approximately. Keep about a
+# quarter of a degree of uncertainty around the predicted level-2 ring.
+IDLE_POSITION_ALLOWANCE_M = 28_000.0
 IDLE_SETTLE_S = 10.0  # no new DSF for this long: the place is loaded
 IDLE_CAP = 1024  # its images asked for and not here yet
 IDLE_ACQUIRE_PER_CALL = 64
@@ -409,6 +412,7 @@ class WarmSettings:
         self.whole_levels = _flag("AO_START_WARM_WHOLE", True, environ)
         self.read_levels = _flag("AO_START_WARM_READS", True, environ)
         self.idle_warm = _flag("AO_START_IDLE_WARM", False, environ)
+        self.idle_selective = _flag("AO_START_IDLE_SELECTIVE", False, environ)
         # X-Plane's first level-0 read of a texture native code opened
         # places the focus at once (getortho.note_start_focus_read), not at
         # the native read drain's next pass (up to a second later).
@@ -2012,7 +2016,9 @@ class IdleGapWarm:
     (``IDLE_PRIORITY``), ``IDLE_CAP`` outstanding. Those are the far
     textures' first reads in the burst after the first level-0 read: their
     images are on disk by then. Levels the texture's cache file holds are
-    not asked for. While memory is tight (the glue's ``memory_tight()``) no
+    not asked for. With AO_START_IDLE_SELECTIVE=1 the tail is only
+    requested within the level-2 ring plus a position allowance.
+    While memory is tight (the glue's ``memory_tight()``) no
     texture is taken (``start_idle_warm_memory_tight``, per round); those
     past the radius are judged again when the centre moves.
 
@@ -2143,8 +2149,22 @@ class IdleGapWarm:
             self._queue.append((distance, self._sequence, prep))
         self._queue.sort(key=lambda entry: (entry[0], entry[1]))
 
-    def _cost(self, prep):
+    def _tail_rows(self, prep, distance):
+        """Keep level 3 in the whole search area. Only warm the more
+        expensive level-2 rows inside their own ring plus position error.
+        A later live read or the focused plan can always fetch the rest.
+        """
         rows = self.settings.idle_l2_rows
+        if rows and self.settings.idle_selective:
+            near = max(0.0, distance - IDLE_POSITION_ALLOWANCE_M)
+            try:
+                if self.glue.mip_for(near, prep.size_m) > FINE_LEVEL:
+                    return 0
+            except Exception as exc:
+                log.debug(f"Idle-gap warm: no paging estimate for {prep.key}: {exc}")
+        return rows
+
+    def _cost(self, prep, rows):
         side2 = max(1, (prep.width // 256) >> 2)
         return prep.level_images(RING_LEVEL) + min(rows, side2) * side2
 
@@ -2168,12 +2188,15 @@ class IdleGapWarm:
             and self._budget > 0
         ):
             distance, _seq, prep = self._queue.pop(0)
-            if self._cost(prep) > self._budget:
+            rows = self._tail_rows(prep, distance)
+            if self._cost(prep, rows) > self._budget:
                 continue
             try:
                 if glue.in_file(prep, FINE_LEVEL):
                     continue  # level 2 and coarser are in its cache file
                 want3 = not glue.in_file(prep, RING_LEVEL)
+                if not rows and not want3:
+                    continue
                 tile, held = glue.acquire(prep)
             except Exception as exc:
                 log.debug(f"Idle-gap warm could not take {prep.key}: {exc}")
@@ -2186,7 +2209,6 @@ class IdleGapWarm:
                 base = int(glue.last_level(tile))
                 if want3 and RING_LEVEL <= base:
                     self._ask(entry, RING_LEVEL, glue.request(tile, RING_LEVEL, IDLE_PRIORITY, True))
-                rows = self.settings.idle_l2_rows
                 if rows > 0 and FINE_LEVEL <= base:
                     self._ask(entry, FINE_LEVEL, glue.request_tail(tile, FINE_LEVEL, rows, IDLE_PRIORITY))
             except Exception as exc:
@@ -2201,6 +2223,9 @@ class IdleGapWarm:
             self._budget -= max(asked, len(entry.pending))  # what it may download
             self._count("start_idle_warm_textures")
             self._count("start_idle_warm_images", asked)
+            for level, count in entry.asked.items():
+                if count:
+                    self._count(f"start_idle_warm_images_l{level}", count)
             if entry.pending:
                 self._active.append(entry)
                 self._outstanding += len(entry.pending)
