@@ -4,12 +4,14 @@
   automatic checkpoint copies back into the database file, read from the
   wal-index header in the "-shm" file after each write transaction
   (``chunk_store.WAL_COUNTERS``; the store makes no checkpoint calls of its
-  own).
+  own). On POSIX a band keeps one descriptor of its "-shm", closed only
+  after its connections: closing one would drop SQLite's fcntl locks.
 * File levels never read: levels put into a live tile from its cache file
   that no read of X-Plane's touched before the tile closed
   (``getortho._file_level_unread_counter``).
 """
 
+import os
 import sqlite3
 import struct
 from types import SimpleNamespace
@@ -22,6 +24,22 @@ from autoortho.level_builder import BUILT
 from autoortho.tests.test_file_levels_live import world  # noqa: F401 (fixture)
 
 COL0, ROW0 = 34432, 21728
+
+posix_only = pytest.mark.skipif(
+    not chunk_store._WAL_KEEP_DESCRIPTOR or not hasattr(os, "pread"),
+    reason="the kept descriptor is POSIX only")
+
+
+@pytest.fixture
+def wal_on(monkeypatch):
+    monkeypatch.setattr(chunk_store, "WAL_COUNTERS", True)
+
+
+def _header_of(band):
+    """The band's wal-index header, read as the band reads it (never by
+    opening and closing the file on POSIX, which would drop its locks)."""
+    with band._wal_lock:
+        return band._wal_sample_locked()
 
 
 def _header(frames, backfill=0, salt=b"saltsalt", page=4096, version=3007000, init=1):
@@ -70,7 +88,7 @@ def test_frames_are_counted_within_a_wal_and_across_its_restarts(tmp_path, monke
             (b"tri-salt", 7, 2, 4096),     # started over: the 5, then 2 of 7
             None,                          # no header
         ])
-        monkeypatch.setattr(chunk_store, "_read_wal_index", lambda path: next(samples))
+        monkeypatch.setattr(band, "_wal_sample_locked", lambda: next(samples))
         band.note_wal(first=True)
         assert "wal_frames_appended" not in store.stats
         band.note_wal()
@@ -102,7 +120,7 @@ def _fill(store, count, size=6000, start=0):
     assert store.flush()
 
 
-def test_a_store_counts_its_wal_frames(tmp_path):
+def test_a_store_counts_its_wal_frames(tmp_path, wal_on):
     store = ChunkStore(str(tmp_path), batch_seconds=0.01, batch_rows=64)
     try:
         # About 3,500 pages: SQLite's automatic checkpoint (1000 pages) runs
@@ -121,12 +139,12 @@ def test_a_store_counts_its_wal_frames(tmp_path):
         store.close()
 
 
-def test_the_header_agrees_with_sqlite(tmp_path):
+def test_the_header_agrees_with_sqlite(tmp_path, wal_on):
     store = ChunkStore(str(tmp_path), batch_seconds=0.01, batch_rows=64)
     try:
         _fill(store, 200)
         band = store._band(band_for(COL0, ROW0, 16))
-        _salt, frames, _backfill, page = chunk_store._read_wal_index(band.path + "-shm")
+        _salt, frames, _backfill, page = _header_of(band)
         assert page == 4096
         conn = sqlite3.connect(band.path)
         try:
@@ -136,7 +154,7 @@ def test_the_header_agrees_with_sqlite(tmp_path):
             conn.close()
         assert busy == 0
         assert log_frames == frames
-        sample = chunk_store._read_wal_index(band.path + "-shm")
+        sample = _header_of(band)
         assert sample is not None and sample[2] == checkpointed
         before = store.stats.get("wal_frames_checkpointed", 0)
         seen = band._wal_last[2]
@@ -170,9 +188,101 @@ def test_the_counters_reach_stats_as_chunk_store_names():
     }
 
 
-def test_wal_counters_are_on_by_default(monkeypatch):
-    monkeypatch.delenv("AO_CHUNK_STORE_WAL_COUNTERS", raising=False)
-    assert chunk_store.WAL_COUNTERS is True
+def test_wal_counters_are_on_by_default_on_windows_only():
+    on = chunk_store._wal_counters_on
+    assert on({}, windows=True) is True
+    assert on({}, windows=False) is False
+    assert on({"AO_CHUNK_STORE_WAL_COUNTERS": "1"}, windows=False) is True
+    assert on({"AO_CHUNK_STORE_WAL_COUNTERS": "0"}, windows=True) is False
+    assert on({"AO_CHUNK_STORE_WAL_COUNTERS": " "}, windows=False) is False
+    assert chunk_store._WAL_KEEP_DESCRIPTOR is (os.name != "nt")
+
+
+@posix_only
+def test_on_posix_a_band_keeps_one_descriptor_until_its_connections_close(
+        tmp_path, wal_on, monkeypatch):
+    store = ChunkStore(str(tmp_path), batch_seconds=0.01, batch_rows=64)
+    band = store._band(band_for(COL0, ROW0, 16))
+    opened, closed = [], []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if str(path).endswith("-shm"):
+            opened.append(fd)
+        return fd
+
+    def spy_close(fd):
+        if fd in opened:
+            # Never while a connection of the band is open.
+            closed.append((fd, len(band._idle), band._in_use))
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
+    try:
+        _fill(store, 300)
+        assert len(opened) == 1
+        assert closed == []
+        assert band._wal_fd == opened[0]
+        assert store.stats["wal_frames_appended"] > 0
+    finally:
+        store.close()
+    assert closed == [(opened[0], 0, 0)]
+    assert band._wal_fd is None
+
+
+@posix_only
+def test_on_posix_a_new_shm_file_gets_its_own_descriptor(tmp_path, wal_on):
+    store = ChunkStore(str(tmp_path), batch_seconds=0.01, batch_rows=64)
+    band = store._band(band_for(COL0, ROW0, 16))
+    try:
+        _fill(store, 50)
+        old = band._wal_fd
+        assert old is not None
+        # As if the "-shm" were another file now (SQLite makes a new one once
+        # every connection closed the old one).
+        band._wal_fd_file = (-1, -1)
+        _fill(store, 10, start=50)
+        assert band._wal_fd not in (None, old)
+        # The old one stays open until the band's connections close.
+        assert band._wal_stale_fds == [old]
+        os.fstat(old)
+    finally:
+        store.close()
+    assert band._wal_fd is None and band._wal_stale_fds == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows reads the header without a kept handle")
+def test_on_windows_no_handle_is_kept(tmp_path, wal_on):
+    store = ChunkStore(str(tmp_path), batch_seconds=0.01)
+    try:
+        _fill(store, 20)
+        band = store._band(band_for(COL0, ROW0, 16))
+        assert store.stats["wal_frames_appended"] > 0
+        assert band._wal_fd is None and band._wal_stale_fds == []
+    finally:
+        store.close()
+
+
+def test_a_recreated_band_starts_a_new_baseline(tmp_path, wal_on):
+    store = ChunkStore(str(tmp_path), batch_seconds=0.01, batch_rows=64)
+    try:
+        _fill(store, 50)
+        band = store._band(band_for(COL0, ROW0, 16))
+        assert band._wal_last is not None
+        # Set aside as a damaged band is, once no connection uses it.
+        band.close()
+        band._set_aside()
+        assert band.recreated == 1
+        assert band._wal_last is None
+        assert band._wal_fd is None and band._wal_stale_fds == []
+        before = store.stats["wal_frames_appended"]
+        _fill(store, 50, start=50)
+        assert band._wal_last is not None
+        assert store.stats["wal_frames_appended"] > before
+    finally:
+        store.close()
 
 
 # ----------------------------------------------------- file levels never read

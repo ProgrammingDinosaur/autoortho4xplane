@@ -149,37 +149,69 @@ _TOUCH_AFTER_SECONDS = 6 * 3600
 # chunk_store_wal_frames_appended, _wal_bytes_appended, _wal_frames_
 # checkpointed and _wal_bytes_checkpointed; chunk_store_wal_index_unread
 # counts the looks that found no header. Only the first 100 bytes are read:
-# SQLite's locks on Windows are byte ranges from offset 120 on. Internal
-# switch AO_CHUNK_STORE_WAL_COUNTERS (0: off).
-WAL_COUNTERS = os.environ.get("AO_CHUNK_STORE_WAL_COUNTERS", "1").strip().lower() not in (
-    "0", "false", "no", "off")
+# SQLite's locks on Windows are byte ranges from offset 120 on, and are held
+# per handle there, so opening and closing the file for each look leaves
+# them alone. Not so elsewhere: POSIX (fcntl) locks belong to the process,
+# and closing any descriptor of a file drops all of the process's locks on
+# it, those of SQLite's connections included. There a band keeps one
+# descriptor of its "-shm" and reads it with pread; it is closed only once
+# the band's connections are (_Band.close, _set_aside). On by default on
+# Windows only, until that is proven elsewhere: AO_CHUNK_STORE_WAL_COUNTERS
+# =1 turns it on, =0 off.
+
+
+def _wal_counters_on(environ=os.environ, windows: bool = os.name == "nt") -> bool:
+    value = str(environ.get("AO_CHUNK_STORE_WAL_COUNTERS", "")).strip().lower()
+    if not value:
+        return bool(windows)
+    return value not in ("0", "false", "no", "off")
+
+
+WAL_COUNTERS = _wal_counters_on()
 _WAL_INDEX_VERSION = 3007000
 _WAL_INDEX_BYTES = 100
+# One descriptor kept open per band and read with pread (see WAL_COUNTERS).
+_WAL_KEEP_DESCRIPTOR = os.name != "nt"
 
 
-def _read_wal_index(shm_path: str):
-    """``(salt, mxFrame, nBackfill, page size)`` from the wal-index header in
-    ``shm_path``, or None: no file, not initialised, or changing under three
-    looks in a row (its two copies differ)."""
+def _wal_index_from(read):
+    """``(salt, mxFrame, nBackfill, page size)`` from the wal-index header
+    ``read()`` gives (its first 100 bytes), or None: not there, not
+    initialised, or changing under three looks in a row (its two copies
+    differ)."""
+    for _look in range(3):
+        raw = read()
+        if len(raw) < _WAL_INDEX_BYTES:
+            return None
+        if raw[:48] != raw[48:96]:
+            continue  # a writer is changing it
+        (version,) = struct.unpack_from("=I", raw, 0)
+        if version != _WAL_INDEX_VERSION or raw[12] != 1:
+            return None
+        (page,) = struct.unpack_from("=H", raw, 14)
+        (frames,) = struct.unpack_from("=I", raw, 16)
+        (backfill,) = struct.unpack_from("=I", raw, 96)
+        return bytes(raw[32:40]), frames, backfill, (65536 if page == 1 else page)
+    return None
+
+
+def _read_wal_index(shm_path: str, fd: Optional[int] = None):
+    """The wal-index header of ``shm_path`` (see ``_wal_index_from``): with
+    ``fd``, read from that descriptor with pread, which closes nothing;
+    without, the file is opened and closed (Windows only: see
+    WAL_COUNTERS)."""
     try:
+        if fd is not None:
+            return _wal_index_from(lambda: os.pread(fd, _WAL_INDEX_BYTES, 0))
         with open(shm_path, "rb") as f:
-            for _look in range(3):
+
+            def read():
                 f.seek(0)
-                raw = f.read(_WAL_INDEX_BYTES)
-                if len(raw) < _WAL_INDEX_BYTES:
-                    return None
-                if raw[:48] != raw[48:96]:
-                    continue  # a writer is changing it
-                (version,) = struct.unpack_from("=I", raw, 0)
-                if version != _WAL_INDEX_VERSION or raw[12] != 1:
-                    return None
-                (page,) = struct.unpack_from("=H", raw, 14)
-                (frames,) = struct.unpack_from("=I", raw, 16)
-                (backfill,) = struct.unpack_from("=I", raw, 96)
-                return bytes(raw[32:40]), frames, backfill, (65536 if page == 1 else page)
+                return f.read(_WAL_INDEX_BYTES)
+
+            return _wal_index_from(read)
     except OSError:
         return None
-    return None
 
 
 # A provider's "no imagery here" is trusted this long, then asked again:
@@ -389,10 +421,15 @@ class _Band:
         self._maptypes: dict[str, int] = {}
         self._maptype_names: dict[int, str] = {}
         self.recreated = 0
-        # The wal-index header last seen (salt, frames, backfilled): see
-        # WAL_COUNTERS.
+        # The wal-index header last seen (salt, frames, backfilled), and on
+        # POSIX the descriptor of the "-shm" it is read from, with the file
+        # it is of ((device, inode)) and those of earlier "-shm" files, closed
+        # with the band's connections: see WAL_COUNTERS.
         self._wal_last = None
         self._wal_lock = threading.Lock()
+        self._wal_fd: Optional[int] = None
+        self._wal_fd_file = None
+        self._wal_stale_fds: list = []
 
     def _connect(self) -> sqlite3.Connection:
         os.makedirs(self.store.directory, exist_ok=True)
@@ -431,7 +468,7 @@ class _Band:
         counted. Never raises."""
         try:
             with self._wal_lock:
-                sample = _read_wal_index(self.path + "-shm")
+                sample = self._wal_sample_locked()
                 if sample is None:
                     if not first:
                         self.store._count({"wal_index_unread": 1})
@@ -455,6 +492,48 @@ class _Band:
             })
         except Exception:
             log.debug("Chunk store band %s: WAL not counted", self.name, exc_info=True)
+
+    def _wal_sample_locked(self):
+        """The wal-index header now (``_read_wal_index``). On POSIX from the
+        band's one descriptor of the "-shm", opened at the first look (opening
+        takes no lock away). A "-shm" that is another file by now (SQLite
+        removes it when the last connection of every process closes, and
+        makes a new one) gets a descriptor of its own and a new baseline;
+        the old descriptor waits for the band's connections to close. The
+        caller holds ``_wal_lock``."""
+        shm = self.path + "-shm"
+        if not _WAL_KEEP_DESCRIPTOR:
+            return _read_wal_index(shm)
+        try:
+            st = os.stat(shm)
+        except OSError:
+            return None
+        if self._wal_fd is not None and self._wal_fd_file != (st.st_dev, st.st_ino):
+            self._wal_stale_fds.append(self._wal_fd)
+            self._wal_fd = None
+            self._wal_last = None
+        if self._wal_fd is None:
+            fd = os.open(shm, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            self._wal_fd = fd
+            opened = os.fstat(fd)
+            self._wal_fd_file = (opened.st_dev, opened.st_ino)
+        return _read_wal_index(shm, self._wal_fd)
+
+    def _close_wal_descriptors(self) -> None:
+        """Close the band's "-shm" descriptors and forget the header last
+        seen. Only once none of the band's connections is open: on POSIX the
+        close drops the process's locks on the file (WAL_COUNTERS)."""
+        with self._wal_lock:
+            fds = self._wal_stale_fds + ([self._wal_fd] if self._wal_fd is not None else [])
+            self._wal_stale_fds = []
+            self._wal_fd = None
+            self._wal_fd_file = None
+            self._wal_last = None
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def checkout(self) -> Optional[sqlite3.Connection]:
         with self._lock:
@@ -515,6 +594,9 @@ class _Band:
             except OSError as exc:
                 moved = False
                 log.warning("Could not set aside damaged %s: %s", source, exc)
+        # Every connection is closed (checkin): the "-shm" descriptors may go,
+        # and the recreated file's WAL starts from a new baseline.
+        self._close_wal_descriptors()
         with self._lock:
             if moved:
                 self._broken = False
@@ -531,6 +613,13 @@ class _Band:
                 conn.close()
             except sqlite3.Error:
                 pass
+        with self._lock:
+            unused = self._in_use == 0
+        if unused:
+            # After the connections: closing a descriptor of the "-shm" on
+            # POSIX would drop their locks (WAL_COUNTERS). A connection still
+            # in use keeps it open to the end of the process.
+            self._close_wal_descriptors()
 
     def run(self, function: Callable[[sqlite3.Connection], object], default=None):
         """Run ``function(conn)``; a database error costs ``default``."""
