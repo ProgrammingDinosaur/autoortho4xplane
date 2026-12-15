@@ -17,6 +17,10 @@ from types import SimpleNamespace
 
 import pytest
 
+# Imported here, before the row-grace tests' autouse fixture puts a stub
+# autoortho.aoconfig in sys.modules: getortho imported first inside a test
+# would see the stub and fail (it did on Linux, run on its own).
+from autoortho import getortho  # noqa: F401
 from autoortho.aopipeline import dynamic_dds_cache as ddc
 from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
 from autoortho.tests.test_dynamic_dds_cache_row_grace import (  # noqa: F401 (fixtures)
