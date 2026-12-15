@@ -591,6 +591,11 @@ class DynamicDDSCache:
         # sidecar: half a millisecond of Python per open.
         self._direct_memo: OrderedDict = OrderedDict()
         self._direct_memo_lock = threading.Lock()
+        # dds path -> {(size, mtime_ns) after a level-0 row written into the
+        # file: the (size, mtime_ns) before the row writes that led to it}.
+        # read_levels takes such a write for no change to levels 1 and up
+        # (they are outside level 0's range). Guarded by _direct_memo_lock.
+        self._row_write_sigs: OrderedDict = OrderedDict()
 
         if self._enabled:
             os.makedirs(self._dds_root, exist_ok=True)
@@ -1693,22 +1698,75 @@ class DynamicDDSCache:
         return start + row_index * row_bytes
 
     @staticmethod
-    def _write_row_in_file(dds_path: str, offset: int, data: bytes) -> None:
+    def _write_row_in_file(dds_path: str, offset: int, data: bytes):
         """A row written at its place in the entry's file (``ROWS_IN_PLACE``).
 
         Synced before the caller's metadata names it, the order of A3 and
         of row records: until then the metadata names no row there, or an
         older revision whose checksum the new bytes do not match, so a crash
-        midway leaves a row that is refused and built again."""
+        midway leaves a row that is refused and built again.
+
+        Returns the file's ``(size, mtime_ns)`` before and after the write,
+        for ``_note_row_write``."""
         with open(dds_path, "r+b") as f:
+            before = os.fstat(f.fileno())
             f.seek(offset)
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+            after = os.fstat(f.fileno())
         # Counted with the row records (scorecard's texture writes).
         DynamicDDSCache._count_write("rows", len(data), fsyncs=1)
         DynamicDDSCache._bump("partial_rows_written_in_place")
         DynamicDDSCache._bump("partial_rows_written_in_place_bytes", len(data))
+        return ((before.st_size, before.st_mtime_ns),
+                (after.st_size, after.st_mtime_ns))
+
+    # Signatures kept per file, and files, for read_levels (_row_write_sigs).
+    _ROW_WRITE_SIGS_PER_FILE = 64
+    _ROW_WRITE_SIGS_FILES = 4096
+
+    def _note_row_write(self, dds_path: str, sigs) -> None:
+        """Remember that the file's change from ``sigs[0]`` to ``sigs[1]``
+        was a level-0 row written in place, under the texture's lock; a run
+        of them leads back to the signature before the first."""
+        try:
+            before, after = sigs
+        except (TypeError, ValueError):
+            return
+        if before[0] != after[0]:
+            return  # the size changed: not a row write alone
+        with self._direct_memo_lock:
+            known = self._row_write_sigs.get(dds_path)
+            if known is None:
+                known = self._row_write_sigs[dds_path] = {}
+            else:
+                self._row_write_sigs.move_to_end(dds_path)
+            base = known.get(before, before)
+            known.pop(after, None)
+            known[after] = base
+            while len(known) > self._ROW_WRITE_SIGS_PER_FILE:
+                del known[next(iter(known))]
+            while len(self._row_write_sigs) > self._ROW_WRITE_SIGS_FILES:
+                self._row_write_sigs.popitem(last=False)
+
+    def _levels_sig(self, dds_path: str, sig):
+        """``sig`` ((size, mtime_ns) of the file) with the level-0 row writes
+        since the last other change taken out (``_note_row_write``)."""
+        with self._direct_memo_lock:
+            known = self._row_write_sigs.get(dds_path)
+            return known.get(sig, sig) if known else sig
+
+    def _levels_changed(self, dds_path: str, was, now) -> bool:
+        """Whether the file's levels above 0 may have changed from ``was``
+        to ``now`` (each (size, mtime_ns)): any change but level-0 rows
+        written in place by this process."""
+        if was == now:
+            return False
+        if self._levels_sig(dds_path, was) == self._levels_sig(dds_path, now):
+            self._bump("dds_file_level_row_writes_passed")
+            return False
+        return True
 
     @staticmethod
     def _read_rows_in_file(dds_path: str, rows, start: int, row_bytes: int) -> dict:
@@ -1810,6 +1868,10 @@ class DynamicDDSCache:
                 elif meta.get("v") != DDM_VERSION or 0 in meta.get(
                         "populated_mipmaps", []):
                     return False
+                # Metadata naming levels, or rows in the file, describes the
+                # texture's file (a rows-only entry has none by design).
+                needs_file = bool(meta.get("populated_mipmaps")) or bool(
+                    self._rows_in_file(meta))
 
                 partial = meta.setdefault("partial_mipmaps", {})
                 entry = partial.get("0")
@@ -1841,7 +1903,8 @@ class DynamicDDSCache:
                     meta, max_zoom, dds_path, row_index, len(row_data), total)
                 in_file = self._rows_in_file(meta)
                 if offset is not None:
-                    self._write_row_in_file(dds_path, offset, row_data)
+                    self._note_row_write(
+                        dds_path, self._write_row_in_file(dds_path, offset, row_data))
                     in_file.add(row_index)
                 else:
                     self._append_row_record(
@@ -1877,6 +1940,9 @@ class DynamicDDSCache:
                 if meta.get("mipmaps"):
                     meta["mipmaps"][0]["complete"] = False
                 self._write_ddm(ddm_path, meta)
+                if needs_file and self._entry_gone_under_write(dds_path, ddm_path):
+                    self._bump("partial_rows_entry_gone_while_written")
+                    return False
             key = self._tile_key(tile_id, max_zoom)
             self._record_store(
                 key,
@@ -2946,8 +3012,11 @@ class DynamicDDSCache:
                 out = {}
                 with open(dds_path, "rb") as f:
                     before = os.fstat(f.fileno())
-                    if (before.st_size, before.st_mtime_ns) != (
-                        info.dds_size, info.dds_mtime_ns
+                    # Level-0 rows written into the file meanwhile change its
+                    # time but no level read here (_levels_changed).
+                    if self._levels_changed(
+                        dds_path, (info.dds_size, info.dds_mtime_ns),
+                        (before.st_size, before.st_mtime_ns),
                     ):
                         # Written since it was last looked at: look again.
                         self._forget_direct_info(ddm_path)
@@ -2963,8 +3032,9 @@ class DynamicDDSCache:
                             return {}
                         out[level] = data
                     after = os.fstat(f.fileno())
-                if (after.st_size, after.st_mtime_ns) != (
-                    before.st_size, before.st_mtime_ns
+                if self._levels_changed(
+                    dds_path, (before.st_size, before.st_mtime_ns),
+                    (after.st_size, after.st_mtime_ns),
                 ):
                     self._bump("dds_file_level_changed_while_read")
                     return {}
@@ -3599,11 +3669,21 @@ class DynamicDDSCache:
         """
         tmp = None
         try:
-            # 1. Read existing DDM to find already-populated mipmaps
+            # 1. Read existing DDM to find already-populated mipmaps. They
+            # are in the texture's file only while it is there: a file
+            # deleted under its metadata (evicted while a row was written,
+            # removed by hand) leaves metadata naming levels no file holds,
+            # and a new skeleton holds zeros there. The new file holds the
+            # new levels only.
             existing_meta = self._read_ddm(ddm_path)
             already_populated = set()
+            file_there = os.path.isfile(dds_path)
             if existing_meta is not None:
-                already_populated = set(existing_meta.get("populated_mipmaps", []))
+                named = set(existing_meta.get("populated_mipmaps", []))
+                if file_there:
+                    already_populated = named
+                elif named:
+                    self._bump("dds_cache_store_levels_without_file")
 
             # 2. Filter out mipmaps that are already saved, and any whose
             # length does not match its place: those were skipped below but
@@ -3631,7 +3711,7 @@ class DynamicDDSCache:
                 # Compressed path: work in memory, compress, write atomically.
                 # Partial DDS files (mostly zeros) compress extremely well
                 # (~43 MB skeleton → ~200 KB compressed).
-                if os.path.isfile(dds_path):
+                if file_there:
                     with open(dds_path, "rb") as f:
                         raw = f.read()
                     was_compressed = (existing_meta or {}).get(
@@ -3643,6 +3723,11 @@ class DynamicDDSCache:
                         except Exception:
                             dds_data = bytearray(total_size)
                             dds_data[:len(header_bytes)] = header_bytes
+                            # The old levels are lost with it.
+                            if already_populated:
+                                self._bump("dds_cache_store_levels_without_file")
+                            already_populated = set()
+                            merged_populated = sorted(new_mipmaps)
                     else:
                         dds_data = bytearray(raw)
                         # Pad if file is shorter than expected (truncated)
@@ -3715,6 +3800,8 @@ class DynamicDDSCache:
                 mm0_manifest=mm0_manifest,
             )
             self._write_ddm(ddm_path, meta)
+            if self._entry_gone_under_write(dds_path, ddm_path):
+                raise FileNotFoundError(f"{dds_path} deleted while its levels were stored")
             if 0 in merged_populated:
                 try:
                     os.remove(self._row_records_path(ddm_path))
@@ -5287,6 +5374,23 @@ class DynamicDDSCache:
         key = self._tile_key(tile_id, max_zoom)
         with self._lock:
             self._network_healing_in_progress.discard(key)
+
+    def _entry_gone_under_write(self, dds_path: str, ddm_path: str) -> bool:
+        """After the texture's metadata was written under its lock: whether
+        its file was deleted meanwhile, and then the entry is deleted whole.
+
+        Eviction takes no texture lock (``evict_lru``): it deletes the .dds,
+        then the .ddm and the row records. A writer that wrote the .ddm after
+        that would leave metadata naming levels (or rows in the file) no file
+        holds. Looked at after the write: a .dds still there is deleted before
+        the .ddm, so the eviction deletes the metadata just written too. Not
+        for a rows-only entry, which has no .dds."""
+        if os.path.isfile(dds_path):
+            return False
+        self._delete_pair(dds_path, ddm_path)
+        self._forget_direct_info(ddm_path)
+        self._bump("dds_cache_entry_gone_under_write")
+        return True
 
     @staticmethod
     def _delete_pair(dds_path: str, ddm_path: str) -> None:

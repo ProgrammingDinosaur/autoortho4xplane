@@ -18,6 +18,7 @@ from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
 from autoortho.dds_manifest import RowBuildManifest
 from autoortho.tests.test_dynamic_dds_cache_in_place import (  # noqa: F401 (fixtures)
     COARSE,
+    PLAIN_HEADER,
     TARGET,
     _entry,
     _kept_levels,
@@ -443,3 +444,200 @@ def test_forgetting_rows_in_the_file_keeps_the_metadata_valid():
     assert meta["mm0_manifest"]["rows"] == {}
     assert DynamicDDSCache._validate_ddm(meta)
     assert DynamicDDSCache._drop_rows_in_file(_partial_meta(None)) == 0
+
+
+# ----------------------------------------- metadata whose file is gone (review)
+
+def _store_level(cache, tile, level, fill):
+    mm = tile.dds.mipmap_list[level]
+    return cache.store_incremental(
+        tile.id, tile.max_zoom, tile.row, tile.col, tile.maptype,
+        tile.tilename_zoom, PLAIN_HEADER, tile.dds.total_size, tile.dds.width,
+        tile.dds.height, tile.dds.mipMapCount,
+        {level: bytes([fill]) * mm.length}, {level: (mm.startpos, mm.length)},
+    )
+
+
+def test_a_level_store_without_the_file_names_only_its_own_levels(cache, tile, counted):
+    _store_levels(cache, tile)
+    dds_path, _ddm = _paths(cache, tile)
+    os.remove(dds_path)  # deleted under its metadata
+    assert _store_level(cache, tile, 2, 0x22)
+    meta, raw = _entry(cache, tile)
+    # The new file holds level 2 alone: the levels the old file held are not
+    # named (its zeros were served as black levels).
+    assert meta["populated_mipmaps"] == [2]
+    mm = tile.dds.mipmap_list[2]
+    assert raw[mm.startpos:mm.endpos] == bytes([0x22]) * mm.length
+    assert counted["dds_cache_store_levels_without_file"] == 1
+    # The levels it named are stored again when they come, not skipped as
+    # saved already.
+    _store_levels(cache, tile)
+    meta, raw = _entry(cache, tile)
+    assert meta["populated_mipmaps"] == [2] + [mm.idx for mm in _levels(tile, COARSE)]
+    for mm in _levels(tile, COARSE):
+        assert raw[mm.startpos:mm.endpos] == bytes([0xEE]) * mm.length
+
+
+def test_rows_in_a_file_that_is_gone_are_dropped_and_records_kept(cache, tile, counted):
+    _store_levels(cache, tile)
+    data, _manifests = _whole(tile)
+    assert _append(cache, tile, 1, _row_of(tile, data, 1))  # into the file
+    assert _meta(cache, tile)["partial_mipmaps"]["0"]["in_file"] == [1]
+    dds_path, _ddm = _paths(cache, tile)
+    os.remove(dds_path)
+    assert _store_level(cache, tile, 2, 0x22)
+    meta = _meta(cache, tile)
+    assert meta["populated_mipmaps"] == [2]
+    # The row was in the file that is gone.
+    assert "0" not in meta.get("partial_mipmaps", {})
+    assert cache.load_partial_rows(tile.id, tile.max_zoom, tile) == {}
+
+
+def test_a_rows_only_entry_keeps_its_records_at_its_first_level_store(cache, tile, counted):
+    # No .dds by design: its row records are kept, its level goes in.
+    data, _manifests = _whole(tile)
+    assert _append(cache, tile, 0, _row_of(tile, data, 0))
+    dds_path, _ddm = _paths(cache, tile)
+    assert not os.path.exists(dds_path)
+    assert os.path.exists(_rows_path(cache, tile))
+    assert _store_level(cache, tile, 2, 0x22)
+    assert _meta(cache, tile)["populated_mipmaps"] == [2]
+    assert "dds_cache_store_levels_without_file" not in counted
+    assert cache.load_partial_rows(tile.id, tile.max_zoom, tile) == {0: _row_of(tile, data, 0)}
+
+
+def _evict_before_metadata(cache, monkeypatch):
+    """The eviction deletes the entry (it takes no texture lock) just before
+    the writer writes its metadata."""
+    real = cache._write_ddm
+    seen = []
+
+    def write(ddm_path, meta):
+        if not seen:
+            seen.append(ddm_path)
+            dds_path = ddm_path[:-len(".ddm")] + ".dds"
+            cache._delete_pair(dds_path, ddm_path)
+        return real(ddm_path, meta)
+
+    monkeypatch.setattr(cache, "_write_ddm", write)
+    return seen
+
+
+def test_a_row_written_while_the_entry_is_evicted_leaves_no_metadata(
+        cache, tile, counted, monkeypatch):
+    _store_levels(cache, tile)
+    data, _manifests = _whole(tile)
+    dds_path, ddm_path = _paths(cache, tile)
+    assert ddm_path.endswith(".ddm") and dds_path == ddm_path[:-4] + ".dds"
+    seen = _evict_before_metadata(cache, monkeypatch)
+    assert not _append(cache, tile, 1, _row_of(tile, data, 1))
+    assert seen
+    # Neither a .ddm without its .dds nor row records are left.
+    assert not os.path.exists(ddm_path)
+    assert not os.path.exists(dds_path)
+    assert not os.path.exists(_rows_path(cache, tile))
+    assert counted["partial_rows_entry_gone_while_written"] == 1
+    assert counted["dds_cache_entry_gone_under_write"] == 1
+
+
+def test_a_level_store_while_the_entry_is_evicted_fails(cache, tile, counted, monkeypatch):
+    _store_levels(cache, tile)
+    dds_path, ddm_path = _paths(cache, tile)
+    _evict_before_metadata(cache, monkeypatch)
+    # Its images must not be let go: the store did not land.
+    assert not _store_level(cache, tile, 2, 0x22)
+    assert not os.path.exists(ddm_path)
+    assert not os.path.exists(dds_path)
+    assert counted["dds_cache_entry_gone_under_write"] == 1
+
+
+def test_a_rows_only_row_needs_no_file(cache, tile, counted):
+    data, _manifests = _whole(tile)
+    assert _append(cache, tile, 0, _row_of(tile, data, 0))
+    _dds_path, ddm_path = _paths(cache, tile)
+    assert os.path.exists(ddm_path)
+    assert "dds_cache_entry_gone_under_write" not in counted
+
+
+# --------------------------------------- level reads and rows in place (review)
+
+def _read_coarse(cache, tile):
+    return cache.read_levels(
+        tile.row, tile.col, tile.maptype, tile.tilename_zoom, tile.max_zoom,
+        tile.dds.total_size, {COARSE: None})
+
+
+def _age(path, ns=1_600_000_000 * 10 ** 9):
+    """An old modification time: the next write changes it for sure."""
+    os.utime(path, ns=(ns, ns))
+
+
+def test_a_level_read_passes_a_row_written_into_the_file_meanwhile(
+        cache, tile, counted, monkeypatch):
+    _store_levels(cache, tile)
+    data, _manifests = _whole(tile)
+    dds_path, _ddm = _paths(cache, tile)
+    _age(dds_path)
+    real = cache._level_read_info
+    rows = []
+
+    def info_then_row(*args):
+        found = real(*args)
+        if not rows:
+            # A row of level 0 goes into the file between the look at the
+            # entry and the read.
+            rows.append(_append(cache, tile, 1, _row_of(tile, data, 1)))
+        return found
+
+    monkeypatch.setattr(cache, "_level_read_info", info_then_row)
+    out = _read_coarse(cache, tile)
+    assert rows == [True]
+    assert _meta(cache, tile)["partial_mipmaps"]["0"]["in_file"] == [1]
+    mm = tile.dds.mipmap_list[COARSE]
+    assert out == {COARSE: bytes([0xEE]) * mm.length}
+    assert counted["dds_file_level_row_writes_passed"] >= 1
+    assert "dds_file_level_changed_while_read" not in counted
+
+
+def test_a_level_read_still_refuses_a_write_to_its_levels(cache, tile, counted, monkeypatch):
+    _store_levels(cache, tile)
+    dds_path, _ddm = _paths(cache, tile)
+    mm = tile.dds.mipmap_list[COARSE]
+    real = cache._level_read_info
+    times = []
+
+    def info_then_level_write(*args):
+        found = real(*args)
+        # Another store rewrites the level each time (not a row write).
+        times.append(1)
+        with open(dds_path, "r+b") as f:
+            f.seek(mm.startpos)
+            f.write(bytes([0x10 + len(times)]) * 16)
+        _age(dds_path, ns=1_600_000_000 * 10 ** 9 + len(times))
+        return found
+
+    monkeypatch.setattr(cache, "_level_read_info", info_then_level_write)
+    assert _read_coarse(cache, tile) == {}
+    assert counted["dds_file_level_changed_while_read"] == 1
+    assert "dds_file_level_row_writes_passed" not in counted
+
+
+def test_row_write_signatures_lead_back_to_the_last_other_change(cache):
+    path = "x.dds"
+    a, b, c, d = (100, 1), (100, 2), (100, 3), (100, 9)
+    cache._note_row_write(path, (a, b))
+    cache._note_row_write(path, (b, c))
+    assert cache._levels_sig(path, c) == a
+    assert not cache._levels_changed(path, a, c)
+    assert not cache._levels_changed(path, b, c)
+    # Anything else is a change.
+    assert cache._levels_changed(path, a, d)
+    assert cache._levels_changed("y.dds", a, c)
+    # A write that changed the size is not a row write alone.
+    cache._note_row_write(path, ((100, 3), (200, 4)))
+    assert cache._levels_changed(path, a, (200, 4))
+    # Bounded.
+    for n in range(cache._ROW_WRITE_SIGS_PER_FILE + 10):
+        cache._note_row_write(path, ((100, 10 + n), (100, 11 + n)))
+    assert len(cache._row_write_sigs[path]) == cache._ROW_WRITE_SIGS_PER_FILE
