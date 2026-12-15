@@ -230,3 +230,102 @@ def test_on_commit_runs_after_the_batch_lands(store):
     while not landed and time.monotonic() < deadline:
         time.sleep(0.01)
     assert landed == [JPEG]
+
+
+# ----------------------------------------- chunks known missing (2026-12-15)
+
+
+@pytest.fixture
+def shared(tmp_path, monkeypatch):
+    """A store lookup_chunk_path finds, counting the queries it runs."""
+    store = ChunkStore(str(tmp_path), batch_seconds=0.01)
+    monkeypatch.setattr(store, "legacy_pending", lambda: False)
+    monkeypatch.setattr(
+        chunk_store, "_store_and_key",
+        lambda path: (store, chunk_store.parse_chunk_name(path)),
+    )
+    store.queries = 0
+    run = chunk_store._Band.run
+
+    def counted(band, work, default=None):
+        store.queries += 1
+        return run(band, work, default)
+
+    monkeypatch.setattr(chunk_store._Band, "run", counted)
+    yield store
+    store.close()
+
+
+PATHS = [f"{160 + dx}_{96 + dy}_17_BI.jpg" for dy in range(4) for dx in range(4)]
+
+
+def test_a_chunk_its_textures_lookup_missed_is_not_queried_again(shared):
+    assert chunk_store.read_chunk_paths(PATHS) == {}
+    queries = shared.queries
+    for path in PATHS:
+        assert chunk_store.lookup_chunk_path(path) == (None, False)
+    assert shared.queries == queries
+    assert shared.stats["reads_known_missing"] == len(PATHS)
+    # Any other read asks the database, as before.
+    assert shared.get(160, 96, 17, "BI") is None
+    assert shared.queries == queries + 1
+
+
+def test_a_chunk_stored_since_is_found(shared):
+    assert chunk_store.read_chunk_paths(PATHS) == {}
+    assert shared.put(160, 96, 17, "BI", JPEG)
+    assert chunk_store.lookup_chunk_path(PATHS[0]) == (JPEG, False)  # queued
+    assert shared.flush()
+    assert chunk_store.lookup_chunk_path(PATHS[0]) == (JPEG, False)  # committed
+    assert shared.mark_no_imagery(161, 96, 17, "BI")
+    assert shared.flush()
+    assert chunk_store.lookup_chunk_path(PATHS[1]) == (None, True)
+
+
+def test_a_put_while_the_query_runs_is_not_taken_for_missing(shared, monkeypatch):
+    run = chunk_store._Band.run
+
+    def put_meanwhile(band, work, default=None):
+        answer = run(band, work, default)
+        shared.put(160, 96, 17, "BI", JPEG)
+        return answer
+
+    with monkeypatch.context() as patched:
+        patched.setattr(chunk_store._Band, "run", put_meanwhile)
+        chunk_store.read_chunk_paths(PATHS[:1])
+    monkeypatch.setattr(shared, "batch_seconds", 0.01)
+    assert shared.flush()
+    assert chunk_store.lookup_chunk_path(PATHS[0]) == (JPEG, False)
+
+
+def test_no_imagery_and_failed_queries_are_not_taken_for_missing(shared, monkeypatch):
+    assert shared.mark_no_imagery(160, 96, 17, "BI")
+    assert shared.flush()
+    chunk_store.read_chunk_paths(PATHS[:1])  # nobody asked for "no imagery"
+    assert chunk_store.lookup_chunk_path(PATHS[0]) == (None, True)
+    with monkeypatch.context() as patched:
+        patched.setattr(chunk_store._Band, "run", lambda band, work, default=None: default)
+        chunk_store.read_chunk_paths(PATHS[1:2])
+    assert not shared._missed
+
+
+def test_a_missing_chunk_is_trusted_for_a_short_time_only(shared):
+    chunk_store.read_chunk_paths(PATHS[:1])
+    for key in shared._missed:
+        assert 0 < shared._missed[key] - time.monotonic() <= 30.0
+        shared._missed[key] = time.monotonic() - 1.0
+    queries = shared.queries
+    chunk_store.lookup_chunk_path(PATHS[0])
+    assert shared.queries == queries + 1
+    assert chunk_store._miss_memo_seconds({}) == 30.0
+    assert chunk_store._miss_memo_seconds({"AO_CHUNK_MISS_MEMO_S": "0"}) == 0.0
+    assert chunk_store._miss_memo_seconds({"AO_CHUNK_MISS_MEMO_S": "5"}) == 5.0
+    assert chunk_store._miss_memo_seconds({"AO_CHUNK_MISS_MEMO_S": "x"}) == 30.0
+
+
+def test_chunks_known_missing_are_bounded(shared, monkeypatch):
+    monkeypatch.setattr(chunk_store, "_MISS_MEMO_MAX", 4)
+    chunk_store.read_chunk_paths(PATHS[:5])
+    assert len(shared._missed) == 5
+    chunk_store.read_chunk_paths(PATHS[5:6])
+    assert len(shared._missed) == 1

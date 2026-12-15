@@ -981,3 +981,40 @@ def test_a_broker_starting_while_the_group_stops_is_stopped_too():
     stopper.join(5.0)
     assert created and created[0].stopped and first.stopped
     assert group.add_broker() is False
+
+
+# One wake for a burst of requests (2026-12-15).
+
+
+def test_a_burst_sends_one_wake_until_the_outbox_was_empty():
+    dispatcher = _dispatcher()
+    wakes = []
+    dispatcher._wake = lambda: wakes.append(len(dispatcher._outbox))
+    for number in range(4):
+        _submit(dispatcher, f"r{number}")
+    assert wakes == [1]
+
+    class Dealer:
+        sent = []
+
+        def send(self, payload, flags):
+            self.sent.append(payload)
+
+    dispatcher._dealer = Dealer()
+    dispatcher._flush_outbox()
+    assert len(Dealer.sent) == 4
+    _submit(dispatcher, "r4")
+    assert len(wakes) == 2
+    # Queued while the dispatcher sends: its next look finds it.
+    send = Dealer.send
+
+    def submit_meanwhile(self, payload, flags):
+        send(self, payload, flags)
+        if len(self.sent) == 5:
+            _submit(dispatcher, "r5")
+
+    Dealer.send = submit_meanwhile
+    dispatcher._flush_outbox()
+    assert len(Dealer.sent) == 6 and len(wakes) == 2
+    _submit(dispatcher, "r6")
+    assert len(wakes) == 3

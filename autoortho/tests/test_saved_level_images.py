@@ -46,7 +46,7 @@ class _Store:
         return True
 
     # Reads: an empty store.
-    def get_many(self, maptype, zoom, keys, no_imagery=None):
+    def get_many(self, maptype, zoom, keys, no_imagery=None, trust_missed=False):
         return {}
 
     def contains_many(self, maptype, zoom, keys):

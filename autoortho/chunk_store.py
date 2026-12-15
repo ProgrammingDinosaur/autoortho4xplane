@@ -168,6 +168,25 @@ def _wal_counters_on(environ=os.environ, windows: bool = os.name == "nt") -> boo
 
 
 WAL_COUNTERS = _wal_counters_on()
+
+
+def _miss_memo_seconds(environ=os.environ) -> float:
+    """``AO_CHUNK_MISS_MEMO_S``: how long :func:`lookup_chunk_path` trusts an
+    earlier read's answer that a chunk is not stored (30 s; 0: not at all).
+
+    A texture's images are looked up together when it asks for them, then
+    each alone right before its download: on a cold loading screen 18,000
+    queries that found nothing, 1.2 s of the 9 s the worker's Python code ran
+    in the burst (ref1load, 2026-12-15). Short, as another process may store
+    the chunk meanwhile; it is downloaded again then, nothing worse."""
+    try:
+        value = float(environ.get("AO_CHUNK_MISS_MEMO_S", "") or 30.0)
+    except ValueError:
+        value = 30.0
+    return value if 0.0 < value <= 600.0 else 0.0
+
+
+_MISS_MEMO_MAX = 65536  # chunks remembered as not stored, then all forgotten
 _WAL_INDEX_VERSION = 3007000
 _WAL_INDEX_BYTES = 100
 # One descriptor kept open per band and read with pread (see WAL_COUNTERS).
@@ -750,11 +769,16 @@ class ChunkStore:
         # Recently touched keys, so a hot chunk is not touched on every read.
         self._touched: OrderedDict = OrderedDict()
         self._legacy_state = (0.0, False)
+        # Chunks a read found not stored -> when that is no longer trusted
+        # (monotonic). Under _pending_lock; a put of the chunk forgets it.
+        self._missed: dict[tuple, float] = {}
+        self._miss_memo_s = _miss_memo_seconds()
         self.stats = {
             "rows_written": 0,
             "batches": 0,
             "writes_dropped": 0,
             "reads": 0,
+            "reads_known_missing": 0,
             "hits": 0,
             "legacy_imported": 0,
             # OrthoStreamXP gap plan: what the store writes, what reads it
@@ -855,13 +879,16 @@ class ChunkStore:
         keys: Iterable[tuple[int, int]],
         *,
         no_imagery: Optional[set] = None,
+        trust_missed: bool = False,
     ) -> dict[tuple[int, int], bytes]:
         """Bytes of the stored chunks among ``keys`` ((col, row) pairs).
 
         A texture's chunks are one aligned square, so a band's keys usually
         form one id range and are read with a single range scan.
         ``no_imagery``, when given, receives the keys stored as having none
-        (within ``NO_IMAGERY_TTL_SECONDS``).
+        (within ``NO_IMAGERY_TTL_SECONDS``). ``trust_missed``: a key another
+        read found not stored moments ago (``_miss_memo_seconds``) is not
+        looked up again.
         """
         maptype = str(maptype)
         zoom = int(zoom)
@@ -881,6 +908,12 @@ class ChunkStore:
                     elif no_imagery is not None:
                         no_imagery.add((col, row))
                     wanted.discard((col, row))
+            if trust_missed and self._missed:
+                fresh = time.monotonic()
+                for col, row in list(wanted):
+                    if self._missed.get((maptype, zoom, col, row), 0.0) > fresh:
+                        wanted.discard((col, row))
+                        self.stats["reads_known_missing"] += 1
         if found:
             self.stats["hits_pending"] += len(found)
             self.stats["hit_pending_bytes"] += sum(len(data or b"") for data in found.values())
@@ -895,10 +928,12 @@ class ChunkStore:
         to_touch = []
         for band_name, positions in by_band.items():
             band = self._band(band_name)
+            answered = []
 
-            def query(conn, band=band, positions=positions):
+            def query(conn, band=band, positions=positions, answered=answered):
                 number = band.maptype_number(conn, maptype, create=False)
                 if number is None:
+                    answered.append(True)
                     return {}, []
                 ids = {row_id(number, zoom, c, r): (c, r) for c, r in positions}
                 low, high = min(ids), max(ids)
@@ -921,9 +956,14 @@ class ChunkStore:
                                 part,
                             ).fetchall()
                         )
+                answered.append(True)
                 return ids, rows
 
             ids, rows = band.run(query, ({}, []))
+            if answered and self._miss_memo_s:
+                self._note_missed(
+                    maptype, zoom, positions, {ids.get(entry[0]) for entry in rows}
+                )
             for identifier, status, data, fetched in rows:
                 position = ids.get(identifier)
                 if position is None:
@@ -952,6 +992,19 @@ class ChunkStore:
         for col, row in to_touch:
             self._touch(col, row, zoom, maptype, now)
         return found
+
+    def _note_missed(self, maptype, zoom, positions, stored) -> None:
+        """A query found no row for those of ``positions`` not in ``stored``."""
+        until = time.monotonic() + self._miss_memo_s
+        with self._pending_lock:
+            if len(self._missed) > _MISS_MEMO_MAX:
+                self._missed.clear()
+            for position in positions:
+                if position in stored:
+                    continue
+                key = (maptype, zoom, *position)
+                if key not in self._pending:  # put since the query looked
+                    self._missed[key] = until
 
     def contains_many(
         self, maptype: str, zoom: int, keys: Iterable[tuple[int, int]]
@@ -1116,6 +1169,7 @@ class ChunkStore:
                 if previous.hold is not None:
                     released += previous_size
             self._pending[write.key] = write
+            self._missed.pop(write.key, None)
             self._pending_bytes += size - previous_size
             if (
                 policy
@@ -2274,14 +2328,17 @@ def read_chunk_paths(
 def lookup_chunk_path(path: str) -> tuple[Optional[bytes], bool]:
     """``(bytes or None, provider has no imagery)`` for a chunk, by its old path.
 
-    One query answers both, so a miss costs no second look.
+    One query answers both, so a miss costs no second look, and none at all
+    moments after the texture's own lookup found the chunk not stored.
     """
     store, parsed = _store_and_key(path)
     if store is None:
         return _read_file(path), False
     col, row, zoom, maptype = parsed
     seen: set = set()
-    data = store.get_many(maptype, zoom, [(col, row)], no_imagery=seen).get((col, row))
+    data = store.get_many(
+        maptype, zoom, [(col, row)], no_imagery=seen, trust_missed=True
+    ).get((col, row))
     if data:
         return data, False
     if seen:

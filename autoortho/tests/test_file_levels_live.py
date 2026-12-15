@@ -192,7 +192,7 @@ class _Store:
     def put(self, *args, **kwargs):
         return True
 
-    def get_many(self, maptype, zoom, keys, no_imagery=None):
+    def get_many(self, maptype, zoom, keys, no_imagery=None, trust_missed=False):
         found = {}
         for col, row in keys:
             data = self.image(f"{col}_{row}_{zoom}_{maptype}.jpg")

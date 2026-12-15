@@ -728,6 +728,12 @@ class _ClientDispatcher:
         self._wake_pull = None
         self._wake_push = None
         self._wake_lock = threading.Lock()
+        # A request was queued and its wake sent since the dispatcher last
+        # found the outbox empty (_flush_outbox): it will see whatever is
+        # queued meanwhile, without another. Under _lock, with the outbox. In
+        # a burst of downloads every image used to send one, 5 % of what the
+        # worker's Python code ran (ref1load, 2026-12-15).
+        self._wake_sent = False
 
         self._stats = {
             "submitted": 0,
@@ -868,8 +874,11 @@ class _ClientDispatcher:
             self._stats["submitted"] += 1
             if len(self._pending) > self._stats["peak_pending"]:
                 self._stats["peak_pending"] = len(self._pending)
+            wake = not self._wake_sent
+            self._wake_sent = True
 
-        self._wake()
+        if wake:
+            self._wake()
         return future
 
     def cancel(self, request_id: str) -> bool:
@@ -1004,6 +1013,7 @@ class _ClientDispatcher:
         while True:
             with self._lock:
                 if not self._outbox:
+                    self._wake_sent = False  # the next request wakes it
                     return
                 payload = self._outbox.popleft()
             try:
