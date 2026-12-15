@@ -1297,6 +1297,9 @@ def _get_http2_client():
                 _http2_client = MultiBrokerClient.connect(
                     addresses, token.split(","), **client_kwargs
                 )
+                # Requests sent away from their home broker by the
+                # bounded-load routing (AO_BROKER_BALANCED_ROUTING).
+                _http2_client.metric = bump
                 if dynamic:
                     _http2_client.watch_routing(
                         lambda: STATS.get("broker_routing")

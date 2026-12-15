@@ -2401,6 +2401,9 @@ class AutoOrtho(Operations):
 
         # Handle DSF files with time exclusion redirect
         if self.dsf_re.match(path):
+            # The parent starts the download brokers for the loading
+            # screen's burst from the first one (AO_BROKER_PRESTART).
+            _bump_stat("fuse_dsf_opens")
             _pid = _get_fuse_pid_for_log()
             pid_text = f" by pid={_pid}" if _pid is not None else ""
             # Check if DSF should be redirected to global scenery

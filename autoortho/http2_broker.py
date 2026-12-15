@@ -4544,15 +4544,106 @@ class BrokerGroup:
         self.stop()
 
 
+def _env_on(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _env_seconds(name: str, default: float, low: float, high: float) -> float:
+    try:
+        value = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return max(low, min(high, value))
+
+
+# Brokers ready for the loading screen's burst (OrthoStreamXP gap plan,
+# round 3): X-Plane opens the first DSFs about 100 s before its burst of
+# near reads (ref1: DSFs from 10 s, the burst at 119 s). The pressure rule
+# (more than 64 entries for 2 s) never started a second broker in a short
+# run: the stats call of a broker that busy timed out, and that counted as
+# calm.
+PRESTART_HOLD_S = 180.0
+
+
+class LoadingWatch:
+    """Whether X-Plane is loading a flight: True from a DSF open while the
+    aircraft does not move, for ``hold_seconds`` after the last one.
+
+    ``dsf_opens()``: the DSF opens counted so far (the mounts' counter).
+    ``position()``: ``(valid, ground speed in m/s)`` of X-Plane's position,
+    or None without one. A DSF open in flight (the scenery moving with the
+    aircraft) is not a loading screen: moving faster than ``moving_mps``
+    holds it off, and the pressure rule scales for those.
+    """
+
+    def __init__(
+        self,
+        dsf_opens: Callable[[], Any],
+        position: Optional[Callable[[], Any]] = None,
+        *,
+        hold_seconds: float = PRESTART_HOLD_S,
+        moving_mps: float = 10.0,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self._dsf_opens = dsf_opens
+        self._position = position
+        self.hold_seconds = float(hold_seconds)
+        self.moving_mps = float(moving_mps)
+        self._clock = clock
+        self._seen = 0
+        self._last_open: Optional[float] = None
+
+    def moving(self) -> bool:
+        if self._position is None:
+            return False
+        try:
+            position = self._position()
+        except Exception:
+            return False
+        if not position:
+            return False
+        valid, speed = position
+        return bool(valid) and speed is not None and float(speed) >= self.moving_mps
+
+    def __call__(self) -> bool:
+        now = self._clock()
+        try:
+            opens = int(self._dsf_opens() or 0)
+        except Exception:
+            opens = None
+        if opens is not None:
+            if opens < self._seen:
+                self._seen = opens  # the counters started again
+            elif opens > self._seen:
+                self._seen = opens
+                if not self.moving():
+                    self._last_open = now
+        if self._last_open is None or now - self._last_open > self.hold_seconds:
+            return False
+        return not self.moving()
+
+
 class BrokerAutoscaler:
     """Starts brokers under load and retires them when it is gone.
 
     Every ``interval`` seconds each broker is asked for its counters. A
     broker is under pressure when it holds more than ``entries_threshold``
-    requests (in flight and queued) or its answer takes longer than
-    ``late_seconds`` (its event loop runs late). Pressure for
+    requests (in flight and queued), its answer takes longer than
+    ``late_seconds`` (its event loop runs late), or it gives no answer in
+    time (``AO_BROKER_STATS_TIMEOUT_PRESSURE``, on: a broker too busy to
+    answer is the busiest, not a calm one). Pressure for
     ``pressure_seconds`` starts another broker; ``calm_seconds`` without it
     retires the newest extra one.
+
+    With ``loading`` (a :class:`LoadingWatch`, ``AO_BROKER_PRESTART``, on),
+    every broker up to the group's maximum starts while X-Plane loads a
+    flight, one a round, and loading counts as pressure for the calm rule:
+    the extra brokers retire ``calm_seconds`` after the load as before.
     """
 
     def __init__(
@@ -4565,6 +4656,9 @@ class BrokerAutoscaler:
         pressure_seconds: float = 2.0,
         calm_seconds: float = 300.0,
         clock: Callable[[], float] = time.monotonic,
+        loading: Optional[Callable[[], bool]] = None,
+        timeout_is_pressure: Optional[bool] = None,
+        metric: Optional[Callable[[str, int], None]] = None,
     ):
         self.group = group
         self.interval = float(interval)
@@ -4573,27 +4667,80 @@ class BrokerAutoscaler:
         self.pressure_seconds = float(pressure_seconds)
         self.calm_seconds = float(calm_seconds)
         self._clock = clock
+        self._loading = loading
+        if timeout_is_pressure is None:
+            timeout_is_pressure = _env_on("AO_BROKER_STATS_TIMEOUT_PRESSURE", True)
+        self.timeout_is_pressure = bool(timeout_is_pressure)
         self._pressure_since: Optional[float] = None
         self._last_pressure = clock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._retiring = False
+        self._was_loading = False
+        # Counters, also given to ``metric`` (the parent's statistics):
+        # broker_prestarted, broker_stats_timeouts.
+        self._metric = metric
+        self.prestarted = 0
+        self.stats_timeouts = 0
+
+    def _count(self, name: str, n: int = 1) -> None:
+        if self._metric is None:
+            return
+        try:
+            self._metric(name, n)
+        except Exception:
+            pass
 
     def pressured(self) -> bool:
         for broker in self.group.brokers:
             started = time.perf_counter()
             try:
                 stats = broker.server_stats(timeout=2.0) or {}
+            except BrokerShutdownError:
+                continue  # stopping or stopped: not load
             except Exception:
+                # No answer in time: the broker's loop is too busy to
+                # answer, the most loaded of all.
+                self.stats_timeouts += 1
+                self._count("broker_stats_timeouts")
+                if self.timeout_is_pressure:
+                    return True
                 continue
             late = time.perf_counter() - started > self.late_seconds
             if late or int(stats.get("entries", 0) or 0) > self.entries_threshold:
                 return True
         return False
 
-    def tick(self, pressured: Optional[bool] = None) -> Optional[str]:
+    def loading(self) -> bool:
+        if self._loading is None:
+            return False
+        try:
+            return bool(self._loading())
+        except Exception:
+            log.debug("Broker loading check failed", exc_info=True)
+            return False
+
+    def tick(self, pressured: Optional[bool] = None, loading: Optional[bool] = None) -> Optional[str]:
         """One decision. Returns "add", "retire" or None."""
         now = self._clock()
+        if loading is None:
+            loading = self.loading()
+        if loading:
+            if not self._was_loading:
+                log.info(
+                    "X-Plane is loading a flight: starting the download brokers "
+                    "up to %d before its burst", self.group.max_brokers,
+                )
+            self._was_loading = True
+            # Calm counts from the end of the load.
+            self._last_pressure = now
+            self._pressure_since = None
+            if len(self.group.brokers) < self.group.max_brokers and self.group.add_broker():
+                self.prestarted += 1
+                self._count("broker_prestarted")
+                return "add"
+            return None
+        self._was_loading = False
         if pressured is None:
             pressured = self.pressured()
         if pressured:
@@ -4650,18 +4797,44 @@ class BrokerAutoscaler:
             self._thread.join(timeout)
 
 
+# Bounded-load routing (AO_BROKER_BALANCED_ROUTING): a URL goes to its home
+# broker (the hash of the URL) unless that one holds more than this share of
+# the mean, and more than ROUTE_SLACK requests.
+ROUTE_LOAD_FACTOR = 1.1
+ROUTE_SLACK = 8
+
+
 class MultiBrokerClient:
     """A worker's client for a :class:`BrokerGroup`: one connection per broker.
 
     Requests are routed by URL. The in-flight budget (``max_pending``) stays
     the configured total; each broker's client allows all of it, so no single
     broker refuses work that the total would admit.
+
+    Routing is consistent hashing with bounded loads
+    (``AO_BROKER_BALANCED_ROUTING``, on): each URL has a home broker, the
+    hash of the URL, and goes there unless the home holds more than
+    ``ROUTE_LOAD_FACTOR`` times the mean of the requests outstanding (and
+    more than ``ROUTE_SLACK``); then it goes to the least loaded one. The
+    hash alone spreads URLs evenly but not load: with four brokers in a
+    loading burst two of them sat at the origin's cap of 90 while the others
+    had room (ref1load, 2026-12-14), because the requests of one broker
+    waited longer. The home keeps an image's repeat requests on the broker
+    that may already hold it (the broker coalesces the same URL) whenever
+    the load allows.
     """
 
-    def __init__(self, clients, *, addresses=None, connector=None):
+    def __init__(self, clients, *, addresses=None, connector=None, balanced=None):
         self._clients = list(clients)
         if not self._clients:
             raise ValueError("a multi-broker client needs at least one client")
+        if balanced is None:
+            balanced = _env_on("AO_BROKER_BALANCED_ROUTING", True)
+        self.balanced = bool(balanced)
+        # Requests sent away from their home broker, and the hook that
+        # counts them (getortho: broker_routed_away).
+        self.routed_away = 0
+        self.metric: Optional[Callable[[str, int], None]] = None
         self._owners: Dict[str, Any] = {}
         self._owners_lock = threading.Lock()
         # Routing follows the parent's table when the broker group scales:
@@ -4701,8 +4874,29 @@ class MultiBrokerClient:
 
     def _client_for(self, url: str):
         active = self._active or self._clients
-        index = zlib.crc32(url.encode("utf-8", "surrogatepass")) % len(active)
-        return active[index]
+        count = len(active)
+        index = zlib.crc32(url.encode("utf-8", "surrogatepass")) % count
+        home = active[index]
+        if count == 1 or not self.balanced:
+            return home
+        try:
+            loads = [int(client.pending_count()) for client in active]
+        except Exception:
+            return home
+        bound = max(ROUTE_SLACK, ROUTE_LOAD_FACTOR * (sum(loads) + 1) / count)
+        if loads[index] <= bound:
+            return home
+        lightest = min(range(count), key=loads.__getitem__)
+        if loads[lightest] >= loads[index]:
+            return home
+        self.routed_away += 1
+        metric = self.metric
+        if metric is not None:
+            try:
+                metric("broker_routed_away", 1)
+            except Exception:
+                pass
+        return active[lightest]
 
     def apply_routing(self, table: Optional[Dict[str, Any]]) -> bool:
         """Follow the broker group's routing table. True when it changed.
@@ -4827,6 +5021,7 @@ class MultiBrokerClient:
                 else:
                     merged.setdefault(key, value)
         merged["brokers"] = len(self._clients)
+        merged["routed_away"] = self.routed_away
         return merged
 
     def configure(self, **kwargs) -> bool:
