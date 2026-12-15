@@ -190,6 +190,7 @@ __all__ = [
     "BrokerAuthError",
     "BrokerTimeoutError",
     "BrokerQueueTimeoutError",
+    "BrokerRetiredError",
     "BrokerShutdownError",
     "BrokerCancelledError",
     "BrokerCapacityError",
@@ -302,6 +303,17 @@ class BrokerQueueTimeoutError(BrokerTimeoutError):
 
     Local saturation or a lost request, not a provider failure: callers retry
     it rather than count it against the provider.
+    """
+
+
+class BrokerRetiredError(BrokerQueueTimeoutError):
+    """The broker holding a request left its group (BrokerGroup.retire_broker).
+
+    Nothing failed: the request is sent again, at once, to another broker
+    of the group. A queue timeout to callers, so it is retried without
+    counting against the provider and without the reset a
+    :class:`BrokerShutdownError` gets (which would drop the clients of every
+    other broker of the group too).
     """
 
 
@@ -705,6 +717,10 @@ class _ClientDispatcher:
         self._outbox: "collections.deque" = collections.deque()
         self._stopping = False
         self._failure: Optional[BaseException] = None
+        # Its broker is leaving the group (MultiBrokerClient.apply_routing):
+        # what it cannot finish settles as BrokerRetiredError, retried at
+        # once on another broker, not as a shutdown of the whole client.
+        self._retiring = False
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -773,7 +789,26 @@ class _ClientDispatcher:
                     log.debug("Failed to close broker wake socket", exc_info=True)
         # Anything still pending after the thread exited (or if it never
         # started) must still be settled exactly once.
-        self._drain_pending(BrokerShutdownError("broker client is shutting down"))
+        self._drain_pending(self.closed_error("broker client is shutting down"))
+
+    def mark_retiring(self) -> None:
+        """Its broker leaves the group: see ``closed_error``."""
+        self._retiring = True
+
+    def closed_error(self, message: str) -> BrokerError:
+        """The error for work this client can no longer do."""
+        if self._retiring:
+            return BrokerRetiredError(f"{message}; its broker left the group")
+        return BrokerShutdownError(message)
+
+    def is_running(self) -> bool:
+        thread = self._thread
+        return (
+            not self._stopping
+            and self._failure is None
+            and thread is not None
+            and thread.is_alive()
+        )
 
     # -- producer API ---------------------------------------------------
 
@@ -811,7 +846,7 @@ class _ClientDispatcher:
                     f"broker client dispatcher failed: {self._failure}"
                 )
             if self._stopping:
-                raise BrokerShutdownError("broker client is shutting down")
+                raise self.closed_error("broker client is shutting down")
             limit = self._max_pending
             if not reserved_live:
                 limit -= self._reserved_live_slots
@@ -937,7 +972,7 @@ class _ClientDispatcher:
                 )
             else:
                 self._drain_pending(
-                    BrokerShutdownError("broker client is shutting down")
+                    self.closed_error("broker client is shutting down")
                 )
 
     def _poll_timeout_ms(self) -> int:
@@ -1086,6 +1121,9 @@ class _ClientDispatcher:
             exc_cls = _ERROR_TYPE_MAP.get(
                 err.get("type", "BrokerError"), BrokerProtocolError
             )
+            if exc_cls is BrokerShutdownError and self._retiring:
+                # The retired broker stopped with this request still held.
+                exc_cls = BrokerRetiredError
             error = exc_cls(err.get("message", "broker request failed"))
         else:
             error = BrokerProtocolError(f"unexpected reply type: {msg_type!r}")
@@ -3579,6 +3617,10 @@ class _ProcessRuntime:
             proc.kill()
             proc.join(timeout=timeout)
 
+    def is_alive(self) -> bool:
+        proc = self._process
+        return proc is not None and proc.is_alive()
+
     def diagnostic(self) -> Optional[str]:
         messages = []
         while True:
@@ -3676,6 +3718,10 @@ class _ThreadRuntime:
         if status != "ok":
             raise BrokerStartupError(f"in-process broker failed to start: {payload}")
         return int(payload)
+
+    def is_alive(self) -> bool:
+        thread = self._thread
+        return not self._stopping and thread is not None and thread.is_alive()
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stopping = True
@@ -3826,6 +3872,7 @@ class HTTP2Broker:
         self._started = False
         self._stopped = False
         self._owns_runtime = True
+        self._retiring = False
 
     # -- lifecycle ----------------------------------------------------
 
@@ -3924,6 +3971,37 @@ class HTTP2Broker:
 
         self._close_sockets()
         self._started = False
+
+    def mark_retiring(self) -> None:
+        """This client's broker leaves its group (MultiBrokerClient).
+
+        What it can no longer do settles as :class:`BrokerRetiredError`,
+        retried at once on another broker, instead of
+        :class:`BrokerShutdownError`, which resets the worker's whole client.
+        """
+        self._retiring = True
+        dispatcher = self._dispatcher
+        if dispatcher is not None:
+            dispatcher.mark_retiring()
+
+    def _closed_error(self, message: str) -> BrokerError:
+        if self._retiring:
+            return BrokerRetiredError(f"{message}; its broker left the group")
+        return BrokerShutdownError(message)
+
+    @property
+    def alive(self) -> bool:
+        """True while this broker takes requests: started, not stopped, its
+        dispatcher running and, for a broker this object runs, its process
+        (or thread) alive."""
+        if not self._started or self._stopped:
+            return False
+        if self._owns_runtime:
+            is_alive = getattr(self._runtime, "is_alive", None)
+            if is_alive is not None and not is_alive():
+                return False
+        dispatcher = self._dispatcher
+        return dispatcher is not None and dispatcher.is_running()
 
     def client_environment(self) -> Dict[str, str]:
         if not self._started or not self._address:
@@ -4028,10 +4106,10 @@ class HTTP2Broker:
         reserved live slots.
         """
         if not self._started or self._stopped:
-            raise BrokerShutdownError("broker is not running")
+            raise self._closed_error("broker is not running")
         dispatcher = self._dispatcher
         if dispatcher is None:
-            raise BrokerShutdownError("broker client dispatcher is not running")
+            raise self._closed_error("broker client dispatcher is not running")
 
         req_timeout = timeout or RequestTimeout()
         req_id = request_id or uuid.uuid4().hex
@@ -4325,6 +4403,13 @@ class HTTP2Broker:
 ADDRESS_SEPARATOR = ","
 
 
+# How long a retiring broker stays draining before the group waits for it
+# to empty: two of the workers' routing polls (MultiBrokerClient.watch_routing,
+# every second) and some. Until every worker has seen it draining, one may
+# still send it requests, so "it holds none" means nothing before then.
+ROUTING_SETTLE_S = 2.5
+
+
 class BrokerGroup:
     """Several broker processes behind the parent's single broker handle.
 
@@ -4334,11 +4419,13 @@ class BrokerGroup:
     flight loads. Workers learn the current set from the routing table the
     group publishes (``publish``, the stats store in AutoOrtho); a broker
     being retired is first marked draining, so workers send it nothing new,
-    and is stopped once it holds no request.
+    and is stopped once it holds no request (after ``routing_settle_s``, by
+    which every worker has seen it draining). Once the group is stopped, no
+    broker starts again.
     """
 
     def __init__(self, brokers, *, factory=None, max_brokers=None, publish=None,
-                 on_started=None):
+                 on_started=None, routing_settle_s: float = ROUTING_SETTLE_S):
         self._brokers = list(brokers)
         if not self._brokers:
             raise ValueError("a broker group needs at least one broker")
@@ -4350,6 +4437,10 @@ class BrokerGroup:
         self._generation = 0
         self._scale_lock = threading.Lock()
         self._last_config: Dict[str, Any] = {}
+        self.routing_settle_s = max(0.0, float(routing_settle_s))
+        # Set by stop(), under _scale_lock: add_broker starts nothing after.
+        self._stopped = False
+        self._stop_event = threading.Event()
 
     @property
     def scalable(self) -> bool:
@@ -4383,7 +4474,7 @@ class BrokerGroup:
         if self._factory is None:
             return False
         with self._scale_lock:
-            if len(self._brokers) >= self.max_brokers:
+            if self._stopped or len(self._brokers) >= self.max_brokers:
                 return False
             broker = self._factory()
             broker.start()
@@ -4401,13 +4492,17 @@ class BrokerGroup:
     def retire_broker(self, *, drain_timeout: float = 90.0, poll: float = 0.5) -> bool:
         """Drain the newest broker and stop it. Never the first. True if retired."""
         with self._scale_lock:
-            if len(self._brokers) <= 1:
+            if self._stopped or len(self._brokers) <= 1:
                 return False
             broker = self._brokers[-1]
             self._draining.append(broker)
             self._publish_routing()
-        # Workers stop routing to it within their poll interval; requests it
-        # already holds finish (or reach the broker's queue timeout).
+        # Workers stop routing to it within their poll interval: until all
+        # of them have seen the table, one may still send it requests.
+        # Requests it already holds finish (or reach the broker's queue
+        # timeout); workers retry what it could not finish elsewhere.
+        if self.routing_settle_s > 0:
+            self._stop_event.wait(self.routing_settle_s)
         deadline = time.monotonic() + max(0.0, drain_timeout)
         while time.monotonic() < deadline:
             try:
@@ -4416,7 +4511,8 @@ class BrokerGroup:
                 break
             if not int(stats.get("entries", 0) or 0):
                 break
-            time.sleep(poll)
+            if self._stop_event.wait(poll):
+                break
         with self._scale_lock:
             if broker in self._draining:
                 self._draining.remove(broker)
@@ -4457,7 +4553,13 @@ class BrokerGroup:
             raise
 
     def stop(self, timeout: float = 5.0) -> None:
-        for broker in self._brokers:
+        # Under the scaling lock: a broker add_broker is starting finishes
+        # first and is stopped here with the others, and none starts after.
+        self._stop_event.set()
+        with self._scale_lock:
+            self._stopped = True
+            brokers = list(self._brokers)
+        for broker in brokers:
             try:
                 broker.stop(timeout=timeout)
             except Exception:
@@ -4570,62 +4672,111 @@ def _env_seconds(name: str, default: float, low: float, high: float) -> float:
 PRESTART_HOLD_S = 180.0
 
 
+# A scenery reload without a valid position: a new flight's loading screen
+# opens its whole area at once (a dozen DSFs or more), a flight in progress
+# a row or column of 2 to 4 as it crosses a DSF boundary.
+RELOAD_DSF_OPENS = 8
+RELOAD_WINDOW_S = 20.0
+
+
 class LoadingWatch:
-    """Whether X-Plane is loading a flight: True from a DSF open while the
-    aircraft does not move, for ``hold_seconds`` after the last one.
+    """Whether X-Plane shows its loading screen, for the broker autoscaler.
+
+    The extra brokers start before the loading screen's burst (pre-start),
+    never in flight, and once per start. A load begins with:
+
+    * ``first_load``: a DSF open before the first valid position of this
+      run of AutoOrtho (X-Plane loads the first flight; its feed sends no
+      position until the flight begins);
+    * ``reload``: ``reload_opens`` DSF opens within ``reload_window_s``
+      while the aircraft has no valid position (a new flight or airport
+      loads with the feed silent; in flight a DSF boundary opens 2 to 4).
+
+    A load lasts until the first valid position after it, or
+    ``hold_seconds`` after it began. Once a load began, no other begins
+    until it is over; a valid position ends the first start for good.
+    Ground speed does not matter: a slow helicopter is in flight.
+
+    The feed's ``async_scenery_load_in_progress`` (``dt.scenery_loading``)
+    is not a loading-screen signal: X-Plane sets it for the scenery it
+    loads in flight, the case that must not pre-start.
 
     ``dsf_opens()``: the DSF opens counted so far (the mounts' counter).
-    ``position()``: ``(valid, ground speed in m/s)`` of X-Plane's position,
-    or None without one. A DSF open in flight (the scenery moving with the
-    aircraft) is not a loading screen: moving faster than ``moving_mps``
-    holds it off, and the pressure rule scales for those.
+    ``position_valid()``: True while X-Plane sends a valid position (None,
+    or failing, counts as no position). ``reason``: why the current or last
+    load began; ``loads``: the loads by reason.
     """
 
     def __init__(
         self,
         dsf_opens: Callable[[], Any],
-        position: Optional[Callable[[], Any]] = None,
+        position_valid: Optional[Callable[[], Any]] = None,
         *,
         hold_seconds: float = PRESTART_HOLD_S,
-        moving_mps: float = 10.0,
+        reload_opens: int = RELOAD_DSF_OPENS,
+        reload_window_s: float = RELOAD_WINDOW_S,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._dsf_opens = dsf_opens
-        self._position = position
+        self._position_valid = position_valid
         self.hold_seconds = float(hold_seconds)
-        self.moving_mps = float(moving_mps)
+        self.reload_opens = max(1, int(reload_opens))
+        self.reload_window_s = float(reload_window_s)
         self._clock = clock
-        self._seen = 0
-        self._last_open: Optional[float] = None
+        self._seen: Optional[int] = None
+        self._first_start = True
+        self._burst: "collections.deque" = collections.deque()
+        self._since: Optional[float] = None
+        self.reason: Optional[str] = None
+        self.loads: Dict[str, int] = {}
 
-    def moving(self) -> bool:
-        if self._position is None:
+    def valid_position(self) -> bool:
+        if self._position_valid is None:
             return False
         try:
-            position = self._position()
+            return bool(self._position_valid())
         except Exception:
             return False
-        if not position:
-            return False
-        valid, speed = position
-        return bool(valid) and speed is not None and float(speed) >= self.moving_mps
 
-    def __call__(self) -> bool:
-        now = self._clock()
+    def _new_opens(self) -> int:
         try:
             opens = int(self._dsf_opens() or 0)
         except Exception:
-            opens = None
-        if opens is not None:
-            if opens < self._seen:
-                self._seen = opens  # the counters started again
-            elif opens > self._seen:
-                self._seen = opens
-                if not self.moving():
-                    self._last_open = now
-        if self._last_open is None or now - self._last_open > self.hold_seconds:
+            return 0
+        seen, self._seen = self._seen, opens
+        if seen is None:
+            return opens
+        if opens < seen:
+            return opens  # the counters started again
+        return opens - seen
+
+    def _begin(self, reason: str, now: float) -> None:
+        self._since = now
+        self._first_start = False
+        self.reason = reason
+        self.loads[reason] = self.loads.get(reason, 0) + 1
+
+    def __call__(self) -> bool:
+        now = self._clock()
+        opens = self._new_opens()
+        if self.valid_position():
+            # In flight: the load (if any) is over and the first start too.
+            self._first_start = False
+            self._since = None
+            self._burst.clear()
             return False
-        return not self.moving()
+        self._burst.extend([now] * min(opens, self.reload_opens))
+        while self._burst and now - self._burst[0] > self.reload_window_s:
+            self._burst.popleft()
+        if self._since is not None and now - self._since > self.hold_seconds:
+            self._since = None  # this load is over
+            self._burst.clear()
+        if self._since is None:
+            if opens and self._first_start:
+                self._begin("first_load", now)
+            elif len(self._burst) >= self.reload_opens:
+                self._begin("reload", now)
+        return self._since is not None
 
 
 class BrokerAutoscaler:
@@ -4634,16 +4785,18 @@ class BrokerAutoscaler:
     Every ``interval`` seconds each broker is asked for its counters. A
     broker is under pressure when it holds more than ``entries_threshold``
     requests (in flight and queued), its answer takes longer than
-    ``late_seconds`` (its event loop runs late), or it gives no answer in
-    time (``AO_BROKER_STATS_TIMEOUT_PRESSURE``, on: a broker too busy to
-    answer is the busiest, not a calm one). Pressure for
-    ``pressure_seconds`` starts another broker; ``calm_seconds`` without it
-    retires the newest extra one.
+    ``late_seconds`` (its event loop runs late), or its stats call times
+    out while its process is alive (``AO_BROKER_STATS_TIMEOUT_PRESSURE``,
+    on: a broker too busy to answer is the busiest, not a calm one; a
+    stopped or dead broker, or any other error, is no pressure). Pressure
+    for ``pressure_seconds`` starts another broker; ``calm_seconds``
+    without it retires the newest extra one.
 
     With ``loading`` (a :class:`LoadingWatch`, ``AO_BROKER_PRESTART``, on),
-    every broker up to the group's maximum starts while X-Plane loads a
-    flight, one a round, and loading counts as pressure for the calm rule:
-    the extra brokers retire ``calm_seconds`` after the load as before.
+    every broker up to the group's maximum starts while X-Plane shows its
+    loading screen, one a round, and loading counts as pressure for the
+    calm rule: the extra brokers retire ``calm_seconds`` after the load as
+    before. A broker that fails to start ends the pre-start of that load.
     """
 
     def __init__(
@@ -4677,10 +4830,14 @@ class BrokerAutoscaler:
         self._thread: Optional[threading.Thread] = None
         self._retiring = False
         self._was_loading = False
+        self._prestart_failed = False
         # Counters, also given to ``metric`` (the parent's statistics):
-        # broker_prestarted, broker_stats_timeouts.
+        # broker_prestarted (brokers), broker_prestart_<reason> (loads, by
+        # LoadingWatch.reason), broker_prestart_failed, broker_start_failed,
+        # broker_stats_timeouts, broker_stats_errors.
         self._metric = metric
         self.prestarted = 0
+        self.prestart_failures = 0
         self.stats_timeouts = 0
 
     def _count(self, name: str, n: int = 1) -> None:
@@ -4691,20 +4848,36 @@ class BrokerAutoscaler:
         except Exception:
             pass
 
+    @staticmethod
+    def _alive(broker) -> bool:
+        try:
+            return bool(getattr(broker, "alive", True))
+        except Exception:
+            return False
+
     def pressured(self) -> bool:
         for broker in self.group.brokers:
+            if not self._alive(broker):
+                continue  # stopped or dead: not load
             started = time.perf_counter()
             try:
                 stats = broker.server_stats(timeout=2.0) or {}
             except BrokerShutdownError:
                 continue  # stopping or stopped: not load
-            except Exception:
-                # No answer in time: the broker's loop is too busy to
-                # answer, the most loaded of all.
+            except BrokerTimeoutError:
+                if not self._alive(broker):
+                    continue  # it died while asked
+                # No answer in time from a running broker: its loop is too
+                # busy to answer, the most loaded of all.
                 self.stats_timeouts += 1
                 self._count("broker_stats_timeouts")
                 if self.timeout_is_pressure:
                     return True
+                continue
+            except Exception:
+                # A broken answer says nothing about the load.
+                log.debug("Broker stats call failed", exc_info=True)
+                self._count("broker_stats_errors")
                 continue
             late = time.perf_counter() - started > self.late_seconds
             if late or int(stats.get("entries", 0) or 0) > self.entries_threshold:
@@ -4727,15 +4900,32 @@ class BrokerAutoscaler:
             loading = self.loading()
         if loading:
             if not self._was_loading:
+                reason = getattr(self._loading, "reason", None) or "load"
+                self._count(f"broker_prestart_{reason}")
+                self._prestart_failed = False
                 log.info(
-                    "X-Plane is loading a flight: starting the download brokers "
-                    "up to %d before its burst", self.group.max_brokers,
+                    "X-Plane is loading (%s): starting the download brokers "
+                    "up to %d before its burst", reason, self.group.max_brokers,
                 )
             self._was_loading = True
             # Calm counts from the end of the load.
             self._last_pressure = now
             self._pressure_since = None
-            if len(self.group.brokers) < self.group.max_brokers and self.group.add_broker():
+            if self._prestart_failed or len(self.group.brokers) >= self.group.max_brokers:
+                return None
+            try:
+                started = self.group.add_broker()
+            except Exception as exc:
+                # Not again every round of this load: the next load tries.
+                self._prestart_failed = True
+                self.prestart_failures += 1
+                self._count("broker_prestart_failed")
+                log.warning(
+                    "Could not start a download broker for the loading screen "
+                    "(no more for this load): %s", exc,
+                )
+                return None
+            if started:
                 self.prestarted += 1
                 self._count("broker_prestarted")
                 return "add"
@@ -4749,7 +4939,13 @@ class BrokerAutoscaler:
                 self._pressure_since = now
             if now - self._pressure_since >= self.pressure_seconds:
                 self._pressure_since = None
-                if self.group.add_broker():
+                try:
+                    started = self.group.add_broker()
+                except Exception as exc:
+                    self._count("broker_start_failed")
+                    log.warning("Could not start a download broker: %s", exc)
+                    return None
+                if started:
                     return "add"
             return None
         self._pressure_since = None
@@ -4821,7 +5017,13 @@ class MultiBrokerClient:
     had room (ref1load, 2026-12-14), because the requests of one broker
     waited longer. The home keeps an image's repeat requests on the broker
     that may already hold it (the broker coalesces the same URL) whenever
-    the load allows.
+    the load allows. A draining or stopped broker is never the least loaded
+    one: it holds few requests because it takes none.
+
+    A broker leaving the group is marked retiring here: what its client
+    cannot finish settles as :class:`BrokerRetiredError`, which callers
+    retry at once on another broker, not as :class:`BrokerShutdownError`,
+    which makes a worker reset this whole client.
     """
 
     def __init__(self, clients, *, addresses=None, connector=None, balanced=None):
@@ -4832,9 +5034,12 @@ class MultiBrokerClient:
             balanced = _env_on("AO_BROKER_BALANCED_ROUTING", True)
         self.balanced = bool(balanced)
         # Requests sent away from their home broker, and the hook that
-        # counts them (getortho: broker_routed_away).
+        # counts them and the retired brokers' requests (getortho:
+        # broker_routed_away, broker_retired_requests).
         self.routed_away = 0
+        self._count_lock = threading.Lock()
         self.metric: Optional[Callable[[str, int], None]] = None
+        self._draining_clients: set = set()
         self._owners: Dict[str, Any] = {}
         self._owners_lock = threading.Lock()
         # Routing follows the parent's table when the broker group scales:
@@ -4872,6 +5077,24 @@ class MultiBrokerClient:
     def clients(self):
         return tuple(self._clients)
 
+    def _count(self, name: str, n: int = 1) -> None:
+        metric = self.metric
+        if metric is None or not n:
+            return
+        try:
+            metric(name, n)
+        except Exception:
+            pass
+
+    def _usable(self, client) -> bool:
+        """Not draining, not stopped: may take a request sent away."""
+        if client in self._draining_clients:
+            return False
+        try:
+            return bool(getattr(client, "alive", True))
+        except Exception:
+            return False
+
     def _client_for(self, url: str):
         active = self._active or self._clients
         count = len(active)
@@ -4886,23 +5109,34 @@ class MultiBrokerClient:
         bound = max(ROUTE_SLACK, ROUTE_LOAD_FACTOR * (sum(loads) + 1) / count)
         if loads[index] <= bound:
             return home
-        lightest = min(range(count), key=loads.__getitem__)
+        others = [i for i in range(count) if i != index and self._usable(active[i])]
+        if not others:
+            return home
+        lightest = min(others, key=loads.__getitem__)
         if loads[lightest] >= loads[index]:
             return home
-        self.routed_away += 1
-        metric = self.metric
-        if metric is not None:
-            try:
-                metric("broker_routed_away", 1)
-            except Exception:
-                pass
+        with self._count_lock:
+            self.routed_away += 1
+        self._count("broker_routed_away")
         return active[lightest]
+
+    @staticmethod
+    def _mark_retiring(client) -> None:
+        mark = getattr(client, "mark_retiring", None)
+        if mark is None:
+            return
+        try:
+            mark()
+        except Exception:
+            log.debug("Could not mark a broker client retiring", exc_info=True)
 
     def apply_routing(self, table: Optional[Dict[str, Any]]) -> bool:
         """Follow the broker group's routing table. True when it changed.
 
         New brokers get a connection; draining ones get no new requests
         (those they hold finish); brokers no longer listed are disconnected.
+        Draining and removed clients are marked retiring first (class docs),
+        so the requests they still hold are retried elsewhere.
         """
         if not table or self._connector is None:
             return False
@@ -4915,6 +5149,7 @@ class MultiBrokerClient:
         if not addresses or len(addresses) != len(tokens):
             return False
         removed = []
+        newly_draining = []
         with self._routing_lock:
             for address, token in zip(addresses, tokens):
                 if address in self._by_address:
@@ -4931,17 +5166,34 @@ class MultiBrokerClient:
                 if address not in listed:
                     removed.append(self._by_address.pop(address))
             self._clients = [c for c in self._clients if c not in removed]
+            draining_clients = {
+                self._by_address[address]
+                for address in addresses
+                if address in self._by_address and address in draining
+            }
+            newly_draining = [
+                c for c in draining_clients if c not in self._draining_clients
+            ]
+            self._draining_clients = draining_clients
             self._active = [
                 self._by_address[address]
                 for address in addresses
                 if address in self._by_address and address not in draining
             ]
             self._routing_generation = generation
+        for client in newly_draining:
+            self._mark_retiring(client)
         for client in removed:
+            self._mark_retiring(client)
+            try:
+                held = int(client.pending_count())
+            except Exception:
+                held = 0
             try:
                 client.stop()
             except Exception:
                 log.debug("Failed stopping a retired broker client", exc_info=True)
+            self._count("broker_retired_requests", held)
         return True
 
     def watch_routing(self, reader: Callable[[], Any], interval: float = 1.0) -> None:

@@ -256,6 +256,7 @@ try:
         BrokerCapacityError,
         BrokerTimeoutError,
         BrokerQueueTimeoutError,
+        BrokerRetiredError,
         BrokerTransportError,
         BrokerShutdownError,
         BrokerError,
@@ -270,6 +271,7 @@ except ImportError:
             BrokerCapacityError,
             BrokerTimeoutError,
             BrokerQueueTimeoutError,
+            BrokerRetiredError,
             BrokerTransportError,
             BrokerShutdownError,
             BrokerError,
@@ -286,6 +288,9 @@ except ImportError:
             """Placeholder used when the broker package is unavailable."""
 
         class BrokerQueueTimeoutError(BrokerTimeoutError):
+            """Placeholder used when the broker package is unavailable."""
+
+        class BrokerRetiredError(BrokerQueueTimeoutError):
             """Placeholder used when the broker package is unavailable."""
 
         class BrokerCancelledError(BrokerError):
@@ -15962,7 +15967,15 @@ class Chunk(object):
             # instead of backing off as for a provider failure.
             # _profiled_http_get re-raises broker timeouts as requests
             # Timeouts, so the cause is checked too.
-            if isinstance(_broker_timeout_of(error), BrokerQueueTimeoutError):
+            cause = _broker_timeout_of(error)
+            if isinstance(cause, BrokerRetiredError):
+                # Its broker left the group with the request still held
+                # (BrokerGroup.retire_broker): send it again at once. Not a
+                # shutdown: the other brokers' clients stay.
+                bump("chunk_broker_retired")
+                log.debug(f"{self} was on a retired broker; retrying")
+                return _AttemptOutcome(requeue_delay=0.0)
+            if isinstance(cause, BrokerQueueTimeoutError):
                 bump("chunk_broker_queue_timeout")
                 log.warning(f"{self} expired in the broker queue; retrying")
                 return _AttemptOutcome(requeue_delay=0.25)

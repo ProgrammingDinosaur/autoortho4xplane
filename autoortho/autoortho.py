@@ -395,10 +395,13 @@ def _split_broker_kwargs(kwargs, parts):
 
 
 def _broker_loading_watch(environ=None):
-    """When X-Plane loads a flight, for the broker autoscaler: every broker
-    up to the maximum starts from the first DSF open, before the burst of
-    near reads (``AO_BROKER_PRESTART``, on; ``AO_BROKER_PRESTART_HOLD_S``,
-    180: how long after the last DSF open). None when off."""
+    """When X-Plane shows its loading screen, for the broker autoscaler:
+    every broker up to the maximum starts from its first DSF open, before
+    the burst of near reads (``AO_BROKER_PRESTART``, on). Only before the
+    first valid position of this run, or for a burst of DSF opens with no
+    valid position (http2_broker.LoadingWatch); never in flight.
+    ``AO_BROKER_PRESTART_HOLD_S`` (180): how long a load lasts at most
+    after it began. None when off."""
     environ = os.environ if environ is None else environ
     value = str(environ.get("AO_BROKER_PRESTART", "1")).strip().lower()
     if value in ("0", "false", "no", "off") or HTTP2LoadingWatch is None:
@@ -413,14 +416,14 @@ def _broker_loading_watch(environ=None):
         # The mounts' counter (autoortho_fuse, at each DSF open).
         return aostats.get_stat("fuse_dsf_opens")
 
-    def position():
+    def position_valid():
         try:
             from autoortho.datareftrack import dt
         except ImportError:
             from datareftrack import dt
-        return (bool(dt.data_valid and dt.connected), float(dt.spd))
+        return bool(dt.data_valid and dt.connected)
 
-    return HTTP2LoadingWatch(dsf_opens, position, hold_seconds=hold)
+    return HTTP2LoadingWatch(dsf_opens, position_valid, hold_seconds=hold)
 
 
 class AOMount:
