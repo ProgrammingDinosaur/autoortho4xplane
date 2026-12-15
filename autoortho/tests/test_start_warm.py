@@ -21,6 +21,9 @@ def _centre(row=ROW, col=COL):
 
 
 def _settings(**environ):
+    # The tests below plan at once unless they set the settle themselves
+    # (tested in test_start_settle.py).
+    environ.setdefault("AO_START_PLAN_SETTLE_S", 0)
     return start_focus.WarmSettings({k: str(v) for k, v in environ.items()})
 
 
@@ -526,6 +529,37 @@ def test_level0_is_built_whole_at_a_speculative_priority_in_the_live_lane():
     assert job.rest_priority is None
     assert warm.counts["start_jobs_started_l0"] == 1
     assert warm.counts["start_planned_l0"] == 1
+
+
+def test_at_the_production_settle_the_same_first_plan_comes_after_it():
+    # The tests here plan at once (AO_START_PLAN_SETTLE_S=0, _settings);
+    # production waits 0.9 s after the first focus evidence. The test above
+    # at the default settle.
+    clock = Clock()
+    glue = FakeGlue([_prep()])
+    warm = start_focus.StartWarm(
+        glue, settings=start_focus.WarmSettings({}), clock=clock
+    )
+    assert warm.settings.plan_settle_s == pytest.approx(0.9)
+    _level0_read(warm)
+    delay = warm.run_once()
+    assert glue.jobs == [] and glue.requests == [] and warm.plans == 0
+    assert 0.0 < delay <= 0.9 + 1e-9
+    clock.now += 0.5
+    warm.run_once()
+    assert glue.jobs == [] and warm.plans == 0
+    clock.now += 0.45
+    warm.run_once()
+    (job,) = glue.jobs
+    assert job.level == 0
+    assert job.build_priority == warm.PLAN_BUILD_PRIORITY > getortho.PRIORITY_LIVE
+    assert job.chunk_priority == warm.settings.priorities[0]
+    assert job.rest_priority is None
+    assert warm.plans == 1
+    assert warm.counts["start_jobs_started_l0"] == 1
+    assert warm.counts["start_planned_l0"] == 1
+    assert warm.counts["start_plan_settles"] == 1
+    assert warm.counts["start_plan_settle_ms"] == 950
 
 
 def test_after_level0_the_coarser_levels_are_halved_from_it():

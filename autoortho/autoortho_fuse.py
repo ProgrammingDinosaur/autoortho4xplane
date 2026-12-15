@@ -241,6 +241,22 @@ def _start_native_drain(native):
     threading.Thread(target=loop, name="AO-native-reads", daemon=True).start()
 
 
+def _note_switch_read(direct, row, col, zoom, offset, length):
+    """A read native code handed back goes on live: the level it shows
+    X-Plane wants goes to the start focus now (getortho.
+    note_start_focus_read), not at the drain's next pass. Never raises."""
+    try:
+        texture = direct.texture
+        wanted_after = getattr(texture, "wanted_after_native_header", None)
+        if wanted_after is None:
+            return
+        wanted = wanted_after(offset, length)
+        if wanted is not None:
+            getortho.note_start_focus_read(row, col, zoom, int(texture.width), wanted)
+    except Exception as exc:
+        log.debug(f"Start focus note at the switch failed: {exc}")
+
+
 def _trace_native_levels():
     """Keep the levels native reads want per open, for the read trace."""
     global _native_trace_levels
@@ -2385,6 +2401,14 @@ class AutoOrtho(Operations):
 
         # Handle DSF files with time exclusion redirect
         if self.dsf_re.match(path):
+            # The parent starts the download brokers for the loading
+            # screen's burst from the first one (AO_BROKER_PRESTART).
+            _bump_stat("fuse_dsf_opens")
+            # And the idle-gap warm guesses the place from the DSFs' centre.
+            try:
+                getortho.note_dsf_open(path)
+            except Exception:
+                pass
             _pid = _get_fuse_pid_for_log()
             pid_text = f" by pid={_pid}" if _pid is not None else ""
             # Check if DSF should be redirected to global scenery
@@ -3056,6 +3080,7 @@ class AutoOrtho(Operations):
                         # A partial entry: X-Plane read a finer level than
                         # it holds. Expected, not a fault.
                         log.debug(f"Direct read of {path} wants a finer level, serving it live: {exc}")
+                        _note_switch_read(direct, row, col, zoom, offset, length)
                     elif isinstance(exc, disk_texture.DiskTextureStale):
                         log.debug(f"Cache entry of {path} changed during the open, serving it live: {exc}")
                     else:

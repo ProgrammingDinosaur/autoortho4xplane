@@ -256,6 +256,7 @@ try:
         BrokerCapacityError,
         BrokerTimeoutError,
         BrokerQueueTimeoutError,
+        BrokerRetiredError,
         BrokerTransportError,
         BrokerShutdownError,
         BrokerError,
@@ -270,6 +271,7 @@ except ImportError:
             BrokerCapacityError,
             BrokerTimeoutError,
             BrokerQueueTimeoutError,
+            BrokerRetiredError,
             BrokerTransportError,
             BrokerShutdownError,
             BrokerError,
@@ -286,6 +288,9 @@ except ImportError:
             """Placeholder used when the broker package is unavailable."""
 
         class BrokerQueueTimeoutError(BrokerTimeoutError):
+            """Placeholder used when the broker package is unavailable."""
+
+        class BrokerRetiredError(BrokerQueueTimeoutError):
             """Placeholder used when the broker package is unavailable."""
 
         class BrokerCancelledError(BrokerError):
@@ -1297,6 +1302,9 @@ def _get_http2_client():
                 _http2_client = MultiBrokerClient.connect(
                     addresses, token.split(","), **client_kwargs
                 )
+                # Requests sent away from their home broker by the
+                # bounded-load routing (AO_BROKER_BALANCED_ROUTING).
+                _http2_client.metric = bump
                 if dynamic:
                     _http2_client.watch_routing(
                         lambda: STATS.get("broker_routing")
@@ -4458,13 +4466,24 @@ class _DeferredAdmissionQueue(object):
     Unbounded: the stage holds the bound (``_max_deferred``). Thread-safe;
     the lock order is the stage's lock, then ``lock``, then the heaps' own.
     ``classify`` only reads the chunk.
+
+    With ``share_class`` (``AO_DL_FAR_SHARE``), the live chunks it picks
+    (X-Plane's middle- and far-band reads) wait in a third heap, so the
+    stage can find the first of them (``head_share``) and give them their
+    share of the slots. The order of :meth:`head` stays the order of one
+    live heap: the lower priority of the two heads first.
     """
 
-    def __init__(self, classify, on_compact=None):
+    def __init__(self, classify, on_compact=None, share_class=None):
         self._classify = classify
+        self._share_class = share_class
         self.lock = threading.RLock()
         self._live = IndexedPriorityQueue(on_compact=on_compact)
         self._background = IndexedPriorityQueue(on_compact=on_compact)
+        self._share = (
+            IndexedPriorityQueue(on_compact=on_compact)
+            if share_class is not None else None
+        )
 
     @staticmethod
     def key_of(pending):
@@ -4477,39 +4496,85 @@ class _DeferredAdmissionQueue(object):
     def _heap(self, background):
         return self._background if background else self._live
 
+    def _heaps(self):
+        heaps = [self._live, self._background]
+        if self._share is not None:
+            heaps.append(self._share)
+        return heaps
+
+    def _class_heap(self, obj):
+        if self._classify(obj):
+            return self._background
+        if self._share is not None:
+            try:
+                if self._share_class(obj):
+                    return self._share
+            except Exception:
+                pass
+        return self._live
+
     def qsize(self):
         with self.lock:
-            return self._live.qsize() + self._background.qsize()
+            return sum(heap.qsize() for heap in self._heaps())
 
     def empty(self):
         return self.qsize() == 0
 
     def live_size(self):
-        return self._live.qsize()
+        size = self._live.qsize()
+        if self._share is not None:
+            size += self._share.qsize()
+        return size
 
     def background_size(self):
         return self._background.qsize()
+
+    def share_size(self):
+        return self._share.qsize() if self._share is not None else 0
 
     def put_nowait(self, pending, *, item_key=None, item_priority=None):
         key = self.key_of(pending) if item_key is None else item_key
         priority = (
             self.priority_of(pending) if item_priority is None else int(item_priority)
         )
-        background = bool(self._classify(pending.obj))
+        target = self._class_heap(pending.obj)
         with self.lock:
-            self._heap(not background).remove(key)
-            return self._heap(background).put_nowait(
+            for heap in self._heaps():
+                if heap is not target:
+                    heap.remove(key)
+            return target.put_nowait(
                 pending, item_key=key, item_priority=priority
             )
+
+    def _live_heap(self):
+        """The live heap whose head goes first: the lower priority, the
+        plain live heap on a tie."""
+        share = self._share
+        if share is None:
+            return self._live
+        live_priority = self._live.head_priority()
+        if live_priority is None:
+            return share
+        share_priority = share.head_priority()
+        if share_priority is not None and share_priority < live_priority:
+            return share
+        return self._live
 
     def head(self, background):
         """The first deferred chunk of a class (``get`` order), left in
         place, or None."""
-        return self._heap(background).peek_head()
+        if background:
+            return self._background.peek_head()
+        if self._share is None:
+            return self._live.peek_head()
+        with self.lock:
+            return self._live_heap().peek_head()
 
-    def pop_head(self, background):
-        """Take the first deferred chunk of a class, or None."""
-        heap = self._heap(background)
+    def head_share(self):
+        """The first deferred chunk of the share class, or None."""
+        return self._share.peek_head() if self._share is not None else None
+
+    def _pop(self, heap):
         with self.lock:
             try:
                 pending = heap.get_nowait()
@@ -4518,6 +4583,21 @@ class _DeferredAdmissionQueue(object):
             heap.task_done()
             return pending
 
+    def pop_head(self, background):
+        """Take the first deferred chunk of a class, or None."""
+        if background:
+            return self._pop(self._background)
+        if self._share is None:
+            return self._pop(self._live)
+        with self.lock:
+            return self._pop(self._live_heap())
+
+    def pop_share(self):
+        """Take the first deferred chunk of the share class, or None."""
+        if self._share is None:
+            return None
+        return self._pop(self._share)
+
     def pop_worst_background(self):
         """Take the last background chunk (room for a live one), or None."""
         with self.lock:
@@ -4525,29 +4605,34 @@ class _DeferredAdmissionQueue(object):
 
     def items(self):
         with self.lock:
-            return self._live.items() + self._background.items()
+            items = []
+            for heap in self._heaps():
+                items += heap.items()
+            return items
 
     def drain(self, predicate=None):
         with self.lock:
-            return self._live.drain(predicate) + self._background.drain(predicate)
+            removed = []
+            for heap in self._heaps():
+                removed += heap.drain(predicate)
+            return removed
 
     def reprioritize(self, key, priority):
         """Re-key the chunk queued under ``key`` at ``priority``, in the heap
         of its class now. True when it is here."""
         priority = int(priority)
         with self.lock:
-            for background in (False, True):
-                heap = self._heap(background)
+            for heap in self._heaps():
                 pending = heap.payload(key)
                 if pending is not None:
                     break
             else:
                 return False
-            now_background = bool(self._classify(pending.obj))
-            if now_background == background:
+            target = self._class_heap(pending.obj)
+            if target is heap:
                 return heap.reprioritize(key, priority)
             heap.remove(key)
-            self._heap(now_background).put_nowait(
+            target.put_nowait(
                 pending, item_key=key, item_priority=priority
             )
             return True
@@ -4625,6 +4710,20 @@ def _account_admission(chunk, now=None):
         log.debug(f"Admission accounting for {chunk} failed: {exc}")
 
 
+def _far_share_fraction(environ=None):
+    """``AO_DL_FAR_SHARE``: the share of the download stage's slots X-Plane's
+    middle- and far-band reads may take ahead of its near reads while they
+    wait (0, off, to 0.75). See ``_BrokerDownloadStage._take_admissible_locked``."""
+    environ = os.environ if environ is None else environ
+    try:
+        value = float(environ.get("AO_DL_FAR_SHARE", "0") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return max(0.0, min(0.75, value))
+
+
 class _BrokerDownloadStage(object):
     """Bounded asynchronous network stage backed by the shared HTTP/2 broker.
 
@@ -4678,6 +4777,10 @@ class _BrokerDownloadStage(object):
         self._admit_cv = threading.Condition(self._lock)
         self._outstanding = 0
         self._background_outstanding = 0
+        # X-Plane's middle- and far-band reads in flight, and the slots they
+        # may take ahead of the near reads (AO_DL_FAR_SHARE, off).
+        self._share_outstanding = 0
+        self._share_slots = int(round(_far_share_fraction() * self._max_outstanding))
         self._peak_outstanding = 0
         self._active = {}
         self._stopping = threading.Event()
@@ -4693,6 +4796,7 @@ class _BrokerDownloadStage(object):
             on_compact=lambda count: bump(
                 "download_stage_heap_compactions"
             ),
+            share_class=self._is_share if self._share_slots > 0 else None,
         )
         self._drain_scheduled = False
 
@@ -4747,16 +4851,28 @@ class _BrokerDownloadStage(object):
             and priority >= _start_warm_background_floor()
         )
 
+    def _is_share(self, obj):
+        """X-Plane's middle- and far-band reads (``_admission_band``): the
+        class ``AO_DL_FAR_SHARE`` gives a share of the slots. Live only."""
+        if self._is_background(obj):
+            return False
+        return _admission_band(obj) in ("middle", "far")
+
+    def _share_of(self, obj, background):
+        return self._share_slots > 0 and not background and self._is_share(obj)
+
     def _try_admit(self, obj):
         background = self._is_background(obj)
+        share = self._share_of(obj, background)
         with self._lock:
-            admitted = self._try_admit_locked(background)
+            admitted = self._try_admit_locked(background, share)
             if admitted:
                 obj._stage_background_admitted = background
+                obj._stage_share_admitted = share
         self._publish_live_pressure()
         return admitted
 
-    def _try_admit_locked(self, background):
+    def _try_admit_locked(self, background, share=False):
         if self._stopping.is_set():
             return False
         limit = self._max_outstanding
@@ -4774,6 +4890,8 @@ class _BrokerDownloadStage(object):
             self._peak_outstanding = self._outstanding
         if background:
             self._background_outstanding += 1
+        if share:
+            self._share_outstanding += 1
         return True
 
     def _release(self, obj):
@@ -4781,12 +4899,17 @@ class _BrokerDownloadStage(object):
         if background is None:
             background = self._is_background(obj)
         obj._stage_background_admitted = None
+        share = bool(getattr(obj, "_stage_share_admitted", False))
+        obj._stage_share_admitted = False
+        obj._stage_share_ahead = False
         with self._admit_cv:
             self._outstanding = max(0, self._outstanding - 1)
             if background:
                 self._background_outstanding = max(
                     0, self._background_outstanding - 1
                 )
+            if share:
+                self._share_outstanding = max(0, self._share_outstanding - 1)
             has_deferred = not self._deferred.empty()
             self._admit_cv.notify()
         self._publish_live_pressure()
@@ -4939,8 +5062,10 @@ class _BrokerDownloadStage(object):
                 return admitted, parked
             if self._deferred.empty():
                 background = self._is_background(obj)
-                if self._try_admit_locked(background):
+                share = self._share_of(obj, background)
+                if self._try_admit_locked(background, share):
                     obj._stage_background_admitted = background
+                    obj._stage_share_admitted = share
                     admitted.append(pending)
                 return admitted, parked
             if self._deferred.qsize() < self._max_deferred:
@@ -5114,24 +5239,58 @@ class _BrokerDownloadStage(object):
         its (smaller) budget. Within a class: by priority, then arrival.
         The caller must hold ``_admit_cv``. O(log n): each class has its own
         heap (_DeferredAdmissionQueue).
+
+        With ``AO_DL_FAR_SHARE``: while fewer of X-Plane's middle- and
+        far-band reads are in flight than their share of the slots, the
+        first of them goes before the first near read. At the loading
+        screen's burst the near reads, which need many images each, held
+        every slot, and the far textures' reads (one row of level 3 or the
+        tail of level 2: a few images each) waited behind them: 62 to 71 %
+        of the burst's wait was on textures 20 km or more out (ref1load,
+        2026-12-15). A read that overtakes goes to the broker at the near
+        reads' priority, so the broker's own queue keeps the order of
+        admission (``dl_far_share_ahead``).
         """
 
         deferred = self._deferred
         with deferred.lock:
-            background = deferred.head(False) is None
-            if background and deferred.head(True) is None:
+            ahead = False
+            if self._share_slots > 0 and self._share_outstanding < self._share_slots:
+                first_share = deferred.head_share()
+                if first_share is not None and deferred.head(False) is not first_share:
+                    ahead = True
+            if ahead:
+                background = False
+                share = True
+            else:
+                background = deferred.head(False) is None
+                if background and deferred.head(True) is None:
+                    return None
+                share = (
+                    not background
+                    and self._share_slots > 0
+                    and deferred.head(False) is deferred.head_share()
+                )
+            if not self._try_admit_locked(background, share):
                 return None
-            if not self._try_admit_locked(background):
-                return None
-            pending = deferred.pop_head(background)
+            if ahead:
+                pending = deferred.pop_share()
+            else:
+                pending = deferred.pop_head(background)
             if pending is None:  # never under the lock: undo, all the same
                 self._outstanding = max(0, self._outstanding - 1)
                 if background:
                     self._background_outstanding = max(
                         0, self._background_outstanding - 1
                     )
+                if share:
+                    self._share_outstanding = max(0, self._share_outstanding - 1)
                 return None
         pending.obj._stage_background_admitted = background
+        pending.obj._stage_share_admitted = share
+        pending.obj._stage_share_ahead = ahead
+        if ahead:
+            bump("dl_far_share_ahead")
         return pending
 
     def _requeue_deferred(self, pending):
@@ -5199,10 +5358,13 @@ class _BrokerDownloadStage(object):
         _stamp_chunk_sent(state.obj, request_id)
         state.started_at = time.monotonic()
         try:
+            priority = self._broker_priority(
+                state.obj, getattr(state.obj, "priority", 0)
+            )
             future = broker.submit_async(
                 request.url,
                 headers=request.headers,
-                priority=int(getattr(state.obj, "priority", 0)),
+                priority=priority,
                 timeout=_broker_timeout(request.timeout),
                 request_id=request_id,
             )
@@ -5480,6 +5642,21 @@ class _BrokerDownloadStage(object):
             self._retire_deferred(pending)
         return len(removed)
 
+    @staticmethod
+    def _broker_priority(obj, priority) -> int:
+        """The priority of this chunk's request at the broker.
+
+        A far image sent ahead on its share of the slots (AO_DL_FAR_SHARE)
+        goes at live priority, in admission order with the near reads, and
+        every later update keeps it there: its own priority would undo that
+        (the brokers ignore a priority that is not better, but the stage
+        does not lean on that).
+        """
+        priority = int(priority)
+        if getattr(obj, "_stage_share_ahead", False):
+            priority = min(priority, PRIORITY_LIVE)
+        return priority
+
     def promote(self, chunk, priority) -> bool:
         """Raise one chunk in the deferred queue, or its request at the broker."""
         key = getattr(chunk, "chunk_id", None) or id(chunk)
@@ -5489,7 +5666,9 @@ class _BrokerDownloadStage(object):
             broker = _get_http2_client()
             if broker is not None:
                 try:
-                    moved = bool(broker.reprioritize(request_id, int(priority))) or moved
+                    moved = bool(broker.reprioritize(
+                        request_id, self._broker_priority(chunk, priority)
+                    )) or moved
                 except BrokerError:
                     pass
         return moved
@@ -5512,7 +5691,9 @@ class _BrokerDownloadStage(object):
             try:
                 broker.reprioritize(
                     request_id,
-                    int(getattr(state.obj, "priority", 0)),
+                    self._broker_priority(
+                        state.obj, getattr(state.obj, "priority", 0)
+                    ),
                 )
             except BrokerError:
                 log.debug(
@@ -10768,6 +10949,41 @@ def _note_start_focus(row, col, tilename_zoom, width, mip):
         log.debug(f"Start focus failed: {exc}")
 
 
+def note_start_focus_read(row, col, tilename_zoom, width, mip):
+    """X-Plane wants ``mip`` of a texture native code opened, by a read it
+    handed back to Python (the mount, at the switch to a live tile).
+
+    Start focus evidence only, at once (``AO_START_FOCUS_AT_ONCE``): native
+    code reports the same read to the paging model and the ledgers at its
+    drain's next pass (once a second), so nothing else is noted here.
+    Before 2026-12-15 the start focus waited for that pass too, so its first
+    plan came 0.05 to 0.95 s after X-Plane's first level-0 read, by the
+    drain's phase: the fast and slow modes of the ref1load runs. Never
+    raises into the read."""
+    try:
+        warm = start_warm_state
+        settings = warm.settings
+        # The old start focus (AO_START_WARM=0) keeps the drain's timing.
+        if not settings.on or not settings.focus_at_once or not warm.accepting:
+            return
+        if mip is None or int(mip) > start_focus.SHARP_LEVEL:
+            return
+        if warm.estimate.planned is not None:
+            # Until the first plan only: its moves keep the drain's timing,
+            # as in the fast runs this repeats (their moves came at the
+            # drain's passes, 4 and 5 s after the first read).
+            return
+        if row is None or col is None or tilename_zoom is None:
+            return
+        taken, _moved = warm.note_evidence(
+            row, col, tilename_zoom, width, mip, _dds_block_bytes()
+        )
+        if taken:
+            bump("start_focus_evidence_at_once")
+    except Exception as exc:
+        log.debug(f"Start focus evidence failed: {exc}")
+
+
 def _start_ring_textures():
     """The textures whose .ter X-Plane opened (the load-ahead's)."""
     queue = terrain_load_ahead
@@ -11044,6 +11260,37 @@ class _StartWarmGlue:
         """X-Plane holds the texture open."""
         return getattr(tile, "refs", 0) > 0
 
+    def request_tail(self, tile, level, rows, priority):
+        """Ask for the images of the last ``rows`` rows of ``level`` at
+        ``priority`` (the idle-gap warm: X-Plane's level-3 reads start in the
+        tail of level 2). ``(chunks, pending, asked)`` as :meth:`request`."""
+        grid = tile._get_chunk_grid(tile.max_zoom - level)
+        if grid.closed:
+            return None
+        first = max(0, int(grid.height) - max(1, int(rows)))
+        chunks = grid.ensure_rows(first, int(grid.height) - 1)
+        pending = [
+            chunk for chunk in chunks
+            if not chunk.ready.is_set() and not chunk.permanent_failure
+        ]
+        asked = 0
+        if pending:
+            asked = tile._request_row_images(pending, priority, purpose="start")
+        return chunks, pending, asked
+
+    def release_images(self, tile):
+        """End a hold whose images came: they are in the image store, so the
+        tile may leave memory (unless X-Plane opened it meanwhile)."""
+        cacher = self._cacher()
+        if cacher is None:
+            return
+        cacher._release_build_hold(tile, evict=True)
+
+    def dsf_centre(self, since=None):
+        """The loaded DSFs' centre (the idle-gap warm's guess): see
+        :func:`loaded_dsf_centre`."""
+        return loaded_dsf_centre(since)
+
     def whole_ready(self, tile, level):
         """How ``level`` (1 or coarser) can be built whole now: ``derive``
         (halved from an exact mipmap 0), ``images`` (all of them here) or
@@ -11142,6 +11389,72 @@ class _StartWarmGlue:
 start_warm_state = start_focus.StartWarm(
     _StartWarmGlue(), metric=lambda name, n=1: bump(name, n)
 )
+# Its idle-gap warm (AO_START_IDLE_WARM, off): before the first focus, the
+# far ring around the loaded DSFs' centre.
+start_warm_state.idle_gap_hook = start_focus.IdleGapWarm(start_warm_state)
+
+
+# The DSFs X-Plane opened (the mounts tell, note_dsf_open): their 1 x 1
+# degree tiles' south-west corners -> (the open's number, when).
+_dsf_opens = {}
+_dsf_opens_lock = threading.Lock()
+_dsf_open_count = 0
+_DSF_NAME = re.compile(r"([+-]\d{1,2})([+-]\d{1,3})\.dsf$", re.IGNORECASE)
+# The DSFs of one loading screen open within this long of the last one; an
+# older open (the scenery moving with the aircraft before a jump) is not
+# part of the place it loads.
+DSF_LOAD_WINDOW_S = 120.0
+
+
+def note_dsf_open(path, now=None):
+    """X-Plane opened the DSF at ``path`` (``.../+20-110/+21-102.dsf``)."""
+    global _dsf_open_count
+    match = _DSF_NAME.search(str(path).replace("\\", "/"))
+    if match is None:
+        return
+    corner = (int(match.group(1)), int(match.group(2)))
+    now = time.monotonic() if now is None else float(now)
+    with _dsf_opens_lock:
+        _dsf_open_count += 1
+        _dsf_opens[corner] = (_dsf_open_count, now)
+
+
+def loaded_dsf_centre(since=None):
+    """``(lat, lon, count, mark)``: the mean centre of the DSF tiles opened
+    after open number ``since`` (None: all) and within ``DSF_LOAD_WINDOW_S``
+    of the last of them, how many, and the last open's number (the next
+    start's ``since``); None without one."""
+    with _dsf_opens_lock:
+        opens = list(_dsf_opens.items())
+        mark = _dsf_open_count
+    if since is not None:
+        opens = [item for item in opens if item[1][0] > since]
+    if not opens:
+        return None
+    last = max(when for _corner, (_n, when) in opens)
+    corners = [corner for corner, (_n, when) in opens if last - when <= DSF_LOAD_WINDOW_S]
+    ref = corners[0][1] + 0.5
+    lat = sum(corner[0] + 0.5 for corner in corners) / len(corners)
+    # Longitudes from the first one's side (DSFs either side of the
+    # antimeridian average near it).
+    lon = ref + sum(
+        ((corner[1] + 0.5 - ref + 180.0) % 360.0) - 180.0 for corner in corners
+    ) / len(corners)
+    if not -180.0 <= lon < 180.0:
+        lon = ((lon + 180.0) % 360.0) - 180.0
+    return lat, lon, len(corners), mark
+
+
+def _note_idle_warm_read(row, col, tilename_zoom, mip):
+    """X-Plane wants ``mip`` of a texture: the idle-gap warm counts its
+    images read. Never raises."""
+    hook = start_warm_state.idle_gap_hook
+    if hook is None or not getattr(hook, "active", False):
+        return
+    try:
+        hook.note_read(row, col, tilename_zoom, mip)
+    except Exception:
+        pass
 
 
 def _note_start_level_read(tile, level, built, band):
@@ -11187,6 +11500,7 @@ def note_texture_wanted(tile_id, row, col, tilename_zoom, width, mip):
     ``width`` is the texture's level-0 width in pixels.
     """
     _note_start_focus(row, col, tilename_zoom, width, mip)
+    _note_idle_warm_read(row, col, tilename_zoom, mip)
     try:
         held_textures.note(tile_id, max(1, int(width) >> int(mip)))
         tile_ledger.note_read(
@@ -15675,7 +15989,15 @@ class Chunk(object):
             # instead of backing off as for a provider failure.
             # _profiled_http_get re-raises broker timeouts as requests
             # Timeouts, so the cause is checked too.
-            if isinstance(_broker_timeout_of(error), BrokerQueueTimeoutError):
+            cause = _broker_timeout_of(error)
+            if isinstance(cause, BrokerRetiredError):
+                # Its broker left the group with the request still held
+                # (BrokerGroup.retire_broker): send it again at once. Not a
+                # shutdown: the other brokers' clients stay.
+                bump("chunk_broker_retired")
+                log.debug(f"{self} was on a retired broker; retrying")
+                return _AttemptOutcome(requeue_delay=0.0)
+            if isinstance(cause, BrokerQueueTimeoutError):
                 bump("chunk_broker_queue_timeout")
                 log.warning(f"{self} expired in the broker queue; retrying")
                 return _AttemptOutcome(requeue_delay=0.25)
