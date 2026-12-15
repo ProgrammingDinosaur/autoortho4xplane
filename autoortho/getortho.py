@@ -6779,6 +6779,19 @@ _complete_after_file_levels = _env_on("AO_COMPLETE_AFTER_FILE_LEVELS")
 # loaded the whole file again to that refusal (ref1, round 2: 229 loads,
 # 9.7 GB read for nothing).
 _skip_futile_cache_loads = _env_on("AO_SKIP_FUTILE_CACHE_LOADS")
+# Images of a level the texture's cache file holds are not written, whoever
+# fetched them (fewer-writes round, item 2; AO_DROP_HELD_LEVEL_IMAGES=0:
+# off). The held-level verdict covered prefetched images only and kept those
+# of a level consumed before (the download-loop guard): on ref1 (R3) 0.53 GB
+# of images of levels their file held sat in the store at the end, 0.31 GB
+# of them fallback refetches of a level consumed before, and 0.11 GB level
+# 0 of whole textures. Now an image fetched for a read is dropped at the end
+# of its hold too, a level consumed again gives up its images again, and
+# level 0 counts as held once the file is whole and exact (finest_level 0).
+# A need after that downloads them again (a heal of a degraded file reads
+# no file level: held_levels gives nothing while it heals); those downloads
+# are counted (held_level_drop_refetched_*).
+_drop_held_level_images = _consume_level_images and _env_on("AO_DROP_HELD_LEVEL_IMAGES")
 
 
 def _release_jpeg_budget(nbytes):
@@ -6865,10 +6878,16 @@ def _texture_in_progress(tile_id):
     return False
 
 
-def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom):
+def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom, read_fetched=False):
     """``chunk_store.DROP_SAVED_LEVEL`` for a prefetched image of a level the
     texture's cache file holds, True for one of a level consumed before in
     this session, else None (the other checks decide).
+
+    With ``_drop_held_level_images`` (item 2): an image of a level consumed
+    before goes too while the file holds the level again
+    (``DROP_SAVED_LEVEL_AGAIN``; kept as before otherwise), ``read_fetched``
+    asks for an image fetched for a read (``DROP_SAVED_LEVEL_READ``, else
+    None: written), and level 0 is held once the file is whole and exact.
 
     Such an image builds nothing: a live tile reads that level from the file
     and the fallbacks of finer levels paint from it (round 2, item 4). It
@@ -6879,9 +6898,11 @@ def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom):
     nothing goes before the terrain index is ready), dynamic zoom.
 
     The images of a level consumed before were fetched again (its file was
-    dropped): they are written, whatever the file holds by now, as a store
-    keeps them then (``_first_consumption``), so a third need finds them on
-    disk instead of downloading them once more.
+    dropped). With item 2 off they are written, whatever the file holds by
+    now, as a store keeps them then (``_first_consumption``), so a third
+    need finds them on disk instead of downloading them once more; with it
+    on they are kept only while the file does not hold the level, and a
+    third need downloads them (``held_level_drop_refetched_*``).
     """
     if not _forget_saved_images:
         return None
@@ -6889,52 +6910,152 @@ def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom):
     cacher = getattr(spatial_prefetcher, "_tile_cacher", None)
     if cacher is None:
         return None
+    drop_held = _drop_held_level_images and _consume_level_images
+    if read_fetched and not drop_held:
+        return None
     try:
         image_zoom = int(image_zoom)
         target = int(cacher._get_target_zoom_level(zoom, row=row, col=col))
         key = (f"{row}_{col}_{maptype}_{zoom}", target, image_zoom)
         with _consumed_levels_lock:
             consumed_before = key in _consumed_levels
-        if consumed_before:
+        if consumed_before and not drop_held:
             bump("saved_image_hold_kept_consumed_before_verdicts")
             return True
-        if not _consume_level_images or cache is None or not hasattr(cache, "held_levels"):
+        held = _held_level_images_droppable(
+            cache, row, col, maptype, zoom, target, image_zoom, level0=drop_held)
+        if not held:
+            if consumed_before:
+                bump("saved_image_hold_kept_consumed_before_verdicts")
+                return True
             return None
-        if str(getattr(CFG.autoortho, "max_zoom_mode", "fixed")).lower() == "dynamic":
-            return None
-        if _is_base_zoom(image_zoom):
-            return None
-        level = target - image_zoom
-        if level < 1:
-            return None
-        _levels, first = cache.held_levels(row, col, maptype, zoom, target)
-        if first is None or level < first:
-            return None
-        from types import SimpleNamespace
-
-        texture = SimpleNamespace(
-            id=f"{row}_{col}_{maptype}_{zoom}", tilename_zoom=int(zoom),
-            row=int(row), col=int(col), width=16, height=16, maptype=maptype,
-        )
-        keys = _level_chunk_keys(texture, image_zoom)
-        if not keys:
-            return None
-        shared = _shared_with_other_zooms(texture)
-        if shared is None:
-            return None
-        protect = getattr(disk_budget_manager, "protect_jpeg", None) if disk_budget_manager else None
-        for c, r in keys:
-            if shared(image_zoom, c, r) or (
-                protect and protect(f"{c}_{r}_{image_zoom}_{maptype}.jpg")
-            ):
-                return None
         # One verdict per texture and zoom in a batch of held images; the
-        # store counts the images (chunk_store_writes_dropped_saved_level).
+        # store counts the images (chunk_store_writes_dropped_saved_level*).
+        if consumed_before:
+            bump("saved_image_holds_level_in_file_again_verdicts")
+            return chunk_store.DROP_SAVED_LEVEL_AGAIN
+        if read_fetched:
+            bump("saved_image_holds_level_in_file_read_verdicts")
+            return chunk_store.DROP_SAVED_LEVEL_READ
         bump("saved_image_holds_level_in_file_verdicts")
         return chunk_store.DROP_SAVED_LEVEL
     except Exception as exc:
         log.debug(f"Held image verdict for {row}_{col}@{image_zoom} failed: {exc}")
         return None
+
+
+def _held_level_images_droppable(cache, row, col, maptype, zoom, target, image_zoom,
+                                 level0=False):
+    """Whether the images at ``image_zoom`` of a texture are of a level its
+    cache file holds and nothing else wants (``_saved_level_hold_verdict``):
+    in the file's run to the last level (level 0 with ``level0`` once the
+    file is whole and exact), not a base zoom, not kept, not shared with
+    another tile-name zoom, not in dynamic zoom mode. Raises on failure."""
+    if not _consume_level_images or cache is None or not hasattr(cache, "held_levels"):
+        return False
+    if str(getattr(CFG.autoortho, "max_zoom_mode", "fixed")).lower() == "dynamic":
+        return False
+    if _is_base_zoom(image_zoom):
+        return False
+    level = target - image_zoom
+    if level < 0 or (level == 0 and not level0):
+        return False
+    if level == 0:
+        finest = getattr(cache, "finest_level", None)
+        if finest is None or finest(row, col, maptype, zoom, target) != 0:
+            return False
+    else:
+        _levels, first = cache.held_levels(row, col, maptype, zoom, target)
+        if first is None or level < first:
+            return False
+    from types import SimpleNamespace
+
+    texture = SimpleNamespace(
+        id=f"{row}_{col}_{maptype}_{zoom}", tilename_zoom=int(zoom),
+        row=int(row), col=int(col), width=16, height=16, maptype=maptype,
+    )
+    keys = _level_chunk_keys(texture, image_zoom)
+    if not keys:
+        return False
+    shared = _shared_with_other_zooms(texture)
+    if shared is None:
+        return False
+    protect = getattr(disk_budget_manager, "protect_jpeg", None) if disk_budget_manager else None
+    for c, r in keys:
+        if shared(image_zoom, c, r) or (
+            protect and protect(f"{c}_{r}_{image_zoom}_{maptype}.jpg")
+        ):
+            return False
+    return True
+
+
+def _held_level_persist_verdict(owner):
+    """The store's ``persist_drop_predicate``: for an image fetched for a
+    read (HOLD_PERSIST) at the end of its hold, a reasoned drop when its
+    level is in the texture's cache file (item 2), else None: written."""
+    if not (_drop_held_level_images and isinstance(owner, tuple) and len(owner) == 2):
+        return None
+    tile_id, image_zoom = owner
+    parsed = _parse_tile_id(tile_id)
+    if parsed is None:
+        return None
+    row, col, maptype, zoom = parsed
+    verdict = _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom, read_fetched=True)
+    return verdict if chunk_store.is_drop_verdict(verdict) else None
+
+
+# Images dropped or consumed while their level was in the file (item 2), by
+# position: a download of one of them is counted as the harm of the drop
+# (held_level_drop_refetched_*). One small int per image, the oldest
+# forgotten past the cap.
+_dropped_images: dict = {}
+_dropped_images_lock = threading.Lock()
+_DROPPED_IMAGES_MAX = 65536
+
+
+def _dropped_image_key(zoom, col, row):
+    return (int(zoom) << 52) | (int(col) << 26) | int(row)
+
+
+def _note_dropped_images(reason, keys):
+    """The store's ``on_dropped``, and consumes of a level consumed before:
+    ``keys`` are ``(maptype, zoom, col, row)``."""
+    if not keys:
+        return
+    try:
+        reason = sys.intern(str(reason))
+        with _dropped_images_lock:
+            for _maptype, zoom, col, row in keys:
+                key = _dropped_image_key(zoom, col, row)
+                _dropped_images.pop(key, None)
+                _dropped_images[key] = reason
+            while len(_dropped_images) > _DROPPED_IMAGES_MAX:
+                del _dropped_images[next(iter(_dropped_images))]
+    except Exception as exc:
+        log.debug(f"Dropped images not noted: {exc}")
+
+
+def _note_refetch_of_dropped(chunk):
+    """A download of an image dropped while its level was in the file: the
+    cost of that drop. STATS ``held_level_drop_refetched_chunks``,
+    ``_bytes`` and both per reason (``:<reason>``)."""
+    if not _dropped_images:
+        return
+    try:
+        key = _dropped_image_key(chunk.zoom, chunk.col, chunk.row)
+        with _dropped_images_lock:
+            reason = _dropped_images.pop(key, None)
+        if reason is None:
+            return
+        nbytes = len(chunk.data or b"")
+        bump_many({
+            "held_level_drop_refetched_chunks": 1,
+            "held_level_drop_refetched_bytes": nbytes,
+            f"held_level_drop_refetched_chunks:{reason}": 1,
+            f"held_level_drop_refetched_bytes:{reason}": nbytes,
+        })
+    except Exception as exc:
+        log.debug(f"Refetch of a dropped image not counted: {exc}")
 
 
 def _configure_saved_image_policy():
@@ -6945,6 +7066,10 @@ def _configure_saved_image_policy():
         delay_s=SAVED_IMAGE_WINDOW_S,
         max_pending_bytes=_cache_write_limit_bytes(),
         keep_predicate=_texture_in_progress,
+        persist_drop_predicate=(
+            _held_level_persist_verdict if _drop_held_level_images else None
+        ),
+        on_dropped=_note_dropped_images,
         on_released=_release_jpeg_budget,
         # No counter callback: the store's stats reach STATS as
         # chunk_store_<name> through _publish_chunk_store_stats, which
@@ -7177,8 +7302,10 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
     builder want a level outside it, and would fetch its images again.
     Base zooms (kept for good), zooms outside the store and images shared
     with neighbouring textures are left alone, and so are the images of a
-    level consumed before in this session (``_first_consumption``). Returns
-    the images handed to the store. Never raises: a failure keeps the images.
+    level consumed before in this session (``_first_consumption``), unless
+    ``_drop_held_level_images`` (item 2) lets those fetched again go too.
+    Returns the images handed to the store. Never raises: a failure keeps
+    the images.
     """
     _forget_file_held(tile)
     if not _forget_saved_images:
@@ -7269,16 +7396,27 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
             if not _first_consumption(tile, zoom):
                 # Consumed before in this session: gone already (a complete
                 # store after a level store), or built again from images
-                # fetched again (dl_redownload_*), which stay this time.
+                # fetched again (dl_redownload_*). Those stay this time (the
+                # download-loop guard), unless item 2 lets them go too: the
+                # file holds the level again.
                 try:
-                    again = len(store.contains_many(tile.maptype, zoom, keys))
+                    present = store.contains_many(tile.maptype, zoom, keys)
                 except Exception:
-                    again = 0
+                    present = set()
+                again = len(present)
+                drop_again = bool(present) and _drop_held_level_images
                 counts = {
                     "saved_level_images_consumed_before": len(keys) - again,
-                    "saved_level_images_kept_fetched_again": again,
+                    ("saved_level_images_consumed_fetched_again" if drop_again
+                     else "saved_level_images_kept_fetched_again"): again,
                 }
                 bump_many({name: n for name, n in counts.items() if n})
+                if drop_again:
+                    store.consume(tile.maptype, zoom, present, kind="again")
+                    _note_dropped_images(
+                        "consumed_again",
+                        [(tile.maptype, zoom, c, r) for c, r in present])
+                    handed += again
                 continue
             if complete:
                 store.consume(tile.maptype, zoom, keys)
@@ -14293,6 +14431,7 @@ def _account_download(chunk, request):
 
     The counts are summed locally and sent every 5 s and at each settle.
     """
+    _note_refetch_of_dropped(chunk)
     if not download_ledger.ENABLED:
         return
     try:

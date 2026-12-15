@@ -855,7 +855,10 @@ def test_a_level0_build_needs_no_image_of_the_levels_the_file_holds(world):
     assert world.counted["native_mipmap_chain_ends_at_file_levels"] == 1
 
 
-def test_consumed_images_are_downloaded_again_only_without_the_file(world):
+def test_consumed_images_are_downloaded_again_only_without_the_file(world, monkeypatch):
+    # The download-loop guard, with item 2 of the fewer-writes round off (on:
+    # test_drop_held_level_images.py).
+    monkeypatch.setattr(getortho, "_drop_held_level_images", False)
     assert world.tile("a").build_level_in_background(2, thread_cap=2) == BUILT
     # ZL14 only: ZL13 is the base (the shipped default), kept for good.
     assert [zoom for zoom, _kind in world.store.consumed] == [14]
@@ -934,7 +937,9 @@ def test_a_prefetched_image_of_a_level_the_file_holds_is_dropped(verdicts, monke
 def test_images_of_a_level_consumed_before_are_written_at_hold_end(verdicts, monkeypatch):
     # The download-loop guard: ZL14 was consumed once, its file dropped and
     # its images fetched again by the prefetcher. Though the file holds the
-    # level again, they are written, so a third need finds them on disk.
+    # level again, they are written, so a third need finds them on disk
+    # (item 2 of the fewer-writes round off; on: test_drop_held_level_images.py).
+    monkeypatch.setattr(getortho, "_drop_held_level_images", False)
     counted = {}
     monkeypatch.setattr(getortho, "bump",
                         lambda key, n=1: counted.__setitem__(key, counted.get(key, 0) + n))
@@ -952,7 +957,9 @@ def test_images_of_a_level_consumed_before_are_written_at_hold_end(verdicts, mon
 def test_the_guard_and_the_verdict_agree_through_a_store(verdicts, monkeypatch, tmp_path):
     # From the reviewer's test_guard_bypass.py: a level store consumed ZL14
     # once; built again from images fetched again, its store keeps them,
-    # and their held copies are written at the end of their hold too.
+    # and their held copies are written at the end of their hold too (item
+    # 2 of the fewer-writes round off).
+    monkeypatch.setattr(getortho, "_drop_held_level_images", False)
     store = SimpleNamespace(consumed=[], contains_many=lambda maptype, zoom, keys: set(keys))
     store.consume = lambda maptype, zoom, keys, kind=None: store.consumed.append(zoom) or 0
     monkeypatch.setattr(getortho.chunk_store, "store_for", lambda cache_dir: store)

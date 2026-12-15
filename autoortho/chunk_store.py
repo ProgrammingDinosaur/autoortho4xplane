@@ -45,7 +45,9 @@ before it is written. Once the texture level it belongs to is saved, the
 caller ``consume``s it: it is never written, and a row already written is
 deleted unless kept. At the end of its window an image nothing consumed is
 written (``HOLD_PERSIST``) or dropped (``HOLD_DROP``, unless the policy's
-predicate keeps it). Kept rows and "no imagery" marks are written at once.
+predicate keeps it). A ``HOLD_PERSIST`` image is dropped too when the
+policy's ``persist_drop_predicate`` gives a reasoned drop (its level is in
+the texture's cache file). Kept rows and "no imagery" marks are written at once.
 Over the policy's byte cap the oldest held images are written early; only
 past twice the cap is a write refused (orthostreamxp-gap-plan.md, B1 and B2).
 
@@ -109,6 +111,16 @@ class _DropVerdict:
 # already in its cache file: dropped, and counted as
 # ``writes_dropped_saved_level`` / ``bytes_dropped_saved_level`` too.
 DROP_SAVED_LEVEL = _DropVerdict("saved_level")
+# The same for an image fetched for a read (HOLD_PERSIST: the policy's
+# ``persist_drop_predicate``), and for an image of a level consumed before in
+# this session that the file holds again (either kind).
+DROP_SAVED_LEVEL_READ = _DropVerdict("saved_level_read")
+DROP_SAVED_LEVEL_AGAIN = _DropVerdict("saved_level_again")
+
+
+def is_drop_verdict(verdict) -> bool:
+    """Whether a predicate's answer is a drop with its reason."""
+    return isinstance(verdict, _DropVerdict)
 
 STORE_DIRNAME = "chunks"
 # Present while ``<cache_dir>`` may still hold chunk files of the old layout.
@@ -585,7 +597,9 @@ class ChunkStore:
         self._delay_s = 0.0
         self._policy_cap = 256 * 1024 * 1024
         self._keep_predicate: Optional[Callable[[object], bool]] = None
+        self._persist_drop_predicate: Optional[Callable[[object], object]] = None
         self._on_released: Optional[Callable[[int], None]] = None
+        self._on_dropped: Optional[Callable[[str, list], None]] = None
         self._counter: Optional[Callable[[str, int], None]] = None
         # Held writes in the order put (all share one delay, so by due time).
         # Entries consumed or replaced stay until they reach the head.
@@ -969,22 +983,31 @@ class ChunkStore:
         keep_predicate: Optional[Callable[[object], bool]] = None,
         on_released: Optional[Callable[[int], None]] = None,
         counter: Optional[Callable[[str, int], None]] = None,
+        persist_drop_predicate: Optional[Callable[[object], object]] = None,
+        on_dropped: Optional[Callable[[str, list], None]] = None,
     ) -> None:
         """How held writes are treated (see the module notes).
 
         ``delay_s`` 0 turns holding off. ``max_pending_bytes``: past it the
         oldest held writes are written early; past twice it writes are
         refused. ``keep_predicate(owner)``: whether a HOLD_DROP write is
-        written after all at its window's end. ``on_released(bytes)``: bytes
-        of held writes that will not reach the disk, and of rows deleted by
-        ``consume`` (for the disk budget). ``counter(name, n)``: each change
-        of the counters this policy adds to ``stats``.
+        written after all at its window's end. ``persist_drop_predicate(
+        owner)``: a reasoned drop (``DROP_SAVED_LEVEL_READ``...) for a
+        HOLD_PERSIST write that is not to be written after all; anything
+        else writes it. ``on_released(bytes)``: bytes of held writes that
+        will not reach the disk, and of rows deleted by ``consume`` (for the
+        disk budget). ``on_dropped(reason, keys)``: the keys ``(maptype,
+        zoom, col, row)`` of held writes dropped with a reason, off the
+        store's lock. ``counter(name, n)``: each change of the counters this
+        policy adds to ``stats``.
         """
         with self._pending_lock:
             self._delay_s = max(0.0, float(delay_s or 0.0))
             self._policy_cap = max(1, int(max_pending_bytes))
             self._keep_predicate = keep_predicate
+            self._persist_drop_predicate = persist_drop_predicate
             self._on_released = on_released
+            self._on_dropped = on_dropped
             self._counter = counter
 
     @property
@@ -1094,10 +1117,24 @@ class ChunkStore:
         if not due:
             return 0
         verdicts: dict = {}
+        persist_verdicts: dict = {}
+        persist_predicate = self._persist_drop_predicate
         keep = []
         for write in due:
             if write.hold != HOLD_DROP:
-                keep.append(True)
+                if write.hold != HOLD_PERSIST or persist_predicate is None:
+                    keep.append(True)
+                    continue
+                # A HOLD_PERSIST write is dropped only with a reason; one
+                # verdict per owner and call.
+                try:
+                    verdict = persist_verdicts.get(write.owner)
+                    if verdict is None:
+                        verdict = persist_verdicts[write.owner] = self._persist_keeps(
+                            write.owner)
+                except TypeError:
+                    verdict = self._persist_keeps(write.owner)
+                keep.append(verdict)
                 continue
             # One verdict per owner (texture) and call.
             owner = write.owner
@@ -1111,6 +1148,8 @@ class ChunkStore:
         persisted = []
         counts = {}
         dropped_bytes = 0
+        unconsumed_bytes = 0
+        dropped_keys: dict = {}
         with self._pending_lock:
             for write, kept in zip(due, keep):
                 if write.due is None or self._pending.get(write.key) is not write:
@@ -1131,9 +1170,19 @@ class ChunkStore:
                     self._pending_bytes -= size
                     write.data = None
                     dropped_bytes += size
-                    counts["writes_dropped_unconsumed"] = (
-                        counts.get("writes_dropped_unconsumed", 0) + 1
-                    )
+                    if write.hold == HOLD_DROP:
+                        unconsumed_bytes += size
+                        counts["writes_dropped_unconsumed"] = (
+                            counts.get("writes_dropped_unconsumed", 0) + 1
+                        )
+                    else:
+                        # Fetched for a read, its level in the file.
+                        counts["writes_dropped_read_fetched"] = (
+                            counts.get("writes_dropped_read_fetched", 0) + 1
+                        )
+                        counts["bytes_dropped_read_fetched"] = (
+                            counts.get("bytes_dropped_read_fetched", 0) + size
+                        )
                     if isinstance(kept, _DropVerdict):
                         name = kept.reason
                         counts[f"writes_dropped_{name}"] = (
@@ -1142,14 +1191,35 @@ class ChunkStore:
                         counts[f"bytes_dropped_{name}"] = (
                             counts.get(f"bytes_dropped_{name}", 0) + size
                         )
-        counts["bytes_dropped_unconsumed"] = dropped_bytes
+                        dropped_keys.setdefault(name, []).append(write.key)
+        counts["bytes_dropped_unconsumed"] = unconsumed_bytes
         for write in persisted:
             self._queue.put(write)
         if persisted:
             self._ensure_writer()
         self._count(counts)
         self._release(dropped_bytes)
+        on_dropped = self._on_dropped
+        if on_dropped is not None:
+            for name, keys in dropped_keys.items():
+                try:
+                    on_dropped(name, keys)
+                except Exception:
+                    log.debug("Chunk store drop callback failed", exc_info=True)
         return len(persisted)
+
+    def _persist_keeps(self, owner):
+        """The policy's verdict on a HOLD_PERSIST write at its window's end:
+        True (written) unless the predicate gives a reasoned drop."""
+        predicate = self._persist_drop_predicate
+        if predicate is None:
+            return True
+        try:
+            verdict = predicate(owner)
+        except Exception:
+            log.debug("Chunk store persist predicate failed", exc_info=True)
+            return True
+        return verdict if isinstance(verdict, _DropVerdict) else True
 
     def _keeps(self, owner) -> bool:
         """The policy's verdict on a HOLD_DROP write at its window's end."""
@@ -1814,6 +1884,8 @@ def configure_write_policy(
     keep_predicate: Optional[Callable[[object], bool]] = None,
     on_released: Optional[Callable[[int], None]] = None,
     counter: Optional[Callable[[str, int], None]] = None,
+    persist_drop_predicate: Optional[Callable[[object], object]] = None,
+    on_dropped: Optional[Callable[[str, list], None]] = None,
 ) -> None:
     """Hold downloaded images before they are written (see the module notes).
 
@@ -1827,6 +1899,8 @@ def configure_write_policy(
         keep_predicate=keep_predicate,
         on_released=on_released,
         counter=counter,
+        persist_drop_predicate=persist_drop_predicate,
+        on_dropped=on_dropped,
     )
     for store in open_stores():
         store.set_write_policy(**_write_policy)
