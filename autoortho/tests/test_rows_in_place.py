@@ -614,7 +614,9 @@ def test_a_level_read_still_refuses_a_write_to_its_levels(cache, tile, counted, 
         with open(dds_path, "r+b") as f:
             f.seek(mm.startpos)
             f.write(bytes([0x10 + len(times)]) * 16)
-        _age(dds_path, ns=1_600_000_000 * 10 ** 9 + len(times))
+        # Whole seconds: NTFS keeps 100 ns steps, so 1 ns apart would look
+        # like no change on Windows.
+        _age(dds_path, ns=(1_600_000_000 + len(times)) * 10 ** 9)
         return found
 
     monkeypatch.setattr(cache, "_level_read_info", info_then_level_write)

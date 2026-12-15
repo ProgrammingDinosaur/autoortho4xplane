@@ -11,7 +11,7 @@ import types
 
 import pytest
 
-from autoortho import getortho
+from autoortho.tests import test_download_stage as _stage_tests
 from autoortho.tests.test_download_stage import (
     _fake_chunk,
     _fill,
@@ -20,6 +20,10 @@ from autoortho.tests.test_download_stage import (
     _warm_chunk,
     healthy_broker,  # noqa: F401 (fixture)
 )
+
+# The stage helpers import getortho as a top-level module (their sys.path
+# insert), a module object other than autoortho.getortho: patch that one.
+getortho = _stage_tests.getortho
 
 
 def _stage(monkeypatch, share, max_outstanding=8):
