@@ -57,7 +57,11 @@ old rule only; ``AO_START_REPLAN=0``: planned once, never moved;
 ``AO_START_WARM_PREPARE=0``: the list made only once the focus is set;
 ``AO_START_WARM_WHOLE=0``: images only, no whole-level builds;
 ``AO_START_WARM_READS=0``: reads start nothing; ``AO_START_IDLE_WARM=1``
-(off): call the idle-gap hook. Tunables: ``AO_START_WARM_HEAVY`` (8),
+(off): call the idle-gap hook; ``AO_START_FOCUS_AT_ONCE=0``: the focus
+evidence of textures native code opened only from the native read drain
+(once a second), as before 2026-12-15. Tunables: ``AO_START_PLAN_SETTLE_S``
+(0.9: the first plan of a start waits that long after the first evidence;
+0 plans at once), ``AO_START_WARM_HEAVY`` (8),
 ``AO_START_WARM_LIGHT`` (4), ``AO_START_WARM_CAPS`` (``2048,512``: fine
 levels, level-3 ring), ``AO_START_WARM_PRIORITIES`` (``36,44,45,46,47``:
 levels 0 to 3, ring; the level-0 builds by rank from the first up to just
@@ -319,6 +323,16 @@ RING_M = 100_000.0
 # 256 px JPEG: ~1,024 of them for level 0 of an 8192 px texture).
 MEMORY_MB = 1024
 IMAGE_BYTES = 32 * 1024
+# The first plan of a start waits this long after the first focus evidence
+# (AO_START_PLAN_SETTLE_S). X-Plane opens and starts reading the nearest
+# textures in the second after its first level-0 read (ref1: about 20 of
+# them, 119.6 to 120.5 s); a plan made inside that second raced those opens
+# and was slow (ref1load, 2026-12-15: four runs whose plan came 0.08 to
+# 0.28 s after the read waited 147 to 203 s; four whose plan came 0.90 to
+# 0.97 s after it waited 107 s). The plan's time was set by the native read
+# drain's phase (once a second), not on purpose: the focus evidence now
+# comes at once (AO_START_FOCUS_AT_ONCE) and the plan this long after it.
+PLAN_SETTLE_S = 0.9
 # The images a planned level-0 build asks for ahead (its rows being built:
 # getortho.ROW_AHEAD_WINDOW rows), before its tile is there to count them.
 ROW_WINDOW_IMAGES_GUESS = 160
@@ -378,6 +392,13 @@ class WarmSettings:
         self.whole_levels = _flag("AO_START_WARM_WHOLE", True, environ)
         self.read_levels = _flag("AO_START_WARM_READS", True, environ)
         self.idle_warm = _flag("AO_START_IDLE_WARM", False, environ)
+        # X-Plane's first level-0 read of a texture native code opened
+        # places the focus at once (getortho.note_start_focus_read), not at
+        # the native read drain's next pass (up to a second later).
+        self.focus_at_once = _flag("AO_START_FOCUS_AT_ONCE", True, environ)
+        self.plan_settle_s = _number(
+            "AO_START_PLAN_SETTLE_S", PLAN_SETTLE_S, 0.0, 10.0, environ
+        )
         self.heavy_jobs = int(_number("AO_START_WARM_HEAVY", HEAVY_JOBS, 1, 64, environ))
         self.light_jobs = int(_number("AO_START_WARM_LIGHT", LIGHT_JOBS, 1, 64, environ))
         caps = _numbers("AO_START_WARM_CAPS", CAPS, 16, 1_000_000, environ)
@@ -828,6 +849,11 @@ class StartWarm:
         # once they end.
         self._finishing = []
         self._queue_since = None  # the focus change the next round queues for
+        # The first plan of the start waits for the settle until then
+        # (AO_START_PLAN_SETTLE_S); its first queuing round is timed from
+        # its plan (start_first_round_ms).
+        self._settle_until = None
+        self._first_round_from = None
         self._plan_used = 0  # memory the plan's fine textures take
         self.plans = 0
         s_priorities = tuple(s.priorities) + (s.ring_priority,)
@@ -1001,6 +1027,9 @@ class StartWarm:
                 self._count("start_focus_error_m", int(round(error_km * 1000.0)))
         self._take_adoptions()
         due = self.estimate.due(replan=s.replan)
+        if due == "first" and self._settling():
+            # The reads' own work (adoptions, above) goes on meanwhile.
+            due = None
         if due is not None:
             self._plan(due)
         elif (
@@ -1019,17 +1048,55 @@ class StartWarm:
         state = self._dispatch()
         if self._queue_since is not None and (state.jobs or state.images or not self._order):
             since, self._queue_since = self._queue_since, None
-            ms = max(0.0, (self._clock() - since) * 1000.0)
+            now = self._clock()
+            ms = max(0.0, (now - since) * 1000.0)
             self._count("start_queue_ms", int(round(ms)))
             self._count("start_queue_samples")
+            round_text = ""
+            if self._first_round_from is not None:
+                # The first plan's own queuing (the settle not counted):
+                # 0.84 to 1.31 s in the slow runs of 2026-12-15, 0.23 to 0.31
+                # s in the fast ones.
+                first_ms = max(0.0, (now - self._first_round_from) * 1000.0)
+                self._first_round_from = None
+                self._count("start_first_round_ms", int(round(first_ms)))
+                round_text = f" ({first_ms:.0f} ms after its plan)"
             log.info(
                 f"Start warm queued {state.jobs} level builds and {state.images} "
-                f"images {ms:.0f} ms after the focus"
+                f"images {ms:.0f} ms after the focus{round_text}"
             )
         if not self._order or (state.tight and state.items and state.blocked == state.items):
             # Nothing to do, or nothing that can go on before memory frees.
-            return self.IDLE_S
-        return self.TICK_S
+            delay = self.IDLE_S
+        else:
+            delay = self.TICK_S
+        if self._settle_until is not None:
+            # Wake for the end of the settle, not a round later.
+            left = self._settle_until - self._clock()
+            if left <= 0:
+                self._settle_until = None
+                left = 0.0
+            delay = min(delay, max(0.005, left))
+        return delay
+
+    def _settling(self):
+        """The first plan of the start still waits (``AO_START_PLAN_SETTLE_S``
+        after the first focus evidence): True while it does. A real position
+        is planned around at once."""
+        settle = self.settings.plan_settle_s
+        estimate = self.estimate
+        set_at = estimate.set_at
+        if settle <= 0 or set_at is None or estimate.source == "position":
+            self._settle_until = None
+            return False
+        until = set_at + settle
+        if self._clock() >= until:
+            self._settle_until = None
+            return False
+        if self._settle_until is None:
+            self._count("start_plan_settles")
+        self._settle_until = until
+        return True
 
     def _arm(self):
         """A start begins: the first, or again after a jump."""
@@ -1040,6 +1107,7 @@ class StartWarm:
         self.armed = True
         self.accepting = True
         self._armed_at = self._clock()
+        self._settle_until = None
 
     def _idle_gap(self):
         hook = self.idle_gap_hook
@@ -1152,9 +1220,18 @@ class StartWarm:
                 "sharp": "the first sharp reads",
                 "position": "the aircraft's position",
             }.get(source, source)
+            # From the first evidence to this plan: the settle, and how late
+            # the evidence came (AO_START_PLAN_SETTLE_S, AO_START_FOCUS_AT_ONCE).
+            first_at = self.estimate.set_at
+            settled_ms = 0
+            if first_at is not None:
+                settled_ms = int(round(max(0.0, started - first_at) * 1000.0))
+            self._count("start_plan_settle_ms", settled_ms)
+            self._first_round_from = started
             log.info(
                 f"Start focus at {focus[0]:.4f}, {focus[1]:.4f} from {origin}, "
-                f"{at_ms / 1000.0:.1f} s after the start: warming the textures around it"
+                f"{at_ms / 1000.0:.1f} s after the start, planned {settled_ms} ms "
+                f"after the first evidence: warming the textures around it"
             )
         elif due == "again":
             self._count("start_plans_again")
@@ -1843,4 +1920,6 @@ class StartWarm:
             self._count(f"start_warm_ended_{reason}")
         self.armed = False
         self._queue_since = None
+        self._settle_until = None
+        self._first_round_from = None
 

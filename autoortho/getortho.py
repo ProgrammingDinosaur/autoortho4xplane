@@ -10768,6 +10768,31 @@ def _note_start_focus(row, col, tilename_zoom, width, mip):
         log.debug(f"Start focus failed: {exc}")
 
 
+def note_start_focus_read(row, col, tilename_zoom, width, mip):
+    """X-Plane wants ``mip`` of a texture native code opened, by a read it
+    handed back to Python (the mount, at the switch to a live tile).
+
+    Start focus evidence only, at once (``AO_START_FOCUS_AT_ONCE``): native
+    code reports the same read to the paging model and the ledgers at its
+    drain's next pass (once a second), so nothing else is noted here.
+    Before 2026-12-15 the start focus waited for that pass too, so its first
+    plan came 0.05 to 0.95 s after X-Plane's first level-0 read, by the
+    drain's phase: the fast and slow modes of the ref1load runs. Never
+    raises into the read."""
+    try:
+        warm = start_warm_state
+        settings = warm.settings
+        # The old start focus (AO_START_WARM=0) keeps the drain's timing.
+        if not settings.on or not settings.focus_at_once or not warm.accepting:
+            return
+        if mip is None or int(mip) > start_focus.SHARP_LEVEL:
+            return
+        bump("start_focus_evidence_at_once")
+        _note_start_focus(row, col, tilename_zoom, width, mip)
+    except Exception as exc:
+        log.debug(f"Start focus evidence failed: {exc}")
+
+
 def _start_ring_textures():
     """The textures whose .ter X-Plane opened (the load-ahead's)."""
     queue = terrain_load_ahead

@@ -21,6 +21,9 @@ def _centre(row=ROW, col=COL):
 
 
 def _settings(**environ):
+    # The tests below plan at once unless they set the settle themselves
+    # (tested in test_start_settle.py).
+    environ.setdefault("AO_START_PLAN_SETTLE_S", 0)
     return start_focus.WarmSettings({k: str(v) for k, v in environ.items()})
 
 
