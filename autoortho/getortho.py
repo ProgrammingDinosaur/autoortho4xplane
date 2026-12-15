@@ -5358,11 +5358,9 @@ class _BrokerDownloadStage(object):
         _stamp_chunk_sent(state.obj, request_id)
         state.started_at = time.monotonic()
         try:
-            priority = int(getattr(state.obj, "priority", 0))
-            if getattr(state.obj, "_stage_share_ahead", False):
-                # Its share of the slots (AO_DL_FAR_SHARE): in the broker's
-                # queue too, in admission order with the near reads.
-                priority = min(priority, PRIORITY_LIVE)
+            priority = self._broker_priority(
+                state.obj, getattr(state.obj, "priority", 0)
+            )
             future = broker.submit_async(
                 request.url,
                 headers=request.headers,
@@ -5644,6 +5642,21 @@ class _BrokerDownloadStage(object):
             self._retire_deferred(pending)
         return len(removed)
 
+    @staticmethod
+    def _broker_priority(obj, priority) -> int:
+        """The priority of this chunk's request at the broker.
+
+        A far image sent ahead on its share of the slots (AO_DL_FAR_SHARE)
+        goes at live priority, in admission order with the near reads, and
+        every later update keeps it there: its own priority would undo that
+        (the brokers ignore a priority that is not better, but the stage
+        does not lean on that).
+        """
+        priority = int(priority)
+        if getattr(obj, "_stage_share_ahead", False):
+            priority = min(priority, PRIORITY_LIVE)
+        return priority
+
     def promote(self, chunk, priority) -> bool:
         """Raise one chunk in the deferred queue, or its request at the broker."""
         key = getattr(chunk, "chunk_id", None) or id(chunk)
@@ -5653,7 +5666,9 @@ class _BrokerDownloadStage(object):
             broker = _get_http2_client()
             if broker is not None:
                 try:
-                    moved = bool(broker.reprioritize(request_id, int(priority))) or moved
+                    moved = bool(broker.reprioritize(
+                        request_id, self._broker_priority(chunk, priority)
+                    )) or moved
                 except BrokerError:
                     pass
         return moved
@@ -5676,7 +5691,9 @@ class _BrokerDownloadStage(object):
             try:
                 broker.reprioritize(
                     request_id,
-                    int(getattr(state.obj, "priority", 0)),
+                    self._broker_priority(
+                        state.obj, getattr(state.obj, "priority", 0)
+                    ),
                 )
             except BrokerError:
                 log.debug(

@@ -246,3 +246,41 @@ def test_a_share_read_goes_to_the_broker_at_the_near_priority(monkeypatch):
     finally:
         stage._active.clear()  # fake chunks: nothing to cancel
         stage.stop(timeout=0.5)
+
+
+
+def test_a_share_read_stays_at_the_near_priority_when_reprioritized(monkeypatch):
+    # promote and reprioritize_deferred resend a request's priority to the
+    # broker: a share read's must stay the near one it was sent at.
+    sent = []
+
+    class Broker:
+        def reprioritize(self, request_id, priority):
+            sent.append((request_id, priority))
+            return True
+
+        def cancel(self, request_id):
+            pass
+
+    monkeypatch.setattr(getortho, "_get_http2_client", lambda: Broker())
+    getter = types.SimpleNamespace(
+        _settle_attempt=lambda *a, **k: None, _abandon_duplicate_waiters=lambda obj: None
+    )
+    stage = getortho._BrokerDownloadStage(getter, 4, workers=1)
+    try:
+        ahead = _read_chunk(13)
+        ahead._stage_share_ahead = True
+        ahead._broker_request_id = "r-ahead"
+        plain = _read_chunk(13)
+        plain._broker_request_id = "r-plain"
+        stage.promote(ahead, 12)
+        stage.promote(plain, 12)
+        assert sent == [("r-ahead", getortho.PRIORITY_LIVE), ("r-plain", 12)]
+        sent.clear()
+        stage._active["r-ahead"] = types.SimpleNamespace(obj=ahead)
+        stage._active["r-plain"] = types.SimpleNamespace(obj=plain)
+        stage.reprioritize_deferred()
+        assert sorted(sent) == [("r-ahead", getortho.PRIORITY_LIVE), ("r-plain", 13)]
+    finally:
+        stage._active.clear()  # fake chunks: nothing to cancel
+        stage.stop(timeout=0.5)
