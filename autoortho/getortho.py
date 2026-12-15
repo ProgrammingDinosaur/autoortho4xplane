@@ -6787,6 +6787,13 @@ def _cache_write_limit_bytes() -> int:
     return max(16 * 1048576, value)
 
 
+def _base_max_zoom():
+    """The finest zoom of the low-zoom base (low_zoom_base.base_max_zoom)."""
+    return low_zoom_base.base_max_zoom(
+        streaming_options.number("low_zoom_base_max_zoom")
+    )
+
+
 def _configure_chunk_store() -> None:
     """Turn the packed chunk store on or off from ``[cache] chunk_store``.
 
@@ -6807,7 +6814,7 @@ def _configure_chunk_store() -> None:
                 )
             )
         except Exception as exc:
-            log.debug(f"Chunk store keep predicate unavailable: {exc}")
+            log.warning(f"Chunk store keep predicate unavailable: {exc}")
 
 
 def _lt_cache_write_limit_bytes() -> int:
@@ -7321,13 +7328,6 @@ def _configure_saved_image_policy():
         # No counter callback: the store's stats reach STATS as
         # chunk_store_<name> through _publish_chunk_store_stats, which
         # would count them a second time.
-    )
-
-
-def _base_max_zoom():
-    """The finest zoom of the low-zoom base (low_zoom_base.base_max_zoom)."""
-    return low_zoom_base.base_max_zoom(
-        streaming_options.number("low_zoom_base_max_zoom")
     )
 
 
