@@ -3,7 +3,10 @@
 Date: 2026-12-09. **Status: the first round of pieces was built and replayed on
 2026-12-10 ("The replay of 2026-12-10"). The second round was built and reviewed on
 2026-12-14 ("What the second round built"), replayed on ref1 the same day, and two
-regressions it showed were fixed ("The replay of 2026-12-14"); ref1 again is next.**
+regressions it showed were fixed ("The replay of 2026-12-14"). On 2026-12-15 ref1 ran on
+three corrected versions and on OrthoStreamXP 2.2.1, the version to beat from then on:
+ahead on every row but disk reads, downloads and the loading screen ("The night and day of
+2026-12-15"). Fixes for them are in R6 (`c9333f5d`); ref1 on R6 is next, then heli1.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -800,7 +803,137 @@ downloader (R3inproc). Check these first:
 
 heli1 waits for these results.
 
+## The night and day of 2026-12-15
+
+Three versions on ref1 (R3, R4, R5), then OrthoStreamXP 2.2.1 on the same trace, then
+races on the loading screen alone. All cold, same PC, same pins. R4 and R5 ran with
+`AO_PAGING_TIGHT=1` and `AO_CORRIDOR_DROP_REST=1`, which are **off by default in the
+code**: their rows hold only with both on.
+
+| Version | Commit | What it adds |
+|---|---|---|
+| R3 | `13098ea8` | the two fixes of 2026-12-14 |
+| R4 | `c4b24b30` | fewer downloads: a level the texture already holds is not fetched again for a fallback (on); tighter prefetch rings, and prefetch that leaves the corridor stops fetching (both off by default) |
+| R5 | `0da55020` | loading: the start is planned at a fixed 0.9 s after X-Plane's first level-0 read, download processes started before the burst. Writes: level 0's rows written once, images of levels the file already holds dropped |
+| R6 | `c9333f5d` | the four fixes below |
+
+**The version to beat is now OrthoStreamXP 2.2.1** (released 2026-12-14; agreed with the
+user 2026-12-15). One ref1 run each; memory and disk in GiB, downloads in GB:
+
+| Row | OSXP 2.1.1 | OSXP 2.2.1 | R3 | R4 | R5 | R5 against 2.2.1 |
+|---|---:|---:|---:|---:|---:|---|
+| CPU, all | 1,789 s | 2,154 s | 1,710 s | 1,379 s | 1,413 s | ahead |
+| Memory median | 2.17 | 2.19 | 1.87 | 1.67 | 1.76 | ahead |
+| Memory peak | 4.05 | 3.80 | 2.29 | 2.17 | 2.30 | ahead |
+| Written | 20.1 | 20.1 | 20.6 | 19.1 | 18.5 | ahead |
+| Read from disk | 18.7 | 19.0 | 21.0 | 19.7 | 19.7 | **behind, 4 %** |
+| Downloaded | 9.44 | 9.48 | 10.45 | 9.74 | 9.75 | **behind, 3 %** |
+| Read wait, total | 1,056 s | 1,115 s | 539 s | 266 s | 176 s | ahead |
+| Loading-screen wait | 64 s | 35 s | 322 s | 177 s | 65 s | **behind** |
+| Flight wait | 992 s | 1,081 s | 217 s | 89 s | 111 s | ahead |
+| Flight reads over 1 s | 21 | 74 | 21 | 0 | 2 | ahead |
+| Read p50 | 0.31 ms | 0.34 ms | 0.14 ms | 0.14 ms | 0.13 ms | ahead |
+| Read p95 | 9.6 ms | 18.5 ms | 4.4 ms | 3.2 ms | 3.2 ms | ahead |
+| Read p99 | 368 ms | 374 ms | 149 ms | 49 ms | 34 ms | ahead |
+| Slowest read | 6.3 s | 6.4 s | 4.8 s | 3.3 s | 5.7 s | ahead |
+| Unread open p95 | 0.82 ms | 0.79 ms | 0.57 ms | 0.55 ms | 0.53 ms | ahead |
+| Wanted levels not real | 6 | 4 | 0 | 0 | 0 | ahead (see below) |
+
+- **2.2.1's prepare-ahead did not shorten its flight waits.** It prepared 37 areas
+  (6,910 textures) ahead, and its flight wait was 1,081 s against 992 s for 2.1.1. It
+  prepares levels 3 and 4; the waits in flight are for levels 0 to 2. Its CPU rose by
+  365 s.
+- **Quality units differ.** OrthoStreamXP's 4 are out of 13,326 wanted-level reads. Ours
+  counts only the reads Python answered (346), where 0 were not real. Over all levels R5
+  served 4 stand-ins near the aircraft.
+- **heli1 has not been run** on any version since 6a, nor on OrthoStreamXP.
+
+### The loading screen: races on ref1's first minutes
+
+`ref1load` is ref1's loading screen alone (9,098 reads, 2.6 min). The versions run in
+turn, back to back, so the network is the same for all.
+
+| Version, three runs each | Wait | Reads over 1 s | CPU | Peak memory |
+|---|---:|---:|---:|---:|
+| OrthoStreamXP 2.2.1 | 35.7 / 39.2 / 34.2 s | 0 | 148 to 163 s | 4.2 GB |
+| R5 | 54.2 / 57.8 / 64.0 s | 8 to 9 | 109 to 110 s | 2.1 to 2.3 GB |
+
+The two switches built for it, on R5, two runs each:
+
+| Variant | Wait | Downloaded | Result |
+|---|---:|---:|---|
+| defaults | 60.0 / 52.2 s | 0.448 GB | |
+| `AO_DL_FAR_SHARE=0.5` | 64.2 / 62.1 s | 0.45 GB | no help: download order is not the cause |
+| `AO_START_IDLE_WARM=1` | 34.1 / 33.2 s | 0.585 GB | level with 2.2.1, for 0.14 GB more |
+| both | 32.9 / 34.7 s | 0.586 GB | the same as the idle warm alone |
+
+The idle warm fetches level 3 of the distant ground in the quiet gap before X-Plane's
+burst. It asked for 11,984 images, of which 3,228 to 4,132 were read; its guess of the
+position was 24.6 km off. Fewer unread images is the way to make it cheaper.
+
+**Why our burst is slower:** Python, not the network. Both programs need about 18,000
+images (300 MB) in the burst. OrthoStreamXP takes 4 to 6 s and we take about 10 s, and
+the interpreter lock is held for 8.9 s of those. The largest avoidable piece was asking
+the image store again for each image before its download (1.2 s of lock time), then the
+wake messages to the download client (0.45 s).
+
+### What was found and fixed for R6
+
+1. **Keep mark lost** (`7e211fc5`). A function was used before it was defined at import,
+   so images moved over from the old cache layout lost the mark that keeps them. Came with
+   round 2, so it is in no release. A failure there is now a warning in the log.
+2. **Scenery files read whole** (`d4976aba`). To see whether a packed DSF is packed (its
+   first 6 bytes), we read all of it, and then unpacked all of it, only to read the list
+   of names in its first 8 KB. On ref1 that was 44 files, 363 MB packed and 754 MB
+   unpacked: about 1.1 GB of disk reads, more than the gap to 2.2.1 (0.75 GB). Now it
+   stops after the names.
+3. **Missing images asked for once** (`c9333f5d`). A texture's own lookup is trusted for
+   30 s (`AO_CHUNK_MISS_MEMO_S`, 0 turns it off; counter
+   `chunk_store_reads_known_missing`).
+4. **One wake per burst** to the download client instead of one per request (the same
+   commit).
+
+### R6 on the short replays (2026-12-15, 13:49 to 14:21)
+
+**Smoke:** no read errors, no read over 1 s. Read from disk 0.48 GiB (R5: 0.95), CPU 97 s
+(108), read wait 14.2 s (11.1). R5's smoke ran ten hours earlier, so the wait does not
+compare; the race does.
+
+**Loading race:** 11 runs in turn, back to back, no read errors. Decimal GB.
+
+| Version | Wait | Mean | Reads over 1 s | CPU | Peak memory | Read from disk | Written | Downloaded |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| R6 with the idle warm | 27.6 / 30.0 / 31.3 s | **29.6 s** | 0 | 105 to 108 s | 2.3 to 2.4 | 0.87 to 0.88 | 1.48 to 1.49 | 0.585 |
+| OrthoStreamXP 2.2.1 | 33.9 / 34.5 / 38.5 s | 35.6 s | 0 | 157 to 189 s | 4.1 to 4.2 | 0.68 to 0.69 | 0.95 | not recorded here |
+| R6, defaults | 50.4 / 53.4 / 55.3 s | 53.0 s | 6 to 8 | 99 s | 2.0 to 2.4 | 0.72 to 0.75 | 1.31 | 0.447 to 0.448 |
+| R5, defaults | 61.6 / 62.2 s | 61.9 s | 8 to 10 | 103 to 110 s | 2.1 to 2.3 | 1.13 to 1.17 | 1.37 to 1.38 | 0.448 |
+
+- **The idle warm puts the loading screen ahead** of 2.2.1 for the first time: all three
+  runs are faster than its fastest. It costs 0.14 GB of downloads, 0.14 GB of disk reads
+  and 0.17 GB of writes.
+- **Fixes 2 to 4 without it:** the wait is 14 % lower than R5's, and disk reads are 0.41 GB
+  lower, which is the size of the DSF reads that went away.
+- **Not shown by this:** the row over a whole flight. ref1 has not run on R6.
+- On the loading screen alone we still write more than 2.2.1 and read slightly more. Over
+  ref1 the writes are ahead.
+
+### What is left, row by row
+
+| Row | State | Next |
+|---|---|---|
+| Read from disk | fix 2 should put it ahead (estimate: about 18.7 GiB against 19.0, plus about 0.1 with the idle warm); not measured over a flight | ref1 on R6 |
+| Loading screen | ahead with the idle warm (29.6 against 35.6 s), behind without it (53.0 s) | the user decides its default, or it is narrowed first |
+| Downloaded | 0.27 GB behind, and the idle warm adds 0.14 | `AO_SKIP_LEVEL1_WITH_LEVEL0` (built, off, not replayed); fewer unread images in the idle warm |
+| All others | ahead on ref1 | keep, and confirm on heli1 |
+
+Further pieces, sized from the same analysis and not built: the ZL13 base images kept out
+of the database's write-ahead log (0.57 GiB less written, 0.5 to 0.7 GiB less read);
+levels of a cache file loaded only when read; downloads spread over Bing's host names,
+which first needs the user's check that they serve the same imagery.
+
 ## Feasibility
+
+*Written 2026-12-10 and before; the state is in the section above.*
 
 - **Today (2026-12-10):**
   - **ahead:** total wait, wait in flight, p50, p99, the slowest read, reads over 1 s,

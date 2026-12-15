@@ -27,6 +27,10 @@ fixed, and confirmed on a second flight the same day ("The second flight on Bala
 Updated 2026-12-09: 3.5.0 released; stage 6a built and replayed cold on ref1 and heli1;
 ref1 replayed against OrthoStreamXP 2.1.1, and the goal for 3.6.0 set against it
 ("3.6.0: ahead of OrthoStreamXP"); four fixes written after the replays.
+Updated 2026-12-15: the second round built, replayed and corrected (R2 to R5 on ref1);
+OrthoStreamXP 2.2.1 is the version to beat and was replayed; three rows are left
+("Replayed 2026-12-15"), with fixes for them built (R6) and tried on short replays;
+"Next action" rewritten.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -41,7 +45,7 @@ changes state, change it here and in its plan's status line.
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c) and flown 2026-12-07, which closes K2; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged and flown 2026-12-07. R19 (the memory cleanup stopped all of Python) found on that flight, fixed the same day, replayed 2026-12-08; Python's own full collections are left |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6): design decided and stage 6a built 2026-12-09 ("P3 design"), replayed cold the same day (levels 1 to 3 ready, level 4 not; four fixes followed), also against OrthoStreamXP; next replay later in the week |
-| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | decided 2026-12-09: each row's causes, the paths weighed and the one taken, the pieces for the next replay and what waits for it |
+| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | rounds 1 and 2 built; ref1 replayed five times since 2026-12-10. Against OrthoStreamXP 2.2.1 (2026-12-15) ahead on every row but three: disk reads, downloads and the loading screen. R6 (`c9333f5d`, local) holds the fixes; ref1 on R6, then heli1, are next |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; T1 and T2 (steps 4 and 5) in 3.6.0, for the writes against OrthoStreamXP (decided 2026-12-09); gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour) |
 
 ## The sequence
@@ -330,7 +334,59 @@ second round are in the plan ("The replay of 2026-12-10"); this is the summary.
 | Downloaded | 9.44 GB | 10.39 GB | 10 % behind | no ZL12 (7); then the level-1 skip, margin and lead, sized by new counters (10) | behind at 10.2 GB after round 2; about 9.4 GB with item 10 |
 | Quality | 6 stand-ins on wanted levels | 0 | ahead | | ahead |
 
+*Replayed 2026-12-15:* OrthoStreamXP 2.2.1 (released 2026-12-14) and our versions R4 and R5 on
+ref1, cold, same harness. Agreed with the user: 2.2.1 is the version to beat. R4 and R5
+ran with two switches on that are off by default in the code (`AO_PAGING_TIGHT`,
+`AO_CORRIDOR_DROP_REST`). Causes and details are in the plan ("The night and day of
+2026-12-15"). Memory and disk in GiB, downloads in GB:
+
+| Row (ref1, cold) | OrthoStreamXP 2.2.1 | AutoOrtho R5 | Now | The next piece |
+|---|---:|---:|---|---|
+| Waits, total / in flight | 1,115 / 1,081 s | 176 / 111 s | ahead | |
+| Waits on the loading screen | 35 s | 65 s | **behind** | the idle warm (built, off by default) |
+| Read p50 / p95 / p99 | 0.34 / 18.5 / 374 ms | 0.13 / 3.2 / 34 ms | ahead | |
+| Slowest read | 6.4 s | 5.7 s | ahead, by little | |
+| Reads over 1 s in flight | 74 | 2 | ahead | |
+| Opens, unread p95 / total | 0.79 ms / 17.1 s | 0.53 ms / 10.3 s | ahead | |
+| CPU | 2,154 s | 1,413 s | ahead | |
+| Memory median / peak | 2.19 / 3.80 | 1.76 / 2.30 | ahead | |
+| Written | 20.1 | 18.5 | ahead | |
+| Read from disk | 19.0 | 19.7 | **behind, 4 %** | DSF files read only as far as needed (in R6, about 1.0 less) |
+| Downloaded | 9.48 GB | 9.75 GB | **behind, 3 %** | level 1 left to level 0 (built, off, not replayed) |
+| Quality, wanted levels not real | 4 of 13,326 | 0 of 346 (Python reads only) | ahead | |
+
+*R6, the same day:* the fixes for those rows (`c9333f5d`, local) on the short replays
+only. On ref1's loading screen alone, runs in turn: R6 with the idle warm 27.6 to 31.3 s,
+OrthoStreamXP 2.2.1 33.9 to 38.5 s, R6 without it 50.4 to 55.3 s, R5 61.6 to 62.2 s. The
+idle warm costs 0.14 GB of downloads. Disk reads there fell from 1.15 to 0.74 GB
+(decimal; 2.2.1 0.69). ref1 has not run on R6, so the disk-read row is expected ahead but
+not measured.
+
 ## Next action
+
+*2026-12-15.* What was first on this list on 2026-12-08 is done and kept below as history.
+In order now:
+
+1. **ref1 on R6** (`c9333f5d`, frozen at `D:/ao-bench/autoortho-p9`, about 2 h 10 min on
+   an idle PC), to confirm the disk-read row over a whole flight.
+2. **Decide the idle warm** (`AO_START_IDLE_WARM`): on by default, or first made to fetch
+   fewer images that nobody reads. It closes the loading-screen row and costs downloads,
+   which is the other row still behind. The user decides.
+3. **Close the downloads row:** replay `AO_SKIP_LEVEL1_WITH_LEVEL0`, then pick defaults for
+   it, `AO_PAGING_TIGHT` and `AO_CORRIDOR_DROP_REST`. The results above need the last two on.
+4. **heli1, on R6 and on OrthoStreamXP 2.2.1.** Neither has run it. With the flight it is
+   the final validation (the user, 2026-12-14); problems found before it come first.
+5. **A flight by the user,** then the push and the pull request into `develop`. Everything
+   since `9505f2bc` is local, and the push needs `build_aopipeline.yml` run on the branch:
+   the committed native libraries are older than the C source.
+6. **The release check and notes for 3.6.0.** Look for a newer OrthoStreamXP first.
+
+Open before the release: whether the ZL13 base images count against the cache limit
+(about 0.6 GB per 8,000 textures of new ground, kept for good); the power cost of the
+1 ms Windows timer; steps 4 and 5 (T1, T2), whose scope was to be decided again after
+the replay and which no row needs any more.
+
+### Before 2026-12-15
 
 *2026-12-08.* Steps 1 to 3a are done. Gate 0 is final (the slow
 flight heli1; prediction plan, "Gate 0 on heli1"): today's prefetcher is
@@ -396,6 +452,8 @@ Next, in this order. Problems reported from 3.5.0 come before all of it. The bar
       Python part alone and 0.11 on C:).
       Then a replay session: round 2 on ref1, the downloader run, and the heli1 pair;
    4. a flight by the user, then the pull request into `develop`.
+   *Done 2026-12-14 and 15:* the round 2 replay and three corrected versions after it.
+   The heli1 pair is still to run.
 2. Steps 4 and 5 (T1, T2), in 3.6.0 (decided 2026-12-09). The plan found they are not
    what closes the writes: rows held and dropped (A1) and the complete store in place
    (A3) save the same texture bytes on today's format, and the image store is the larger
