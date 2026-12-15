@@ -9,6 +9,7 @@ again, and level 0 counts as held once the file is whole and exact. A later
 download of a dropped image is counted as the harm of the drop.
 """
 
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
@@ -65,6 +66,8 @@ def counted(monkeypatch):
 def dropped(monkeypatch):
     record = {}
     monkeypatch.setattr(getortho, "_dropped_images", record)
+    monkeypatch.setattr(getortho, "_dropped_maptypes", {})
+    monkeypatch.setattr(getortho, "_kept_again_images", OrderedDict())
     return record
 
 
@@ -331,8 +334,8 @@ def test_with_the_switch_off_a_level_consumed_again_keeps_its_images(
 
 # ------------------------------------------------------------------ the harm
 
-def _chunk(zoom, col, row, size=50):
-    return SimpleNamespace(zoom=zoom, col=col, row=row, data=b"y" * size)
+def _chunk(zoom, col, row, size=50, maptype="BI"):
+    return SimpleNamespace(zoom=zoom, col=col, row=row, data=b"y" * size, maptype=maptype)
 
 
 def test_a_download_of_a_dropped_image_is_counted(monkeypatch, counted, dropped):
@@ -344,6 +347,7 @@ def test_a_download_of_a_dropped_image_is_counted(monkeypatch, counted, dropped)
         "held_level_drop_refetched_bytes": 50,
         "held_level_drop_refetched_chunks:saved_level_read": 1,
         "held_level_drop_refetched_bytes:saved_level_read": 50,
+        "held_level_drop_kept_again_images": 1,
     }
     # Once per drop; other images are not counted.
     getortho._account_download(_chunk(14, 5, 6), None)
@@ -356,11 +360,65 @@ def test_the_record_of_dropped_images_is_bounded(monkeypatch, dropped):
     monkeypatch.setattr(getortho, "_DROPPED_IMAGES_MAX", 3)
     getortho._note_dropped_images("saved_level", [("BI", 14, c, 0) for c in range(5)])
     assert len(dropped) == 3
-    assert getortho._dropped_image_key(14, 0, 0) not in dropped
-    assert getortho._dropped_image_key(14, 4, 0) in dropped
-    # Positions do not collide across zooms.
-    assert getortho._dropped_image_key(14, 1, 0) != getortho._dropped_image_key(15, 1, 0)
-    assert getortho._dropped_image_key(14, 0, 1) != getortho._dropped_image_key(14, 1, 0)
+    key = getortho._dropped_image_key
+    assert key("BI", 14, 0, 0) not in dropped
+    assert key("BI", 14, 4, 0) in dropped
+    # Positions do not collide across zooms or map types.
+    assert key("BI", 14, 1, 0) != key("BI", 15, 1, 0)
+    assert key("BI", 14, 0, 1) != key("BI", 14, 1, 0)
+    assert key("BI", 14, 1, 0) != key("EOX", 14, 1, 0)
+
+
+def test_a_download_of_another_map_type_is_not_a_refetch(monkeypatch, counted, dropped):
+    getortho._note_dropped_images("saved_level_read", [("BI", 14, 5, 6)])
+    monkeypatch.setattr(getortho.download_ledger, "ENABLED", False)
+    getortho._account_download(_chunk(14, 5, 6, maptype="EOX"), None)
+    assert "held_level_drop_refetched_chunks" not in counted
+    getortho._account_download(_chunk(14, 5, 6), None)
+    assert counted["held_level_drop_refetched_chunks"] == 1
+
+
+def test_a_refetched_image_keeps_its_level_from_then_on(verdicts, monkeypatch, counted, dropped):
+    # The download-loop guard, with item 2 on: once an image dropped while
+    # its level was in the file is downloaded again, the level keeps its
+    # images, whatever the file holds.
+    monkeypatch.setattr(getortho, "_drop_held_level_images", True)
+    monkeypatch.setattr(getortho.download_ledger, "ENABLED", False)
+    verdict = getortho._held_level_persist_verdict
+    assert verdict((TILE_ID, 14)) is chunk_store.DROP_SAVED_LEVEL_READ
+    assert getortho._texture_in_progress((TILE_ID, 14)) is chunk_store.DROP_SAVED_LEVEL
+    getortho._note_dropped_images("saved_level_read", [("BI", 14, COL >> 2, ROW >> 2)])
+    getortho._account_download(_chunk(14, COL >> 2, ROW >> 2), None)
+    assert counted["held_level_drop_kept_again_images"] == 1
+    # Written from now on, prefetched or fetched for a read.
+    assert verdict((TILE_ID, 14)) is None
+    assert getortho._texture_in_progress((TILE_ID, 14)) is True
+    assert counted["saved_image_hold_kept_refetched_verdicts"] == 2
+    # Another map type at the same place is not kept by it.
+    assert getortho._level_kept_again(ROW, COL, "BI", ZOOM, 14)
+    assert not getortho._level_kept_again(ROW, COL, "EOX", ZOOM, 14)
+    # Off: the switch decides alone, as before.
+    monkeypatch.setattr(getortho, "_drop_held_level_images", False)
+    assert verdict((TILE_ID, 14)) is None
+
+
+def test_a_level_with_a_refetched_image_is_not_consumed_again(
+        verdicts, monkeypatch, counted, dropped):
+    monkeypatch.setattr(getortho, "_drop_held_level_images", True)
+    monkeypatch.setattr(getortho.download_ledger, "ENABLED", False)
+    store = SimpleNamespace(consumed=[], contains_many=lambda maptype, zoom, keys: set(keys))
+    store.consume = lambda maptype, zoom, keys, kind=None: store.consumed.append(
+        (zoom, kind, len(set(keys)))) or 0
+    monkeypatch.setattr(getortho.chunk_store, "store_for", lambda cache_dir: store)
+    assert getortho._consume_saved_level_images(_texture(), (2, 3, 4)) == 16
+    # Built again from images fetched again, consumed again, and one of them
+    # downloaded a third time: the level keeps its images now.
+    assert getortho._consume_saved_level_images(_texture(), (2, 3, 4)) == 16
+    getortho._account_download(_chunk(14, COL >> 2, ROW >> 2), None)
+    assert counted["held_level_drop_refetched_chunks:consumed_again"] == 1
+    assert getortho._consume_saved_level_images(_texture(), (2, 3, 4)) == 0
+    assert store.consumed == [(14, "level", 16), (14, "again", 16)]
+    assert counted["saved_level_images_kept_refetched"] == 16
 
 
 def test_the_store_and_the_verdict_together(verdicts, monkeypatch, tmp_path, counted, dropped):

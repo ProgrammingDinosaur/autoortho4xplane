@@ -6798,7 +6798,9 @@ _drop_held_level_images = _consume_level_images and _env_on("AO_DROP_HELD_LEVEL_
 # levels the file holds with the one read). STATS at each close of a tile
 # that holds file levels: live_file_levels_unread, live_file_level_unread_
 # bytes (and _l<level>, and _read, _start or _build: what installed it),
-# live_file_levels_read and live_file_level_unread_tiles. Reads native code
+# live_file_levels_read and live_file_level_unread_tiles. A level is read
+# when a read needed bytes of it (read_pattern's first_needed and on; bytes
+# of finer levels a read only takes along do not count). Reads native code
 # answered from the cache file before the open went live are not reads of
 # the tile. AO_FILE_LEVEL_UNREAD_COUNTER=0: off.
 _file_level_unread_counter = _env_on("AO_FILE_LEVEL_UNREAD_COUNTER")
@@ -6912,7 +6914,10 @@ def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom, read_fetched=
     now, as a store keeps them then (``_first_consumption``), so a third
     need finds them on disk instead of downloading them once more; with it
     on they are kept only while the file does not hold the level, and a
-    third need downloads them (``held_level_drop_refetched_*``).
+    third need downloads them (``held_level_drop_refetched_*``). Once one of
+    them is downloaded again (``_note_refetch_of_dropped``), the level's
+    images are kept for the rest of the session, as the guard keeps them
+    (True, ``saved_image_hold_kept_refetched_verdicts``).
     """
     if not _forget_saved_images:
         return None
@@ -6931,6 +6936,9 @@ def _saved_level_hold_verdict(row, col, maptype, zoom, image_zoom, read_fetched=
             consumed_before = key in _consumed_levels
         if consumed_before and not drop_held:
             bump("saved_image_hold_kept_consumed_before_verdicts")
+            return True
+        if drop_held and _level_kept_again(row, col, maptype, zoom, image_zoom):
+            bump("saved_image_hold_kept_refetched_verdicts")
             return True
         held = _held_level_images_droppable(
             cache, row, col, maptype, zoom, target, image_zoom, level0=drop_held)
@@ -7015,16 +7023,27 @@ def _held_level_persist_verdict(owner):
 
 
 # Images dropped or consumed while their level was in the file (item 2), by
-# position: a download of one of them is counted as the harm of the drop
-# (held_level_drop_refetched_*). One small int per image, the oldest
+# map type and position: a download of one of them is counted as the harm of
+# the drop (held_level_drop_refetched_*). One small int per image, the oldest
 # forgotten past the cap.
 _dropped_images: dict = {}
 _dropped_images_lock = threading.Lock()
 _DROPPED_IMAGES_MAX = 65536
+# Map type -> its number in those keys (under _dropped_images_lock).
+_dropped_maptypes: dict = {}
+# Images downloaded again after such a drop, as the same keys: the level they
+# are of keeps its images for the rest of the session (the download-loop
+# guard, _level_kept_again), whatever the file holds.
+_kept_again_images: OrderedDict = OrderedDict()
+_KEPT_AGAIN_MAX = 65536
 
 
-def _dropped_image_key(zoom, col, row):
-    return (int(zoom) << 52) | (int(col) << 26) | int(row)
+def _dropped_image_key(maptype, zoom, col, row):
+    """One int for an image (the caller holds ``_dropped_images_lock``)."""
+    number = _dropped_maptypes.get(maptype)
+    if number is None:
+        number = _dropped_maptypes[maptype] = len(_dropped_maptypes)
+    return (number << 57) | (int(zoom) << 52) | (int(col) << 26) | int(row)
 
 
 def _note_dropped_images(reason, keys):
@@ -7035,8 +7054,8 @@ def _note_dropped_images(reason, keys):
     try:
         reason = sys.intern(str(reason))
         with _dropped_images_lock:
-            for _maptype, zoom, col, row in keys:
-                key = _dropped_image_key(zoom, col, row)
+            for maptype, zoom, col, row in keys:
+                key = _dropped_image_key(maptype, zoom, col, row)
                 _dropped_images.pop(key, None)
                 _dropped_images[key] = reason
             while len(_dropped_images) > _DROPPED_IMAGES_MAX:
@@ -7047,14 +7066,22 @@ def _note_dropped_images(reason, keys):
 
 def _note_refetch_of_dropped(chunk):
     """A download of an image dropped while its level was in the file: the
-    cost of that drop. STATS ``held_level_drop_refetched_chunks``,
-    ``_bytes`` and both per reason (``:<reason>``)."""
+    cost of that drop. Its level keeps its images from now on
+    (``_level_kept_again``). STATS ``held_level_drop_refetched_chunks``,
+    ``_bytes`` and both per reason (``:<reason>``), and
+    ``held_level_drop_kept_again_images``."""
     if not _dropped_images:
         return
     try:
-        key = _dropped_image_key(chunk.zoom, chunk.col, chunk.row)
         with _dropped_images_lock:
+            key = _dropped_image_key(
+                getattr(chunk, "maptype", None), chunk.zoom, chunk.col, chunk.row)
             reason = _dropped_images.pop(key, None)
+            if reason is not None:
+                _kept_again_images.pop(key, None)
+                _kept_again_images[key] = True
+                while len(_kept_again_images) > _KEPT_AGAIN_MAX:
+                    _kept_again_images.popitem(last=False)
         if reason is None:
             return
         nbytes = len(chunk.data or b"")
@@ -7063,9 +7090,38 @@ def _note_refetch_of_dropped(chunk):
             "held_level_drop_refetched_bytes": nbytes,
             f"held_level_drop_refetched_chunks:{reason}": 1,
             f"held_level_drop_refetched_bytes:{reason}": nbytes,
+            "held_level_drop_kept_again_images": 1,
         })
     except Exception as exc:
         log.debug(f"Refetch of a dropped image not counted: {exc}")
+
+
+def _kept_again(maptype, zoom, keys):
+    """Whether any image ``(col, row)`` of ``keys`` at ``zoom`` was
+    downloaded again after a drop (``_note_refetch_of_dropped``)."""
+    if not _kept_again_images:
+        return False
+    with _dropped_images_lock:
+        if maptype not in _dropped_maptypes:
+            return False
+        return any(
+            _dropped_image_key(maptype, zoom, col, row) in _kept_again_images
+            for col, row in keys
+        )
+
+
+def _level_kept_again(row, col, maptype, zoom, image_zoom):
+    """``_kept_again`` for the images at ``image_zoom`` of the texture
+    ``row``/``col``/``maptype``/``zoom`` (its tile-name zoom)."""
+    if not _kept_again_images:
+        return False
+    from types import SimpleNamespace
+
+    texture = SimpleNamespace(
+        id=f"{row}_{col}_{maptype}_{zoom}", tilename_zoom=int(zoom),
+        row=int(row), col=int(col), width=16, height=16, maptype=maptype,
+    )
+    return _kept_again(maptype, image_zoom, _level_chunk_keys(texture, image_zoom) or ())
 
 
 def _configure_saved_image_policy():
@@ -7402,6 +7458,11 @@ def _consume_saved_level_images(tile, levels=None, mm0_manifest=None):
                 and not (protect and protect(f"{c}_{r}_{zoom}_{tile.maptype}.jpg"))
             ]
             if not keys:
+                continue
+            if _drop_held_level_images and _kept_again(tile.maptype, zoom, keys):
+                # Downloaded again after a drop: kept from now on, the
+                # download-loop guard (item 4 of the review).
+                bump("saved_level_images_kept_refetched", len(keys))
                 continue
             if not _first_consumption(tile, zoom):
                 # Consumed before in this session: gone already (a complete
@@ -16454,10 +16515,10 @@ class Tile(object):
         # Levels above 0 installed from the texture's cache file, byte for
         # byte (round 2, item 4): no build replaces them.
         self._file_levels = frozenset()
-        # Levels X-Plane's reads touched while the tile was open: those of
-        # _file_levels outside it are counted as unread at close (item 3),
-        # by what installed them (level -> why).
-        self._levels_read = set()
+        # Levels X-Plane's reads touched while the tile was open, one bit a
+        # level: those of _file_levels outside it are counted as unread at
+        # close (item 3), by what installed them (level -> why).
+        self._levels_read = 0
         self._file_levels_why = {}
         # (levels, first, until) of DynamicDDSCache.held_levels for this
         # texture: two stat calls a lookup, asked on every read of a level
@@ -19405,21 +19466,14 @@ class Tile(object):
                 return m.idx
         return self.dds.mipmap_list[-1].idx
 
-    def _note_levels_read(self, offset, length):
-        """The levels a read of X-Plane's touches (item 3: file levels never
-        read). A set's update, safe for concurrent reads."""
-        try:
-            end = offset + length
-            touched = []
-            for mm in self.dds.mipmap_list:
-                if mm.endpos <= offset:
-                    continue
-                if mm.startpos >= end:
-                    break
-                touched.append(mm.idx)
-            self._levels_read.update(touched)
-        except Exception:
-            pass
+    def _note_levels_read(self, bits):
+        """The levels a read of X-Plane's served, one bit a level, into
+        ``_levels_read`` (item 3: file levels never read). Concurrent reads
+        may lose a bit: a level then counted unread, the counter's error and
+        never the texture's."""
+        read = getattr(self, "_levels_read", 0)
+        if bits & ~read:
+            self._levels_read = read | bits
 
     def _count_unread_file_levels(self):
         """At close: the levels put in from the cache file that no read of
@@ -19429,8 +19483,8 @@ class Tile(object):
             levels = [i for i in self._file_levels if 0 <= i < len(dds.mipmap_list)]
             if not levels:
                 return
-            read = getattr(self, "_levels_read", ())
-            unread = [i for i in levels if i not in read]
+            read = getattr(self, "_levels_read", 0)
+            unread = [i for i in levels if not read >> i & 1]
             counts = {"live_file_levels_read": len(levels) - len(unread)}
             if unread:
                 sizes = {i: int(dds.mipmap_list[i].length) for i in unread}
@@ -20144,8 +20198,6 @@ class Tile(object):
                 return b""
             if offset + length > total:
                 length = total - offset
-        if _file_level_unread_counter:
-            self._note_levels_read(offset, length)
 
         # Signal that a live tile read is in progress.
         # While any live reads are active, prefetching and background DDS
@@ -20253,6 +20305,7 @@ class Tile(object):
             start_read = _note_start_level_read(
                 self, wanted, built_at_arrival, read_band
             )
+        levels_read = 0
         for mipmap in self.dds.mipmap_list:
             if mipmap.idx < first_needed:
                 continue
@@ -20260,6 +20313,7 @@ class Tile(object):
             overlap_end = min(request_end, mipmap.endpos)
             if overlap_start >= overlap_end:
                 continue
+            levels_read |= 1 << mipmap.idx
             overlap_length = overlap_end - overlap_start
             if (
                 overlap_start == mipmap.startpos
@@ -20275,6 +20329,8 @@ class Tile(object):
                     overlap_length,
                     time_budget=request_budget,
                 )
+        if levels_read and _file_level_unread_counter:
+            self._note_levels_read(levels_read)
         
         self.bytes_read += length
         if first_needed > 0:
@@ -25425,7 +25481,7 @@ class Tile(object):
         self._standin_mipmaps.clear()
         self._standin_images.clear()
         self._file_levels = frozenset()
-        self._levels_read = set()
+        self._levels_read = 0
         self._file_levels_why = {}
         self._file_held_cache = None
         self._aopipeline_attempted = False

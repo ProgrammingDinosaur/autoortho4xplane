@@ -296,26 +296,26 @@ def _dds(lengths):
     return SimpleNamespace(mipmap_list=levels, total_size=position)
 
 
-def test_a_read_marks_the_levels_it_touches():
-    dds = _dds([1000, 500, 250, 125, 64, 32])
-    tile = SimpleNamespace(dds=dds, _levels_read=set())
+def test_a_read_marks_its_levels_as_bits():
+    tile = SimpleNamespace(_levels_read=0)
     note = getortho.Tile._note_levels_read
-    note(tile, 128 + 1000 + 10, 20)            # inside level 1
-    assert tile._levels_read == {1}
-    note(tile, 128 + 1000 + 500 + 250 - 1, 2)  # the last byte of 2, the first of 3
-    assert tile._levels_read == {1, 2, 3}
-    note(tile, dds.mipmap_list[4].startpos, 10 ** 6)  # to the end
-    assert tile._levels_read == {1, 2, 3, 4, 5}
-    note(tile, 0, 128)                          # the header alone
-    assert tile._levels_read == {1, 2, 3, 4, 5}
-    note(SimpleNamespace(dds=None, _levels_read=set()), 0, 10)  # never raises
+    note(tile, 1 << 1)
+    assert tile._levels_read == 0b10
+    note(tile, (1 << 2) | (1 << 3))
+    assert tile._levels_read == 0b1110
+    note(tile, 1 << 2)  # known already: nothing written
+    assert tile._levels_read == 0b1110
+    # A tile made without __init__ (as some tests make them).
+    bare = SimpleNamespace()
+    note(bare, 1 << 4)
+    assert bare._levels_read == 0b10000
 
 
 def test_levels_put_in_from_the_file_and_never_read_are_counted(monkeypatch):
     counted = {}
     monkeypatch.setattr(getortho, "bump_many", counted.update)
     dds = _dds([1000, 500, 250, 125, 64, 32])
-    tile = SimpleNamespace(dds=dds, _file_levels=frozenset({2, 3, 4}), _levels_read={0, 2},
+    tile = SimpleNamespace(dds=dds, _file_levels=frozenset({2, 3, 4}), _levels_read=0b101,
                            _file_levels_why={2: "read", 3: "read", 4: "start"})
     getortho.Tile._count_unread_file_levels(tile)
     assert counted == {
@@ -329,7 +329,7 @@ def test_levels_put_in_from_the_file_and_never_read_are_counted(monkeypatch):
         "live_file_level_unread_bytes_start": 64,
     }
     counted.clear()
-    tile._levels_read = {2, 3, 4}
+    tile._levels_read = 0b11100
     getortho.Tile._count_unread_file_levels(tile)
     assert counted == {"live_file_levels_read": 3}
 
@@ -342,6 +342,8 @@ def test_a_live_tile_counts_the_file_levels_it_never_served(world, monkeypatch):
     tile.refs = 1
     mm = tile.dds.mipmap_list[2]
     assert tile.read_dds_bytes(mm.startpos + 8192, 16384)
+    # The read needed level 2 alone.
+    assert tile._levels_read == 1 << 2
     # The read of level 2 put the coarser levels the file holds in too.
     installed = set(tile._file_levels)
     assert 2 in installed and len(installed) > 1
