@@ -2404,6 +2404,11 @@ class AutoOrtho(Operations):
             # The parent starts the download brokers for the loading
             # screen's burst from the first one (AO_BROKER_PRESTART).
             _bump_stat("fuse_dsf_opens")
+            # And the idle-gap warm guesses the place from the DSFs' centre.
+            try:
+                getortho.note_dsf_open(path)
+            except Exception:
+                pass
             _pid = _get_fuse_pid_for_log()
             pid_text = f" by pid={_pid}" if _pid is not None else ""
             # Check if DSF should be redirected to global scenery

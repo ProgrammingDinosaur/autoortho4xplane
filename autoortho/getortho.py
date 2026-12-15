@@ -11228,6 +11228,37 @@ class _StartWarmGlue:
         """X-Plane holds the texture open."""
         return getattr(tile, "refs", 0) > 0
 
+    def request_tail(self, tile, level, rows, priority):
+        """Ask for the images of the last ``rows`` rows of ``level`` at
+        ``priority`` (the idle-gap warm: X-Plane's level-3 reads start in the
+        tail of level 2). ``(chunks, pending, asked)`` as :meth:`request`."""
+        grid = tile._get_chunk_grid(tile.max_zoom - level)
+        if grid.closed:
+            return None
+        first = max(0, int(grid.height) - max(1, int(rows)))
+        chunks = grid.ensure_rows(first, int(grid.height) - 1)
+        pending = [
+            chunk for chunk in chunks
+            if not chunk.ready.is_set() and not chunk.permanent_failure
+        ]
+        asked = 0
+        if pending:
+            asked = tile._request_row_images(pending, priority, purpose="start")
+        return chunks, pending, asked
+
+    def release_images(self, tile):
+        """End a hold whose images came: they are in the image store, so the
+        tile may leave memory (unless X-Plane opened it meanwhile)."""
+        cacher = self._cacher()
+        if cacher is None:
+            return
+        cacher._release_build_hold(tile, evict=True)
+
+    def dsf_centre(self, since=None):
+        """The loaded DSFs' centre (the idle-gap warm's guess): see
+        :func:`loaded_dsf_centre`."""
+        return loaded_dsf_centre(since)
+
     def whole_ready(self, tile, level):
         """How ``level`` (1 or coarser) can be built whole now: ``derive``
         (halved from an exact mipmap 0), ``images`` (all of them here) or
@@ -11326,6 +11357,72 @@ class _StartWarmGlue:
 start_warm_state = start_focus.StartWarm(
     _StartWarmGlue(), metric=lambda name, n=1: bump(name, n)
 )
+# Its idle-gap warm (AO_START_IDLE_WARM, off): before the first focus, the
+# far ring around the loaded DSFs' centre.
+start_warm_state.idle_gap_hook = start_focus.IdleGapWarm(start_warm_state)
+
+
+# The DSFs X-Plane opened (the mounts tell, note_dsf_open): their 1 x 1
+# degree tiles' south-west corners -> (the open's number, when).
+_dsf_opens = {}
+_dsf_opens_lock = threading.Lock()
+_dsf_open_count = 0
+_DSF_NAME = re.compile(r"([+-]\d{1,2})([+-]\d{1,3})\.dsf$", re.IGNORECASE)
+# The DSFs of one loading screen open within this long of the last one; an
+# older open (the scenery moving with the aircraft before a jump) is not
+# part of the place it loads.
+DSF_LOAD_WINDOW_S = 120.0
+
+
+def note_dsf_open(path, now=None):
+    """X-Plane opened the DSF at ``path`` (``.../+20-110/+21-102.dsf``)."""
+    global _dsf_open_count
+    match = _DSF_NAME.search(str(path).replace("\\", "/"))
+    if match is None:
+        return
+    corner = (int(match.group(1)), int(match.group(2)))
+    now = time.monotonic() if now is None else float(now)
+    with _dsf_opens_lock:
+        _dsf_open_count += 1
+        _dsf_opens[corner] = (_dsf_open_count, now)
+
+
+def loaded_dsf_centre(since=None):
+    """``(lat, lon, count, mark)``: the mean centre of the DSF tiles opened
+    after open number ``since`` (None: all) and within ``DSF_LOAD_WINDOW_S``
+    of the last of them, how many, and the last open's number (the next
+    start's ``since``); None without one."""
+    with _dsf_opens_lock:
+        opens = list(_dsf_opens.items())
+        mark = _dsf_open_count
+    if since is not None:
+        opens = [item for item in opens if item[1][0] > since]
+    if not opens:
+        return None
+    last = max(when for _corner, (_n, when) in opens)
+    corners = [corner for corner, (_n, when) in opens if last - when <= DSF_LOAD_WINDOW_S]
+    ref = corners[0][1] + 0.5
+    lat = sum(corner[0] + 0.5 for corner in corners) / len(corners)
+    # Longitudes from the first one's side (DSFs either side of the
+    # antimeridian average near it).
+    lon = ref + sum(
+        ((corner[1] + 0.5 - ref + 180.0) % 360.0) - 180.0 for corner in corners
+    ) / len(corners)
+    if not -180.0 <= lon < 180.0:
+        lon = ((lon + 180.0) % 360.0) - 180.0
+    return lat, lon, len(corners), mark
+
+
+def _note_idle_warm_read(row, col, tilename_zoom, mip):
+    """X-Plane wants ``mip`` of a texture: the idle-gap warm counts its
+    images read. Never raises."""
+    hook = start_warm_state.idle_gap_hook
+    if hook is None or not getattr(hook, "active", False):
+        return
+    try:
+        hook.note_read(row, col, tilename_zoom, mip)
+    except Exception:
+        pass
 
 
 def _note_start_level_read(tile, level, built, band):
@@ -11371,6 +11468,7 @@ def note_texture_wanted(tile_id, row, col, tilename_zoom, width, mip):
     ``width`` is the texture's level-0 width in pixels.
     """
     _note_start_focus(row, col, tilename_zoom, width, mip)
+    _note_idle_warm_read(row, col, tilename_zoom, mip)
     try:
         held_textures.note(tile_id, max(1, int(width) >> int(mip)))
         tile_ledger.note_read(

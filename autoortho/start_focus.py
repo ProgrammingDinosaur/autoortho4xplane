@@ -34,8 +34,9 @@ item 5) does it along OrthoStreamXP's lines:
   next only, at a priority by its rank in the plan (the nearest first).
 * **Speed**: the texture list is prepared while X-Plane loads its scenery,
   before the first sharp read, so queueing takes milliseconds. Nothing is
-  downloaded before the focus (the idle-gap warm needs a second start place
-  to trust its guess: :attr:`StartWarm.idle_gap_hook`, off).
+  downloaded before the focus, unless the idle-gap warm is on
+  (``AO_START_IDLE_WARM``, off: :class:`IdleGapWarm`, level 3 and the tail
+  of level 2 around the loaded DSFs' centre).
 * **Whole levels**: while the start lasts (until the aircraft first passes
   10 m/s, or again after a jump), levels 0 to 2 of the planned textures are
   built whole ahead of X-Plane (``getortho.build_level_ahead``): at most
@@ -333,6 +334,22 @@ IMAGE_BYTES = 32 * 1024
 # drain's phase (once a second), not on purpose: the focus evidence now
 # comes at once (AO_START_FOCUS_AT_ONCE) and the plan this long after it.
 PLAN_SETTLE_S = 0.9
+# The idle-gap warm (AO_START_IDLE_WARM, off; IdleGapWarm): before the
+# first focus, level 3 and the last rows of level 2 of the textures around
+# the loaded DSFs' centre. On ref1 X-Plane opened its DSFs by 30 s and read
+# its first level 0 at 119 s; 62 to 71 % of the burst's wait after it was on
+# textures 20 km or more out (level 3 and the tail of level 2, levels 1 and
+# 2 at 20 to 40 km). The DSFs' centre was 24.9 km from the first position:
+# level 3 and three rows of level 2 within 62 km of the truth plus that
+# error covered 24.5 % of the burst's images for 11,856 images.
+IDLE_PRIORITY = 48  # behind the plan's ring (47), ahead of the read-ahead (50)
+IDLE_IMAGES = 12_000  # the most images it asks for in a start
+IDLE_RADIUS_M = 87_000.0  # the level-3 band (about 62 km) and the guess's error
+IDLE_KEEP_M = 66_000.0  # at the focus: farther textures are taken back
+IDLE_L2_ROWS = 3  # the tail of level 2: X-Plane's level-3 reads start in it
+IDLE_SETTLE_S = 10.0  # no new DSF for this long: the place is loaded
+IDLE_CAP = 1024  # its images asked for and not here yet
+IDLE_ACQUIRE_PER_CALL = 64
 # The images a planned level-0 build asks for ahead (its rows being built:
 # getortho.ROW_AHEAD_WINDOW rows), before its tile is there to count them.
 ROW_WINDOW_IMAGES_GUESS = 160
@@ -399,6 +416,16 @@ class WarmSettings:
         self.plan_settle_s = _number(
             "AO_START_PLAN_SETTLE_S", PLAN_SETTLE_S, 0.0, 10.0, environ
         )
+        # The idle-gap warm's tunables (IdleGapWarm).
+        self.idle_images = int(_number("AO_START_IDLE_WARM_IMAGES", IDLE_IMAGES, 0, 1_000_000, environ))
+        self.idle_radius_m = 1000.0 * _number(
+            "AO_START_IDLE_WARM_RADIUS_KM", IDLE_RADIUS_M / 1000.0, 1.0, 500.0, environ
+        )
+        self.idle_keep_m = 1000.0 * _number(
+            "AO_START_IDLE_WARM_KEEP_KM", IDLE_KEEP_M / 1000.0, 0.0, 500.0, environ
+        )
+        self.idle_l2_rows = int(_number("AO_START_IDLE_WARM_L2_ROWS", IDLE_L2_ROWS, 0, 64, environ))
+        self.idle_settle_s = _number("AO_START_IDLE_WARM_SETTLE_S", IDLE_SETTLE_S, 0.0, 600.0, environ)
         self.heavy_jobs = int(_number("AO_START_WARM_HEAVY", HEAVY_JOBS, 1, 64, environ))
         self.light_jobs = int(_number("AO_START_WARM_LIGHT", LIGHT_JOBS, 1, 64, environ))
         caps = _numbers("AO_START_WARM_CAPS", CAPS, 16, 1_000_000, environ)
@@ -1026,6 +1053,7 @@ class StartWarm:
                 self._count("start_focus_handed_over")
                 self._count("start_focus_error_m", int(round(error_km * 1000.0)))
         self._take_adoptions()
+        self._idle_event("poll")
         due = self.estimate.due(replan=s.replan)
         if due == "first" and self._settling():
             # The reads' own work (adoptions, above) goes on meanwhile.
@@ -1117,6 +1145,19 @@ class StartWarm:
             hook([prep for prep in self._prepared.values() if prep is not None])
         except Exception as exc:
             log.debug(f"Idle-gap warm hook failed: {exc}")
+
+    def _idle_event(self, name, *args):
+        """Tell the idle-gap hook (an :class:`IdleGapWarm`) of the start's
+        events: ``on_focus(focus)``, ``on_end(reason)``, ``poll()``."""
+        if not self.settings.idle_warm:
+            return
+        handler = getattr(self.idle_gap_hook, name, None)
+        if handler is None:
+            return
+        try:
+            handler(*args)
+        except Exception as exc:
+            log.debug(f"Idle-gap warm {name} failed: {exc}")
 
     def _count(self, name, n=1):
         if not n:
@@ -1228,6 +1269,7 @@ class StartWarm:
                 settled_ms = int(round(max(0.0, started - first_at) * 1000.0))
             self._count("start_plan_settle_ms", settled_ms)
             self._first_round_from = started
+            self._idle_event("on_focus", focus)
             log.info(
                 f"Start focus at {focus[0]:.4f}, {focus[1]:.4f} from {origin}, "
                 f"{at_ms / 1000.0:.1f} s after the start, planned {settled_ms} ms "
@@ -1918,8 +1960,365 @@ class StartWarm:
             )
         if self.armed:
             self._count(f"start_warm_ended_{reason}")
+            self._idle_event("on_end", reason)
         self.armed = False
         self._queue_since = None
         self._settle_until = None
         self._first_round_from = None
 
+
+
+class _IdleEntry:
+    """One texture the idle-gap warm asked for: its hold and images."""
+
+    __slots__ = ("prep", "tile", "held", "pending", "asked", "read",
+                 "withdrawn", "distance")
+
+    def __init__(self, prep, tile, held, distance):
+        self.prep = prep
+        self.tile = tile
+        self.held = held
+        self.distance = distance
+        self.pending = []  # (level, chunk) asked for and not here yet
+        self.asked = {}  # level -> images asked for
+        self.read = set()  # levels X-Plane read since
+        self.withdrawn = 0
+
+
+class IdleGapWarm:
+    """The idle-gap warm: :attr:`StartWarm.idle_gap_hook` (``AO_START_IDLE_WARM``,
+    off).
+
+    While X-Plane loads a flight and before its first level-0 read, the
+    textures it loaded are known but not where the aircraft is. Once no new
+    DSF has opened for ``AO_START_IDLE_WARM_SETTLE_S`` (10 s), this asks for
+    level 3 and the last ``AO_START_IDLE_WARM_L2_ROWS`` (3) rows of level 2
+    of the loaded textures within ``AO_START_IDLE_WARM_RADIUS_KM`` (87) of
+    the loaded DSFs' centre, nearest first, at most
+    ``AO_START_IDLE_WARM_IMAGES`` (12,000) images, behind the plan's ring
+    (``IDLE_PRIORITY``), ``IDLE_CAP`` outstanding. Those are the far
+    textures' first reads in the burst after the first level-0 read: their
+    images are on disk by then. Levels the texture's cache file holds are
+    not asked for.
+
+    When the first focus is set, the textures farther than
+    ``AO_START_IDLE_WARM_KEEP_KM`` (66, the level-3 band) from it are taken
+    back (the guess was off there); the others go on. Counters:
+    ``start_idle_warm_textures``, ``start_idle_warm_images`` (asked),
+    ``start_idle_warm_images_read`` (of texture levels X-Plane then read in
+    the start), ``start_idle_warm_images_unread`` (neither read nor taken
+    back by the start's end), ``start_idle_warm_images_withdrawn`` and
+    ``start_idle_warm_error_m`` (the centre's distance from the first focus).
+
+    The glue (``_StartWarmGlue``) gives ``dsf_centre(since)`` ->
+    ``(lat, lon, count, mark)`` or None, ``request_tail(tile, level, rows,
+    priority)`` and ``release_images(tile)`` besides the warm's own.
+    """
+
+    POLL_EVERY_S = 1.0
+
+    def __init__(self, warm):
+        self.warm = warm
+        self._lock = threading.Lock()
+        self._mark = 0
+        self.reset()
+
+    @property
+    def glue(self):
+        return self.warm.glue
+
+    @property
+    def settings(self):
+        return self.warm.settings
+
+    def _clock(self):
+        return self.warm._clock()
+
+    def _count(self, name, n=1):
+        self.warm._count(name, n)
+
+    def reset(self):
+        with self._lock:
+            self._warmed = {}  # (row, col, zoom) -> _IdleEntry
+        self._seen = set()
+        self._queue = []  # (distance, sequence, prep), nearest first
+        self._sequence = 0
+        self._active = []  # entries with images still to come
+        self._outstanding = 0
+        self._budget = int(self.settings.idle_images)
+        self._dsf_count = None
+        self._dsf_changed_at = None
+        self._centre = None
+        self._started = False
+        self._closed = False  # the focus came: nothing more asked for
+        self._polled_at = None
+
+    @property
+    def active(self):
+        return bool(self._warmed)
+
+    # -- the hook ------------------------------------------------------------
+
+    def __call__(self, prepared):
+        """Every second or so while no focus is set (StartWarm._idle_gap)."""
+        if self._closed:
+            return
+        centre = self._settled_centre()
+        if centre is None:
+            return
+        if not self._started:
+            self._started = True
+            log.info(
+                f"Idle-gap warm: the loaded DSFs' centre {centre[0]:.4f}, "
+                f"{centre[1]:.4f}; level 3 and the tail of level 2 within "
+                f"{self.settings.idle_radius_m / 1000.0:.0f} km"
+            )
+        self._centre = centre
+        self._add(prepared, centre)
+        self.poll(force=True)
+        self._dispatch()
+
+    def _settled_centre(self):
+        try:
+            found = self.glue.dsf_centre(self._mark)
+        except Exception as exc:
+            log.debug(f"Idle-gap warm: no DSF centre: {exc}")
+            return None
+        if not found:
+            return None
+        lat, lon, count = found[0], found[1], int(found[2])
+        now = self._clock()
+        if count != self._dsf_count:
+            self._dsf_count = count
+            self._dsf_changed_at = now
+        if now - self._dsf_changed_at < self.settings.idle_settle_s:
+            return None
+        return float(lat), float(lon)
+
+    def _add(self, prepared, centre):
+        radius = self.settings.idle_radius_m
+        for prep in prepared:
+            if prep is None or prep.key in self._seen:
+                continue
+            self._seen.add(prep.key)
+            distance = paging_model.ground_distance_m(centre[0], centre[1], prep.lat, prep.lon)
+            if distance > radius:
+                continue
+            self._sequence += 1
+            self._queue.append((distance, self._sequence, prep))
+        self._queue.sort(key=lambda entry: (entry[0], entry[1]))
+
+    def _cost(self, prep):
+        rows = self.settings.idle_l2_rows
+        side2 = max(1, (prep.width // 256) >> 2)
+        return prep.level_images(RING_LEVEL) + min(rows, side2) * side2
+
+    def _dispatch(self):
+        glue = self.glue
+        acquired = 0
+        while (
+            self._queue
+            and acquired < IDLE_ACQUIRE_PER_CALL
+            and self._outstanding < IDLE_CAP
+            and self._budget > 0
+        ):
+            distance, _seq, prep = self._queue.pop(0)
+            if self._cost(prep) > self._budget:
+                continue
+            try:
+                if glue.in_file(prep, FINE_LEVEL):
+                    continue  # level 2 and coarser are in its cache file
+                want3 = not glue.in_file(prep, RING_LEVEL)
+                tile, held = glue.acquire(prep)
+            except Exception as exc:
+                log.debug(f"Idle-gap warm could not take {prep.key}: {exc}")
+                continue
+            if tile is None:
+                continue
+            acquired += 1
+            entry = _IdleEntry(prep, tile, held, distance)
+            try:
+                base = int(glue.last_level(tile))
+                if want3 and RING_LEVEL <= base:
+                    self._ask(entry, RING_LEVEL, glue.request(tile, RING_LEVEL, IDLE_PRIORITY, True))
+                rows = self.settings.idle_l2_rows
+                if rows > 0 and FINE_LEVEL <= base:
+                    self._ask(entry, FINE_LEVEL, glue.request_tail(tile, FINE_LEVEL, rows, IDLE_PRIORITY))
+            except Exception as exc:
+                log.debug(f"Idle-gap warm could not ask for {prep.key}: {exc}")
+            asked = sum(entry.asked.values())
+            if not asked and not entry.pending:
+                self._let_go(entry)
+                continue
+            key = (int(prep.texture[0]), int(prep.texture[1]), int(prep.texture[3]))
+            with self._lock:
+                self._warmed[key] = entry
+            self._budget -= max(asked, len(entry.pending))  # what it may download
+            self._count("start_idle_warm_textures")
+            self._count("start_idle_warm_images", asked)
+            if entry.pending:
+                self._active.append(entry)
+                self._outstanding += len(entry.pending)
+            else:
+                self._let_go(entry)
+
+    def _ask(self, entry, level, result):
+        if not result:
+            return
+        pending = list(result[1])
+        asked = int(result[2]) if len(result) > 2 else len(pending)
+        entry.asked[level] = entry.asked.get(level, 0) + asked
+        entry.pending.extend((level, chunk) for chunk in pending)
+
+    def _let_go(self, entry):
+        if not entry.held:
+            return
+        entry.held = False
+        try:
+            self.glue.release_images(entry.tile)
+        except Exception as exc:
+            log.debug(f"Idle-gap warm could not let go of {entry.prep.key}: {exc}")
+
+    def poll(self, force=False):
+        """Lets go of the textures whose images all came (their tiles may
+        leave memory: the images are in the image store). Each warm round
+        while the start lasts (StartWarm.run_once), at most once a second."""
+        if not self._active:
+            return
+        now = self._clock()
+        if not force and self._polled_at is not None and now - self._polled_at < self.POLL_EVERY_S:
+            return
+        self._polled_at = now
+        still = []
+        outstanding = 0
+        for entry in self._active:
+            entry.pending = [
+                (level, chunk) for level, chunk in entry.pending
+                if not chunk.ready.is_set() and not getattr(chunk, "permanent_failure", False)
+            ]
+            if entry.pending:
+                still.append(entry)
+                outstanding += len(entry.pending)
+            else:
+                self._let_go(entry)
+        self._active = still
+        self._outstanding = outstanding
+
+    # -- the warm's events ---------------------------------------------------
+
+    def on_focus(self, focus):
+        """The first focus is set: nothing more is asked for, and what the
+        textures farther than the keep distance from it wait for is taken
+        back."""
+        if self._closed:
+            return
+        self._closed = True
+        self._queue = []
+        centre = self._centre
+        if centre is None or not self._warmed:
+            return
+        error_m = paging_model.ground_distance_m(centre[0], centre[1], focus[0], focus[1])
+        self._count("start_idle_warm_error_m", int(round(error_m)))
+        keep = self.settings.idle_keep_m
+        withdrawn = 0
+        far = 0
+        with self._lock:
+            entries = list(self._warmed.values())
+        for entry in entries:
+            distance = paging_model.ground_distance_m(
+                focus[0], focus[1], entry.prep.lat, entry.prep.lon
+            )
+            if distance <= keep:
+                continue
+            far += 1
+            withdrawn += self._withdraw(entry)
+        self._active = [entry for entry in self._active if entry.pending]
+        log.info(
+            f"Idle-gap warm: the focus is {error_m / 1000.0:.1f} km from the DSFs' "
+            f"centre; {far} of {len(entries)} textures past "
+            f"{keep / 1000.0:.0f} km, {withdrawn} images taken back"
+        )
+
+    def _withdraw(self, entry):
+        taken = 0
+        by_level = {}
+        for level, chunk in entry.pending:
+            if not chunk.ready.is_set():
+                by_level.setdefault(level, []).append(chunk)
+        for level, chunks in by_level.items():
+            try:
+                taken += int(self.glue.withdraw(
+                    entry.tile, level, chunks, IDLE_PRIORITY, IDLE_PRIORITY
+                ) or 0)
+            except Exception as exc:
+                log.debug(f"Idle-gap warm could not withdraw {entry.prep.key}: {exc}")
+        entry.pending = []
+        entry.withdrawn += taken
+        self._let_go(entry)
+        if taken:
+            self._count("start_idle_warm_images_withdrawn", taken)
+        return taken
+
+    def note_read(self, row, col, zoom, mip):
+        """X-Plane wants level ``mip`` of a texture: the images asked for its
+        level 3 (``mip`` 3 or finer) and level 2 (2 or finer) count as read,
+        once."""
+        if not self._warmed or mip is None:
+            return
+        try:
+            key = (int(row), int(col), int(zoom))
+            mip = int(mip)
+        except (TypeError, ValueError):
+            return
+        read = 0
+        with self._lock:
+            entry = self._warmed.get(key)
+            if entry is None:
+                return
+            for level, asked in entry.asked.items():
+                if mip <= level and level not in entry.read:
+                    entry.read.add(level)
+                    read += asked
+        if read:
+            self._count("start_idle_warm_images_read", read)
+
+    def on_end(self, reason):
+        """The start ended (or the warm stopped): what still waits is taken
+        back, the holds let go, the images never read counted."""
+        self.poll(force=True)
+        with self._lock:
+            entries = list(self._warmed.values())
+        withdrawn = 0
+        for entry in entries:
+            if entry.pending:
+                withdrawn += self._withdraw(entry)
+            else:
+                self._let_go(entry)
+        unread = 0
+        read = 0
+        asked = 0
+        with self._lock:
+            for entry in entries:
+                total = sum(entry.asked.values())
+                seen = sum(
+                    images for level, images in entry.asked.items() if level in entry.read
+                )
+                asked += total
+                read += seen
+                unread += max(0, total - entry.withdrawn - seen)
+        if unread:
+            self._count("start_idle_warm_images_unread", unread)
+        if entries:
+            log.info(
+                f"Idle-gap warm ended ({reason}): {len(entries)} textures, {asked} "
+                f"images asked, {read} read, {unread} unread, {withdrawn} taken back"
+            )
+        mark = self._mark
+        try:
+            found = self.glue.dsf_centre(None)
+            if found and len(found) > 3:
+                mark = found[3]  # the next start counts the DSFs opened after now
+        except Exception:
+            pass
+        self.reset()
+        self._mark = mark
