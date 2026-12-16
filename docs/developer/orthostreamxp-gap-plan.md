@@ -9,7 +9,8 @@ ahead on every row but disk reads, downloads and the loading screen ("The night 
 2026-12-15"). R6 (`c9333f5d`) had short replays. R7 (`6499f265`) adds the download
 experiment below. On cold ref1 it leads on downloads and loading. Reads and
 writes to disk were behind on R7. R8 (`b35fa0ff`) moved both ahead on cold ref1.
-Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.**
+Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.
+R9 is planned below. Implementation and validation are pending.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1176,6 +1177,129 @@ responses against zero in 212 for R7. OrthoStreamXP recorded four in
 these counts. Check missing-image delivery and late live level-0 reads,
 then retest waits, fidelity and median memory before choosing defaults
 or moving to heli1. Keep the disk and download gains as constraints.
+
+## R9 plan for flight waits, quality and memory
+
+*Proposed 2026-12-15. Analysis complete. No R9 code or replay yet.*
+
+Start from R8 (`b35fa0ff`) with the six R7 switches and
+`AO_PAGING_LEVEL1_ONLY=1`. Keep the selective idle warm, the same zoom
+and balanced wait policy, the level-1-only store and in-place completion.
+Keep R7 as the reference for responsiveness. Test each change separately
+behind a bench switch before combining the winners. Leave defaults alone.
+
+### What the flight tells us
+
+The two saved operations files have the same 66,179 in-flight reads by
+path, offset and length. Group them by the five textures that had near
+stand-ins in R8. Wait here includes **all** reads of each texture, including
+real and middle-band reads. An exhausted image means all three broker
+attempts timed out for a source image within that texture's footprint.
+
+| Texture | Near stand-in reads | Exhausted images | R7 wait, s | R8 wait, s |
+|---|---:|---:|---:|---:|
+| `28864_14560_BI16.dds` | 5 | 1 | 0.697 | 11.289 |
+| `28416_14464_BI16.dds` | 19 | 2 | 0.026 | 9.267 |
+| `28400_14464_BI16.dds` | 2 | 0 | 0.026 | 6.634 |
+| `28400_14432_BI16.dds` | 3 | 1 | 0.008 | 6.184 |
+| `28192_14464_BI16.dds` | 4 | 1 | 0.009 | 6.156 |
+| Five textures | 33 | 5 | 0.766 | 39.529 |
+| All other textures | 0 | — | 42.934 | 91.135 |
+
+The five account for 38.8 s of the 87.0 s increase. The other 48.2 s
+merit a separate change. Grouping the same reads by duration gives
+59.0 s extra below one second and 28.0 s extra at or above it. These
+two breakdowns overlap. One flight per build cannot separate network
+variation from code changes.
+
+The level-0 scorecard shows 314 of 329 opens ready on R7 and 67 on R8.
+Of the remaining R8 opens, 252 were partially ready. A partial file can
+still have every source image in memory. The scorecard's median tile
+buffers rose from 489 to 559 MB. R8's overall median exceeded 2.2.1 by
+3.91 MiB, small enough that unrounded repeated measurements matter.
+
+### Order of changes
+
+1. **Trace the critical path first.** In `getortho.py`, `prefetch.py`
+   and the broker, join requests by texture, target zoom, image and
+   generation. Record predicted deadline, dispatch, queue delay, attempt
+   outcome, promotion to live, image ready, row build and first use. Keep
+   a bounded buffer and emit detail on a late or substituted read. Count
+   all opens by requested level, distinct affected textures, reads and
+   substituted bytes separately. Exclude tokens and URLs. Verify that
+   quiet tracing does not materially change CPU or timings.
+
+   Start with `28416_14464` (19 near reads) and `28400_14464` (no
+   exhausted image). The latter had level 1 saved before its live read.
+   Distinguish a queued image, a late response, lost source ownership and
+   a ready image waiting for a build. A coordinate match alone cannot tell
+   which row was waiting. Reproduce each confirmed failure with a fake
+   clock and scripted broker responses before changing its scheduling.
+
+2. **Get missing images to the right read.** For a confirmed queue delay,
+   promote the existing request for the next needed row when it becomes
+   urgent. Preserve one owner across prefetch and live work, with a single
+   completion or cancellation. For a confirmed late retry, test moving
+   an existing retry earlier within the same attempt budget, only when
+   there is still time to use the answer. Keep provider backoff for rate
+   limits and outages. Preserve the three-attempt cap, the unanswered-image
+   hold and the live wait ceiling. Do not extend waits or persist a
+   substitute as exact. Host rotation still needs the user's imagery check.
+
+3. **Reduce ordinary level-0 waits.** Measure time in the image store,
+   decode, row scheduling, loading saved levels and persistence separately.
+   First test starting a small row job on an imminent, steady crossing
+   when the required JPEGs are already present. Use the existing row
+   scheduler, start with one tile and two rows, and let the live read
+   adopt the work. Require exact provenance. Spend no additional downloads
+   on this experiment. Release on a turn, expiry, memory pressure, eviction
+   or a changed target. Continue through the existing live path on a miss.
+   Measure the first read and subsequent reads separately. If the delay
+   is in later rows, tune the existing lead before expanding the buffer.
+
+4. **Pay for the memory before increasing concurrency.** Attribute bytes
+   to active rows, retained JPEGs, file levels and queued complete DDS
+   snapshots. Check ownership at `_maybe_persist_complete_dds` and
+   `_release_build_hold`. Release duplicate buffers once a durable owner
+   exists and no reader or builder needs them. Keep unsaved source images
+   available. Charge advance rows to the existing budget. Recheck memory
+   after each step and reject changes that shift the cost to disk or
+   repeat downloads. No return to R7's whole-file staging.
+
+### Validation and decision
+
+- **Local tests.** Exercise promotion while queued and in flight, cancelled
+  retries, an exhausted request, late success, a ready image blocked on a
+  row, a turn, eviction, live takeover and a changed zoom. Assert one
+  download per outstanding image, bounded holds, unchanged exact bytes
+  and no leaked leases. Run broker, coordinator, row-ahead, wait-band,
+  file-level, memory and quality tests, then the Windows suite and affected
+  Linux files. Compare failures by name with R8's verified baseline.
+- **Short replay.** Run and compare normal smoke after every code change.
+  It guards startup and does not reach this flight path. For the flight
+  check, build the required partial cache state through actual stores in
+  separate scratch caches. Include the recorded approach and preceding
+  scenery activity. Run R8 and each candidate back to back with the same
+  initial levels. Include a repeatable injected delay as a separate test.
+  Require counters for the affected path and verify existing levels byte
+  for byte. An unexercised path gives no evidence of improvement.
+- **Cold ref1.** On an idle PC after the short checks, score all 75,277
+  reads. Use the same native library, settings and boundaries. Check the
+  current competitor release before comparing. Keep code and scoring
+  changes separate. Recheck close results in adjacent runs before a
+  release claim.
+
+| Decision | Proposed acceptance test |
+|---|---|
+| Quality and correctness | Zero read and scenery errors. Aim for zero wanted-level stand-ins and at most R7's four near stand-in reads across two textures. Check native and Python coverage separately. |
+| Flight experience | First beat R8's 130.7 s and 11 reads over one second. Target R7's 43.7 s and four. Inspect every six-second read. |
+| Disk, loading and network | Keep reads below 19.0 GiB, writes below 20.08 GiB, downloads below 9.48 decimal GB and loading below 34.6 s. Use unrounded comparator values for close calls. |
+| Memory and existing leads | Beat the 2.1905 GiB median with a repeatable margin. Retain the peak, CPU, percentile, maximum-read and unread-open leads. Publish every row including regressions. |
+
+If faster delivery fixes the five cases but ordinary waits stay high,
+keep the two experiments separate. If a change loses a leading row,
+isolate it on the short reproducer before spending another full flight.
+Defer defaults, heli1 and release decisions until the evidence supports them.
 
 ## Feasibility
 
