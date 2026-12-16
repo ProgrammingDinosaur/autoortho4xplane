@@ -3177,7 +3177,7 @@ class RowAheadScheduler:
 
     def _existing_locked(self, tile, mipmap, reason):
         job = self._jobs_of(tile).get(mipmap)
-        if job is not None and job.reason == "imminent" and reason != job.reason:
+        if getattr(job, "reason", None) == "imminent" and reason != job.reason:
             # Never merge a real request into a truncated cache-only job.
             # Already running rows are joined through begin_partial and
             # remain covered when the live scheduler starts its own window.
@@ -3573,7 +3573,7 @@ class RowAheadScheduler:
                         job.left -= 1
                 counts["row_ahead_request_errors"] = 1
             if kind == "build":
-                if job.reason == "imminent":
+                if getattr(job, "reason", None) == "imminent":
                     counts[f"early_rows_{outcome or 'unbuilt'}"] = 1
                 row = task[2]
                 job.urgent.pop(row, None)
@@ -3613,7 +3613,7 @@ class RowAheadScheduler:
         grid = tile._get_chunk_grid(tile.max_zoom - job.mipmap)
         if grid.closed:
             return
-        if job.reason == "imminent":
+        if getattr(job, "reason", None) == "imminent":
             # Materialization probes only the store. No waiting, network
             # submission or rest-of-level mark, even on a racing live read.
             chunks = grid.ensure_rows(0, 1)
