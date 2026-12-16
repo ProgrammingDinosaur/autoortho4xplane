@@ -10,7 +10,7 @@ ahead on every row but disk reads, downloads and the loading screen ("The night 
 experiment below. On cold ref1 it leads on downloads and loading. Reads and
 writes to disk were behind on R7. R8 (`b35fa0ff`) moved both ahead on cold ref1.
 Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.
-R9 is planned below. Implementation and validation are pending.**
+R9 (`dd256065`) passed local checks against the existing baseline. Smoke and flight validation are pending.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1180,13 +1180,82 @@ or moving to heli1. Keep the disk and download gains as constraints.
 
 ## R9 plan for flight waits, quality and memory
 
-*Proposed 2026-12-15. Analysis complete. No R9 code or replay yet.*
+*Implemented locally. Tests checked 2026-12-16. The next step is smoke on an idle PC.*
 
 Start from R8 (`b35fa0ff`) with the six R7 switches and
 `AO_PAGING_LEVEL1_ONLY=1`. Keep the selective idle warm, the same zoom
 and balanced wait policy, the level-1-only store and in-place completion.
 Keep R7 as the reference for responsiveness. Test each change separately
 behind a bench switch before combining the winners. Leave defaults alone.
+
+### R9 implementation and local checks
+
+*2026-12-16.* The frozen code is `dd256065` on `merge-r2`. It includes
+`600768bc` and a fix for scheduler requests without a reason label.
+The first Linux pass caught that case in the start warm. All four
+experiments are off by default. The bench keeps R8's wait policy, zoom,
+level-1 store and selective idle warm.
+
+| Test switch | Change | Evidence to look for |
+|---|---|---|
+| `AO_LATE_READ_TRACE` | Record queue, dispatch, broker start, outcome, retry delay, promotion, row stages and first use. Count direct and Python opens by requested level separately. | `Late read` samples, `late_*` counters, timings and memory gauges |
+| `AO_IMMINENT_PROMOTION` | On a near level-0 read, raise existing requests for the next row to priority 1. A current read at priority 0 can promote the actual owner through a coalesced waiter. | `imminent_images_promoted`, exhausted images, near stand-ins and the slowest reads |
+| `AO_EARLY_ROWS` | On a steady approach with fixed target zoom, try rows 0 and 1 of one completed prefetch with level 1 on disk. Use the row scheduler with one build at a time and exact local JPEGs only. | `early_rows_started`, `early_rows_cache_miss`, `early_rows_built`, `early_rows_end_adopted` |
+| `AO_RELEASE_IDLE_BUFFERS` | Between ordinary cleaner polls, revisit up to 256 recently closed or released texture IDs every two seconds. Require the same idle tile and a pinned, complete direct entry at its target zoom. | `idle_buffers_released`, cumulative `idle_buffer_bytes_released`, median working set and repeat disk reads |
+
+The trace keeps up to 4,096 image histories with three slow or failed
+attempts each and 4,096 recent row records. A read of at least 100 ms or
+one served with a substitute can emit detail. The limits are 32 startup
+samples and 256 flight samples per worker. Each carries at most four
+level-0 rows and three image samples per row. The local `late_reads.py`
+converts these log records to CSV. Match the owner sequence and the
+velocity generation where available. A coordinate match may belong to
+an earlier owner. The span from send to the client's STARTED notification
+includes transport. The ready flag is sampled at completion. Level-0
+substitute byte counts use proportional row provenance. The retained
+JPEG gauge can overlap pending bytes in the image store.
+
+The speculative job can start up to ten seconds before the predicted
+crossing. Its two compressed rows count against the kept-tile budget.
+It expires two seconds after the prediction. Turns, pressure and target
+changes release the hold once the worker exits. Live work adopts exact
+rows through the existing coverage map and can start the normal window.
+There is no speculative rest-of-level download or partial-row write.
+An open alone does not prove X-Plane used both rows. Compare first and
+later read times with the counters and recorded offsets.
+
+Retry timing is unchanged. R8 shows exhausted requests but does not
+establish that shortening a retry would help. The tests cover the
+three-timeout cap, unanswered hold, delayed success, cancellation, one
+owner, eviction during a build, exact row manifests, preserved saved
+levels, budget refusal and a tile replaced during a direct-file check.
+
+| Local validation | Result |
+|---|---|
+| Windows, all 197 files | 3,575 passed, 58 skipped, 73 failed, 18 errors. Every failure and error was present on R8. |
+| Linux under WSL, 39 files on the corrected revision | 1,230 passed, 5 skipped, no failures or errors |
+| Windows, frozen checkout and local DLL, four R9 switches on | 461 passed in 12 files |
+| Windows, all seven R8 and four R9 switches on | 24 selected checks passed in six files |
+
+The scheduler fix landed during the Windows suite. The first 68 files
+were repeated on the corrected code. Their repeats and the remaining
+129 files form the verified result. The two collection errors in
+`test_aoconfig.py` and `test_qt_ui.py` are absent from the older
+known list but present on R8. Exclude captured crash-collector log lines
+when comparing pytest names. Windows results are in
+`tools/out/tests-r9-verified.txt` and `tools/out/names-r9-pytest.txt`
+under the bench root. Linux results are in `nopen/linux-r9b-prepared.txt`.
+
+The bench is `D:/ao-bench/p12` and the frozen checkout is
+`D:/ao-bench/autoortho-p12b`. The earlier `autoortho-p12` points to the
+superseded revision. Neither has run a replay. The runner keeps the
+eleven pinned settings and the local native library. The session accepts
+`smoke-control`, `smoke-trace`, `smoke-promotion`, `smoke-early` and
+`smoke-release` separately. The `smoke` step selects all four together.
+Each profile explicitly turns off unused experiments. The comparison
+reports which paths ran. An empty counter is insufficient evidence.
+The flight sample still needs a seeded partial cache and preceding
+approach activity before the full cold flight.
 
 ### What the flight tells us
 

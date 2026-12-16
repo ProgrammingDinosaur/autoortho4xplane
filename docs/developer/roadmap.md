@@ -31,6 +31,7 @@ Updated 2026-12-15: the second round built, replayed and corrected (R2 to R5 on 
 OrthoStreamXP 2.2.1 became the version to beat. R6 had short replays. R7 finished
 cold ref1 with two disk rows still behind. R8 closed both. Check stand-ins, flight
 waits and median memory before the final validation.
+Updated 2026-12-16. R9 is built and locally tested. Smoke is next.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -45,7 +46,7 @@ changes state, change it here and in its plan's status line.
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c) and flown 2026-12-07, which closes K2; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged and flown 2026-12-07. R19 (the memory cleanup stopped all of Python) found on that flight, fixed the same day, replayed 2026-12-08; Python's own full collections are left |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6): design decided and stage 6a built 2026-12-09 ("P3 design"), replayed cold the same day (levels 1 to 3 ready, level 4 not; four fixes followed), also against OrthoStreamXP; next replay later in the week |
-| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R8 finished cold ref1 on 2026-12-15. Disk I/O, downloads and loading lead OrthoStreamXP 2.2.1. R9 planned for quality, waits and memory |
+| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R8 finished cold ref1 on 2026-12-15. Disk I/O, downloads and loading lead OrthoStreamXP 2.2.1. R9 built and tested locally. Smoke pending |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; T1 and T2 (steps 4 and 5) in 3.6.0, for the writes against OrthoStreamXP (decided 2026-12-09); gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour) |
 
 ## The sequence
@@ -384,15 +385,20 @@ and no errors. Reads fell to 18.31 GiB and writes to 18.66 GiB against
 Median memory trailed by 3.91 MiB. In-flight wait rose from R7's 43.7 s to
 130.7 s. See [R8 results](orthostreamxp-gap-plan.md#r8-cold-ref1-1954-to-2158-local).
 
+*R9, 2026-12-16* (`dd256065`, local). Four experiments are built and off
+by default. All 197 Windows test files were checked with no new failures
+against R8. The 39 Linux files passed with five skips. The frozen bench
+uses `autoortho-p12b`. See [R9 implementation and local checks](orthostreamxp-gap-plan.md#r9-implementation-and-local-checks).
+No smoke or flight replay has run on R9.
+
 ## Next action
 
-*2026-12-15.* What was first on this list on 2026-12-08 is done and kept below as history.
+*2026-12-16.* What was first on this list on 2026-12-08 is done and kept below as history.
 In order now:
 
-1. **Start the [R9 plan](orthostreamxp-gap-plan.md#r9-plan-for-flight-waits-quality-and-memory).**
-   Trace the five textures with near stand-ins. They account for 38.8 s of
-   the extra flight wait. Test earlier delivery of missing images separately
-   from earlier row builds for the 48.2 s increase on other textures.
+1. **Run and compare R9 smoke on an idle PC.** Use the frozen checkout
+   named above. Check startup errors, waits and which experiments ran.
+   Smoke stops before the five textures that had near stand-ins on R8.
 2. **Check memory and replay coverage.** Keep the disk and download gains.
    Compare smoke and a flight sample with the required partial levels present.
    Verify the affected code ran before cold ref1 on an idle PC.
