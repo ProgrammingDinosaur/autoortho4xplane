@@ -32,7 +32,7 @@ OrthoStreamXP 2.2.1 became the version to beat. R6 had short replays. R7 finishe
 cold ref1 with two disk rows still behind. R8 closed both. Check stand-ins, flight
 waits and median memory before the final validation.
 Updated 2026-12-16. R9c completed smoke, the seeded approach and cold ref1.
-R10 analysis is complete. The changes below are proposed.
+R10a and R10b are built and tested locally. Timed validation is on hold.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -47,7 +47,7 @@ changes state, change it here and in its plan's status line.
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c) and flown 2026-12-07, which closes K2; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged and flown 2026-12-07. R19 (the memory cleanup stopped all of Python) found on that flight, fixed the same day, replayed 2026-12-08; Python's own full collections are left |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6): design decided and stage 6a built 2026-12-09 ("P3 design"), replayed cold the same day (levels 1 to 3 ready, level 4 not; four fixes followed), also against OrthoStreamXP; next replay later in the week |
-| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R9c leads the saved 2.2.1 run on the original performance rows. R10 targets loading p99, loading reads over 100 ms and worker threads. Implementation and adjacent repeats pending |
+| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R9c leads the saved 2.2.1 run on the original performance rows. R10 targets loading p99, loading reads over 100 ms and worker threads. R10a and R10b local checks complete. Short replays pending |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; T1 and T2 (steps 4 and 5) in 3.6.0, for the writes against OrthoStreamXP (decided 2026-12-09); gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour) |
 
 ## The sequence
@@ -421,21 +421,35 @@ A native build requesting seven threads used 28 in isolation. Two temporary
 callers could leave 54 helpers after exit. The replay did not record the
 owner of each thread. Further reductions will be needed to reach 143.
 
+*R10a and R10b, 2026-12-16.* The
+[local checks](orthostreamxp-gap-plan.md#r10a-and-r10b-local-checks)
+show that a seven-thread cap now holds through the native build. Twelve
+temporary jobs left no extra helpers. R10b can prepare the next rows
+of levels 1 and 2 from resident images during loading. It matched ordinary
+read bytes in the tests. No new failures appeared in the full Windows
+suite before the boundary adjustment. After it, 493 focused checks passed
+on Windows and 491 on Linux with two Windows-only skips.
+
+The recorded offsets allow a match on 41 of 41
+targeted reads over 100 ms and 103 of 119 at or above 25.713 ms. Whether
+images arrive and rows finish in time is still unknown. R9c remains
+the last measured version. All three targets are open.
+
 ## Next action
 
 *2026-12-16.* What was first on this list on 2026-12-08 is done and kept below as history.
 In order now:
 
-1. **Fix native thread accounting and lifetime.** Bound the entire build,
-   release teams on temporary callers and measure the remaining pools.
-   Check CPU time and byte equality before tuning concurrency.
-2. **Prepare loading reads on levels 1 and 2.** Measure missing images and
-   build delays, then test bounded preparation of the next requested range.
-   Check first reads and total wait separately. Compare smoke, alternating
-   cold loading runs and the seeded approach before adjacent full flights.
-   Confirm the three targets and preserve all R9c leads. Keep native and
-   Python quality coverage separate. Review the 4.612 s flight read and
-   R7's 43.7 s flight wait as separate follow-up work.
+1. **Wait for an idle PC window from the user.** Compare smoke for both
+   builds, then alternate cold loading runs with R9c, R10a, R10b and
+   OrthoStreamXP. Use the rebuilt DLL for R10a and R10b. Enable
+   `AO_START_ROWS` only on R10b. Measure remaining pools, missing images,
+   prepared rows used, late builds, first reads and total wait.
+2. **Use measured misses to decide R10c.** Repeat smoke after any change.
+   Check the seeded approach and reserve ref1 for the final candidate.
+   Confirm the three targets and preserve all R9c leads against an adjacent
+   competitor run. Keep native and Python quality coverage separate.
+   Review the 4.612 s flight read and R7's 43.7 s flight wait separately.
 3. **Resolve any gaps and agree on the defaults** before the final validation.
    Keep the test switches explicit until the user decides. Repeat smoke after changes.
 4. **Run heli1 on the candidate and on OrthoStreamXP 2.2.1.** Fixes come first.

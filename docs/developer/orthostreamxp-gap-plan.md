@@ -13,8 +13,9 @@ Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.
 R9c (`25c64541`) fixed early-row admission and completed cold ref1 on 2026-12-16.
 All original performance rows lead the saved 2.2.1 run. Quality counts
 have different coverage. R10 analysis found repeat waits on levels 1 and 2
-and reproduced excess native threads. The three targets remain open.**
-See [R10 investigation and proposed work](#r10-investigation-and-proposed-work).
+and reproduced excess native threads. R10a and R10b are built and tested
+locally. All three targets await replay measurements.**
+See [R10a and R10b local checks](#r10a-and-r10b-local-checks).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1534,7 +1535,7 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 
 ## R10 investigation and proposed work
 
-*2026-12-16. Analysis complete, implementation pending.* Keep R9c
+*2026-12-16. R10a and R10b built locally. Timed runs on hold.* Keep R9c
 (`25c64541`, selective idle warm, promotion, early rows and idle buffer
 release on, late tracing off) as the control. No defaults have changed.
 These three targets use the saved 2.2.1 flight. Repeat adjacent runs
@@ -1604,7 +1605,7 @@ the caller before it exited left zero extra threads. A diagnostic default
 of one reduced 27 helpers to six per seven-thread build. Output hashes
 matched across these settings for the fixture.
 
-In `aodds.c` the decode loops specify a team size, while composition
+In R9c's `aodds.c` the decode loops specify a team size, while composition
 and reduction can use the runtime default. In `getortho.py`,
 `_settle_native_team` accounts for the requested count. A seven-thread
 job can therefore keep 27 helpers while accounting for six. The startup
@@ -1618,8 +1619,7 @@ changing their sizes.
 
 1. **Bound native work and release temporary teams first.** Apply each
    build's cap through decode, composition, reduction and compression.
-   Follow the scoped save and restore in `aodds_build_partial_mipmap_mt`.
-   Restore on every return, including errors. Release temporary callers'
+   Preserve caller settings on every return. Release temporary callers'
    teams before exit and reconcile retained-team accounting. Reuse a
    bounded set of startup workers if repeated creation remains costly.
    Keep the per-thread decoder rule. Measure requested and actual team
@@ -1627,9 +1627,9 @@ changing their sizes.
    throughput. Separate WinFsp, Python pools and native helpers. Use a
    smaller pool only where measured idle capacity permits. Check total
    process-tree threads as well as the busiest process.
-2. **Prepare level 1 and 2 continuations during loading.** Today
-   `StartWarm.on_level_read` adopts a request, but `StartWarm` waits for
-   the whole image set before starting a whole build. The scheduler treats
+2. **Prepare level 1 and 2 continuations during loading.** In R9c,
+   `StartWarm.on_level_read` adopts a request. For these two levels,
+   adoption normally leaves assembly to the reader. The scheduler treats
    nonzero levels as one unit. The partial read path runs row-ahead only
    on level 0. The whole-first-read shortcut covers at most 16 images.
    Start with timing from the first request through image availability,
@@ -1647,14 +1647,114 @@ changing their sizes.
    candidates on an idle PC, including adjacent 2.2.1 runs. Record each
    run's first and later reads, p99, counts, total wait, errors, CPU,
    memory, threads, I/O and downloads. Retain the seeded approach check.
-   Confirm the full-flight median and original leads on adjacent cold
-   ref1 runs. Require zero errors and no new stand-ins. Revisit the
+   Reserve cold ref1 for the final candidate. Confirm the full-flight
+   median and original leads against an adjacent competitor run.
+   Require zero errors and no new stand-ins. Revisit the
    4.612 s flight read separately. Defaults and heli1 follow validation.
 
 Reproduce the offline analysis with `p12/r10-loading.py` and the isolated
 DLL test with `p12/r10-threads.py` under the bench root. Their matching
 `.txt` files hold the results. Use the prepared Python environment and
 scratch home. Neither test replays a flight.
+
+### R10a and R10b local checks
+
+*2026-12-16. Built locally on `merge-r2`. Timed runs are on hold.*
+R9c remains the last measured candidate. None of the three targets above
+has a new replay measurement. Reserve ref1 for the final candidate.
+
+**R10a (`31467c64`).** Seven DDS entry points now carry the requested
+cap into composition, reduction and fallback compression. Each parallel
+region uses its own thread count. This leaves the caller's OpenMP
+settings unchanged, including on failure. Existing API signatures and
+the per-thread decoder rule are unchanged. Temporary startup jobs release
+their retained helpers before signaling completion, including on errors.
+A failed release keeps the prior reservation in the budget.
+
+All seven new cap tests failed against the R9c DLL and passed on the
+rebuild. The single-level, chain and multi-zoom probes with a cap of seven
+used seven threads on Windows with a default of 28. The prior DLL used
+28. The fixture hashes matched. Twelve startup jobs with the new DLL
+(six successful, six forced to fail after native work) each left zero
+extra threads and zero reserved helpers. The eight focused files passed
+323 tests on Windows and 321 on Linux with two Windows-only skips.
+The busiest process still needs measurement through loading and cruise.
+
+Use the local DLL in `tools/r10a/aopipeline.dll` under the bench root
+for both candidates. Its SHA-256 is
+`c03e6668368d4458de1b97f85ac4ce05903c140d7caadba58ccde53156a42bff`.
+See `tools/r10a/verify-teams.txt`. Keep the R9c DLL for the control.
+The repository binaries have not been replaced. Rebuild the native
+libraries in CI after an authorized push.
+
+**R10b (`fa10e42b`, boundary adjustment `e71097f1`).** An adopted read
+changes the startup plan. Whole builds apply to planned levels 1 and 2.
+Once a read takes over, the warm-up requests its images but normally
+leaves assembly to the reads. With `AO_START_ROWS=1`, a loading read can
+prepare the next aligned range from JPEGs already in memory. No new
+images are requested. Two existing read-ahead workers can run the jobs,
+one range per tile, up to 16 ranges of at most 1 MiB each. This limit
+covers staged compressed bytes. Native scratch memory is additional.
+The switch defaults to off.
+
+The job stages exact bytes outside the DDS. Only a live reader can
+commit them after checking coverage, ownership, revision and saved
+levels. Unfinished, missing or corrupt data takes the ordinary read
+path. The reader never waits on the job. Count committed rows with
+`start_rows_used_l1` and `start_rows_used_l2`. Also check
+`start_rows_images_pending`, `start_rows_full`, `start_rows_late_l1`,
+`start_rows_late_l2`, `start_rows_corrupt` and `start_rows_build_us`.
+Prepared bytes are outside the DDS at arrival, so the old built-at-arrival
+flag alone cannot measure their use. Check the two executor threads and
+their retained native helpers in the thread comparison.
+
+The last row of level 1 can end just short of level 2. Preparing its
+successor at that point covers a previously missed crossing. The recorded
+offsets now allow at least one matching range on 41 of the 41 targeted
+reads over 100 ms and 103 of the 119 at or above 25.713 ms. Sixteen
+involve a tail outside that window. These are eligibility counts.
+The check assumes images and CPU time are available and assigns no
+speedup. The required reductions of 40 and 101 leave little margin.
+See `tools/r10b/offsets.py` and `tools/r10b/offsets.txt`.
+
+The 11 new continuation tests cover overlapping reads, growing reads,
+the level boundary, ordinary byte equality, late jobs, priority of file
+levels, unavailable and corrupt imagery, pressure and cancellation.
+The byte comparison disables the shared persistent cache. After the
+boundary adjustment, 19 focused files passed 493 tests on Windows
+with the R9c flags and `AO_START_ROWS=1`. The same files passed 491
+tests on Linux with two Windows-only skips. All 70 tests in the changed
+file also passed with Windows defaults.
+
+The full Windows suite ran on a clean archive of `fa10e42b` with the
+rebuilt DLL and default flags, before the opt-in boundary adjustment.
+Across 197 files, 3,614 tests passed, 45 skipped, 73 failed and 18
+errored. All 91 failure and error names matched the verified R9c list.
+The older known list omits two existing collection errors in
+`test_aoconfig.py` and `test_qt_ui.py`. The 37 additional passes are the
+24 new tests and 13 previously skipped tests in `test_native_open.py`.
+See `tools/out/tests-r10b-verified.txt` and `tools/out/names-r10b-pytest.txt`.
+
+Use `tools/r10b/score-loading.py` under the bench root with saved
+result JSON paths. It checks the 9,098 operations and returned byte
+counts against R9c, then separates first data reads from later reads.
+R9c spent 7.766 s on the 53 first reads of the targeted textures
+(25 over 100 ms) and 12.647 s on the 520 follow-ups (41 over 100 ms).
+Count both to catch any shift of work onto the first read. The script
+reproduced the R9c totals and matched the operations in saved short runs
+of both products. Resource totals refer to each result's full duration.
+
+**Next timed checks when the user confirms an idle PC.** Use R9c's
+`TIGHT` and `IDLE` settings from `p12/run_p12c.py`, including promotion,
+early rows and idle buffer release, with late tracing off. Explicitly set
+`AO_START_ROWS=0` for R9c and R10a and `AO_START_ROWS=1` for R10b.
+Run and compare smoke on both frozen candidates. Check for a newer
+OrthoStreamXP release before the comparison. Alternate short cold
+`ref1load` runs on R9c, R10a, R10b and OrthoStreamXP. Compare median and
+peak threads after the loading burst, the 520 follow-ups, first reads,
+errors, imagery, total wait, CPU, memory, disk and network costs. Check
+the seeded approach before the final flight. Choose R10c changes from
+measured misses and remaining pools. Keep defaults unchanged until agreed.
 
 ## Feasibility
 
