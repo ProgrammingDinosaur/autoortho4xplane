@@ -1300,3 +1300,182 @@ def test_imminent_rows_stay_exact_and_leave_the_saved_levels_alone(
         for tile in cacher.tiles.values():
             tile.refs = 0
             tile.close()
+
+
+# Loading continuations use only the images already present in the grid.
+
+
+def _start_tile(world, monkeypatch, level, name="start"):
+    monkeypatch.setattr(getortho, "_start_rows_enabled", True)
+    monkeypatch.setattr(getortho, "flight_is_starting", lambda **kw: True)
+    monkeypatch.setattr(getortho, "note_texture_wanted", lambda *a, **kw: None)
+    monkeypatch.setattr(getortho, "start_warm_state", SimpleNamespace(
+        accepting=True, on_level_read=lambda *a, **kw: None,
+    ))
+    tile = world.tile(name, target=17)
+    tile.refs = 1
+    tile._is_live = True
+    grid = tile._get_chunk_grid(tile.max_zoom - level)
+    grid.ensure_all()
+    mm = tile.dds.mipmap_list[level]
+    return tile, grid, mm, mm.length // grid.height
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_start_rows_match_live_bytes_on_an_overlapping_read(world, monkeypatch, level):
+    tile, grid, mm, stride = _start_tile(world, monkeypatch, level)
+    # The first 64 KiB data read starts 128 bytes before the requested level.
+    offset = mm.startpos - 128
+    tile.read_dds_bytes(offset, 65536)
+    assert tile._start_rows is not None
+    assert tile._start_rows[-1].result(timeout=5)
+    coord = tile._get_mipmap_build_coordinator(level)
+    assert coord.covered_snapshot() == {0}
+    # Do not take ownership of future rows until live demand arrives.
+    start = mm.startpos + stride - 128
+    actual = tile.read_dds_bytes(start, stride + 128)
+    assert world.counted[f"start_rows_used_l{level}"] == 1
+    assert coord.covered_snapshot() == {0, 1}
+    tile._drop_start_rows()
+    other, _, _, _ = _start_tile(world, monkeypatch, level, name="ordinary")
+    monkeypatch.setattr(getortho, "_start_rows_enabled", False)
+    other.read_dds_bytes(offset, 65536)
+    assert actual == other.read_dds_bytes(start, stride + 128)
+    assert not world.downloads
+
+
+@pytest.mark.parametrize("case", ["pending", "corrupt", "failed"])
+def test_start_rows_leave_unusable_images_to_live_reads(world, monkeypatch, case):
+    tile, grid, mm, stride = _start_tile(world, monkeypatch, 1)
+    chunk = grid.peek(grid.col, grid.row + 1)
+    if case == "pending":
+        chunk.ready.clear()
+    elif case == "corrupt":
+        chunk.data = b"broken jpeg"
+    else:
+        chunk.permanent_failure = True
+    import threading
+
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(getortho, "_start_row_slots", slots)
+    future = tile._prepare_start_rows(1, mm.startpos + 1)
+    assert future.result(timeout=5) is None
+    assert slots.acquire(timeout=2)
+    assert tile._start_rows is None
+    assert not tile._get_mipmap_build_coordinator(1).covered_snapshot()
+    assert not world.downloads
+    assert world.counted.get("start_rows_failed", 0) == 0
+    assert world.counted["start_rows_corrupt" if case == "corrupt"
+                         else "start_rows_images_pending"] == 1
+
+
+def test_start_rows_do_not_replace_file_levels(world, monkeypatch):
+    tile, _, mm, stride = _start_tile(world, monkeypatch, 1)
+    tile._prepare_start_rows(1, mm.startpos + 1)
+    assert tile._start_rows[-1].result(timeout=5)
+    saved = world.tile("saved", target=17)
+    assert saved.build_level_in_background(1, thread_cap=2) == BUILT
+    assert tile._install_file_levels(1)
+    expected = _tile_level(tile, 1)
+    tile.get_bytes(mm.startpos + stride, 65536)
+    assert _tile_level(tile, 1) == expected
+    assert 1 in tile._file_levels
+    assert not world.counted.get("start_rows_used_l1")
+
+
+def test_start_rows_busy_worker_never_blocks_reader_or_reopen(world, monkeypatch):
+    from concurrent.futures import Future
+    import threading
+
+    tile, _, mm, stride = _start_tile(world, monkeypatch, 1)
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(getortho, "_start_row_slots", slots)
+    pending = Future()
+    assert pending.set_running_or_notify_cancel()
+    executor = SimpleNamespace(submit=lambda *a: pending)
+    monkeypatch.setattr(getortho, "_get_read_ahead_executor", lambda: executor)
+    tile._prepare_start_rows(1, mm.startpos + 1)
+    assert not slots.acquire(blocking=False)
+    tile._last_wanted_mip, tile._read_starting = 1, True
+    assert tile.get_bytes(mm.startpos + stride, 65536)
+    assert tile._get_mipmap_build_coordinator(1).covered_snapshot() == {1}
+    tile.prepare_for_reopen()
+    assert tile._start_rows is None
+    assert not slots.acquire(blocking=False)
+    pending.set_result(b"x" * stride)
+    assert slots.acquire(blocking=False)
+    assert not tile._take_start_rows(1, 1, 1, stride)
+
+
+def test_start_rows_skip_pressure_and_do_not_materialize_or_fetch(world, monkeypatch):
+    tile, grid, mm, stride = _start_tile(world, monkeypatch, 2)
+    monkeypatch.setattr(getortho, "ram_brake", SimpleNamespace(engaged=True))
+    tile._prepare_start_rows(2, mm.startpos + 1)
+    assert tile._start_rows is None
+    monkeypatch.setattr(getortho.ram_brake, "engaged", False)
+    tile.chunks.pop(grid.zoom)
+    tile._prepare_start_rows(2, mm.startpos + 1)
+    assert grid.zoom not in tile.chunks and not world.downloads
+    assert tile._start_rows is None
+    grid.close()
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_start_rows_follow_growing_reads_and_the_level_boundary(world, monkeypatch, level):
+    tile, _, mm, stride = _start_tile(world, monkeypatch, level)
+    other, _, _, _ = _start_tile(world, monkeypatch, level, name="control")
+    # The control must not populate the candidate's persistent cache.
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", None)
+    if level == 1:
+        for current in (tile, other):
+            current._get_chunk_grid(current.max_zoom - 2).ensure_all()
+    # Small reads grow into 1 MiB reads. The last one starts 128 bytes
+    # before level 2. Leave the level-3 tail to the ordinary reader.
+    lengths = [65536, 65536, 98304, 196608, 393216, 786432, 491520]
+    if level == 1:
+        lengths.extend([1 << 20] * 8)
+
+    def read_sequence(t, enabled):
+        monkeypatch.setattr(getortho, "_start_rows_enabled", enabled)
+        offset = mm.startpos - 128
+        result = []
+        for size in lengths:
+            data = t.read_dds_bytes(offset, size)
+            assert len(data) == size
+            result.append(data)
+            offset += size
+            if t._start_rows is not None:
+                t._start_rows[-1].result(timeout=5)
+        return result
+
+    expected = read_sequence(other, False)
+    assert other._start_rows is None
+    actual = read_sequence(tile, True)
+    assert [i for i, pair in enumerate(zip(actual, expected)) if pair[0] != pair[1]] == []
+    assert world.counted[f"start_rows_used_l{level}"] > 0
+    if level == 1:
+        assert world.counted["start_rows_used_l2"] > 0
+    assert not world.downloads
+
+
+def test_start_rows_cancel_queued_work_and_recover_after_submit_failure(world, monkeypatch):
+    from concurrent.futures import Future
+    import threading
+
+    tile, grid, mm, stride = _start_tile(world, monkeypatch, 1)
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(getortho, "_start_row_slots", slots)
+    pending = Future()
+    executor = SimpleNamespace(submit=lambda *a: pending)
+    monkeypatch.setattr(getortho, "_get_read_ahead_executor", lambda: executor)
+    tile._prepare_start_rows(1, mm.startpos + 1)
+    tile._drop_start_rows()
+    assert pending.cancelled()
+
+    def unavailable(*args):
+        raise RuntimeError("executor stopped")
+
+    monkeypatch.setattr(executor, "submit", unavailable)
+    assert tile.read_dds_bytes(mm.startpos - 128, 65536)
+    assert world.counted["start_rows_submit_failed"] == 1
+    assert tile._start_rows is None and slots.acquire(blocking=False)

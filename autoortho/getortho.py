@@ -7026,6 +7026,9 @@ if _env_switch("AO_LATE_READ_TRACE"):
     _late_trace = LateReadTrace()
 _imminent_promotion = _env_switch("AO_IMMINENT_PROMOTION")
 _early_rows = _env_switch("AO_EARLY_ROWS")
+_start_rows_enabled = _env_switch("AO_START_ROWS")
+# Two existing read-ahead workers, at most 16 queued or retained ranges.
+_start_row_slots = threading.BoundedSemaphore(16)
 _release_idle_buffers = _env_switch("AO_RELEASE_IDLE_BUFFERS")
 
 _forget_saved_images = not _env_switch("AO_KEEP_SAVED_IMAGES")
@@ -17246,6 +17249,7 @@ class Tile(object):
         # evicted tiles and skip stale work.
         self._closed = False
         self._read_ahead_state = {}
+        self._start_rows = None
         self._read_ahead_lock = threading.Lock()
 
         self._predictive_complete_at = None
@@ -17778,6 +17782,8 @@ class Tile(object):
             return 0
         with self._lock:
             self._read_cursor.reset()
+        if _start_rows_enabled:
+            self._drop_start_rows()
         green_levels = self._unseal_green_mipmaps()
         rows = self._mm0_rows.unseal_for_reopen()
         if not rows:
@@ -18504,6 +18510,151 @@ class Tile(object):
             _read_ahead_capacity.release()
             with self._read_ahead_lock:
                 self._read_ahead_state[key]["scheduled"].discard(candidate)
+
+    def _drop_start_rows(self):
+        """Detach the open's single range. Running builds own no DDS rows."""
+        with self._read_ahead_lock:
+            self._drop_start_rows_locked()
+
+    def _drop_start_rows_locked(self):
+        job = self._start_rows
+        if job is not None:
+            self._start_rows = None
+            future = job[-1]
+            future.add_done_callback(lambda _: _start_row_slots.release())
+            future.cancel()
+
+    def _prepare_start_rows(self, level, end):
+        """Prepare up to 1 MiB after this read from resident images only.
+
+        Hold compressed bytes outside the DDS until a live reader claims
+        the rows. A slow job never owns a row or blocks a whole build.
+        """
+        dds = self.dds
+        if (dds is None or self._closed or self.refs <= 0 or level not in (1, 2)
+                or ram_brake.engaged or is_shutdown_requested()
+                or not start_warm_state.accepting):
+            return
+        mm = dds.mipmap_list[level]
+        if (not dds.ispc or mm.retrieved or level in self._file_levels or end >= mm.endpos
+                or end <= mm.startpos or self._whole_level_first_read(level)):
+            return
+        grid = self.chunks.get(self.max_zoom - level)
+        if (grid is None or grid.closed or grid.width * 256 != dds.width >> level
+                or grid.height * 256 != dds.height >> level):
+            return
+        stride = mm.length // grid.height
+        first = (end - mm.startpos + stride - 1) // stride
+        # Align to the next MiB boundary. The initial short reads grow
+        # into MiB reads, and the previous row covers their leading 128 B.
+        rows_per_mib = (1 << 20) // stride
+        if not rows_per_mib:
+            return
+        stop = min(grid.height, (first // rows_per_mib + 1) * rows_per_mib)
+        if first >= stop:
+            return
+        with self._read_ahead_lock:
+            if self._closed or self.refs <= 0 or self.dds is not dds:
+                return
+            if self._start_rows is not None:
+                old_grid, lo, hi, future = self._start_rows
+                if old_grid is grid and lo <= first < hi:
+                    return
+                self._drop_start_rows_locked()
+            if not _start_row_slots.acquire(blocking=False):
+                bump("start_rows_full")
+                return
+            try:
+                future = _get_read_ahead_executor().submit(
+                    self._build_start_rows, grid, first, stop, stride, dds.blocksize
+                )
+            except Exception:
+                _start_row_slots.release()
+                raise
+            self._start_rows = grid, first, stop, future
+        # A callback on an already finished job runs immediately.
+        # Register outside the lock and free misses without another read.
+        future.add_done_callback(self._forget_empty_start_rows)
+        bump(f"start_rows_submitted_l{level}")
+        return future
+
+    def _forget_empty_start_rows(self, future):
+        if future.cancelled():  # the detaching caller returns the slot
+            return
+        if future.exception() is None and future.result() is not None:
+            return
+        with self._read_ahead_lock:
+            if self._start_rows is not None and self._start_rows[-1] is future:
+                self._drop_start_rows_locked()
+
+    def _build_start_rows(self, grid, first, stop, stride, blocksize):
+        """No materialization, disk probes, waits for images or downloads."""
+        started = time.monotonic()
+        try:
+            if (grid.closed or self._closed or self.refs <= 0 or ram_brake.engaged
+                    or not start_warm_state.accepting or is_shutdown_requested()):
+                return None
+            native = _get_native_dds()
+            if (native is None or not _partial_build_threads_supported(native)
+                    or native.using_fallback_compressor()):
+                return None
+            images = []
+            for row in range(first, stop):
+                for col in range(grid.width):
+                    chunk = grid.peek(grid.col + col, grid.row + row)
+                    data = chunk.data if chunk is not None and chunk.ready.is_set() else None
+                    if not data or chunk.permanent_failure:
+                        bump("start_rows_images_pending")
+                        return None
+                    images.append(data)
+            colour = tuple(CFG.autoortho.missing_color[:3])
+            with self._source_lease(images), _native_build_context(
+                threads=_partial_build_threads(len(images)), priority=PRIORITY_ROW_AHEAD
+            ) as threads:
+                if grid.closed or self._closed or self.refs <= 0 or not start_warm_state.accepting:
+                    return None
+                result = native.build_partial_mipmap(
+                    images, grid.width, stop - first, format=CFG.pydds.format.upper(),
+                    missing_color=colour, max_threads=threads,
+                )
+            if not result.success or not result.data or len(result.data) != (stop - first) * stride:
+                bump("start_rows_invalid")
+                return None
+            painted = painted_missing_chunks(
+                result.data, grid.width, stop - first, blocksize, colour, range(len(images))
+            )
+            if self._confirm_corrupt_chunks(painted, images.__getitem__):
+                bump("start_rows_corrupt")
+                return None
+            bump("start_rows_prepared", stop - first)
+            return result.data
+        except Exception as exc:
+            bump("start_rows_failed")
+            log.debug("Startup rows unavailable for %s: %s", self.id, exc)
+            return None
+        finally:
+            bump("start_rows_build_us", int((time.monotonic() - started) * 1e6))
+
+    def _take_start_rows(self, level, first, last, stride):
+        """Only a live owner can commit these bytes, under the usual revision check."""
+        with self._read_ahead_lock:
+            if self._start_rows is None:
+                return None
+            grid, lo, hi, future = self._start_rows
+            if (grid is not self.chunks.get(self.max_zoom - level) or grid.closed
+                    or first < lo or last >= hi):
+                return None
+            if not future.done():
+                bump(f"start_rows_late_l{level}")
+                return None
+            if future.cancelled() or future.exception() is not None:
+                return None
+            data = future.result()
+            if last + 1 == hi or data is None:
+                self._drop_start_rows_locked()
+        if data is None:
+            return None
+        return data[(first - lo) * stride:(last + 1 - lo) * stride]
 
     def _run_read_ahead(self, mipmap, row, bytes_per_chunk_row):
         try:
@@ -20585,6 +20736,20 @@ class Tile(object):
         ) = self._partial_row_range(mipmap, offset, length)
         bump("partial_rows_requested", endrow - startrow + 1)
         ahead_kind = None
+        start_range = (
+            _start_rows_enabled and mipmap in (1, 2)
+            and getattr(self, "_read_starting", False)
+            and self._last_wanted_mip in (1, 2)
+            and self._last_wanted_mip <= mipmap
+            and self._start_rows is not None
+        )
+        if start_range:
+            # Reads often straddle the previous row. Keep that row intact
+            # and look for only the part the next read still needs.
+            span = self._get_mipmap_build_coordinator(mipmap).uncovered_span(startrow, endrow)
+            if span is None:
+                return True
+            startrow, endrow = span
         if mipmap == 0:
             if ROW_AHEAD:
                 ahead_kind = self._row_ahead_on_read(
@@ -20688,44 +20853,49 @@ class Tile(object):
         try:
             composed_missing = []
             composed_standin = []
-            composed = self.get_img(
-                mipmap,
-                composition_startrow,
-                composition_endrow,
-                maxwait=maxwait,
-                time_budget=time_budget,
-                with_source_manifest=mipmap == 0,
-                missing_out=composed_missing,
-                standin_out=composed_standin,
-            )
-            source_manifest = None
-            if isinstance(composed, ComposedImageResult):
-                new_im = composed.image
-                source_manifest = composed.source_manifest
-            else:
-                new_im = composed
-            if not new_im or self.dds is None:
-                return False
-
-            generation = None
-            if mipmap == 0:
-                generation = self._mm0_rows.next_generation()
-                self._mm0_rows.mark_building(range(startrow, endrow + 1))
-            compression_im = new_im
-            if reduction_steps:
-                compression_im = new_im.reduce_2(reduction_steps)
-                if not compression_im:
+            dxtdata = None
+            if start_range and not reduction_steps:
+                dxtdata = self._take_start_rows(mipmap, startrow, endrow, bytes_per_chunk_row)
+            prepared = dxtdata is not None
+            if not prepared:
+                composed = self.get_img(
+                    mipmap,
+                    composition_startrow,
+                    composition_endrow,
+                    maxwait=maxwait,
+                    time_budget=time_budget,
+                    with_source_manifest=mipmap == 0,
+                    missing_out=composed_missing,
+                    standin_out=composed_standin,
+                )
+                source_manifest = None
+                if isinstance(composed, ComposedImageResult):
+                    new_im = composed.image
+                    source_manifest = composed.source_manifest
+                else:
+                    new_im = composed
+                if not new_im or self.dds is None:
                     return False
-            img_data = compression_im.data_ptr()
-            pixel_width, pixel_height = compression_im.size
-            dxtdata = self.dds.compress(
-                pixel_width,
-                pixel_height,
-                img_data,
-            )
-            if dxtdata is None:
-                return False
-            dxtdata = bytes(dxtdata)
+
+                generation = None
+                if mipmap == 0:
+                    generation = self._mm0_rows.next_generation()
+                    self._mm0_rows.mark_building(range(startrow, endrow + 1))
+                compression_im = new_im
+                if reduction_steps:
+                    compression_im = new_im.reduce_2(reduction_steps)
+                    if not compression_im:
+                        return False
+                img_data = compression_im.data_ptr()
+                pixel_width, pixel_height = compression_im.size
+                dxtdata = self.dds.compress(
+                    pixel_width,
+                    pixel_height,
+                    img_data,
+                )
+                if dxtdata is None:
+                    return False
+                dxtdata = bytes(dxtdata)
             expected_length = (
                 (endrow - startrow + 1) * bytes_per_chunk_row
             )
@@ -20799,6 +20969,8 @@ class Tile(object):
                 if not rows_kept:
                     bump("partial_rows_dropped_for_whole_level")
                     return True
+                if prepared:
+                    bump(f"start_rows_used_l{mipmap}", endrow - startrow + 1)
                 # Rows other than these may be clean, so a partial build
                 # only ever adds a mark.
                 if composed_standin and composed_standin[-1]:
@@ -21021,6 +21193,15 @@ class Tile(object):
                 )
         if levels_read and _file_level_unread_counter:
             self._note_levels_read(levels_read)
+        if (_start_rows_enabled and read_starting and not header_chunk
+                and self._last_wanted_mip in (1, 2) and levels_read & 0b110):
+            # A continuation can cross from level 1 into level 2.
+            level = 2 if levels_read & (1 << 2) else 1
+            try:
+                self._prepare_start_rows(level, request_end)
+            except Exception as exc:
+                bump("start_rows_submit_failed")
+                log.debug("Could not queue startup rows for %s: %s", self.id, exc)
         
         self.bytes_read += length
         if first_needed > 0:
@@ -26133,6 +26314,8 @@ class Tile(object):
 
         # Levels being built ahead stop (their builds under way find the
         # texture closed and drop their rows).
+        if _start_rows_enabled:
+            self._drop_start_rows()
         if getattr(self, "_row_ahead_jobs", None):
             row_ahead_scheduler.cancel_tile(self, "closed")
 
@@ -27368,6 +27551,8 @@ class TileCacher(object):
 
             t.refs -= 1
 
+            if _start_rows_enabled and t.refs <= 0:
+                t._drop_start_rows()
             if self.enable_cache: # and not t.should_close():
                 if TRACE_READS:
                     log.debug(f"Cache enabled.  Delay tile close for {tile_id}")
