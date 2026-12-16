@@ -1203,7 +1203,7 @@ def test_level1_only_requires_the_coarser_run_and_adaptive_prefetch(
     assert built == [tile]
 
 
-@pytest.mark.parametrize("end", ["adopted", "turn", "expired", "pressure", "target", "miss", "budget"])
+@pytest.mark.parametrize("end", ["adopted", "turn", "expired", "pressure", "target", "miss", "budget", "trim", "blocked"])
 def test_imminent_rows_stay_exact_and_leave_the_saved_levels_alone(
     world, large_prefetch, monkeypatch, tmp_path, end
 ):
@@ -1232,8 +1232,20 @@ def test_imminent_rows_stay_exact_and_leave_the_saved_levels_alone(
     prefetch._early, prefetch._tile_cacher, prefetch._corridor_track = None, cacher, 0
     prefetch._coordinator = SimpleNamespace(make_key=lambda *a: a, completed=lambda k: True)
     texture = (ROW, COL, "BI", ZOOM)
+    if end in ("trim", "blocked"):
+        older = getortho.Tile(COL + 16, ROW, "BI", ZOOM, cache_dir=str(tmp_path / "old"))
+        cacher.tiles[older.id] = older
+        older.refs = int(end == "blocked")
+        getortho.kept_built_tiles.keep(older, 16 * 1024 * 1024)
+        monkeypatch.setattr(getortho, "level_build_queue", None)
     try:
         prefetch._plan_early([(5, texture)], 10)
+        if end == "blocked":
+            assert prefetch._early is None and list(cacher.tiles.values()) == [older]
+            assert not older._closed and not getortho.kept_built_tiles.excess()
+            return
+        if end == "trim":
+            assert older._closed and not getortho.kept_built_tiles.excess()
         if end == "budget":
             assert not cacher.tiles and prefetch._early is None
             assert not world.downloads and not getortho.kept_built_tiles.excess()
@@ -1257,6 +1269,10 @@ def test_imminent_rows_stay_exact_and_leave_the_saved_levels_alone(
             assert not tile.dds.mipmap_list[0].retrieved
         if end == "adopted":
             assert cacher._open_tile(*texture) is tile
+            monkeypatch.setattr(getortho, "note_texture_wanted", lambda *args: None)
+            tile._note_wanted_level(0)
+            tile._note_wanted_level(0)
+            assert world.counted["early_rows_ready_at_level0"] == 1
             for row, manifest in rows.items():
                 mm = tile.dds.mipmap_list[0]
                 size = mm.length // tile.chunks_per_col
@@ -1268,7 +1284,7 @@ def test_imminent_rows_stay_exact_and_leave_the_saved_levels_alone(
             cacher._memory_tight = True
         elif end == "target":
             cacher._get_target_zoom_level = lambda *a, **k: ZOOM
-        prefetch._check_early(18 if end == "expired" else 11)
+        prefetch._check_early(18 if end in ("expired", "trim") else 11)
         assert prefetch._early is None and tile._build_holds == 0
         assert not getortho.level_builder.KeptTiles.is_kept(tile)
         assert bool(cacher.tiles) == (end == "adopted")

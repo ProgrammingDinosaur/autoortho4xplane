@@ -3575,6 +3575,8 @@ class RowAheadScheduler:
             if kind == "build":
                 if getattr(job, "reason", None) == "imminent":
                     counts[f"early_rows_{outcome or 'unbuilt'}"] = 1
+                    if outcome == "built" and task[2] == 1 and job.outcome.get(0) == "built":
+                        job.tile._early_ready = True
                 row = task[2]
                 job.urgent.pop(row, None)
                 if job.state.get(row) == job.BUILDING:
@@ -10280,11 +10282,13 @@ class SpatialPrefetcher:
                     return
                 reserved = 2 * (tile.dds.mipmap_list[0].length // tile.chunks_per_col)
                 tile._early_reserved = reserved
-                kept_built_tiles.keep(tile, reserved, kept_built_tiles.rank_for(0))
+                # A live crossing is seconds away. Treat its two rows like
+                # the newest load level so older, disposable tiles can go.
+                kept_built_tiles.keep(tile, reserved, level_builder.RANK_LOAD)
             job = None
             try:
-                if (tile.max_zoom != target or kept_built_tiles.excess() > 0
-                        or not kept_built_tiles.may_keep(0, tile, reserved)):
+                if (tile.max_zoom != target or reserved > kept_built_tiles.max_bytes
+                        or not self._early_fits(cacher, tile, reserved)):
                     bump("early_rows_refused")
                     return
                 job = row_ahead_scheduler.start(
@@ -10300,6 +10304,17 @@ class SpatialPrefetcher:
                     cacher._release_build_hold(tile, evict=True)
             return
 
+    @staticmethod
+    def _early_fits(cacher, tile, reserved):
+        kept = kept_built_tiles
+        if not kept.trim:
+            return kept.may_keep(0, tile, reserved)
+        # The regular trim skips active readers, builds and downloads.
+        # It can leave a temporary excess when older tiles are busy.
+        if kept.excess():
+            cacher._trim_kept_tiles()
+        return not kept.excess()
+
     def _check_early(self, now):
         texture, tile, job, expires, track = self._early
         if tile.refs or getattr(tile, "_early_opened", False):
@@ -10308,7 +10323,8 @@ class SpatialPrefetcher:
             reason = job.end_reason or "closed"
         elif now >= expires:
             reason = "expired"
-        elif self._tile_cacher.memory_tight() or ram_brake.engaged or kept_built_tiles.excess():
+        elif (self._tile_cacher.memory_tight() or ram_brake.engaged
+              or not self._early_fits(self._tile_cacher, tile, tile._early_reserved)):
             reason = "pressure"
         elif (not datareftracker.data_valid or not datareftracker.connected
               or float(datareftracker.spd or 0) < self.MIN_SPEED_MPS
@@ -21745,6 +21761,10 @@ class Tile(object):
     def _note_wanted_level(self, mip):
         """X-Plane wants ``mip`` of this tile now: evidence for the paging model."""
         self._last_wanted_mip = mip
+        if mip == 0 and getattr(self, "_early_ready", False):
+            self._early_ready = False
+            if self._get_mipmap_build_coordinator(0).uncovered_span(0, 1) is None:
+                bump("early_rows_ready_at_level0")
         note_texture_wanted(
             self.id, getattr(self, "row", None), getattr(self, "col", None),
             getattr(self, "tilename_zoom", None), int(self.dds.width), mip,
