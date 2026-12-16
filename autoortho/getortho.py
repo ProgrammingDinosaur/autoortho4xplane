@@ -18536,8 +18536,17 @@ class Tile(object):
                 or not start_warm_state.accepting):
             return
         mm = dds.mipmap_list[level]
+        if end <= mm.startpos:
+            return
+        row_count = max(1, (dds.height >> level) // 256)
+        if level == 1 and 0 <= mm.endpos - end < mm.length // row_count:
+            # The reader has reached the last row of level 1. A read
+            # starting in its tail can need the first rows of level 2.
+            level = 2
+            mm = dds.mipmap_list[level]
+            end = mm.startpos
         if (not dds.ispc or mm.retrieved or level in self._file_levels or end >= mm.endpos
-                or end <= mm.startpos or self._whole_level_first_read(level)):
+                or self._whole_level_first_read(level)):
             return
         grid = self.chunks.get(self.max_zoom - level)
         if (grid is None or grid.closed or grid.width * 256 != dds.width >> level

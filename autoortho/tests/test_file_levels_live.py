@@ -1454,7 +1454,9 @@ def test_start_rows_follow_growing_reads_and_the_level_boundary(world, monkeypat
     assert [i for i, pair in enumerate(zip(actual, expected)) if pair[0] != pair[1]] == []
     assert world.counted[f"start_rows_used_l{level}"] > 0
     if level == 1:
-        assert world.counted["start_rows_used_l2"] > 0
+        # The last 2 MiB span the 128-byte level-1 tail and all eight
+        # rows of level 2. Both ranges were ready for the live read.
+        assert world.counted["start_rows_used_l2"] == 8
     assert not world.downloads
 
 
