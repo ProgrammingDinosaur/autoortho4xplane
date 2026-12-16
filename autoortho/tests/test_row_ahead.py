@@ -1355,7 +1355,9 @@ def _on_thread(fn):
     return result[0]
 
 
-def test_scheduler_threads_keep_their_teams_and_count_them(team_state, monkeypatch):
+@pytest.mark.parametrize("compact", [False, True])
+def test_scheduler_threads_keep_their_teams_and_count_them(team_state, monkeypatch, compact):
+    monkeypatch.setattr(getortho, "_compact_native_teams", compact)
     monkeypatch.setattr(getortho, "bump", lambda *a, **k: None)
 
     def keeper():
@@ -1366,12 +1368,12 @@ def test_scheduler_threads_keep_their_teams_and_count_them(team_state, monkeypat
     assert _on_thread(keeper) == [0, 0]
     assert team_state == []
     assert getortho._native_team_kept == 5
-    # The other threads find less room: 5 kept + 2 fits the budget of 8,
-    # 5 + 2 + 2 does not.
-    assert _on_thread(lambda: getortho._settle_native_team(3)) == 0
-    assert getortho._native_team_kept == 7
+    # Five helpers leave room for one pair with the full budget of
+    # eight. With the compact limit of four, both pairs must go.
+    assert _on_thread(lambda: getortho._settle_native_team(3)) == (2 if compact else 0)
+    assert getortho._native_team_kept == (5 if compact else 7)
     assert _on_thread(lambda: getortho._settle_native_team(3)) == 2
-    assert team_state == [1]
+    assert team_state == ([1, 1] if compact else [1])
 
 
 # ---------------------------------------------------------------------------
