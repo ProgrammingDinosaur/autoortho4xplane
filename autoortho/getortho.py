@@ -14,6 +14,7 @@ import re
 import sys
 import time
 import threading
+import weakref
 import concurrent.futures
 import uuid
 import math
@@ -2332,6 +2333,8 @@ _native_team_lock = threading.Lock()
 # again once its thread has exited, and the new thread passed for the keeper.
 _native_team_mine = threading.local()
 _native_team_kept = 0
+# Experiment with fewer idle helpers. Never shrink an active build's team.
+_compact_native_teams = os.environ.get("AO_COMPACT_NATIVE_TEAMS") == "1"
 
 
 def _settle_native_team(threads):
@@ -2343,7 +2346,8 @@ def _settle_native_team(threads):
     worker grew from about 160 threads to 634 while a flight loaded and
     stayed near 470. Threads keep teams of up to a quarter of the CPU budget,
     since a new team costs 0.3 to 1 ms a build, until the kept teams add up
-    to one budget; every other thread frees its team when its build ends.
+    to one budget (half with AO_COMPACT_NATIVE_TEAMS). Other callers
+    free their teams when their builds end.
     The cap keeps one wide build from taking the whole share. A keeper's
     share is handed on only when its team is freed: the teams of keepers
     that exit are not freed on Windows.
@@ -2366,9 +2370,10 @@ def _settle_native_team(threads):
             _native_team_kept += workers - (kept or 0)
             _native_team_mine.workers = workers
         return 0
+    retention_limit = max(1, budget // 2) if _compact_native_teams else budget
     with _native_team_lock:
         grow = workers - (kept or 0)
-        if workers <= max(1, budget // 4) and _native_team_kept + grow <= budget:
+        if workers <= max(1, budget // 4) and _native_team_kept + grow <= retention_limit:
             _native_team_mine.workers = workers
             _native_team_kept += grow
             return 0
@@ -17250,6 +17255,7 @@ class Tile(object):
         self._closed = False
         self._read_ahead_state = {}
         self._start_rows = None
+        self._start_row_watch = None
         self._read_ahead_lock = threading.Lock()
 
         self._predictive_complete_at = None
@@ -18517,6 +18523,7 @@ class Tile(object):
             self._drop_start_rows_locked()
 
     def _drop_start_rows_locked(self):
+        self._start_row_watch = None
         job = self._start_rows
         if job is not None:
             self._start_rows = None
@@ -18524,7 +18531,7 @@ class Tile(object):
             future.add_done_callback(lambda _: _start_row_slots.release())
             future.cancel()
 
-    def _prepare_start_rows(self, level, end):
+    def _prepare_start_rows(self, level, end, *, retry=None):
         """Prepare up to 1 MiB after this read from resident images only.
 
         Hold compressed bytes outside the DDS until a live reader claims
@@ -18533,8 +18540,9 @@ class Tile(object):
         dds = self.dds
         if (dds is None or self._closed or self.refs <= 0 or level not in (1, 2)
                 or ram_brake.engaged or is_shutdown_requested()
-                or not start_warm_state.accepting):
+                or not start_warm_state.accepting or not start_warm_state.plans):
             return
+        request = level, end
         mm = dds.mipmap_list[level]
         if end <= mm.startpos:
             return
@@ -18565,17 +18573,27 @@ class Tile(object):
         with self._read_ahead_lock:
             if self._closed or self.refs <= 0 or self.dds is not dds:
                 return
+            if retry is not None:
+                watch = self._start_row_watch
+                if watch is None or watch[0] is not retry or watch[1] is not grid:
+                    return
+            self._start_row_watch = None
             if self._start_rows is not None:
                 old_grid, lo, hi, future = self._start_rows
                 if old_grid is grid and lo <= first < hi:
-                    return
+                    if not future.done() or future.cancelled() or future.exception():
+                        return
+                    data = future.result()
+                    if data and (first - lo) * stride < len(data):
+                        return
                 self._drop_start_rows_locked()
             if not _start_row_slots.acquire(blocking=False):
                 bump("start_rows_full")
                 return
             try:
+                pending = []
                 future = _get_read_ahead_executor().submit(
-                    self._build_start_rows, grid, first, stop, stride, dds.blocksize
+                    self._build_start_rows, grid, first, stop, stride, dds.blocksize, pending
                 )
             except Exception:
                 _start_row_slots.release()
@@ -18583,20 +18601,62 @@ class Tile(object):
             self._start_rows = grid, first, stop, future
         # A callback on an already finished job runs immediately.
         # Register outside the lock and free misses without another read.
-        future.add_done_callback(self._forget_empty_start_rows)
+        future.add_done_callback(
+            lambda f: self._finish_start_rows(f, pending if retry is None else (), request)
+        )
         bump(f"start_rows_submitted_l{level}")
         return future
 
-    def _forget_empty_start_rows(self, future):
+    def _finish_start_rows(self, future, pending, request):
         if future.cancelled():  # the detaching caller returns the slot
             return
         if future.exception() is None and future.result() is not None:
             return
         with self._read_ahead_lock:
-            if self._start_rows is not None and self._start_rows[-1] is future:
-                self._drop_start_rows_locked()
+            if self._start_rows is None or self._start_rows[-1] is not future:
+                return
+            grid, first, _, _ = self._start_rows
+            self._drop_start_rows_locked()
+            if not pending or future.exception() is not None:
+                return
+            # A unique identity per attempt rejects callbacks from an old
+            # open, even if the new read asks for exactly the same range.
+            token = object()
+            self._start_row_watch = (token, grid)
+        # No worker or slot is held while images arrive. Only promote
+        # requests already in the queue. A later read can supersede us.
+        if _imminent_promotion and chunk_getter is not None:
+            try:
+                chunk_getter.promote_next_row(grid, first)
+            except Exception as exc:
+                log.debug("Startup row promotion unavailable: %s", exc)
+        tile_ref = weakref.ref(self)
+        remaining = len(pending)
 
-    def _build_start_rows(self, grid, first, stop, stride, blocksize):
+        def settled(_event=None):
+            nonlocal remaining
+            tile = tile_ref()
+            if tile is None:
+                return
+            with tile._read_ahead_lock:
+                watch = tile._start_row_watch
+                if watch is None or watch[0] is not token:
+                    return
+                remaining -= 1
+                if remaining:
+                    return
+            try:
+                if tile._prepare_start_rows(*request, retry=token) is not None:
+                    bump("start_rows_retried")
+            except Exception as exc:
+                bump("start_rows_submit_failed")
+                log.debug("Startup row retry unavailable: %s", exc)
+
+        # add_callback can run synchronously if the image just arrived.
+        for event in pending:
+            event.add_callback(settled)
+
+    def _build_start_rows(self, grid, first, stop, stride, blocksize, pending):
         """No materialization, disk probes, waits for images or downloads."""
         started = time.monotonic()
         try:
@@ -18609,13 +18669,31 @@ class Tile(object):
                 return None
             images = []
             for row in range(first, stop):
+                row_images = []
                 for col in range(grid.width):
                     chunk = grid.peek(grid.col + col, grid.row + row)
-                    data = chunk.data if chunk is not None and chunk.ready.is_set() else None
-                    if not data or chunk.permanent_failure:
-                        bump("start_rows_images_pending")
+                    if chunk is None or chunk.permanent_failure:
+                        pending.clear()
+                        break
+                    if not chunk.ready.is_set():
+                        if row == first and hasattr(chunk.ready, "add_callback"):
+                            pending.append(chunk.ready)
+                            continue
+                        break
+                    data = chunk.data
+                    if not data:
+                        pending.clear()
+                        break
+                    row_images.append(data)
+                if len(row_images) != grid.width:
+                    bump("start_rows_images_pending")
+                    if row == first:
                         return None
-                    images.append(data)
+                    # A later missing row must not strand the ready prefix.
+                    stop = row
+                    bump("start_rows_shortened")
+                    break
+                images.extend(row_images)
             colour = tuple(CFG.autoortho.missing_color[:3])
             with self._source_lease(images), _native_build_context(
                 threads=_partial_build_threads(len(images)), priority=PRIORITY_ROW_AHEAD
@@ -18659,11 +18737,12 @@ class Tile(object):
             if future.cancelled() or future.exception() is not None:
                 return None
             data = future.result()
-            if last + 1 == hi or data is None:
+            needed = (last + 1 - lo) * stride
+            if data is None or needed >= len(data):
                 self._drop_start_rows_locked()
-        if data is None:
+        if data is None or needed > len(data):
             return None
-        return data[(first - lo) * stride:(last + 1 - lo) * stride]
+        return data[(first - lo) * stride:needed]
 
     def _run_read_ahead(self, mipmap, row, bytes_per_chunk_row):
         try:
@@ -20750,7 +20829,7 @@ class Tile(object):
             and getattr(self, "_read_starting", False)
             and self._last_wanted_mip in (1, 2)
             and self._last_wanted_mip <= mipmap
-            and self._start_rows is not None
+            and start_warm_state.accepting and start_warm_state.plans
         )
         if start_range:
             # Reads often straddle the previous row. Keep that row intact
@@ -21186,6 +21265,12 @@ class Tile(object):
                 continue
             levels_read |= 1 << mipmap.idx
             overlap_length = overlap_end - overlap_start
+            if (_start_rows_enabled and read_starting and mipmap.idx > 0
+                    and mipmap.retrieved and mipmap.idx in self._file_levels):
+                # The cache has already installed this exact level. A tail
+                # read can cross many such levels in a single request.
+                bump("start_file_levels_ready")
+                continue
             if (
                 overlap_start == mipmap.startpos
                 and overlap_length >= mipmap.length

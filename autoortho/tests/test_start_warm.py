@@ -2015,3 +2015,29 @@ def test_the_glue_withdraws_a_levels_waiting_images(real_tile, monkeypatch):
     assert set(calls) == {(36, 47, "start")}
     assert glue.withdraw(tile, 2, None, 36, 47) == len(chunks) - 1
     assert glue.reading(tile) is False
+
+
+@pytest.mark.parametrize("case", ["active", "no_plan", "closed", "off", "busy", "pressure"])
+def test_start_rows_level_three_requires_ready_images_and_an_open_reader(case):
+    glue = FakeGlue([])
+    warm = _warm(glue, AO_START_ROWS=int(case != "off"))
+    warm.plans = int(case != "no_plan")
+    tile = FakeTile("loading", width_chunks=32, base=4)
+    if case != "closed":
+        glue.read_open.add(tile.id)
+    if case == "busy":
+        glue.busy.add((tile.id, 3))
+    glue.tight = case == "pressure"
+    warm.on_level_read(tile, 2, built=False, whole=False, priority=0)
+    warm.run_once()
+    assert not glue.jobs
+    requests = list(glue.requests)
+    tile.settle(2)
+    tile.settle(3)
+    warm.run_once()
+    assert glue.requests == requests
+    assert [job.level for job in glue.jobs] == ([3] if case == "active" else [])
+    if case == "active":
+        glue.jobs[0].finish()
+        warm.run_once()
+        assert warm.counts["start_levels_built_l3"] == 1

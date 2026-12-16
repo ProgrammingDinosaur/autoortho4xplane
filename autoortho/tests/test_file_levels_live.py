@@ -1310,7 +1310,7 @@ def _start_tile(world, monkeypatch, level, name="start"):
     monkeypatch.setattr(getortho, "flight_is_starting", lambda **kw: True)
     monkeypatch.setattr(getortho, "note_texture_wanted", lambda *a, **kw: None)
     monkeypatch.setattr(getortho, "start_warm_state", SimpleNamespace(
-        accepting=True, on_level_read=lambda *a, **kw: None,
+        accepting=True, plans=1, on_level_read=lambda *a, **kw: None,
     ))
     tile = world.tile(name, target=17)
     tile.refs = 1
@@ -1481,3 +1481,90 @@ def test_start_rows_cancel_queued_work_and_recover_after_submit_failure(world, m
     assert tile.read_dds_bytes(mm.startpos - 128, 65536)
     assert world.counted["start_rows_submit_failed"] == 1
     assert tile._start_rows is None and slots.acquire(blocking=False)
+
+
+def test_start_rows_build_ready_prefix_without_short_live_data(world, monkeypatch):
+    tile, grid, mm, stride = _start_tile(world, monkeypatch, 2)
+    # Three rows fit after row zero. Only row one is ready.
+    later = grid.peek(grid.col, grid.row + 2)
+    later.ready.clear()
+    job = tile._prepare_start_rows(2, mm.startpos + 1)
+    data = job.result(timeout=5)
+    assert len(data) == stride
+    assert world.counted["start_rows_shortened"] == 1
+    assert tile._take_start_rows(2, 1, 2, stride) is None
+    assert tile._start_rows is None
+    job = tile._prepare_start_rows(2, mm.startpos + 1)
+    assert job.result(timeout=5) == data
+    assert tile._take_start_rows(2, 1, 1, stride) == data
+    assert tile._start_rows is None and not world.downloads
+    later.ready.set()
+
+
+@pytest.mark.parametrize("end", ["ready", "reopen", "pressure", "newer", "ended"])
+def test_start_rows_retry_only_the_current_read(world, monkeypatch, end):
+    from concurrent.futures import Future
+    import threading
+
+    tile, grid, mm, stride = _start_tile(world, monkeypatch, 2)
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(getortho, "_start_row_slots", slots)
+
+    def submit(fn, *args):
+        future = Future()
+        future.set_result(fn(*args))
+        return future
+
+    monkeypatch.setattr(getortho, "_get_read_ahead_executor",
+                        lambda: SimpleNamespace(submit=submit))
+    monkeypatch.setattr(getortho, "ram_brake", SimpleNamespace(engaged=False))
+    chunks = [grid.peek(grid.col + i, grid.row + 1) for i in (0, 1)]
+    for chunk in chunks:
+        chunk.ready.clear()
+    tile._prepare_start_rows(2, mm.startpos + 1)
+    assert tile._start_rows is None and tile._start_row_watch is not None
+    assert slots.acquire(blocking=False)
+    slots.release()
+    chunks[0].ready.set()
+    assert tile._start_rows is None
+    newer = None
+    if end == "reopen":
+        tile.prepare_for_reopen()
+    elif end == "pressure":
+        getortho.ram_brake.engaged = True
+    elif end == "newer":
+        newer = tile._prepare_start_rows(2, mm.startpos + stride * 4)
+    elif end == "ended":
+        getortho.start_warm_state.accepting = False
+    chunks[1].ready.set()
+    if end == "ready":
+        assert world.counted["start_rows_retried"] == 1
+        assert len(tile._take_start_rows(2, 1, 3, stride)) == 3 * stride
+    elif end == "newer":
+        assert newer and tile._start_rows[-1] is newer
+        tile._drop_start_rows()
+    else:
+        assert tile._start_rows is None
+    assert not world.downloads
+    assert slots.acquire(blocking=False)
+
+
+def test_start_rows_do_not_stage_before_the_first_plan(world, monkeypatch):
+    tile, grid, mm, stride = _start_tile(world, monkeypatch, 2)
+    getortho.start_warm_state.plans = 0
+    assert tile.read_dds_bytes(mm.startpos - 128, 65536)
+    assert tile._start_rows is None and tile._start_row_watch is None
+    assert not world.counted.get("start_rows_submitted_l2")
+
+
+def test_start_rows_installed_tail_keeps_saved_bytes(world, monkeypatch):
+    saved = world.tile("tail", target=17)
+    assert saved.build_level_in_background(3, thread_cap=2) == BUILT
+    tile, _, _, _ = _start_tile(world, monkeypatch, 2)
+    assert tile._install_file_levels(3)
+    mm = tile.dds.mipmap_list[3]
+    size = tile.dds.total_size - mm.startpos
+    expected = tile.dds.read_at(mm.startpos, size)
+    assert tile.read_dds_bytes(mm.startpos, size) == expected
+    assert world.counted["start_file_levels_ready"] == len(tile.dds.mipmap_list) - 3
+    assert not world.downloads

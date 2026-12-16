@@ -410,6 +410,7 @@ class WarmSettings:
         self.live_lane = _flag("AO_START_WARM_LIVE", True, environ)
         self.prepare = _flag("AO_START_WARM_PREPARE", True, environ)
         self.whole_levels = _flag("AO_START_WARM_WHOLE", True, environ)
+        self.start_rows = _flag("AO_START_ROWS", False, environ)
         self.read_levels = _flag("AO_START_WARM_READS", True, environ)
         self.idle_warm = _flag("AO_START_IDLE_WARM", False, environ)
         self.idle_selective = _flag("AO_START_IDLE_SELECTIVE", False, environ)
@@ -1709,7 +1710,16 @@ class StartWarm:
                 self._repoll(step)
             if step.left > 0:
                 return
-            if not whole or glue.at_hand(tile, level):
+            # After a fine read the next small level is consumed whole.
+            # Use the existing light job limit and only its own resident
+            # images. No extra requests, and no plan on a fresh airborne
+            # connection means no speculative work there.
+            tail = (
+                s.start_rows and self.plans and s.whole_levels and read
+                and level == RING_LEVEL and item.read_levels.intersection((1, 2))
+                and not state.tight and glue.reading(tile)
+            )
+            if not (whole or tail) or glue.at_hand(tile, level):
                 self._forget(step)
                 return
             if building:

@@ -13,6 +13,7 @@ from autoortho import getortho
 @pytest.fixture
 def released(monkeypatch):
     calls = []
+    monkeypatch.setattr(getortho, "_compact_native_teams", False)
     native = types.SimpleNamespace(
         release_thread_team=lambda: calls.append(threading.get_ident()) or True
     )
@@ -139,3 +140,17 @@ def test_a_capped_build_gets_at_most_its_cap(monkeypatch):
         assert threads == 2
     with getortho._native_build_context(cap=100) as threads:
         assert threads == 4  # the default share, half the budget
+
+
+def test_compact_teams_limit_retention_without_limiting_active_builds(released, monkeypatch):
+    monkeypatch.setattr(getortho, "_compact_native_teams", True)
+    for _ in range(2):
+        _build_on_new_thread(3)
+    assert getortho._native_team_kept == 4 and not released
+    with getortho._native_build_context(threads=3) as granted:
+        assert granted == 3
+    assert released == [threading.get_ident()]
+    assert getortho._native_team_kept == 4
+    getortho._native_team_mine.always_keep = True
+    getortho._settle_native_team(3)
+    assert getortho._native_team_kept == 6
