@@ -6,7 +6,9 @@ Date: 2026-12-09. **Status: the first round of pieces was built and replayed on
 regressions it showed were fixed ("The replay of 2026-12-14"). On 2026-12-15 ref1 ran on
 three corrected versions and on OrthoStreamXP 2.2.1, the version to beat from then on:
 ahead on every row but disk reads, downloads and the loading screen ("The night and day of
-2026-12-15"). Fixes for them are in R6 (`c9333f5d`); ref1 on R6 is next, then heli1.**
+2026-12-15"). R6 (`c9333f5d`) had short replays. R7 (`6499f265`) adds the download
+experiment below. On cold ref1 it leads on downloads and loading. Reads and
+writes to disk remain behind. See “Cold ref1 on R7” and “Why the disk rows moved”.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -938,6 +940,144 @@ Further pieces, sized from the same analysis and not built: the ZL13 base images
 of the database's write-ahead log (0.57 GiB less written, 0.5 to 0.7 GiB less read);
 levels of a cache file loaded only when read; downloads spread over Bing's host names,
 which first needs the user's check that they serve the same imagery.
+
+## R7 download experiment, 2026-12-15
+
+The next full ref1 ran on R7 (`6499f265`). R6 remains available as a control if
+a result regresses. Both use the same balanced policy, zoom settings, native
+library and tight prefetch switches. The idle warm stays optional.
+
+### Which downloads can change
+
+R5's last logged settlement classified 351,023,886 bytes in 19,868 images as
+finer than the level used. Full-detail prefetch accounted for 12,681 of these
+images, paging for 5,443 and startup for 1,744. Another 94,373,799 bytes in
+5,348 images were on unread textures, including 3,916 from terrain preparation.
+The prefetch ledger's 22,699 outstanding or unread requests measure a different
+population. They cannot be added to these figures or treated as a byte saving.
+Settlement can also precede later use. R7's `AO_DL_LEVEL_STATS` breaks down
+unwanted bytes by class, source and level to help explain the next result.
+
+### Changes under test
+
+- `AO_START_IDLE_SELECTIVE` keeps level 3 throughout the idle warm. It asks for
+  the last three rows of level 2 only inside that level's predicted range plus
+  28 km for uncertainty in the position inferred from scenery files. R6's
+  position error on ref1 was 24.6 km. The focused and live paths are unchanged.
+- `AO_PAGING_ADAPTIVE` with tight paging, an active builder and the DDS cache
+  keeps the measured rings. It limits distant level-0 guesses on slow, turning
+  or grazing paths. On a steady crossing the first level-1 request may arrive
+  before level 0 enters the plan. Allow two planning cycles for a complete
+  build, recheck the file each cycle, and fall back to the level-1 request at
+  28 seconds of predicted lead if the file is still missing.
+- The same switch allows one velocity candidate to retain up to 1,024 images
+  across batches for a complete 8,192-pixel texture. The usual pool holds at
+  most 512. The byte and queue limits still apply. The candidate skips row
+  writes while reserved and releases the reservation with its lease.
+
+### Offline check
+
+At five-second intervals, project the recorded track straight ahead with a
+90-second lead, the measured ring constant of 3,690.5 and loaded textures
+only. Count a level as used on its first read at that level or finer.
+
+| Trace | First level-1 requests deferred | Of these, later read at level 0 | Unused level-0 plans removed | Previously timely plans lost | Leads cut below 20 s |
+|---|---:|---:|---:|---:|---:|
+| ref1 | 139 | 135 | 10 of 26 | 0 | 7 |
+| heli1 | 0 | 0 | 6 of 7 | 0 | 0 |
+
+The removed plans cover 9,472 and 4,608 potential images. A plan can be
+cancelled, cached or only partly downloaded. Only the timed replay measures
+bytes, waits and the effect of queue and build contention.
+
+### Tests and short replays
+
+The 196-file Windows run passed 3,548 tests and skipped 58. All 73 failures
+and 18 errors matched R6 by name. The older list misses two collection errors
+in test_aoconfig and test_qt_ui, also reproduced on R5. The raw harness
+includes six log messages from the crash collector. The 58 files run before
+the final timing adjustment gave the same results on repeat. Linux passed
+938 tests and skipped three across 29 files. On both platforms each test
+file ran separately with a scratch home.
+
+Smoke completed 7,671 reads without errors, with 11.2 seconds total wait
+and a maximum of 295 ms. The three versions took turns on one idle PC
+(15:48 to 16:12 local). All nine finished 9,098 reads without errors.
+One earlier attempt stopped at the idle check before reading anything.
+
+| Version | Wait per run, s | Mean, s | Reads over 1 s | Disk reads, decimal GB | Downloads, decimal GB |
+|---|---|---:|---:|---|---|
+| R7 selective idle warm | 27.8 / 28.9 / 29.3 | 28.6 | 0 | 0.79–0.81 | 0.529 |
+| R6 idle warm | 28.4 / 30.6 / 30.3 | 29.8 | 0 | 0.86–0.87 | 0.585–0.586 |
+| OrthoStreamXP 2.2.1 | 48.0 / 45.9 / 74.2 | 56.0 | 16 | 0.57–0.68 | unavailable |
+
+R7 asked for 8,904 images in the gap, down from 11,984. The new warm saved
+56 MB per load against R6. The speed of 2.2.1 varied considerably, so keep
+its earlier full-flight target for the release decision.
+
+### Cold ref1 on R7, 16:13 to 18:17 local
+
+One run each. The R5 and 2.2.1 full flights are earlier runs from the same
+day. Only the short comparison above ran back to back. R7 used
+`AO_PAGING_TIGHT`, `AO_CORRIDOR_DROP_REST`, `AO_START_IDLE_WARM`,
+`AO_START_IDLE_SELECTIVE`, `AO_PAGING_ADAPTIVE` and `AO_DL_LEVEL_STATS`,
+each set to 1. The harness accepted the run and the app stopped cleanly.
+
+| Row | R5 | R7 | 2.2.1 | R7 against 2.2.1 |
+|---|---:|---:|---:|---|
+| Reads / errors | 75,277 / 0 | 75,277 / 0 | 75,277 / 0 | level |
+| Processor time, s | 1,413 | 1,416 | 2,154 | ahead |
+| Memory median / peak, GiB | 1.76 / 2.30 | 2.10 / 3.08 | 2.19 / 3.80 | ahead |
+| Written, GiB | 18.5 | 20.3 | 20.1 | behind |
+| Read, GiB | 19.7 | 47.0 | 19.0 | behind |
+| Downloaded, decimal GB | 9.75 | 9.29 | 9.48 | ahead |
+| Wait total, s | 176 | 74.1 | 1,115 | ahead |
+| Loading, s | 65 | 30.4 | 35 | ahead |
+| In flight, s | 111 | 43.7 | 1,081 | ahead |
+| In flight over 1 s | 2 | 4 | 74 | ahead |
+| Read p50 / p95 / p99, ms | 0.13 / 3.23 / 33.91 | 0.12 / 0.60 / 7.00 | 0.34 / 18.54 / 373.86 | ahead |
+| Slowest read, s | 5.73 | 6.02 | 6.44 | ahead |
+| Unread opens p95, ms | 0.529 | 0.550 | 0.791 | ahead |
+| Wanted level missing | 0 of 346 | 0 of 212 | 4 of 13,326 | coverage differs |
+
+The 2.2.1 download total combines 6.47 GB ahead and 3.01 GB from reads.
+AutoOrtho's last row covers Python responses only. The separate counter
+`read_served_standin_near` counted four in R5 and four in R7. Two R7 flight
+reads took just over six seconds. The overall wait fell, but long flight
+reads and memory increased against R5.
+
+### Why the disk rows moved
+
+R7 completed 281 streaming builds against 22 on R5. All had zero fallbacks
+and zero missing images. Of the 262 large ones, 154 already had levels 1 and
+coarser saved. The other 108 already had levels 2 and coarser. The 108
+missing level-1 grids match the size of the observed drop in paging
+downloads at zoom 16, from 114,528 to 86,880 images. Downloads classified
+as too fine actually rose from 351 to 410 MB, so a fall in that category
+cannot explain the win.
+
+| Read component, GiB | R5 | R7 |
+|---|---:|---:|
+| Native reads served from files | 11.60 | 22.97 |
+| Live tile level reads from files | 4.60 | 1.25 |
+| Two passes over completed staged files, estimated | 0.58 | 22.23 |
+| Remainder | 2.95 | 0.52 |
+| Process read total | 19.74 | 46.97 |
+
+The first two are application counters. The staging estimate uses the
+logged grid sizes, BC1 and two complete file reads, one in
+`BackgroundDDSBuilder._manifest_rows_for_file` and another in
+`DynamicDDSCache._store_from_file`. These are process I/O bytes,
+which can include OS cache hits. Removing both staging reads alone would
+still leave about 24.7 GiB. Full-file replacement also rewrites about
+1.9 GiB of already present coarser levels. The in-place completion count
+fell from 276 to 26.
+
+Keep R7 frozen. The next experiment should leave level 0 with the live
+builder, keep its source images until it is saved, and build only a missing
+level 1 from exact images already held. Check that neither duplicate
+downloads nor six-second waits rise. Hold defaults and heli1 until the
+disk rows and the previous leads have been verified on another full flight.
 
 ## Feasibility
 
