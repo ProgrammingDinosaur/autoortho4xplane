@@ -13,9 +13,10 @@ Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.
 R9c (`25c64541`) fixed early-row admission and completed cold ref1 on 2026-12-16.
 All original performance rows lead the saved 2.2.1 run. Quality counts
 have different coverage. R10 analysis found repeat waits on levels 1 and 2
-and reproduced excess native threads. R10a and R10b are built and tested
-locally. All three targets await replay measurements.**
-See [R10a and R10b local checks](#r10a-and-r10b-local-checks).
+and reproduced excess native threads. R10b led the three short-run
+medians against 2.2.1, with limited margin against the earlier full
+flight. Stopped before ref1.**
+See [R10 short replays](#r10-short-replays-on-2026-12-16).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1535,7 +1536,7 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 
 ## R10 investigation and proposed work
 
-*2026-12-16. R10a and R10b built locally. Timed runs on hold.* Keep R9c
+*2026-12-16. R10 short replays complete. Full ref1 on hold.* Keep R9c
 (`25c64541`, selective idle warm, promotion, early rows and idle buffer
 release on, late tracing off) as the control. No defaults have changed.
 These three targets use the saved 2.2.1 flight. Repeat adjacent runs
@@ -1659,9 +1660,8 @@ scratch home. Neither test replays a flight.
 
 ### R10a and R10b local checks
 
-*2026-12-16. Built locally on `merge-r2`. Timed runs are on hold.*
-R9c remains the last measured candidate. None of the three targets above
-has a new replay measurement. Reserve ref1 for the final candidate.
+*2026-12-16. Built locally on `merge-r2`. Short replay results follow.*
+R9c remains the last candidate with a full flight.
 
 **R10a (`31467c64`).** Seven DDS entry points now carry the requested
 cap into composition, reduction and fallback compression. Each parallel
@@ -1744,7 +1744,7 @@ Count both to catch any shift of work onto the first read. The script
 reproduced the R9c totals and matched the operations in saved short runs
 of both products. Resource totals refer to each result's full duration.
 
-**Next timed checks when the user confirms an idle PC.** Use R9c's
+**Short replay protocol.** Use R9c's
 `TIGHT` and `IDLE` settings from `p12/run_p12c.py`, including promotion,
 early rows and idle buffer release, with late tracing off. Explicitly set
 `AO_START_ROWS=0` for R9c and R10a and `AO_START_ROWS=1` for R10b.
@@ -1755,6 +1755,123 @@ peak threads after the loading burst, the 520 follow-ups, first reads,
 errors, imagery, total wait, CPU, memory, disk and network costs. Check
 the seeded approach before the final flight. Choose R10c changes from
 measured misses and remaining pools. Keep defaults unchanged until agreed.
+
+### R10 short replays on 2026-12-16
+
+*15:05 to 16:01 local. Stopped before ref1 at the user's request.*
+R10b is the strongest short-run candidate. R9c is still the last full
+flight. Treat the three full-flight targets as open.
+
+The bench checked for an idle PC before each run. R9c, R10a and R10b
+used the same settings as above, including selective warm-up. Only R10b
+enabled `AO_START_ROWS`. R10a and R10b used the rebuilt DLL. The competing
+release was still 2.2.1 at Ultra. A fresh cache was used for every smoke
+and loading run. Each short trace matched on requested paths, times,
+offsets, lengths and byte counts across builds. All 135,187 reads in 17
+completed runs had zero read or scenery errors. Other load averaged
+0.38 to 0.80 cores per run, below the bench limit of one.
+
+| Smoke, 7,671 reads | Wait, s | p99, ms | Over 100 ms | Max, ms | CPU, s | Median threads |
+|---|---:|---:|---:|---:|---:|---:|
+| R9c | 10.748 | 28.84 | 31 | 233 | 97.4 | 155 |
+| R10a | 10.171 | 27.37 | 27 | 302 | 80.5 | 126 |
+| R10b | 6.639 | 12.80 | 11 | 257 | 81.1 | 126 |
+
+R10b used all 76 staged rows on smoke. All three passed the screen for
+errors and reads over a second. Smoke covers only part of the burst.
+
+#### Three alternating cold loading rounds
+
+Each round contains 9,098 reads per build. Order was R9c, R10a, R10b,
+2.2.1, then R10b, 2.2.1, R10a, R9c, then R10a, R9c, 2.2.1, R10b.
+In round two a separate 2.2.1 launch entered setup before mounting.
+The app and harness were looking in different profile folders. The retry
+used one scratch folder for both. Only the completed retry is counted.
+The first round's slow 2.2.1 run remains in the sample. Its first data
+reads took 90.95 s of its 108.55 s of accumulated wait.
+
+| Build | Wait by run, s | p99 by run, ms | Reads over 100 ms | Busiest process median threads |
+|---|---|---|---|---|
+| R9c | 30.90 / 29.91 / 28.81 | 93.36 / 95.80 / 96.52 | 85 / 88 / 88 | 155 / 155 / 155 |
+| R10a | 26.11 / 27.79 / 30.74 | 85.91 / 80.13 / 105.07 | 76 / 70 / 94 | 126 / 126 / 126 |
+| R10b | 19.30 / 19.79 / 19.01 | 32.96 / 30.55 / 34.85 | 38 / 43 / 34 | 126 / 129 / 126 |
+| 2.2.1 | 108.55 / 35.75 / 52.80 | 244.42 / 34.84 / 46.46 | 105 / 41 / 67 | 173 / 183 / 183 |
+
+| Median of the three runs | R9c | R10a | R10b | 2.2.1 |
+|---|---:|---:|---:|---:|
+| Accumulated read wait, s | 29.91 | 27.79 | 19.30 | 52.80 |
+| Loading p99, ms | 95.80 | 85.91 | 32.96 | 46.46 |
+| Reads over 100 ms | 88 | 76 | 38 | 67 |
+| Busiest process median / peak threads | 155 / 273 | 126 / 153 | 126 / 163 | 183 / 364 |
+| Whole process tree median threads | 223 | 194 | 194 | 183 |
+| CPU, s | 103.9 | 84.4 | 83.4 | 156.9 |
+| Median / peak memory, GiB | 1.098 / 2.171 | 1.092 / 1.991 | 1.094 / 2.277 | 1.191 / 3.891 |
+| Read / written, decimal GB | 0.794 / 1.357 | 0.803 / 1.353 | 0.794 / 1.356 | 0.656 / 0.962 |
+| Downloaded, decimal GB | 0.5293 | 0.5289 | 0.5289 | 0.4310 |
+| First data reads on 53 textures, s | 6.467 | 6.975 | 6.996 | 12.923 |
+| Their 520 follow-ups, s | 14.062 | 12.267 | 3.798 | 0.194 |
+| Their follow-ups over 100 ms | 56 | 42 | 6 | 0 |
+
+Wait sums concurrent read durations. Downloads use AutoOrtho's
+`bytes_dl` and the competitor's flight report `Bytes`. Resource totals
+cover loading only. Zero stand-ins were reported in the classified
+reads. The products have different classification coverage.
+
+**Decision.** Retain the R10a thread correction and take R10b forward
+for loading. R10a cut CPU and threads, but had 76 slow reads at the
+median. R10b cut that to 38. The 53 first reads took 0.529 s longer
+than R9c at the median while the 520 follow-ups saved 10.264 s.
+R10b consumed 271 / 223 / 221 staged rows, all it prepared. It found
+images pending on 32 / 37 / 30 attempts. R10b led today's 2.2.1
+medians on the three targets. It lost round two on slow reads, 43 to 41.
+Loading still cost more I/O, downloads and total process-tree threads.
+Peak memory rose 0.106 GiB against R9c.
+
+#### Seeded approach and remaining risks
+
+Separate caches started with identical levels 1 to 13 of the same 23
+textures as the R9c test. Each built ten full textures and retained all
+23 sets of lower levels byte for byte, with no healing flags.
+
+| Approach, 1,499 reads each | R9c | R10b |
+|---|---:|---:|
+| Wait, s | 6.168 | 4.935 |
+| p99 / max, ms | 77.95 / 146.05 | 61.66 / 160.88 |
+| Reads over 100 ms | 11 | 5 |
+| Busiest process median threads | 164 | 144 |
+| CPU, s | 78.44 | 67.45 |
+| Peak memory, GiB | 1.275 | 1.323 |
+| Downloaded, MB | 554.05 | 567.94 |
+
+One pair cannot isolate the cause. Although the trace starts in flight,
+the application starts fresh. R10b prepared 22 rows during startup,
+used zero and counted nine late lookups. Check this startup interval
+before attributing any approach gain to staging.
+
+**Before ref1.** The saved 2.2.1 flight had 37 loading reads over
+100 ms and p99 of 25.713 ms. Only one R10b run beat 37 and none beat
+25.713. At least 15 / 16 / 25 reads must move below 25.713 ms in these
+runs to beat that p99. The worker ended loading at 143 / 146 / 143
+threads and the approach median was 144. The full-flight goal is 143
+or fewer. A short-run median cannot establish it.
+
+A focused R10c experiment is warranted for margin. Across R10b's runs,
+81 of the targeted follow-ups reached 25.713 ms. Of these, 32 were at
+the first level-2 row crossings (offsets 42,172,416 and 42,369,024),
+including 17 of the 19 over 100 ms. Another 38 were at the transitions
+to coarser levels (44,040,192 and 10,485,760). Test earlier preparation
+of just the next needed rows when some images are still missing. Check
+coarser-level readiness separately. Use level geometry, never hard-code
+trace offsets. Even removing all wait at these four positions leaves
+26.21 ms p99 in round three. Measure first data reads too. They account
+for 88 of the 115 loading reads over 100 ms across the three runs.
+Check retained helpers and the total thread count after the burst.
+Repeat smoke and short comparisons after changes. Reserve full ref1
+for the approved candidate and idle window. No defaults changed.
+
+Under the bench root, see `p13/short.py`, `p13/short-results.csv`,
+`p13/load.csv`, `p13/verify.txt` and `p13/offsets.txt`. The three short
+scenarios are the only ones in this bench.
 
 ## Feasibility
 
