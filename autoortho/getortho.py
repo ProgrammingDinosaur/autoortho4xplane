@@ -12632,6 +12632,7 @@ class BackgroundDDSBuilder:
         """Wrapper for _build_tile_dds that handles exceptions and stats."""
         tile = request.tile
         deferred = False
+        level1_only = False
         success = False
         try:
             if is_shutdown_requested():
@@ -12655,6 +12656,9 @@ class BackgroundDDSBuilder:
                 tile._get_chunk_grid(tile.max_zoom).ensure_all()
                 if not self._target_is_exact(tile):
                     bump("degraded_dds_builds_rejected")
+                    return
+                if _env_switch("AO_PAGING_LEVEL1_ONLY") and self._try_prefetch_level1(tile):
+                    level1_only = success = True
                     return
             self._build_tile_dds(tile)
             success = bool(
@@ -12709,7 +12713,7 @@ class BackgroundDDSBuilder:
                     self._requests.pop(tile.id, None)
                     request.state = _DDSBuildState.CANCELLED
                 deferred = False
-            if success:
+            if success and not level1_only:
                 tile._predictive_complete_at = time.monotonic()
             if not deferred:
                 self._notify_build_callbacks(request, success)
@@ -12743,7 +12747,85 @@ class BackgroundDDSBuilder:
             dds_bytes = dds_file.read()
         return cls._manifest_rows_for_dds(tile, dds_bytes, sources)
     
-    def _try_streaming_prefetch_build(self, tile, tile_id: str, build_start: float) -> bool:
+    def _try_prefetch_level1(self, tile):
+        """Leave level 0 in the image store for a live build (R8).
+
+        Only for complete grids of full-detail images on the adaptive path.
+        A partial success must never advertise a complete DDS to a reader.
+        """
+        cache = self._dds_cache
+        if (cache is None or not _persist_partial_dds or not _partial_direct_reads()
+                or not _env_switch("AO_PAGING_ADAPTIVE") or not _paging_tight()
+                or not getattr(CFG.autoortho, "streaming_builder_enabled", True)
+                or getattr(tile, "_is_live", False) or tile.dds is None
+                or tile.chunks_per_row * tile.chunks_per_col <= 512):
+            return False
+        _, first = cache.held_levels(
+            tile.row, tile.col, tile.maptype, tile.tilename_zoom,
+            tile.max_zoom, tile.dds.total_size,
+        )
+        if first == 1:
+            bump("prefetch_level1_already_saved")
+            return True
+        if first != 2:
+            return False
+        return self._try_streaming_prefetch_build(
+            tile, tile.id, time.monotonic(), level1_only=True
+        )
+
+    def _store_prefetch_level1(self, tile, builder):
+        """Extract only level 1 from a verified native build in a pooled buffer."""
+        dds = tile.dds
+        pool = _get_dds_buffer_pool()
+        if pool is None or dds is None:
+            return False
+        try:
+            buffer, slot = pool.acquire(timeout=0.1, priority=PRIORITY_PREFETCH)
+        except TimeoutError:
+            return False
+        try:
+            mm = dds.mipmap_list[1]
+            if len(buffer) < mm.endpos:
+                return False
+            with _native_build_context(priority=PRIORITY_PREFETCH) as threads:
+                result = builder.finalize(buffer, max_threads=threads)
+            if not result.success or not mm.endpos <= result.bytes_written <= len(buffer):
+                return False
+            status = builder.get_status()
+            if (status["chunks_decoded"] != tile.chunks_per_row * tile.chunks_per_col
+                    or status["chunks_failed"] or status["chunks_fallback"]
+                    or status["chunks_missing"]):
+                bump("prefetch_level1_rejected")
+                return False
+            data = bytes(buffer[mm.startpos:mm.endpos])
+        finally:
+            pool.release(slot)
+
+        _defer_background_build_if_live(tile)
+        if tile._closed or tile._is_live or tile.dds is not dds:
+            return False
+        cache = self._dds_cache
+        if not cache.store_incremental(
+            tile.id, tile.max_zoom, tile.row, tile.col, tile.maptype,
+            tile.tilename_zoom, dds.header.getvalue(), dds.total_size,
+            dds.width, dds.height, dds.mipMapCount,
+            {1: data}, {1: (mm.startpos, mm.length)},
+        ):
+            return False
+        # A concurrent eviction can leave the new level alone in a skeleton.
+        # Do not consume any images until the whole coarse run is readable.
+        _, first = cache.held_levels(
+            tile.row, tile.col, tile.maptype, tile.tilename_zoom,
+            tile.max_zoom, dds.total_size,
+        )
+        if first not in (0, 1):
+            return False
+        _consume_saved_level_images(tile, (1,))
+        bump("prefetch_level1_saved")
+        return True
+
+    def _try_streaming_prefetch_build(self, tile, tile_id: str, build_start: float,
+                                      *, level1_only=False) -> bool:
         """
         Build DDS for prefetch using streaming builder with fallback support.
         
@@ -12856,6 +12938,12 @@ class BackgroundDDSBuilder:
             if ready_chunks:
                 builder.add_chunks_batch_nocopy(ready_chunks, jpeg_refs_for_nocopy)
             
+            if level1_only:
+                _defer_background_build_if_live(tile)
+                if pending_indices or tile._is_live:
+                    return False
+                return self._store_prefetch_level1(tile, builder)
+
             # Phase 2: Process remaining chunks with transition handling
             # Key difference from live: NO initial time budget, but may get one on transition
             # The tile budget only advances during X-Plane reads, so this

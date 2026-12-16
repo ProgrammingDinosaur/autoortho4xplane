@@ -268,8 +268,8 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(getortho, "dynamic_dds_cache", cache)
     tiles = []
 
-    def tile(name):
-        t = getortho.Tile(COL, ROW, "BI", ZOOM, cache_dir=str(tmp_path / name), max_zoom=ZOOM)
+    def tile(name, target=ZOOM):
+        t = getortho.Tile(COL, ROW, "BI", ZOOM, cache_dir=str(tmp_path / name), max_zoom=target)
         tiles.append(t)
         return t
 
@@ -1085,3 +1085,119 @@ def test_the_switches_are_on_by_default_and_each_turns_the_later_ones_off(tmp_pa
     # Images are consumed only while something reads the file's levels.
     assert _switch_state(tmp_path, AO_FILE_LEVEL_FALLBACKS="0") == "True False False"
     assert _switch_state(tmp_path, AO_FILE_LEVELS="off") == "False False False"
+
+
+@pytest.fixture
+def large_prefetch(world, monkeypatch, tmp_path):
+    """R7's 32 by 32 grid, all the full-detail images already downloaded."""
+    native = getortho._get_native_dds()
+    monkeypatch.setenv("AO_PAGING_LEVEL1_ONLY", "1")
+    monkeypatch.setenv("AO_PAGING_TIGHT", "1")
+    monkeypatch.setenv("AO_PAGING_ADAPTIVE", "1")
+    monkeypatch.setattr(getortho, "_partial_direct_reads", lambda: True)
+    monkeypatch.setattr(getortho, "_defer_background_build_if_live", lambda tile=None: None)
+    monkeypatch.setattr(getortho, "is_shutdown_requested", lambda: False)
+    monkeypatch.setattr(getortho.CFG.autoortho, "streaming_builder_enabled", True, raising=False)
+    pool = native.DDSBufferPool(buffer_size=native.DDSBufferPool.SIZE_8192x8192_BC1, pool_size=1)
+    monkeypatch.setattr(getortho, "_get_dds_buffer_pool", lambda: pool)
+    tile = world.tile("large", ZOOM + 1)
+    grid = tile._get_chunk_grid(tile.max_zoom)
+    grid.ensure_all()
+    images = [_jpeg_for(f"prefetch{i}.jpg", tmp_path) for i in range(4)]
+    for i, chunk in enumerate(grid):
+        chunk.data = images[i % len(images)]
+        chunk.ready.set()
+    dds = tile.dds
+    assert len(grid) == 1024
+
+    def store(first):
+        levels = dds.mipmap_list[first:]
+        data = {mm.idx: _level_bytes(mm.idx, mm.length) for mm in levels}
+        assert world.cache.store_incremental(
+            tile.id, tile.max_zoom, ROW, COL, "BI", ZOOM,
+            dds.header.getvalue(), dds.total_size, dds.width, dds.height,
+            dds.mipMapCount, data, {mm.idx: (mm.startpos, mm.length) for mm in levels},
+        )
+        return data
+
+    return tile, getortho.BackgroundDDSBuilder(world.cache), store
+
+
+@pytest.mark.parametrize("first", [1, 2])
+def test_adaptive_prefetch_only_writes_missing_level1(world, large_prefetch, monkeypatch, first):
+    tile, builder, store = large_prefetch
+    before = store(first)
+    writes, complete, consumed = [], [], []
+    save = world.cache.store_incremental
+
+    def counted(*args):
+        writes.append(set(args[-2]))
+        return save(*args)
+
+    monkeypatch.setattr(world.cache, "store_incremental", counted)
+    monkeypatch.setattr(getortho, "_consume_saved_level_images",
+                        lambda tile, levels: consumed.append(levels))
+    monkeypatch.setattr(builder, "_build_tile_dds", lambda tile: pytest.fail("whole build"))
+    request = getortho._DDSBuildRequest(tile, (), 0, exact_target=True, callbacks=[complete.append])
+    builder._build_tile_wrapper(request)
+    assert complete == [True]
+    assert tile._predictive_complete_at is None
+    assert writes == ([] if first == 1 else [{1}])
+    assert consumed == ([] if first == 1 else [(1,)])
+    assert world.cache.finest_level(ROW, COL, "BI", ZOOM, ZOOM + 1) == 1
+    assert not world.cache.contains(tile.id, tile.max_zoom, tile)
+    assert not world.downloads
+    assert all(chunk.data for chunk in tile.chunks[tile.max_zoom])
+    got = world.cache.read_levels(
+        ROW, COL, "BI", ZOOM, ZOOM + 1, tile.dds.total_size,
+        {i: None for i in range(1, len(tile.dds.mipmap_list))},
+    )
+    assert all(got[i] == data for i, data in before.items())
+    assert len(got[1]) == tile.dds.mipmap_list[1].length and any(got[1])
+    assert builder._try_prefetch_level1(tile)
+    assert len(writes) == (first - 1)
+    if first == 2:
+        # Compare the bytes with the original full-file native build.
+        monkeypatch.setattr(getortho, "_consume_saved_level_images", lambda *args: None)
+        assert builder._try_streaming_prefetch_build(tile, tile.id, time.monotonic())
+        assert world.cache.finest_level(ROW, COL, "BI", ZOOM, ZOOM + 1) == 0
+        path, _ = world.cache._paths_for(ROW, COL, "BI", ZOOM, ZOOM + 1)
+        with open(path, "rb") as f:
+            f.seek(tile.dds.mipmap_list[1].startpos)
+            assert f.read(len(got[1])) == got[1]
+
+
+def test_prefetch_level1_rejects_bad_decodes_and_returns_the_buffer(
+    world, large_prefetch, monkeypatch
+):
+    tile, builder, store = large_prefetch
+    store(2)
+    bad = SimpleNamespace(
+        finalize=lambda buffer, max_threads: SimpleNamespace(
+            success=True, bytes_written=tile.dds.total_size - 16),
+        get_status=lambda: dict(chunks_decoded=1023, chunks_failed=1,
+                                chunks_fallback=0, chunks_missing=0),
+    )
+    assert not builder._store_prefetch_level1(tile, bad)
+    assert world.counted["prefetch_level1_rejected"] == 1
+    assert world.cache.finest_level(ROW, COL, "BI", ZOOM, ZOOM + 1) == 2
+    pool = getortho._get_dds_buffer_pool()
+    _, slot = pool.acquire(timeout=0.1)
+    pool.release(slot)
+
+
+def test_level1_only_requires_the_coarser_run_and_adaptive_prefetch(
+    world, large_prefetch, monkeypatch
+):
+    tile, builder, store = large_prefetch
+    assert not builder._try_prefetch_level1(tile)
+    store(3)
+    assert not builder._try_prefetch_level1(tile)
+    store(1)
+    monkeypatch.delenv("AO_PAGING_ADAPTIVE")
+    assert not builder._try_prefetch_level1(tile)
+    monkeypatch.delenv("AO_PAGING_LEVEL1_ONLY")
+    built = []
+    monkeypatch.setattr(builder, "_build_tile_dds", built.append)
+    builder._build_tile_wrapper(getortho._DDSBuildRequest(tile, (), 0, exact_target=True))
+    assert built == [tile]
