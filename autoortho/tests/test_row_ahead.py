@@ -1608,3 +1608,35 @@ def test_row_build_timers_reach_stats_in_batches(counts):
     assert not counts
     getortho._RowBuildTimer("ahead").publish("built")
     assert counts["row_build_ahead_n_built"] == getortho._row_build_counters.every
+
+
+@pytest.mark.parametrize("evict", [False, True])
+def test_live_read_or_eviction_during_imminent_build(scheduler, evict):
+    tile = FakeTile()
+    tile.refs = 0
+    tile.grid.settle_row(0)
+    tile.grid.settle_row(1)
+    tile.gate = threading.Event()
+    job = scheduler.start(tile, 0, priority=100, depth=1, window=2,
+                          reason="imminent", rest_priority=None)
+    try:
+        assert _until(lambda: tile.started)
+        assert not tile.requested and not tile.queued_rest
+        assert not tile._read_ahead_zooms
+        if evict:
+            scheduler.cancel_tile(tile)
+        else:
+            tile.refs = 1
+            assert scheduler.note_read(tile, 0, 0, 0) is None
+            live = scheduler.start(tile, 0, priority=1, first_row=1,
+                                   follow_reads=True, reason="read")
+            assert live is not job
+            assert live.order == list(range(1, 8))
+    finally:
+        tile.gate.set()
+    assert job.wait(3)
+    assert job.end_reason == ("closed" if evict else "adopted")
+    if not evict:
+        assert live.wait(3)
+        assert tile.queued_rest
+    assert not tile._row_ahead_jobs

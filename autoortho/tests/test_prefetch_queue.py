@@ -659,3 +659,39 @@ def test_worker_says_why_it_has_no_flight_position(monkeypatch, caplog):
     getortho._note_flight_state("stale", None, now=getortho._flight_state_reason_logged_at + 1)
     assert caplog.text.count("No flight position") == 1
     assert bumps[-2:] == ["flight_state_stale", "flight_state_stale"]
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_next_row_raises_only_existing_owner_then_live_waiter_inherits(monkeypatch, active):
+    monkeypatch.setattr(getortho, "_imminent_promotion", True)
+    monkeypatch.setattr(getortho, "_prefetch_allowed_for", lambda obj: True)
+    getter = getortho.ChunkGetter(0)
+    grid = SimpleNamespace(col=10, row=20, zoom=17, width=3, height=10,
+                           closed=False, maptype="BI")
+    owner = FakeChunk("10_21_17_BI", prefetch=True, priority=100)
+    cancelled = FakeChunk("11_21_17_BI", prefetch=True, priority=100)
+    far = FakeChunk("10_22_17_BI", prefetch=True, priority=100)
+    waiter = FakeChunk(owner.chunk_id, prefetch=True, priority=100)
+    for chunk in (owner, cancelled, far, waiter):
+        assert getter.submit(chunk)
+    cancelled.cancelled = True
+    calls = []
+    if active:
+        assert getter.prefetch_queue.remove(owner.chunk_id)
+        owner.in_queue, owner.in_flight = False, True
+        owner._broker_request_id = "original"
+    stage = SimpleNamespace(promote=lambda c, p: calls.append((c, p)) or active)
+    monkeypatch.setattr(getter, "_async_stage", stage)
+    assert getter.promote_next_row(grid, 1) == 1
+    assert getter.promote_next_row(grid, 1) == 0
+    assert getter.promote(waiter, 0)
+    assert calls == [(owner, 1), (owner, 0)]
+    assert far.priority == cancelled.priority == 100
+    assert getter._queued_chunk_waiters[owner.chunk_id] == [waiter]
+    assert getter.queue_depths() == {"live": int(not active), "prefetch": 2}
+    owner.data = b"late JPEG"
+    owner.ready.set()
+    getter._settle_chunk(owner, True)
+    assert waiter.ready.is_set() and waiter.data == owner.data
+    assert getter.promote_next_row(grid, 1) == 0
+    assert not getter._queued_chunk_waiters

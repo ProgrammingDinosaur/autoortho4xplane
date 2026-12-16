@@ -503,6 +503,10 @@ class DynamicDDSCache:
         self._maintenance_lock = threading.Lock()
         self._incremental_pending_lock = threading.Lock()
         self._incremental_pending_bytes = 0
+        self._snapshot_bytes = 0
+        self._trace_snapshots = os.environ.get("AO_LATE_READ_TRACE", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
         self._closed = False
         self._scan_complete = threading.Event()
         self._partial_row_queue_limit = max(0, int(partial_row_queue_bytes))
@@ -850,6 +854,27 @@ class DynamicDDSCache:
             mm0_fallback_indices,
             mm0_manifest,
         )
+        if self._trace_snapshots:
+            size = len(snapshot)
+
+            def release():
+                with self._incremental_pending_lock:
+                    self._snapshot_bytes -= size
+
+            def measured_store():
+                try:
+                    if self.store(*args) and on_stored is not None:
+                        self._run_stored_callback(on_stored, tile_id)
+                finally:
+                    release()
+
+            with self._incremental_pending_lock:
+                self._snapshot_bytes += size
+            if self._submit_maintenance(measured_store):
+                return True
+            release()
+            return False
+
         if on_stored is None:
             return self._submit_maintenance(self.store, *args)
 
@@ -4593,6 +4618,7 @@ class DynamicDDSCache:
             "max_size_mb": self._max_size / (1024 * 1024),
             "hit_rate": hit_rate,
             "partial_row_queue_bytes": partial_queue_bytes,
+            "snapshot_bytes": self._snapshot_bytes,
             "partial_row_queue_rows": partial_queue_rows,
             "partial_row_coalesced": partial_coalesced,
             "partial_row_dropped": partial_dropped,

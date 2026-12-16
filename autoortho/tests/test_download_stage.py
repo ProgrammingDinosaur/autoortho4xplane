@@ -1541,3 +1541,40 @@ def test_worker_reload_uses_fresh_legacy_value(tmp_path, monkeypatch):
         "provider_max_in_flight",
         cfg,
     ) == 96
+
+
+def test_trace_keeps_dispatch_and_timeout_history_without_changing_retry(
+    chunk, unanswered, monkeypatch
+):
+    from late_read_trace import LateReadTrace
+
+    registry, clock = unanswered
+    trace = LateReadTrace(clock)
+    monkeypatch.setattr(getortho, "_late_trace", trace)
+    monkeypatch.setattr(getortho, "_imminent_promotion", True)
+    getter, stage = _make_stage(max_outstanding=4)
+    scheduled = []
+    monkeypatch.setattr(stage, "_schedule", lambda delay, *args: scheduled.append(delay))
+    try:
+        request = _prepare(chunk)
+        state = getortho._AsyncDownload(chunk, (), {}, 0, request)
+        chunk._trace_plan = (12, clock() + 20)
+        trace.queued(chunk)
+        for attempt in range(3):
+            assert stage._try_admit(chunk)
+            state.started_at = clock()
+            future = FakeFuture(error=getortho.BrokerTimeoutError("private URL"))
+            future.started_at = clock() + 1
+            clock.now += 14
+            stage._apply_result(state, future)
+            assert stage.outstanding() == 0
+        history = trace.images[chunk.chunk_id]
+        assert len(history) == 3
+        assert history[0][4] - history[0][3] == 1
+        assert history[0][1][0] == 12 and "private" not in repr(history)
+        assert len(scheduled) == 2 and all(delay > 0 for delay in scheduled)
+        assert registry.holds(chunk) and chunk.broker_timeout_count == 3
+        assert chunk.ready.is_set() and chunk.permanent_failure
+        assert len(getter.settled) == 1
+    finally:
+        stage.stop(timeout=2.0)

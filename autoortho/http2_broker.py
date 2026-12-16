@@ -583,6 +583,7 @@ class BrokerFuture:
         "deadline",
         "network_timeout",
         "started",
+        "started_at",
         "_lock",
         "_event",
         "_result",
@@ -607,6 +608,7 @@ class BrokerFuture:
         self.deadline = deadline
         self.network_timeout = max(0.1, float(network_timeout))
         self.started = False
+        self.started_at = None
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._result: Optional[BrokerResponse] = None
@@ -1106,8 +1108,9 @@ class _ClientDispatcher:
                 if future is None or future.started:
                     return
                 future.started = True
+                future.started_at = time.monotonic()
                 future.deadline = (
-                    time.monotonic()
+                    future.started_at
                     + future.network_timeout
                     + CLIENT_TIMEOUT_GRACE_SECONDS
                 )

@@ -28,6 +28,7 @@ except ImportError:
     from prefetch_corridor import deadline_priority
 
 log = logging.getLogger(__name__)
+_TRACE_LATE = os.environ.get("AO_LATE_READ_TRACE", "").strip().lower() in ("1", "true", "yes", "on")
 
 # The coordinator's gauges are published at most this often (performance plan,
 # item 2): every chunk event used to publish nine of them, two summed over
@@ -1438,6 +1439,8 @@ class PrefetchCoordinator:
                 exact_count / logical_length if logical_length else 0.0
             )
         for chunk in chunks:
+            if _TRACE_LATE and not chunk.ready.is_set():
+                chunk._trace_promotion = time.monotonic()
             chunk.priority = 0
             chunk.prefetch = False
         for chunk in retry_chunks:
@@ -1502,6 +1505,11 @@ class PrefetchCoordinator:
             return
         if self._dropped.pop(texture, None) is not None:
             self._metric("prefetch_dropped_then_opened")
+
+    def completed(self, key: PrefetchKey) -> bool:
+        """The coordinator finished this target within the completion TTL."""
+        with self._lock:
+            return key in self._completed
 
     def release_live_tile(self, tile: Any) -> None:
         with self._lock:
@@ -2278,6 +2286,12 @@ class PrefetchCoordinator:
             # already queued keeps the read's label.
             if not (getattr(chunk, "in_queue", False) or getattr(chunk, "in_flight", False)):
                 chunk.fetch_purpose = "sharp"
+                if _TRACE_LATE:
+                    generation = candidate.generations.get(PrefetchSource.VELOCITY)
+                    chunk._trace_plan = (
+                        generation if isinstance(generation, int) else None,
+                        candidate.last_updated_at + candidate.eta_seconds,
+                    )
             status = self.chunk_getter.submit_prefetch(
                 chunk,
                 timeout=(5, 10),

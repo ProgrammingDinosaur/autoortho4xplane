@@ -1201,3 +1201,86 @@ def test_level1_only_requires_the_coarser_run_and_adaptive_prefetch(
     monkeypatch.setattr(builder, "_build_tile_dds", built.append)
     builder._build_tile_wrapper(getortho._DDSBuildRequest(tile, (), 0, exact_target=True))
     assert built == [tile]
+
+
+@pytest.mark.parametrize("end", ["adopted", "turn", "expired", "pressure", "target", "miss", "budget"])
+def test_imminent_rows_stay_exact_and_leave_the_saved_levels_alone(
+    world, large_prefetch, monkeypatch, tmp_path, end
+):
+    import threading
+
+    _, _, store = large_prefetch
+    saved = store(1)
+    if end == "miss":
+        world.missing.add(ZOOM + 1)
+    scheduler = getortho.RowAheadScheduler(workers=1)
+    monkeypatch.setattr(getortho, "row_ahead_scheduler", scheduler)
+    monkeypatch.setattr(getortho, "kept_built_tiles", getortho.level_builder.KeptTiles(
+        max_bytes=1 if end == "budget" else 16 * 1024 * 1024, trim=True))
+    monkeypatch.setattr(getortho, "ram_brake", SimpleNamespace(engaged=False))
+    monkeypatch.setattr(getortho, "is_prefetch_runtime_allowed", lambda **k: True)
+    monkeypatch.setattr(getortho, "_path_track", lambda: 0)
+    tracker = SimpleNamespace(connected=True, data_valid=True, spd=200, turn_rate=0)
+    monkeypatch.setattr(getortho, "datareftracker", tracker)
+    cacher = getortho.TileCacher.__new__(getortho.TileCacher)
+    cacher.cache_dir = str(tmp_path / "early")
+    cacher.tiles, cacher.tc_lock, cacher.enable_cache = OrderedDict(), threading.RLock(), True
+    cacher.min_zoom, cacher.max_zoom_mode, cacher.maptype_override = 0, "fixed", "BI"
+    cacher._get_target_zoom_level = lambda *a, **k: ZOOM + 1
+    cacher.hits = 0
+    prefetch = getortho.SpatialPrefetcher.__new__(getortho.SpatialPrefetcher)
+    prefetch._early, prefetch._tile_cacher, prefetch._corridor_track = None, cacher, 0
+    prefetch._coordinator = SimpleNamespace(make_key=lambda *a: a, completed=lambda k: True)
+    texture = (ROW, COL, "BI", ZOOM)
+    try:
+        prefetch._plan_early([(5, texture)], 10)
+        if end == "budget":
+            assert not cacher.tiles and prefetch._early is None
+            assert not world.downloads and not getortho.kept_built_tiles.excess()
+            return
+        assert prefetch._early is not None
+        _, tile, job, _, _ = prefetch._early
+        assert job.wait(10)
+        assert tile._build_holds == 1
+        assert getortho.level_builder.KeptTiles.is_kept(tile)
+        assert not tile._read_ahead_zooms
+        assert not world.downloads
+        assert not world.counted.get("partial_dds_persistence_queue_bytes")
+        assert len(tile.chunks[tile.max_zoom].materialized()) == 64
+        if end == "miss":
+            assert job.end_reason == "cache_miss"
+            assert not tile._mm0_manifest_rows()
+        else:
+            rows = tile._mm0_manifest_rows()
+            assert set(rows) == {0, 1}, job.outcome
+            assert all(m.is_exact for m in rows.values())
+            assert not tile.dds.mipmap_list[0].retrieved
+        if end == "adopted":
+            assert cacher._open_tile(*texture) is tile
+            for row, manifest in rows.items():
+                mm = tile.dds.mipmap_list[0]
+                size = mm.length // tile.chunks_per_col
+                assert manifest.validate_data(tile.dds.read_at(mm.startpos + row * size, size))
+            assert tile._get_mipmap_build_coordinator(0).uncovered_span(0, 1) is None
+        elif end == "turn":
+            tracker.turn_rate = 1
+        elif end == "pressure":
+            cacher._memory_tight = True
+        elif end == "target":
+            cacher._get_target_zoom_level = lambda *a, **k: ZOOM
+        prefetch._check_early(18 if end == "expired" else 11)
+        assert prefetch._early is None and tile._build_holds == 0
+        assert not getortho.level_builder.KeptTiles.is_kept(tile)
+        assert bool(cacher.tiles) == (end == "adopted")
+        assert not world.downloads
+        assert world.cache.read_levels(
+            ROW, COL, "BI", ZOOM, ZOOM + 1, large_prefetch[0].dds.total_size,
+            {level: None for level in saved},
+        ) == saved
+    finally:
+        if prefetch._early:
+            prefetch._end_early("shutdown", wait=True)
+        scheduler.stop()
+        for tile in cacher.tiles.values():
+            tile.refs = 0
+            tile.close()
