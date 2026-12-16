@@ -10,7 +10,9 @@ ahead on every row but disk reads, downloads and the loading screen ("The night 
 experiment below. On cold ref1 it leads on downloads and loading. Reads and
 writes to disk were behind on R7. R8 (`b35fa0ff`) moved both ahead on cold ref1.
 Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.
-R9 (`dd256065`) passed local checks against the existing baseline. Smoke passed for startup correctness. Flight validation is pending.**
+R9c (`25c64541`) fixed early-row admission and completed cold ref1 on 2026-12-16.
+All original performance rows lead the saved 2.2.1 run. Loading outliers
+remain higher and quality counts have different coverage.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1295,13 +1297,129 @@ wanted-level reads was level 0. The results give no verdict on the five
 textures from the R8 flight. See `p12/smoke-comparison-20261216.txt` and
 `p12/smoke-late-20261216.csv` in the bench folder.
 
-Next, compare control and trace-only runs for overhead and prepare the
-approach sample with verified partial levels. Isolate promotion, early
-rows and memory release on that sample before cold ref1.
+### R9c variation and cold ref1 on 2026-12-16
+
+The first R9 smoke used 7.562 s more CPU than R8. Download brokers accounted
+for 5.985 s (79%), the mount worker 1.609 s and the parent −0.032 s.
+Across the brokers, mean HTTP time rose from 22.60 to 67.01 ms for
+30,596 and 30,604 requests respectively. Elapsed HTTP time and broker CPU
+rose together. This pair cannot establish which part of the change came
+from the server, dispatch timing or the code.
+
+At 09:56 to 10:08 local, four runs on `dd256065` used control, trace only,
+trace only, control in that order. The other three experiments were off.
+Mean CPU rose from 97.125 to 97.945 s (+0.84%) with tracing. Mean wait
+went from 10.653 to 10.646 s. Control peaks were 2,205 and 2,289 MiB.
+Trace peaks were 2,356 and 2,288 MiB. The original CPU gap did not repeat.
+There is too much spread to assign a precise overhead to tracing.
+
+#### Reproducing and fixing the cache problem
+
+A recorded approach with scenery activity used separate scratch caches.
+Each started with the same verified lower levels (1 through 13) of 23
+R8 textures, inserted through the incremental store. On the first pair,
+R9 built two rows but dropped the job under pressure and refused five
+others. The reservation could be rejected before the cache had tried to
+free older entries. Commit `25c64541` gives the imminent pair the newest
+rank and runs the regular trim before refusal or cancellation. The limit
+stays at 256 MiB. Active readers, busy builds and the RAM brake still
+take precedence. Retry policy and shipped defaults are unchanged.
+
+The 152 focused Windows tests passed. Across 197 Windows files, 3,577
+passed and 58 skipped. The 73 failures and 18 errors match the verified
+R9 baseline by name, including the two collection errors omitted from the
+old list. Linux passed 1,232 tests in 39 files with five skips. See
+`tools/out/tests-r9c-verified.txt`, `tools/out/names-r9c-pytest.txt` and
+`nopen/linux-r9c-prepared.txt` under the bench root.
+
+The frozen `autoortho-p12c` used the local 1.4.0 native library. Smoke,
+the approach and ref1 used R8's seven switches including selective idle
+warm, plus `AO_IMMINENT_PROMOTION`, `AO_EARLY_ROWS` and
+`AO_RELEASE_IDLE_BUFFERS`. `AO_LATE_READ_TRACE=0` kept the optional
+diagnostic out of scoring. DEBUG logging and the normal read trace stayed
+on. The smoke control used the same code with all four R9 switches off.
+
+| Back-to-back short runs | Reads | CPU, s | Wait, s | Max, ms | Downloads, MB |
+|---|---:|---:|---:|---:|---:|
+| Smoke control | 7,671 | 101.45 | 10.587 | 268 | 523.51 |
+| Smoke R9c | 7,671 | 97.17 | 10.444 | 237 | 523.65 |
+| Approach R9c | 1,499 | 78.25 | 4.937 | 177 | 537.68 |
+| Approach R8 | 1,499 | 74.98 | 5.196 | 233 | 561.15 |
+
+All four runs had zero read and scenery errors. Smoke peak rose from
+2,163 to 2,323 MiB and median from 1,109 to 1,111 MiB. Smoke did not
+exercise early rows. On approach, all three R9c jobs built both rows and
+were adopted without pressure drops or refusals. Both versions completed
+ten textures. R9c preserved all 23 lower-level hashes. One R8 texture
+(`28768_14496`) had different lower levels after replay. Its
+metadata listed every level and no healing flag. The paired initial
+manifests matched. The approach results cover the combined switches only.
+
+#### Full replay
+
+Cold ref1 ran 10:50 to 12:54 local. All 9,098 loading and 66,179 flight
+reads completed with zero read or scenery errors. Average other load was
+0.14 cores. The comparison uses saved R8 and OrthoStreamXP 2.2.1 flights
+from December 15. Each is a single run at a different time. Use these as
+reference values pending adjacent repeats. The latest release check on
+December 16 still gave 2.2.1.
+
+| Measurement | R8 | R9c | 2.2.1 |
+|---|---:|---:|---:|
+| CPU, s | 1,486 | 1,443 | 2,154 |
+| Median / peak working set, GiB | 2.194 / 2.453 | 1.959 / 2.202 | 2.191 / 3.798 |
+| Read / written, GiB | 18.306 / 18.665 | 18.078 / 18.409 | 19.015 / 20.077 |
+| Downloaded, decimal GB | 9.280 | 9.213 | 9.48 |
+| Total wait, s | 162.44 | 92.02 | 1,115.34 |
+| Loading / flight wait, s | 31.78 / 130.66 | 30.01 / 62.01 | 34.62 / 1,080.72 |
+| Flight reads over 1 s / 6 s | 11 / 5 | 1 / 0 | 74 / 4 |
+| Read p50 / p95 / p99, ms | 0.13 / 2.68 / 27.50 | 0.12 / 2.51 / 15.52 | 0.34 / 18.54 / 373.86 |
+| Worst read, s | 6.019 | 4.612 | 6.444 |
+| Unread open p95, ms | 0.513 | 0.553 | 0.791 |
+| Wanted stand-ins / classified | 1 / 217 | 0 / 193 | 4 / 13,326 |
+| Loading reads over 100 ms | 94 | 76 | 37 |
+| Loading p99, ms | 103.79 | 87.43 | 25.71 |
+| Main process median threads | 187 | 238 | 144 |
+
+The original whole-flight performance rows all lead in this sample.
+Loading outliers and thread count still trail. Unread open p95 rose
+0.040 ms against R8. Threads refer to the mount worker on AutoOrtho and
+the parent on 2.2.1. Quality coverage differs. The wanted count covers
+only Python classifications on AutoOrtho. Of 66,179 flight reads, 53,558
+were native and 12,621 Python. The normal trace recorded zero stand-ins
+against 33 near and five middle on R8. It cannot certify every native
+byte against a reference image.
+
+The operations files match by flight read path, offset and length. Wait
+on the five textures with R8 near stand-ins fell from 39.529 to 1.391 s.
+Other textures fell from 91.135 to 60.620 s. The sole read over one
+second was a 1 MiB continuation at offset 2 MiB on
+`27904_13872_BI16.dds`. It arrived unbuilt and returned real imagery.
+No exhausted three-attempt request appeared in the retained logs. This
+run cannot isolate the cause of that 4.612 s wait.
+
+Of 177 early jobs, 174 were adopted, two expired and one ended on a
+turn. All 354 rows built. There were 26 promotions and 165 idle buffer
+releases. Median tile buffers fell from 559 to 404 MB. Adoption records
+an open. The new Python counter for both rows ready on a classified
+level-0 request recorded no hits, with just two such requests classified.
+A separate trace check of near BI16 reads at offset 65,536 found the
+requested range built on arrival on 173 of 264 handles against 2 of 262
+on R8. These samples overlap on 261 paths and lengths. This checks only
+the requested bytes. Entire level 0 was ready on 65 of 329 opens against
+67 on R8. Most were partial (262). Live level-0 continuation wait was
+34.806 s, down from 50.575 s. R7 still leads on total flight wait at
+43.7 s. Varying server times and the combined switches limit attribution.
+
+The source checkout lacked `native-build.json`, so the crash collector
+did not start. As in smoke, shutdown logged a worker exit of zero as an
+error after the stop request. The harness and scoring both exited zero.
+See `p12/smoke-comparison-r9c.txt`, `p12/compare-r9c.json` and
+`p12/verify-r9c.py` with its output `p12/verify-r9c.txt`.
 
 ### What the flight tells us
 
-The two saved operations files have the same 66,179 in-flight reads by
+The R7 and R8 operations files have the same 66,179 in-flight reads by
 path, offset and length. Group them by the five textures that had near
 stand-ins in R8. Wait here includes **all** reads of each texture, including
 real and middle-band reads. An exhausted image means all three broker
