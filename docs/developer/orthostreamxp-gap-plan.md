@@ -10,7 +10,7 @@ ahead on every row but disk reads, downloads and the loading screen ("The night 
 experiment below. On cold ref1 it leads on downloads and loading. Reads and
 writes to disk were behind on R7. R8 (`b35fa0ff`) moved both ahead on cold ref1.
 Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.
-R9 (`dd256065`) passed local checks against the existing baseline. Smoke and flight validation are pending.**
+R9 (`dd256065`) passed local checks against the existing baseline. Smoke passed for startup correctness. Flight validation is pending.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1180,7 +1180,7 @@ or moving to heli1. Keep the disk and download gains as constraints.
 
 ## R9 plan for flight waits, quality and memory
 
-*Implemented locally. Tests checked 2026-12-16. The next step is smoke on an idle PC.*
+*Implemented and tested locally. Smoke completed 2026-12-16. The approach sample and ref1 remain open.*
 
 Start from R8 (`b35fa0ff`) with the six R7 switches and
 `AO_PAGING_LEVEL1_ONLY=1`. Keep the selective idle warm, the same zoom
@@ -1248,7 +1248,7 @@ under the bench root. Linux results are in `nopen/linux-r9b-prepared.txt`.
 
 The bench is `D:/ao-bench/p12` and the frozen checkout is
 `D:/ao-bench/autoortho-p12b`. The earlier `autoortho-p12` points to the
-superseded revision. Neither has run a replay. The runner keeps the
+superseded revision. The runner keeps the
 eleven pinned settings and the local native library. The session accepts
 `smoke-control`, `smoke-trace`, `smoke-promotion`, `smoke-early` and
 `smoke-release` separately. The `smoke` step selects all four together.
@@ -1256,6 +1256,48 @@ Each profile explicitly turns off unused experiments. The comparison
 reports which paths ran. An empty counter is insufficient evidence.
 The flight sample still needs a seeded partial cache and preceding
 approach activity before the full cold flight.
+
+### R9 smoke against R8 on 2026-12-16
+
+R9 with all four switches ran first at 08:40 local, followed by R8 at
+08:43. Both used cold caches, the same native library and the seven R8
+switches. Both processed 7,671 loading reads (571,595,808 bytes) and
+zero flight reads. Run IDs were `smoke-R9-20261216-084031` in `p12` and
+`smoke-R8-20261216-084347` in `p11`.
+
+| Startup measurement | R8 | R9 |
+|---|---:|---:|
+| Read errors / scenery errors | 0 / 0 | 0 / 0 |
+| Read wait, s | 11.302 | 11.805 |
+| Reads over 100 ms / over 1 s | 36 / 0 | 31 / 0 |
+| Read p50 / p95 / p99, ms | 0.05 / 1.83 / 27.29 | 0.05 / 2.13 / 31.67 |
+| Slowest read, ms | 283.91 | 333.26 |
+| Unread open p95, ms | 0.289 | 0.290 |
+| CPU, s | 96.99 | 104.55 |
+| Median / peak working set, GiB | 1.081 / 1.922 | 1.094 / 2.030 |
+| Disk read / written, GiB | 0.515 / 1.190 | 0.528 / 1.217 |
+| Downloaded, decimal MB | 523.65 | 523.76 |
+| Python wanted-level stand-ins | 0 of 27 | 0 of 27 |
+| Other cores, mean during run | 0.47 | 0.59 |
+
+Both passed the startup correctness check. The session averages above
+come from `state.json`. The three-second pre-replay samples in the result
+files were 1.28 and 0.21 cores respectively. A single pair cannot
+separate the effect of tracing, server response and other PC load.
+Both source checkouts lacked `native-build.json`, so their crash collectors
+did not start. Both logged worker exit code 0 as an error after the harness
+sent its stop signal. All reads were complete by then.
+
+R9 promoted 12 requests, released three buffers totalling 96 MiB and
+recorded 31 slow reads. The released bytes are cumulative. Neither median
+nor peak memory improved. No early rows were built. None of the 27 Python
+wanted-level reads was level 0. The results give no verdict on the five
+textures from the R8 flight. See `p12/smoke-comparison-20261216.txt` and
+`p12/smoke-late-20261216.csv` in the bench folder.
+
+Next, compare control and trace-only runs for overhead and prepare the
+approach sample with verified partial levels. Isolate promotion, early
+rows and memory release on that sample before cold ref1.
 
 ### What the flight tells us
 
