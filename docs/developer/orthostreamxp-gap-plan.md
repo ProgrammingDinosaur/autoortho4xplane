@@ -8,7 +8,8 @@ three corrected versions and on OrthoStreamXP 2.2.1, the version to beat from th
 ahead on every row but disk reads, downloads and the loading screen ("The night and day of
 2026-12-15"). R6 (`c9333f5d`) had short replays. R7 (`6499f265`) adds the download
 experiment below. On cold ref1 it leads on downloads and loading. Reads and
-writes to disk remain behind. See “Cold ref1 on R7” and “Why the disk rows moved”.**
+writes to disk were behind on R7. R8 (`b35fa0ff`) moved both ahead on cold ref1.
+Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.**
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1078,6 +1079,103 @@ builder, keep its source images until it is saved, and build only a missing
 level 1 from exact images already held. Check that neither duplicate
 downloads nor six-second waits rise. Hold defaults and heli1 until the
 disk rows and the previous leads have been verified on another full flight.
+
+## R8 disk experiment, 2026-12-15
+
+R8 (`b35fa0ff`) adds `AO_PAGING_LEVEL1_ONLY=1` to R7's six switches for
+the bench. All remain off by default. When a full-detail prefetch finishes
+a large grid, check the cache's contiguous run of real levels. If level 1
+is already present, leave the file alone. If the run starts at level 2,
+finalize the native build in a pooled buffer and save just level 1. Require
+a complete decode with no fallback or missing images. Only consume images
+for the saved level after checking that the run reaches it. Preserve the
+level-0 source images for the live build. Never mark the partial file as a
+completed level-0 build. Other cases keep R7's original path.
+
+### Checks before replay
+
+A scratch checkout with the benchmark library and the same 1,024 JPEGs
+per build gave the following process I/O in MiB. Each row measures the
+background job alone. The live read was checked separately and made no
+downloads in either R8 case.
+
+| Finest level already saved | R7 read / written | R8 read / written |
+|---|---:|---:|
+| 1 | 85.368 / 42.674 | 0.001 / 0.000 |
+| 2 | 85.340 / 42.674 | 0.002 / 8.001 |
+
+The new level matched the original whole-file build byte for byte. The
+coarser levels stayed unchanged. All 50 live file-level tests also passed
+with the benchmark library. Linux passed 942 tests and skipped three in
+29 files. The main risk is how often a live read has to wait for level 0,
+and whether its images remain available for the whole lead time.
+
+### Regression tests and preliminary results
+
+The full Windows run covered 196 files. It had 3,551 passes, 58 skips,
+74 failures and 18 errors. The one additional failure against R7 measured
+87.8 ms for a Python Event wait with a 90 ms minimum. It passed on its own
+and in a rerun of the whole file. Using the rerun gives 3,552 passes and
+the same 73 failures and 18 errors as R7. The older baseline still omits
+two collection errors seen since R5.
+
+The 7,671-read smoke replay had zero errors and no read over one second.
+Total wait was 11.4 s against R7's 11.2. Reads and writes were 0.53 and
+1.21 GiB against 0.51 and 1.18. Both downloaded 0.52 GB. Neither exercised
+a large background build. R7's first such build on ref1 was over six
+minutes into the replay.
+
+A separate three-minute segment starting at 925 s included a short lead-in
+of scenery opens from the recording. R7 and R8 ran back to back on cold
+caches. Both had 1,499 reads with no errors. R8 read 843 MiB against 792
+and wrote 1,398 MiB against 1,327. No R8 build saw the required saved levels
+in this slice, so it could not establish the effect of the new path.
+
+### R8 cold ref1, 19:54 to 21:58 local
+
+The replay and scoring completed cleanly. One full run per version.
+R7 and OrthoStreamXP 2.2.1 came from earlier in the day. Network and
+background load can differ. Lower values are better for these rows.
+
+| Row | R7 | R8 | OrthoStreamXP 2.2.1 |
+|---|---:|---:|---:|
+| Reads / errors | 75,277 / 0 | 75,277 / 0 | 75,277 / 0 |
+| Process reads, GiB | 46.97 | 18.31 | 19.01 |
+| Process writes, GiB | 20.31 | 18.66 | 20.08 |
+| Downloads, decimal GB | 9.29 | 9.28 | 9.48 |
+| CPU, s | 1,416 | 1,486 | 2,154 |
+| Median memory, GiB | 2.1000 | 2.1943 | 2.1905 |
+| Peak memory, GiB | 3.08 | 2.45 | 3.80 |
+| Loading wait, s | 30.4 | 31.8 | 34.6 |
+| In-flight wait, s | 43.7 | 130.7 | 1,080.7 |
+| Total wait, s | 74.1 | 162.4 | 1,115.3 |
+| In-flight reads over 1 s | 4 | 11 | 74 |
+| Read p50 / p95 / p99, ms | 0.12 / 0.60 / 7.00 | 0.13 / 2.68 / 27.50 | 0.34 / 18.54 / 373.86 |
+| Maximum read, s | 6.018 | 6.019 | 6.444 |
+| Unread open p95, ms | 0.550 | 0.513 | 0.791 |
+
+R8 skipped 149 complete builds with level 1 already saved and wrote only
+level 1 for 106 more. Just 23 full streaming builds remained. In-place
+completions went from 26 to 272. Both disk rows moved ahead. Median
+memory was 3.91 MiB higher than 2.2.1, a small difference hidden by rounding
+and too close for a reliable ranking from single runs.
+
+### Quality and remaining work
+
+R8 had 33 near stand-in reads on five textures, up from four reads on two
+textures in R7. Another five R8 reads were in the middle band. Five reads
+waited just over six seconds. The 19 near stand-in reads of
+`28416_14464_BI16.dds` alone account for more than half of the 33.
+Four of the five affected near textures match images that exhausted three
+broker timeout attempts. The fifth, `28400_14464_BI16.dds`, has no such
+match. This association does not isolate a cause.
+
+The separate wanted-level counter recorded one stand-in in 217 Python
+responses against zero in 212 for R7. OrthoStreamXP recorded four in
+13,326 using different coverage. A quality win cannot be inferred from
+these counts. Check missing-image delivery and late live level-0 reads,
+then retest waits, fidelity and median memory before choosing defaults
+or moving to heli1. Keep the disk and download gains as constraints.
 
 ## Feasibility
 
