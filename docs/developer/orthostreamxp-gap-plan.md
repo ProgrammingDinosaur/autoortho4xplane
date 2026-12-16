@@ -11,8 +11,10 @@ experiment below. On cold ref1 it leads on downloads and loading. Reads and
 writes to disk were behind on R7. R8 (`b35fa0ff`) moved both ahead on cold ref1.
 Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.
 R9c (`25c64541`) fixed early-row admission and completed cold ref1 on 2026-12-16.
-All original performance rows lead the saved 2.2.1 run. Loading outliers
-remain higher and quality counts have different coverage.**
+All original performance rows lead the saved 2.2.1 run. Quality counts
+have different coverage. R10 analysis found repeat waits on levels 1 and 2
+and reproduced excess native threads. The three targets remain open.**
+See [R10 investigation and proposed work](#r10-investigation-and-proposed-work).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1529,6 +1531,130 @@ If faster delivery fixes the five cases but ordinary waits stay high,
 keep the two experiments separate. If a change loses a leading row,
 isolate it on the short reproducer before spending another full flight.
 Defer defaults, heli1 and release decisions until the evidence supports them.
+
+## R10 investigation and proposed work
+
+*2026-12-16. Analysis complete, implementation pending.* Keep R9c
+(`25c64541`, selective idle warm, promotion, early rows and idle buffer
+release on, late tracing off) as the control. No defaults have changed.
+These three targets use the saved 2.2.1 flight. Repeat adjacent runs
+before treating a difference as reproducible.
+
+| Remaining measurement | R9c | 2.2.1 | To lead on the same sample |
+|---|---:|---:|---|
+| Loading reads over 100 ms | 76 | 37 | At most 36, a reduction of 40 |
+| Loading p99, ms | 87.428 | 25.713 | Below 25.713, at most 90 reads at or above that time |
+| Median threads in the busiest process | 238 | 144 | At most 143, a reduction of 95 |
+
+### Loading waits recur within the same open
+
+All 76 reads over 100 ms were scheduled between 118.797 and 125.609 s.
+The harness takes sorted index 9,007 for p99 across 9,098 loading reads.
+191 reached 25.713 ms on R9c, so at least 101 have to move below it.
+
+Match reads by path, recorded time, offset and length. Group each open by
+the finest level requested using `read_pattern.classify`. A read may start
+in the tail of the preceding level. The harness's starting offset alone
+does not identify the target. Exclude headers and the first data read of
+each open. The remaining 520 reads on 53 textures requesting level 1 or 2
+give the same sample across all four runs.
+
+| Follow-up reads | At least 25.713 ms | Over 100 ms | Wait, s |
+|---|---:|---:|---:|
+| R7 | 118 | 50 | 13.844 |
+| R8 | 120 | 60 | 14.920 |
+| R9c, level 1 only (232 reads) | 47 | 24 | 6.279 |
+| R9c, level 2 only (288 reads) | 72 | 17 | 6.368 |
+| R9c, both | 119 | 41 | 12.647 |
+| 2.2.1, both | 0 | 0 | 0.191 |
+
+All 119 slow follow-ups matched unique live reads marked unbuilt on
+arrival. They took 11.635 s at the client and 11.126 s inside the worker.
+That localizes the delay to serving unfinished bytes. The trace cannot
+separate pending images, build slots, decoding and row assembly. The median
+gap since the previous read finished was 253 ms for level 1 and 316 ms for
+level 2 on those reads. The warm-up has time to work between reads.
+
+Holding every other duration fixed and setting only these follow-ups to
+zero gives **lower bounds**, not predicted results. Level 1 alone leaves
+52 over 100 ms and p99 of 62.620 ms. Level 2 alone leaves 59 and 58.801 ms.
+Together they leave 35 and 18.485 ms. Only one extra slow read fits below
+37. Measure the first read separately so moving waits there cannot pass
+unnoticed. If needed, use the first-read timing to prioritize the first
+missing rows of already selected textures.
+
+### Why thread counts jump
+
+`compare.py` selects the process with most CPU time. That is the mount
+worker here and the parent for 2.2.1. The worker reports show the change
+during loading, well before the later flight workload.
+
+| Worker | About 60 s | 130 s | 140 s | Full-run median |
+|---|---:|---:|---:|---:|
+| R8 | 152 | 188 | 188 | 187 |
+| R9c | 152 | 213 | 242 | 238 |
+
+An isolated Windows test used the benchmark DLL, the repository's
+256-pixel JPEG fixture and the worker's OpenMP default and limit of 28.
+Single-level, chain and multi-zoom builds capped at seven actually used
+the caller plus 27 helpers. The bounded partial build requested four and
+used four. With two successive short-lived multi-zoom callers and no
+explicit release, 27 then 54 helpers survived caller exit. Releasing on
+the caller before it exited left zero extra threads. A diagnostic default
+of one reduced 27 helpers to six per seven-thread build. Output hashes
+matched across these settings for the fixture.
+
+In `aodds.c` the decode loops specify a team size, while composition
+and reduction can use the runtime default. In `getortho.py`,
+`_settle_native_team` accounts for the requested count. A seven-thread
+job can therefore keep 27 helpers while accounting for six. The startup
+path creates a new `ao-start-build` thread per whole-level job. Two
+retained teams reproduce the 54-thread difference at 140 s. The saved
+counts cannot identify their owners. Even subtracting 54 from 238
+would leave 184, still 41 above target. Count remaining pools before
+changing their sizes.
+
+### Implementation order and checks
+
+1. **Bound native work and release temporary teams first.** Apply each
+   build's cap through decode, composition, reduction and compression.
+   Follow the scoped save and restore in `aodds_build_partial_mipmap_mt`.
+   Restore on every return, including errors. Release temporary callers'
+   teams before exit and reconcile retained-team accounting. Reuse a
+   bounded set of startup workers if repeated creation remains costly.
+   Keep the per-thread decoder rule. Measure requested and actual team
+   sizes, retained helpers by caller, thread peaks and median, CPU and
+   throughput. Separate WinFsp, Python pools and native helpers. Use a
+   smaller pool only where measured idle capacity permits. Check total
+   process-tree threads as well as the busiest process.
+2. **Prepare level 1 and 2 continuations during loading.** Today
+   `StartWarm.on_level_read` adopts a request, but `StartWarm` waits for
+   the whole image set before starting a whole build. The scheduler treats
+   nonzero levels as one unit. The partial read path runs row-ahead only
+   on level 0. The whole-first-read shortcut covers at most 16 images.
+   Start with timing from the first request through image availability,
+   slot acquisition, row completion and the next live read. Test one
+   bounded next-range job per active texture using the existing image
+   requests. Build exact rows as they become available. Respect saved
+   levels, coordinate with whole builds and allow a live read to take
+   over. Keep current deadlines, cancellation and memory limits. Avoid
+   new speculative downloads. Test both levels and cross-level reads.
+3. **Validate each change separately, then together.** Check native
+   thread limits, release on failure, byte equality, delayed images,
+   duplicate ownership, cancellation and live takeover. Run Windows and
+   affected Linux tests, then compare smoke after code changes. Smoke
+   misses most of the burst. Alternate cold `ref1load` controls and
+   candidates on an idle PC, including adjacent 2.2.1 runs. Record each
+   run's first and later reads, p99, counts, total wait, errors, CPU,
+   memory, threads, I/O and downloads. Retain the seeded approach check.
+   Confirm the full-flight median and original leads on adjacent cold
+   ref1 runs. Require zero errors and no new stand-ins. Revisit the
+   4.612 s flight read separately. Defaults and heli1 follow validation.
+
+Reproduce the offline analysis with `p12/r10-loading.py` and the isolated
+DLL test with `p12/r10-threads.py` under the bench root. Their matching
+`.txt` files hold the results. Use the prepared Python environment and
+scratch home. Neither test replays a flight.
 
 ## Feasibility
 
