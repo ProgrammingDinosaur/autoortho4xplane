@@ -2372,14 +2372,21 @@ def _settle_native_team(threads):
             _native_team_mine.workers = workers
             _native_team_kept += grow
             return 0
-        if kept is not None:
-            # Freed below, so its share can go to another thread.
-            del _native_team_mine.workers
-            _native_team_kept -= kept
-    native = _get_native_dds()
-    release = getattr(native, "release_thread_team", None)
+    return _release_native_team(workers)
+
+
+def _release_native_team(workers):
+    """Release this caller's team before returning any retained budget."""
+    global _native_team_kept
     try:
+        native = _get_native_dds()
+        release = getattr(native, "release_thread_team", None)
         if release is not None and release():
+            kept = getattr(_native_team_mine, "workers", None)
+            if kept is not None:
+                with _native_team_lock:
+                    _native_team_kept -= kept
+                    del _native_team_mine.workers
             bump("native_teams_released")
             bump("native_team_workers_released", workers)
             return workers
@@ -11537,6 +11544,11 @@ class _StartLevelBuild:
             log.debug(f"Start warm build of {self.tile} mm{self.mipmap} failed: {exc}")
             built = False
         finally:
+            # This thread runs only one startup job. On Windows its OpenMP
+            # helpers can outlive it, so return even a small retained team.
+            kept = getattr(_native_team_mine, "workers", 0)
+            if kept:
+                _release_native_team(kept)
             if built is None:
                 self._end("busy")
             else:

@@ -30,6 +30,47 @@ def _build_on_new_thread(threads):
     return worker.ident
 
 
+@pytest.mark.parametrize("outcome, reason", [
+    (True, "finished"), (False, "unbuilt"), (None, "busy"), ("error", "unbuilt"),
+])
+def test_start_job_returns_its_own_team_before_exit(released, outcome, reason):
+    # A different worker already owns two helpers. The startup job may
+    # release only its own, even on a failed or aborted build.
+    getortho._settle_native_team(3)
+
+    def build(*args, **kwargs):
+        getortho._settle_native_team(3)
+        if outcome == "error":
+            raise RuntimeError("aborted")
+        return outcome
+
+    tile = types.SimpleNamespace(_build_level_exact=build)
+    job = getortho._StartLevelBuild(tile, 1, 1)
+    thread = threading.Thread(target=job.run)
+    thread.start()
+    thread.join(5)
+    assert job.done.is_set() and job.end_reason == reason
+    assert released == [thread.ident]
+    assert getortho._native_team_kept == 2
+    assert getortho._native_team_mine.workers == 2
+
+
+def test_start_job_with_no_build_does_not_release_a_team(released):
+    tile = types.SimpleNamespace(_build_level_exact=lambda *a, **kw: None)
+    job = getortho._StartLevelBuild(tile, 2, 1)
+    job.run()
+    assert job.done.is_set() and job.end_reason == "busy"
+    assert not released
+
+
+def test_failed_release_keeps_the_previous_reservation(released, monkeypatch):
+    getortho._settle_native_team(3)
+    native = types.SimpleNamespace(release_thread_team=lambda: False)
+    monkeypatch.setattr(getortho, "_get_native_dds", lambda: native)
+    assert getortho._settle_native_team(6) == 0
+    assert getortho._native_team_mine.workers == getortho._native_team_kept == 2
+
+
 def test_threads_keep_teams_until_one_cpu_budget_is_kept(released):
     # Teams of 3 keep 2 workers each: four fit in a budget of 8, a fifth not.
     for _ in range(4):
