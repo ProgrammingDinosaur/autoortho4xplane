@@ -663,7 +663,10 @@ class NativeReads:
         self._lib.aofast_get_stats(ctypes.byref(out))
         values = {name: int(getattr(out, name)) for name, _t in Stats._fields_}
         if self.recent_enabled:
-            values.update(("recent_" + k, v) for k, v in self.recent_stats().items())
+            # The mount drains stats once per second even when no stores run.
+            from .dynamic_dds_cache import memory_tight
+            current = self.recent_stats(clear=memory_tight())
+            values.update(("recent_" + k, v) for k, v in current.items())
         return values
 
     def classify(self, levels, cursor, offset, length):

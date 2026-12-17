@@ -71,7 +71,7 @@ def _forget_tail(file):
 def _remember_tail(path, writer, data, offsets, total_size, count):
     """Only contiguous, newly written level 4 through the end, under the store lock."""
     try:
-        if writer is None or set(data) != set(range(4, count)):
+        if writer is None or memory_tight() or set(data) != set(range(4, count)):
             return
         start = pos = offsets[4][0]
         parts = []
