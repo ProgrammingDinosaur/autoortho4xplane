@@ -434,3 +434,25 @@ def test_concurrent_level_store_and_in_place_store_serialize(cache, tile):
     meta, raw = _entry(cache, tile)
     assert meta["populated_mipmaps"] == list(range(tile.dds.mipMapCount))
     assert cache.load(tile.id, tile.max_zoom, tile) == raw
+
+
+def test_recent_tail_only_after_successful_publication(cache, tile, monkeypatch):
+    from autoortho.aopipeline import AoFast
+    native = AoFast.load()
+    if not native or not native.recent_supported:
+        pytest.skip("recent DDS native library unavailable")
+    monkeypatch.setattr(ddc, "_recent_dds", True)
+    native.configure_recent(32 << 20)
+    try:
+        _store_levels(cache, tile)
+        assert native.recent_stats()["puts"] == 1
+        _store_levels(cache, tile, first=3)
+        assert native.recent_stats()["resident"] == 0
+        def fail(*args):
+            raise OSError("metadata failed")
+        monkeypatch.setattr(cache, "_write_ddm", fail)
+        with pytest.raises(AssertionError):
+            _store_levels(cache, _Tile(row=22222))
+        assert native.recent_stats()["puts"] == 1
+    finally:
+        native.configure_recent(0)

@@ -514,3 +514,111 @@ def test_untraced_releases_keep_no_levels(monkeypatch):
     direct = autoortho_fuse._DirectHandle(Texture(), native=7, native_reads=FakeNative())
     autoortho_fuse.AutoOrtho._unregister_native(None, direct)
     assert direct.native_levels is None
+
+
+@pytest.fixture
+def recent(native):
+    if not native.recent_supported:
+        pytest.skip("build aofast 1.5.0 for the recent DDS tests")
+    native.configure_recent(32 << 20)
+    try:
+        yield native
+    finally:
+        native.configure_recent(0)
+
+
+def _save_tail(native, path, data, levels):
+    with open(path, "rb") as f:
+        return native.remember_tail(f, levels[4].startpos,
+                                    [data[m.startpos:m.endpos] for m in levels[4:]])
+
+
+@pytest.mark.parametrize("verify,corrupt", [(False, False), (True, False), (True, True)])
+def test_recent_tail_uses_only_verified_ranges(recent, mount, tmp_path, verify, corrupt):
+    recent.configure_recent(32 << 20, verify)
+    path, data, levels, rows, row_bytes = _texture_file(tmp_path, 2048)
+    pos = levels[4].startpos
+    size = len(data) - pos
+    candidate = data[:-1] + bytes([data[-1] ^ 1]) if corrupt else data
+    assert _save_tail(recent, path, candidate, levels)
+    handle = _register(recent, path, data, levels, rows, row_bytes, finest_level=4)
+    try:
+        assert mount.read(handle, 0, 128) == data[:128]
+        assert mount.read(handle, pos, size) == data[pos:]
+        stats = recent.recent_stats()
+        assert stats["checked"] == (size if verify else 0)
+        assert stats["served"] == (0 if verify else size)
+        assert stats["mismatches"] == int(corrupt)
+        assert bool(stats["resident"]) != corrupt
+        assert mount.read(handle, levels[1].startpos, 512) == bytes([mount.PY_BYTE]) * 512
+    finally:
+        recent.unregister(handle)
+
+
+@pytest.mark.parametrize("mutation", ["rewrite", "replace", "heal"])
+def test_recent_generation_and_patch_invalidation(recent, mount, tmp_path, mutation):
+    path, data, levels, rows, row_bytes = _texture_file(tmp_path)
+    pos = levels[4].startpos
+    assert _save_tail(recent, path, data, levels)
+    patch = bytes([data[pos] ^ 1]) * 128
+    st = os.stat(path)
+    if mutation == "replace":
+        new = tmp_path / "new.dds"
+        new.write_bytes(data[:pos] + patch + data[pos + len(patch):])
+        os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.replace(new, path)
+    else:
+        with open(path, "r+b") as f:
+            if mutation == "heal":
+                recent.forget_tail(f)
+                assert recent.recent_stats()["resident"] == 0
+            f.seek(pos)
+            f.write(patch)
+        if mutation == "rewrite":
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1000000000))
+    handle = _register(recent, path, data, levels, rows, row_bytes, finest_level=4)
+    try:
+        assert mount.read(handle, pos, len(patch)) == patch
+        assert recent.recent_stats()["served"] == 0
+    finally:
+        recent.unregister(handle)
+
+
+def test_recent_expiry_pressure_and_concurrent_eviction(recent, mount, tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    path, data, levels, rows, row_bytes = _texture_file(tmp_path)
+    pos = levels[4].startpos
+    assert _save_tail(recent, path, data, levels)
+    page = recent.recent_stats(clear=True)["peak"]
+    assert recent.recent_stats()["resident"] == 0
+    recent.configure_recent(page - 1)
+    assert not _save_tail(recent, path, data, levels)
+    recent.configure_recent(page, ttl_ms=20)
+    assert _save_tail(recent, path, data, levels)
+    time.sleep(.05)
+    assert recent.recent_stats()["resident"] == 0
+
+    recent.configure_recent(page)
+    other = tmp_path / "other.dds"
+    other_data = data[:pos] + bytes([data[pos] ^ 1]) * (len(data) - pos)
+    other.write_bytes(other_data)
+    handle = _register(recent, path, data, levels, rows, row_bytes, finest_level=4)
+    def reader():
+        for _ in range(200):
+            assert mount.read(handle, pos, len(data) - pos) == data[pos:]
+
+    try:
+        with ThreadPoolExecutor(5) as pool:
+            tasks = [pool.submit(reader) for _ in range(4)]
+            for _ in range(45):
+                assert _save_tail(recent, path, data, levels)
+                assert _save_tail(recent, other, other_data, levels)
+            for task in tasks:
+                task.result()
+        stats = recent.recent_stats(clear=True)
+        assert stats["peak"] == page and stats["evictions"] > 0
+        assert stats["resident"] == 0 and not mount.calls
+    finally:
+        recent.unregister(handle)

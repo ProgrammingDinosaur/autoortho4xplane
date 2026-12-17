@@ -309,7 +309,9 @@ def _drain_native_once(native, last):
                 _feed_native_samples(texture, samples)
     stats = native.stats()
     for name in ("reads", "bytes", "deferred", "deferred_rows", "deferred_io",
-                 "deferred_closed", "deferred_level", "past_end"):
+                 "deferred_closed", "deferred_level", "past_end",
+                 "recent_puts", "recent_served", "recent_checked", "recent_mismatches",
+                 "recent_evictions", "recent_peak"):
         delta = stats.get(name, 0) - last.get(name, 0)
         if delta > 0:
             _bump_stat(f"dds_native_{name}", delta)

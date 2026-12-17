@@ -36,7 +36,24 @@
   #define AOFAST_API __attribute__((__visibility__("default")))
 #endif
 
-#define AOFAST_VERSION "1.4.0"
+#define AOFAST_VERSION "1.5.0"
+
+/* Optional recent partial DDS data. All data pointers are borrowed for
+ * the duration of put only. fd is a HANDLE on Windows and a file descriptor
+ * on POSIX. resident and peak count page-rounded allocations in bytes. */
+typedef struct {
+    const char *data;
+    size_t size;
+} aofast_piece;
+typedef struct {
+    int64_t puts, served, checked, mismatches, evictions, resident, peak;
+} aofast_recent_stats;
+
+AOFAST_API void aofast_recent_setup(int32_t limit, int32_t verify, int32_t ttl_ms);
+AOFAST_API int32_t aofast_recent_put(intptr_t fd, int64_t start, int32_t count,
+                                     const aofast_piece *pieces);
+AOFAST_API void aofast_recent_forget(intptr_t fd);
+AOFAST_API void aofast_recent_poll(aofast_recent_stats *out, int32_t clear);
 
 /* Handles of registered textures carry this bit, the slot's generation and
  * its index: TAG | (generation << 16) | slot. */

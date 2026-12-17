@@ -56,6 +56,47 @@ except ImportError:
 
 from .disk_usage import allocated_size
 
+
+_recent_dds = os.environ.get("AO_RECENT_DDS_MB") in ("16", "32")
+
+
+def _forget_tail(file):
+    """Invalidate before an in-place write, including a repair of missing imagery."""
+    from . import AoFast
+    native = AoFast.load()
+    if native is not None:
+        native.forget_tail(file)
+
+
+def _remember_tail(path, writer, data, offsets, total_size, count):
+    """Only contiguous, newly written level 4 through the end, under the store lock."""
+    try:
+        if writer is None or set(data) != set(range(4, count)):
+            return
+        start = pos = offsets[4][0]
+        parts = []
+        for i in range(4, count):
+            part = data[i]
+            if not isinstance(part, bytes) or offsets[i][0] != pos or len(part) != offsets[i][1]:
+                return
+            parts.append(part)
+            pos += len(part)
+        if pos != total_size:
+            return
+        from . import AoFast
+        native = AoFast.load()
+        if native is None or not native.recent_enabled:
+            return
+        # Windows stamps the final write time on close. Check the identity
+        # against the actual writer before sampling the closed generation.
+        with open(path, "rb") as f:
+            saved = os.fstat(f.fileno())
+            if saved.st_size == total_size and saved.st_ino and os.path.samestat(writer, saved):
+                native.remember_tail(f, start, parts)
+    except Exception:
+        logging.getLogger(__name__).debug("Recent DDS admission skipped", exc_info=True)
+
+
 try:
     import zstandard
     _HAS_ZSTD = True
@@ -3534,6 +3575,8 @@ class DynamicDDSCache:
             view = memoryview(dds_bytes)
             try:
                 with open(dds_path, "r+b") as f:
+                    if _recent_dds:
+                        _forget_tail(f)
                     header = bytes(view[:DDS_HEADER_BYTES])
                     if f.read(DDS_HEADER_BYTES) != header:
                         f.seek(0)
@@ -3842,6 +3885,7 @@ class DynamicDDSCache:
             # Rows written into the file (ROWS_IN_PLACE) stay where they are
             # only on the plain path over the same file.
             rows_moved = use_compression
+            writer = None
 
             if use_compression:
                 # Compressed path: work in memory, compress, write atomically.
@@ -3900,10 +3944,17 @@ class DynamicDDSCache:
                     rows_moved = True
 
                 with open(dds_path, "r+b") as f:
+                    if _recent_dds and file_there:
+                        _forget_tail(f)
                     for idx, data in new_mipmaps.items():
                         startpos, _length = mipmap_offsets[idx]
                         f.seek(startpos)
                         f.write(data)
+                    if _recent_dds and 4 in new_mipmaps and not already_populated:
+                        try:
+                            writer = os.fstat(f.fileno())
+                        except OSError:
+                            pass
                 self._count_write(
                     "level", sum(len(data) for data in new_mipmaps.values())
                 )
@@ -3948,6 +3999,8 @@ class DynamicDDSCache:
                         "Could not remove promoted partial rows for %s",
                         tile_id,
                     )
+            if writer is not None and disk_compression == "none":
+                _remember_tail(dds_path, writer, new_mipmaps, mipmap_offsets, total_size, mm_count)
             return sorted(new_mipmaps.keys()), merged_populated, disk_size, disk_compression
         finally:
             if tmp is not None:
@@ -5134,6 +5187,8 @@ class DynamicDDSCache:
                 # Uncompressed: seek-write in place (original path)
                 healed_bytes = 0
                 with open(dds_path, "r+b") as f:
+                    if _recent_dds:
+                        _forget_tail(f)
                     for idx, jpeg_data in chunk_jpegs.items():
                         cx = idx % chunks_per_row
                         cy = idx // chunks_per_row
