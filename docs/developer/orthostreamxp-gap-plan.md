@@ -26,11 +26,13 @@ completed on R10f. All three R10 targets lead the saved 2.2.1 flight.
 Disk reads trail by 103.53 MiB. No reads exceeded one second.
 Four short probes traced the loading reads. R11 (`7201dfce`) passed
 verification, smoke, two loading rounds and the affected flight segment.
-The 32 MiB limit saved 125.10 MiB on average during loading. Full ref1
-and defaults remain open.**
+The 32 MiB setting completed cold ref1. All original performance targets
+and all three R10 targets lead the saved 2.2.1 flight. Read volume
+fell to 17.753 GiB. Adjacent confirmation and defaults remain open.**
 See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17),
-[read attribution](#r10f-read-attribution-on-2026-12-17) and
-[R11 short checks](#r11-short-checks-on-2026-12-17).
+[read attribution](#r10f-read-attribution-on-2026-12-17),
+[R11 short checks](#r11-short-checks-on-2026-12-17) and
+[R11 cold ref1](#r11-cold-ref1-on-2026-12-17).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1551,7 +1553,7 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 ## R10 investigation and proposed work
 
 *2026-12-17. R10f completed cold ref1. All three targets below
-lead the saved sample. R11 passed short checks of exact byte reuse.*
+lead the saved sample. R11 passed short checks and cold ref1 with 32 MiB.*
 R10e is the adjacent loading control. R9c (`25c64541`, selective idle
 warm, promotion, early rows and idle buffer release on, late tracing
 off) remains the original flight baseline. No defaults have changed.
@@ -2917,6 +2919,84 @@ R11 only reuses level 4 and coarser data.
 Local evidence in `p18` includes `short.log`, `summary.csv`, `memory.csv`,
 `worker.csv`, `report.txt`, `deep.txt`, `variants.txt`, `stress.txt`,
 `controlled.txt`, `ramfocus.txt` and the corresponding scripts.
+
+### R11 cold ref1 on 2026-12-17
+
+**Keep the 32 MiB candidate for confirmation.** R11 closed the remaining
+read-volume gap in this sample. The saved flights ran at different times.
+Repeat back to back before a release claim. The [latest release](https://github.com/flysimdev/OrthoStreamXP/releases/latest)
+was still 2.2.1 at preflight. Defaults remain unchanged.
+
+Frozen `7201dfce`, local aofast 1.5.0, R10f settings plus
+`AO_RECENT_DDS_MB=32` and `AO_RECENT_DDS_VERIFY=0`. Same settings as
+accepted smoke, both loading rounds and the affected segment. Started
+12:52:44 local, clean stop 14:56:56, scored 14:57:05. The harness
+recorded 0.25 other cores. All 75,277 read signatures and 25,865,326,472
+returned bytes matched the saved runs by path, scheduled time, offset
+and length. Content checks are separate below. No read or scenery errors.
+
+| Measurement | R10f | R11 32 MiB | 2.2.1 |
+|---|---:|---:|---:|
+| Process reads, GiB | 19.116 | **17.753** | 19.015 |
+| Loading / flight reads, MiB | 915 / 18,660 | 784 / 17,395 | 645 / 18,826 |
+| Writes, GiB | 18.466 | 18.451 | 20.077 |
+| Downloads, decimal GB | 9.268 | 9.249 | 9.479 |
+| CPU, s | 1,159.72 | 1,164.70 | 2,154.06 |
+| Median / peak working set, GiB | 1.762 / 2.072 | 1.812 / 2.149 | 2.191 / 3.798 |
+| Total read wait, s | 63.30 | 64.26 | 1,115.34 |
+| Loading / flight wait, s | 9.10 / 54.20 | 9.97 / 54.29 | 34.62 / 1,080.72 |
+| Loading p99 / max, ms | 16.99 / 201 | 21.41 / 249 | 25.71 / 784 |
+| Loading reads over 100 ms / 1 s | 16 / 0 | 12 / 0 | 37 / 0 |
+| Flight reads over 100 ms / 1 s | 15 / 0 | 9 / 0 | 2,578 / 74 |
+| Read p50 / p95 / p99, ms | 0.121 / 2.336 / 11.748 | 0.126 / 2.332 / 12.575 | 0.342 / 18.536 / 373.857 |
+| Slowest read, ms | 579 | 249 | 6,443 |
+| Unread open p95, ms | 0.511 | 0.483 | 0.791 |
+| Busiest process / tree median threads | 139 / 182 | 139 / 183 | 144 / 144 |
+| Page faults, millions | 128.12 | 129.60 | 34.46 |
+| Peak replay lag, s | 2.236 | 0.323 | 6.444 |
+| Wanted substitutions / classified | 0 / 61 | 0 / 48 | 4 / 13,326 |
+
+**Attribution.** Windows process read bytes fell 1,395.57 MiB against
+R10f and 1,292.04 MiB (6.64%) against 2.2.1. Only 693.55 MiB came
+directly from the pool, near the model's 691.78 MiB. R11 staged three
+large complete textures from files against nine in R10f. Each staged
+file is read twice, in `_manifest_rows_for_file` and `_store_from_file`.
+The six-file difference accounts for roughly 512 MiB of potential
+variation. Native bytes returned also fell 190 MiB as the worker
+handled more data. These counters have different coverage. Avoid
+attributing the full gap to reuse or equating process I/O with
+physical device traffic.
+
+**RAM.** The pool peaked at 31.91 MiB. No RAM brake activation.
+Whole-tree median and peak rose 50.59 and 78.32 MiB from R10f.
+The peak occurred during the loading burst, then the tree was down
+to 1,848 MiB by 140 s. Flight peak fell from 2,122 to 2,101 MiB.
+The separate worker sampler peaked at 1,946 MiB against 1,956.
+R11's 15-minute medians reached 1,928 MiB, fell to 1,644 and stayed
+near that value through landing. The last sample was 1,665 against
+1,560 MiB. The last new hit was around minute 85. The larger end
+working set exceeds the pool's capacity and remains unexplained.
+No sustained upward trend on this trace. Recheck with adjacent runs.
+Whole-tree threads, kernel CPU time and page faults remain higher than
+on the competitor.
+
+**Quality and stability.** No reported stand-ins, missing-colour reads,
+timeouts or reads over a second. The worker trace recorded 12,985 real
+reads and four headers. 62,288 reads had no worker event and four opens
+were unmatched. The wanted-level denominators differ across products.
+All 326 reads on the four earlier timeout textures finished within
+23.57 ms each. All 54 saved levels matched R9c, both sets of 32 level 0
+rows passed their manifests, and all 70 earlier missing-colour levels
+matched. No degradation flags in 7,260 metadata files. Of those 7,260
+saved level 4 tails, 7,250 matched R10f. The other ten matched earlier
+cold flights by SHA-256, with level 0 identical to R10f in all ten.
+These ten switched between in-place completion and a staged file.
+End-state hashes do not verify every live response. The local build
+lacked the native crash collector manifest, as on R10f. No crash occurred.
+
+Local evidence under `p18` includes `ref1-metrics.csv`, `ref1-memory.csv`,
+`ref1-ram.png`, `ref1-review.txt`, `ref1-quality.txt`, `ref1-levels.csv`,
+`ref1-tails.csv`, `ref1-variants.txt`, `compare-r11m.json` and the scorecard.
 
 ## Feasibility
 

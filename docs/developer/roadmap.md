@@ -573,23 +573,30 @@ and released memory under pressure. At 32 MiB process reads fell by
 segment. Segment median and peak memory rose 7.59 and 53.58 MiB.
 Loading wait rose 0.81 s and flight segment wait fell 1.61 s. All
 82,914 accepted reads completed without errors or one-second stalls.
-The full flight remains untested.
+
+*R11 cold ref1, 2026-12-17.* [Full results](orthostreamxp-gap-plan.md#r11-cold-ref1-on-2026-12-17)
+on `7201dfce` with the 32 MiB limit lead the saved 2.2.1 flight on
+the original performance targets and all three R10 targets. Process
+reads were 17.753 GiB against 19.015. The pool served 693.55 MiB.
+All 75,277 reads completed without errors or one-second waits. No
+reported substitutions. Median / peak memory was 1.812 / 2.149 GiB,
+up 51 / 78 MiB on R10f. Flight peak fell by 22 MiB and the last
+sample was 104 MiB higher. Whole-tree threads and page faults remain
+higher than the competitor. Keep the 32 MiB setting for confirmation.
 
 ## Next action
 
 *2026-12-17.* What was first on this list on 2026-12-08 is done and kept below as history.
 In order now:
 
-1. **Review R11 before ref1.** The first choice is the tested
-   32 MiB limit with verification off. The 16 MiB option saved less
-   but stayed closest to R10f loading wait. With an idle window,
-   check the full flight for read savings, loading latency, exact
-   imagery, worker and process-tree memory peaks and sustained growth.
-   Reject any quality or stability regression.
-2. **Compare the complete flight against OrthoStreamXP.**
-   Confirm both loading targets, the thread count and the original
-   performance leads against an adjacent competitor run. Keep native and Python quality coverage separate.
-   Review the 4.612 s flight read and R7's 43.7 s flight wait separately.
+1. **Confirm R11 and OrthoStreamXP in adjacent cold flights.**
+   Check the latest competitor release. Compare process read volume,
+   quality, CPU and loading latency. Keep worker and native coverage
+   separate. Check peak and end memory as well as the median.
+2. **Review variation.** The pool directly served about half the
+   read reduction from R10f. Check the split between in-place and
+   staged texture completion and any repeatable excess memory after
+   the last hits. Keep the existing quality checks.
 3. **Resolve any gaps and agree on the defaults** before the final validation.
    Keep the test switches explicit until the user decides. Repeat smoke after changes.
 4. **Run heli1 on the candidate and on OrthoStreamXP 2.2.1.** Fixes come first.
