@@ -565,17 +565,27 @@ buffer for recently saved level 4 and coarser bytes would cover
 checked matched the full flight by SHA-256. Net savings and stability
 with live reuse are untested.
 
+*R11 short checks, 2026-12-17.* [Verification and sizing](orthostreamxp-gap-plan.md#r11-short-checks-on-2026-12-17)
+on `7201dfce` found no mismatches in 181.34 MiB checked against
+disk. Both 16 and 32 MiB stayed within their per-process page limits
+and released memory under pressure. At 32 MiB process reads fell by
+125.10 MiB on average during loading and 59.34 MiB on the affected
+segment. Segment median and peak memory rose 7.59 and 53.58 MiB.
+Loading wait rose 0.81 s and flight segment wait fell 1.61 s. All
+82,914 accepted reads completed without errors or one-second stalls.
+The full flight remains untested.
+
 ## Next action
 
 *2026-12-17.* What was first on this list on 2026-12-08 is done and kept below as history.
 In order now:
 
-1. **Test bounded reuse of exact, recently saved DDS bytes.**
-   Compare proposed hits with the current file under concurrent
-   reads, eviction, healing and replacement. Keep the existing file
-   path on any uncertainty. Require identical bytes and stable
-   recovery, then smoke, paired loading and a short flight segment
-   on an idle PC. Reject any quality or stability regression.
+1. **Review R11 before ref1.** The first choice is the tested
+   32 MiB limit with verification off. The 16 MiB option saved less
+   but stayed closest to R10f loading wait. With an idle window,
+   check the full flight for read savings, loading latency, exact
+   imagery, worker and process-tree memory peaks and sustained growth.
+   Reject any quality or stability regression.
 2. **Compare the complete flight against OrthoStreamXP.**
    Confirm both loading targets, the thread count and the original
    performance leads against an adjacent competitor run. Keep native and Python quality coverage separate.

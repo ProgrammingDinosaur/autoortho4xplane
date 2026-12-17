@@ -24,10 +24,13 @@ three loading pairs. Loading p99 beat the saved sample in two pairs.
 Both affected flight checks, the seeded approach and cold ref1
 completed on R10f. All three R10 targets lead the saved 2.2.1 flight.
 Disk reads trail by 103.53 MiB. No reads exceeded one second.
-Four short probes traced the loading reads. Reuse of recently saved
-level 4 data is a proposal pending validation.**
-See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17) and
-[read attribution](#r10f-read-attribution-on-2026-12-17).
+Four short probes traced the loading reads. R11 (`7201dfce`) passed
+verification, smoke, two loading rounds and the affected flight segment.
+The 32 MiB limit saved 125.10 MiB on average during loading. Full ref1
+and defaults remain open.**
+See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17),
+[read attribution](#r10f-read-attribution-on-2026-12-17) and
+[R11 short checks](#r11-short-checks-on-2026-12-17).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1548,7 +1551,7 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 ## R10 investigation and proposed work
 
 *2026-12-17. R10f completed cold ref1. All three targets below
-lead the saved sample. Loading reads traced. Test exact byte reuse next.*
+lead the saved sample. R11 passed short checks of exact byte reuse.*
 R10e is the adjacent loading control. R9c (`25c64541`, selective idle
 warm, promotion, early rows and idle buffer release on, late tracing
 off) remains the original flight baseline. No defaults have changed.
@@ -2823,6 +2826,97 @@ stability suffers.
 Local evidence under `p17` includes `probe-run.py`, `probe/`, `io.jsonl`,
 `io-attribution.txt`, `io-level4.txt` and `io-checksums.csv`, with their
 offline analysis scripts.
+
+### R11 short checks on 2026-12-17
+
+**Candidate for ref1, pending review.** Keep the 32 MiB limit for the
+first full test. The 16 MiB setting remains a viable lower-memory option.
+The difference to beat in the historical full flights was 103.53 MiB.
+The standalone loading and flight samples cannot be added to predict
+the full result. Keep ref1, heli1 and changes to defaults on hold.
+
+**Implementation.** `1ca98689` added aofast 1.5.0 and `7201dfce` connected
+the pool to the worker RAM brake. The switches are `AO_RECENT_DDS_MB`
+(off, 16 or 32) and `AO_RECENT_DDS_VERIFY=1` (off by default). Use
+R10f settings including the early row. R11 copies plain levels 4 through
+the end saved together after successful DDS and metadata writes.
+The native read path checks the opened file identity, size, write and
+change timestamps and the requested range. In-place updates discard
+the copy. Finer requests, uncertain matches and contention use the
+existing paths. The usual colour transform runs after the read.
+Verification mode compares against disk and returns the file bytes.
+
+Page-rounded allocations are capped per worker process. An entry expires
+after 10 s and the normal stats drain frees expired pages. The RAM
+brake stops admission and clears the pool at the next poll. An isolated
+Windows stress test filled each size three times. Allocations peaked at
+15.96 and 31.91 MiB, with zero retained after clearing or expiry. RSS
+ended 0.03 MiB above the starting value. Multiple worker processes
+could each allocate a pool. No public setting or default changed.
+
+**Local checks.** The Windows file-by-file run covered 198 files with
+3,674 passes. All 89 known failing names recurred. Three further names
+were reproduced on R10f. Two older top-level tests could not import
+`config_ui` or `autoortho.aoconfig`. The test for a level deliberately
+left out of the file intermittently found level 3 already stored. It
+failed once in six direct R10f attempts and passed six of six on R11,
+plus three file reruns. Keep this intermittent issue visible. The
+brake hook landed during the broad run. The final frozen code passed
+449 focused Windows tests and 999 Linux tests, including eviction,
+expiry, replacement, in-place invalidation, byte mismatch and pressure
+checks. The 20 controlled outage cases recovered exact imagery.
+
+**Replays.** Twelve accepted cold runs using the same short traces,
+82,914 reads. V1 smoke and A1 control were refused for background
+load and excluded. Verification smoke and the affected segment compared
+181.34 MiB in total, with zero mismatches. The active 32 MiB smoke
+served 123.26 MiB from RAM. Process reads fell from 578.23 to 468.37
+MiB between verification and active smoke. Four reads exceeded 100 ms
+in each. Smoke covers only the first two minutes.
+
+Loading order was R10f, 32, 16, then 16, 32, R10f. Each row gives
+the mean of two 9,098-read runs. Peak is the mean of run peaks. Wait
+is the sum of read times. Memory covers the process tree.
+
+| Loading | Read MiB | Served from RAM MiB | Median / peak MiB | CPU s | Wait s | p99 ms | Reads over 100 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| R10f | 927.87 | 0 | 1099 / 2263 | 82.70 | 9.50 | 18.84 | 14 |
+| R11 16 MiB | 854.43 | 57.85 | 1095 / 1968 | 84.79 | 9.61 | 18.98 | 14 |
+| R11 32 MiB | 802.77 | 123.40 | 1097 / 2077 | 84.13 | 10.31 | 21.26 | 17.5 |
+
+The 32 MiB setting saved 146.38 and 103.83 MiB in the two rounds.
+The second result barely covers the historical gap. The extra 0.81 s
+of mean wait and higher p99 merit checking during ref1. Worst loading
+reads were 288 ms on R10f and 211 ms on R11 at 32 MiB.
+
+| Affected segment, one run each, 3,246 reads | Read MiB | Served from RAM MiB | Median / peak MiB | CPU s | Wait s | p99 ms | Reads over 100 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| R10f | 152.94 | 0 | 505 / 866 | 38.42 | 19.80 | 83.53 | 21 |
+| R11 16 MiB | 123.13 | 28.96 | 511 / 924 | 39.52 | 19.43 | 74.51 | 24 |
+| R11 32 MiB | 93.60 | 58.53 | 513 / 919 | 39.05 | 18.19 | 67.17 | 20 |
+
+**RAM.** Both R11 segment peaks fell in the 40–50 s sampling interval.
+The 32 MiB run was back to 488 MiB at 50 s. It ended at 834.17 MiB
+against 832.95 on R10f. Separate, differently aligned worker samples
+caught another burst at worker second 93 while textures were being
+built. The worker alone reached 1,029 MiB against 903 and returned
+to 658 against 639 by second 95. Worker p95 was 654 against 650.
+Short runs cannot establish the long-term trend. Track both sampling
+series, pool peak, pressure events and memory after bursts on ref1.
+
+**Quality.** No read or scenery errors, reported substitutions or
+reads over one second. Within each trace the read signatures and
+returned lengths matched. All saved level 4 tails matched by SHA-256
+and no saved metadata carried missing or fallback flags. The affected
+runs matched all 749 tails and 203 finer levels. Three loading textures
+had two level 2 variants across runs. On `28896_14496`, `28944_14496`
+and `28944_14544`, both hashes occurred on earlier R10f runs and
+followed whether levels 1 and 2 were stored together or separately.
+R11 only reuses level 4 and coarser data.
+
+Local evidence in `p18` includes `short.log`, `summary.csv`, `memory.csv`,
+`worker.csv`, `report.txt`, `deep.txt`, `variants.txt`, `stress.txt`,
+`controlled.txt`, `ramfocus.txt` and the corresponding scripts.
 
 ## Feasibility
 
