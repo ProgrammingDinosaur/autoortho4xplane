@@ -35,7 +35,9 @@ Updated 2026-12-16. R9c completed smoke, the seeded approach and cold ref1.
 R10d led 2.2.1 on wait, p99 and slow reads in all three short loading
 rounds. R10d ref1 stopped after 48.2 minutes with quality failures.
 R10e fixed the cancelled retry and passed offline recovery, smoke
-and the affected segment. Full ref1 awaits approval.
+and the affected segment.
+Updated 2026-12-17. R10e completed cold ref1. The worker thread
+target passed. Quality and the two loading targets remain open.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -50,7 +52,7 @@ changes state, change it here and in its plan's status line.
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c) and flown 2026-12-07, which closes K2; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged and flown 2026-12-07. R19 (the memory cleanup stopped all of Python) found on that flight, fixed the same day, replayed 2026-12-08; Python's own full collections are left |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6): design decided and stage 6a built 2026-12-09 ("P3 design"), replayed cold the same day (levels 1 to 3 ready, level 4 not; four fixes followed), also against OrthoStreamXP; next replay later in the week |
-| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R9c leads the saved 2.2.1 run on the original performance rows. R10 targets loading p99, loading reads over 100 ms and worker threads. R10d led the short loading rounds. R10e fixed the cancelled retry seen on the interrupted flight. Short checks passed. Full ref1 is on hold |
+| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R9c leads the saved 2.2.1 run on the original performance rows. R10 targets loading p99, loading reads over 100 ms and worker threads. R10d led the short loading rounds. R10e completed cold ref1 and led on busiest-process threads. Timeout recovery, loading p99 and loading reads over 100 ms remain open |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; T1 and T2 (steps 4 and 5) in 3.6.0, for the writes against OrthoStreamXP (decided 2026-12-09); gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour) |
 
 ## The sequence
@@ -506,19 +508,30 @@ read over a second. The seven textures with missing colour on R10d
 matched R9c across all 70 saved levels checked. Neither short run
 saw a live HTTP error. R9c remains the last complete ref1.
 
+*R10e, 2026-12-17.* [Cold ref1](orthostreamxp-gap-plan.md#r10e-cold-ref1-on-2026-12-17)
+completed all 75,277 reads without read or scenery errors. R10e leads
+the original performance rows against the saved 2.2.1 flight. Median
+worker threads fell to 141 against 144, while the whole tree used 193.
+Loading p99 was 26.474 against 25.713 ms, with 47 reads over 100 ms
+against 37. There was no missing colour. Four textures accounted for
+all 52 lower-detail reads and 93% of the extra flight wait against
+R9c. Ten image requests exhausted their retries. Two textures still
+had substitutions when reopened 14 and 25 minutes later.
+
 ## Next action
 
-*2026-12-16.* What was first on this list on 2026-12-08 is done and kept below as history.
+*2026-12-17.* What was first on this list on 2026-12-08 is done and kept below as history.
 In order now:
 
-1. **Review R10e's short results before ref1.** Keep the loading and
-   seeded approach checks for memory, worst reads and consistency
-   when background builds replace saved levels. The short checks
-   do not establish resilience to a sustained provider outage.
+1. **Reproduce timeout recovery on the four affected textures.** Check
+   later opens and successive six-second waits. Verify exact levels.
+   Isolate the 120 to 126 s loading burst with repeated loading traces,
+   including queue and row readiness. Repeat smoke after code changes
+   and keep the seeded approach check for memory and consistency.
 2. **Reserve full ref1 for an approved candidate and an idle PC.**
    Check disk traffic, peak delays and quality as well as the medians.
-   Confirm the three targets and preserve all R9c leads against an adjacent
-   competitor run. Keep native and Python quality coverage separate.
+   Confirm both loading targets, the thread count and the original
+   performance leads against an adjacent competitor run. Keep native and Python quality coverage separate.
    Review the 4.612 s flight read and R7's 43.7 s flight wait separately.
 3. **Resolve any gaps and agree on the defaults** before the final validation.
    Keep the test switches explicit until the user decides. Repeat smoke after changes.

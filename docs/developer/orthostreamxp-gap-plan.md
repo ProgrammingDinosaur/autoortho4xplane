@@ -17,9 +17,10 @@ and reproduced excess native threads. R10d led 2.2.1 in all three
 cold loading rounds on wait, p99 and reads over 100 ms. R10d ref1
 stopped after 48.2 minutes with quality failures. A cancelled retry
 can strand a live read on R9c and R10d. R10e fixed that failure and
-passed controlled retries, smoke and the affected segment. Full ref1
-is on hold.**
-See [R10e retry recovery](#r10e-retry-recovery-on-2026-12-16).
+passed controlled retries, smoke and the affected segment. Cold ref1
+completed on 2026-12-17. Median worker threads now lead the saved
+2.2.1 sample. Timeout recovery and two loading targets remain open.**
+See [R10e cold ref1](#r10e-cold-ref1-on-2026-12-17).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1539,7 +1540,7 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 
 ## R10 investigation and proposed work
 
-*2026-12-16. R10d ref1 stopped. Resolve quality failures first.* Keep R9c
+*2026-12-17. R10e ref1 completed. Resolve timeout recovery first.* Keep R9c
 (`25c64541`, selective idle warm, promotion, early rows and idle buffer
 release on, late tracing off) as the control. No defaults have changed.
 These three targets use the saved 2.2.1 flight. Repeat adjacent runs
@@ -2312,6 +2313,113 @@ full-flight quality, a performance lead or recovery from every outage.
 Local evidence in `p16` includes `short.log`, `segment.py`, `verify.txt`,
 `offline.py`, `checks/offline-r10d.txt` and `checks/offline-r10e.txt`.
 The interrupted R10d evidence and cache remain intact.
+
+### R10e cold ref1 on 2026-12-17
+
+**Completed with zero read or scenery errors. Quality and two loading
+targets remain open.** The cold run of `be5d5238` began on December 16 at
+21:57:55 local, stopped cleanly on December 17 at 00:02:07 and finished
+scoring at 00:02:16. It used the R10e smoke settings, DLL and switches.
+The harness measured 0.22 other cores across the run. The development
+checkout lacked the packaged crash collector manifest as in the short
+checks. No crash occurred.
+
+All 75,277 requests matched by path, scheduled time, offset, length
+and returned byte count against both saved flights. There were 9,098
+loading and 66,179 in-flight reads. Wait is the sum of read durations.
+The [latest release](https://github.com/flysimdev/OrthoStreamXP/releases/latest)
+still pointed to 2.2.1 before this run. These flights were recorded at
+different times. Repeat them back to back before claiming a release lead.
+
+| Measurement | R9c | R10e | 2.2.1 |
+|---|---:|---:|---:|
+| CPU, s | 1,443 | 1,263 | 2,154 |
+| Median / peak working set, GiB | 1.959 / 2.202 | 1.916 / 2.258 | 2.191 / 3.798 |
+| Disk read / written, GiB | 18.078 / 18.409 | 18.849 / 18.599 | 19.015 / 20.077 |
+| Downloaded, decimal GB | 9.213 | 9.254 | 9.479 |
+| Total read wait, s | 92.02 | 115.32 | 1,115.34 |
+| Loading / flight wait, s | 30.01 / 62.01 | 30.23 / 85.09 | 34.62 / 1,080.72 |
+| Flight reads over 1 s / 6 s | 1 / 0 | 3 / 2 | 74 / 4 |
+| Read p50 / p95 / p99, ms | 0.12 / 2.51 / 15.52 | 0.12 / 2.67 / 17.72 | 0.34 / 18.54 / 373.86 |
+| Worst read, s | 4.612 | 6.010 | 6.444 |
+| Unread open p95, ms | 0.553 | 0.549 | 0.791 |
+| Loading reads over 100 ms / 1 s | 76 / 0 | 47 / 6 | 37 / 0 |
+| Loading p99, ms | 87.428 | 26.474 | 25.713 |
+| Loading maximum, ms | 622 | 2,236 | 784 |
+| Busiest process median threads | 238 | 141 | 144 |
+| Whole process tree median threads | 283 | 193 | 144 |
+| Wanted-level substitutions / classified | 0 / 193 | 3 / 125 | 4 / 13,326 |
+
+The original performance rows lead this sample. The disk read margin
+is only 0.166 GiB. Of the three R10 targets the busiest process now
+leads. Its median excludes the parent and broker processes. The whole
+tree uses more threads. Other diagnostic costs include 128.34 million
+page faults against 34.46 million, and maximum harness lag of 14.21 s
+against 6.44 s. Quality classifications have different coverage. The
+scorecard attributes 53,569 flight reads to native code and 12,610 to
+Python. Six opens were unmatched during the scorecard join.
+
+#### Where the extra wait went
+
+The worker classified 13,252 imagery reads as real, 52 as lower detail
+(42 near, ten middle) and none as missing colour. There were also 65
+headers. The three wanted-level misses overlap the 52 (one at level 1,
+two at level 3). Level 0 had 163,840 bytes from lower zoom and zero
+missing bytes. For the seven textures with missing colour on R10d,
+saved levels 4 through 13 matched R9c by SHA-256 in all 70 cases.
+
+No HTTP error or cancelled retry handoff was recorded. The previous
+controlled failure tests remain the direct evidence for the fix.
+There were 31 broker timeouts and ten image coordinates exhausted all
+three attempts. Eight of those coordinates fall within the following
+four textures. Every flagged read was on one of them. Spatial and
+timing matches alone cannot prove the cause of every substitution.
+
+| Texture | Lower-detail reads | Opens affected | Exhausted images in footprint | Worst worker read |
+|---|---:|---:|---:|---:|
+| 28080_14432_BI16 | 6 | 1 | 1 | 20 ms |
+| 28016_13968_BI16 | 10 | 2 | 1 | 4,554 ms |
+| 27920_14000_BI16 | 4 | 1 | 2 | 19 ms |
+| 27920_13984_BI16 | 32 | 3 | 4 | 6,009 ms |
+
+For 326 in-flight reads of those textures, harness wait went from
+0.495 s on R9c to 22.073 s on R10e. That accounts for 93% of the
+23.08 s increase. The other 65,853 reads took 61.516 and 63.022 s.
+All three flight reads over one second returned lower detail. Both
+six-second reads were successive 1 MiB ranges of 27920_13984_BI16.
+
+Two textures still had substitutions on later opens, roughly 14 and
+25 minutes after their first affected reads. Both intervals exceed
+the five-minute hold of `UnansweredChunks`. At shutdown level 3 of
+28016_13968 matched R9c. Level 1 of 27920_13984 was absent. Two level-0
+partial textures lacked rows 4 and 8, and 3 and 13 respectively, matching
+the timed-out zoom-17 images. No affected metadata had a healing flag.
+The trace does not establish how long reduced detail was visible.
+
+#### Loading and next checks
+
+All six loading reads over one second returned real imagery. They were
+scheduled at 120.158 to 125.746 s, beyond smoke. Five were continuation
+reads. The worker recorded 63 pending row images against 21 in each
+short R10d loading run, and ten late level-1/2 rows against zero.
+The longest recorded chunk queue wait during the burst was 6.04 s.
+This suggests a backlog. The run alone cannot distinguish provider
+speed, scheduling and other causes. To lead the saved sample, at least
+11 reads must move to 100 ms or less and at least two of the 92 at or
+above 25.713 ms must fall below it.
+
+1. Reproduce the ten timeout sequences and later opens with an offline
+   broker. Check whether partial levels can recover after the hold
+   expires and whether successive reads repeat a wait for the same
+   missing data. Verify level bytes against a clean reference.
+2. Compare repeated full loading traces with queue, admission and
+   first-row timings. Keep the background builds and quality settings
+   fixed. Use smoke and the affected segments before a new full flight.
+3. Keep defaults and heli1 on hold until quality and loading pass.
+
+Local evidence is in `p16` under `ref1-review.py`, `ref1-review.txt`,
+`ref1-affected.csv`, the run's scorecard and `compare-r10e.json`.
+Keep raw logs and environment data local.
 
 ## Feasibility
 
