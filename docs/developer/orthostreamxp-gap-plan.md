@@ -21,8 +21,10 @@ passed controlled retries, smoke and the affected segment. Cold ref1
 completed on 2026-12-17. Median worker threads now lead the saved
 2.2.1 sample. R10f passed 20 controlled recovery cases, smoke and
 three loading pairs. Loading p99 beat the saved sample in two pairs.
-Recovery and both loading targets still need flight validation.**
-See [R10f timeout recovery and loading](#r10f-timeout-recovery-and-loading-on-2026-12-17).
+Both affected flight checks and the seeded approach completed on
+R10f. Keep one early level 1 row in the candidate. Cold ref1 remains
+pending for the complete flight comparison.**
+See [R10f flight checks](#r10f-flight-checks-on-2026-12-17).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -2555,6 +2557,92 @@ each. The full suites have not run on R10f. Local evidence in `p17`
 includes `checks/controlled.txt`, `checks/overlap.txt`, `short.log`,
 `loading.csv`, `focus.txt` and `stages.txt`. The last three come from
 `score.py`, `focus.py` and `stages.py`. Raw logs stay local.
+
+### R10f flight checks on 2026-12-17
+
+**Ready for a separate cold ref1 decision.** The frozen R10f build
+(`47ecbce9`) kept the smoke settings. All 10,525 R10f reads completed.
+No read or scenery errors, reported lower-detail or flat reads, HTTP
+failures or reads over one second. All four runs including the control
+stopped cleanly. The known development crash collector manifest was
+absent. No worker crashed.
+
+| Scenario | Reads | Sum of read waits, s | p99, ms | Maximum, ms | CPU, s | Peak GiB | Other cores |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| R10f, earlier missing colour | 3,246 | 22.011 | 124.26 | 282.24 | 39.41 | 0.816 | 0.23 |
+| R10f, four textures and reopens | 5,780 | 41.001 | 93.26 | 365.74 | 177.92 | 2.365 | 0.17 |
+| R10e, seeded approach | 1,499 | 5.330 | 65.85 | 155.51 | 70.05 | 1.682 | 0.18 |
+| R10f, seeded approach | 1,499 | 5.326 | 61.80 | 306.80 | 61.69 | 1.761 | 0.44 |
+
+#### Affected reads
+
+The first trace repeated the 1,410–1,530 s section used on R10e. The
+506 reads of 29 previously affected textures left clean metadata.
+All 70 saved levels checked on the seven prior missing-colour textures
+matched R9c at levels 4 through 13.
+
+The second trace joined 18 windows of ref1 after reconstructing native
+reads, preserving timing within windows, aircraft positions and complete
+opens. Both reopens that previously showed lower detail were over 300 s
+after the first affected open. The gaps between windows are shorter
+than a full flight and change the prefetch history. All 326 reads in
+26 opens on the four target textures matched the original offsets,
+lengths and byte counts. They waited 1.869 s in total with a 148.49 ms
+maximum. The two formerly six-second reads took 0.307 and 0.313 ms on
+the corresponding open. This replay had no timeouts. The controlled
+tests above provide the failure and recovery evidence.
+
+| Texture | Reads | Worst, ms | Saved levels | Checks |
+|---|---:|---:|---|---|
+| 28080_14432 | 38 | 124.24 | 1–13 | All match R9c |
+| 28016_13968 | 32 | 148.49 | 2–13 | All match R9c |
+| 27920_14000 | 121 | 39.84 | 0–13 | Levels 0 and 1 match R9c, the rest match R7 |
+| 27920_13984 | 135 | 36.13 | 0–13 | Level 1 matches R5, the rest match R9c |
+
+All 53 levels matched prior clean files, 40 on R9c. The two finest
+levels also passed all 64 row hashes and target-source checks. The
+level 1 variant of 27920_13984 was less close to averaged level 0
+than R9c (mean absolute colour difference 6.75 against 4.31 out of
+255). Its bytes also occurred on R2 through R5. File comparisons
+cannot establish whether a change in appearance is visible in flight.
+
+#### Seeded approach and CPU trade-off
+
+R10e and R10f ran back to back with identical read signatures and
+separate, verified copies of the same 23 partially built textures.
+Both completed the same ten requested level 0 payloads byte for byte.
+R10e additionally completed 28720_14512 in the background. The trace
+only requested level 1 and coarser on that texture. All 352 completed
+rows on R10e and 320 on R10f matched their hashes and used exact sources.
+
+Strict preservation of all saved bytes failed once on each build.
+The streaming builder replaced levels 2–13 on 28720_14512 on R10e
+and 28752_14496 on R10f. Each decoded 1,024 images without fallback
+or missing pixels. Levels 2–6 were closer to averaged level 0 on both.
+On R10f the level 2 mean absolute colour difference fell from 6.51
+to 3.95 out of 255. Keep visual consistency on the real-flight checklist.
+
+R10f had seven reads over 100 ms against six on R10e. Its slowest
+read was at 132.583 s on 28768_14496. The worker recorded a 304.5 ms
+partial build with concurrent first-attempt zoom 17 HTTP requests
+taking up to 289.6 ms. They returned 200. Peak memory rose by 0.079
+GiB. Downloads were 511.39 MB on R10f and 582.43 MB on R10e. The
+different amount of background work limits CPU and download comparisons.
+The early loading pass did not run on either approach.
+
+**Keep one early level 1 row enabled for the next candidate.** Rechecking
+the same 9,098 requests in nine saved loading runs gave median CPU of
+82.94 s on R10e, 90.28 s on R10f and 153.34 s on OrthoStreamXP 2.2.1.
+The competitor ran the previous day, so the 41% lower sample is a
+reference. The adjacent R10e/R10f pairs reduced median reads over
+100 ms from 21 to 15 and improved total wait in every pair. Those
+gains justify the extra loading cost for validation. Recheck total CPU,
+disk traffic, downloads, peak memory, worst reads, quality and both
+loading targets on full ref1 before changing defaults.
+
+Local evidence in `p17` includes `flight-checks.log`, `flight-metrics.csv`,
+`flight-verify.txt`, `returns-times.json`, `returns-levels.csv`,
+`flight-pixels.txt` and `cpu-reference.csv`.
 
 ## Feasibility
 
