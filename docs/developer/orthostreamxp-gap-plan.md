@@ -21,10 +21,10 @@ passed controlled retries, smoke and the affected segment. Cold ref1
 completed on 2026-12-17. Median worker threads now lead the saved
 2.2.1 sample. R10f passed 20 controlled recovery cases, smoke and
 three loading pairs. Loading p99 beat the saved sample in two pairs.
-Both affected flight checks and the seeded approach completed on
-R10f. Keep one early level 1 row in the candidate. Cold ref1 remains
-pending for the complete flight comparison.**
-See [R10f flight checks](#r10f-flight-checks-on-2026-12-17).
+Both affected flight checks, the seeded approach and cold ref1
+completed on R10f. All three R10 targets lead the saved 2.2.1 flight.
+Disk reads trail by 103.53 MiB. No reads exceeded one second.**
+See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1544,7 +1544,8 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 
 ## R10 investigation and proposed work
 
-*2026-12-17. R10f passed controlled recovery and short replays.*
+*2026-12-17. R10f completed cold ref1. All three targets below
+lead the saved sample. Recheck disk reads during loading.*
 R10e is the adjacent loading control. R9c (`25c64541`, selective idle
 warm, promotion, early rows and idle buffer release on, late tracing
 off) remains the original flight baseline. No defaults have changed.
@@ -2643,6 +2644,84 @@ loading targets on full ref1 before changing defaults.
 Local evidence in `p17` includes `flight-checks.log`, `flight-metrics.csv`,
 `flight-verify.txt`, `returns-times.json`, `returns-levels.csv`,
 `flight-pixels.txt` and `cpu-reference.csv`.
+
+### R10f cold ref1 on 2026-12-17
+
+**All 75,277 reads completed with zero read or scenery errors. The three
+R10 targets passed. Disk reads are the remaining performance target.**
+The frozen build (`47ecbce9`) ran from 08:58:02 to 11:02:14 local and
+finished scoring at 11:02:23. The harness measured 0.20 other cores
+and a clean stop. The run used the same settings and library as smoke,
+including one early level 1 row. The development build lacked its native
+crash collector manifest. No crash occurred.
+
+All scheduled paths, times, offsets, lengths and returned byte counts
+matched R9c, R10e and OrthoStreamXP across 25,865,326,472 bytes. Loading
+covered 9,098 reads and flight covered 66,179. Wait is the sum of read
+durations. The [latest release](https://github.com/flysimdev/OrthoStreamXP/releases/latest)
+was still 2.2.1. These single cold flights were run at different times.
+Repeat back to back before making a release claim.
+
+| Measurement | R10e | R10f | 2.2.1 |
+|---|---:|---:|---:|
+| CPU, s | 1,262.81 | 1,159.72 | 2,154.06 |
+| Loading CPU, s | 85.42 | 84.24 | 155.28 |
+| Median / peak working set, GiB | 1.916 / 2.258 | 1.762 / 2.072 | 2.191 / 3.798 |
+| Disk read, GiB | 18.849 | **19.116** | **19.015** |
+| Disk written, GiB | 18.599 | 18.466 | 20.077 |
+| Downloaded, decimal GB | 9.254 | 9.268 | 9.479 |
+| Total read wait, s | 115.32 | 63.30 | 1,115.34 |
+| Loading / flight wait, s | 30.23 / 85.09 | 9.10 / 54.20 | 34.62 / 1,080.72 |
+| Loading reads over 100 ms / 1 s | 47 / 6 | 16 / 0 | 37 / 0 |
+| Loading p99 / maximum, ms | 26.474 / 2,236 | 16.988 / 201 | 25.713 / 784 |
+| Flight reads over 100 ms / 1 s | 43 / 3 | 15 / 0 | 2,578 / 74 |
+| Read p50 / p95 / p99, ms | 0.124 / 2.665 / 17.723 | 0.121 / 2.336 / 11.748 | 0.342 / 18.536 / 373.857 |
+| Worst read, ms | 6,010 | 579 | 6,443 |
+| Unread open p95, ms | 0.549 | 0.511 | 0.791 |
+| Busiest process median threads | 141 | 139 | 144 |
+| Whole process tree median threads | 193 | 182 | 144 |
+| Page faults, millions | 128.34 | 128.12 | 34.46 |
+| Maximum replay lag, s | 14.210 | 2.236 | 6.444 |
+| Wanted-level substitutions / classified | 3 / 125 | 0 / 61 | 4 / 13,326 |
+
+**Quality.** No broker timeouts, exhausted retries, reported substitutions
+or missing-colour reads. All 499,230 HTTP successes were counted. The
+worker reported 12,819 real reads and 18 headers. Native code served
+62,440 reads outside that worker trace. One open was unmatched in the
+scorecard. The quality denominators differ. No missing or fallback
+flags appeared in 7,260 saved metadata files. This run did not exercise
+outage recovery. The controlled cases above supply that evidence.
+
+The 326 reads on the four previous timeout textures took 0.495 s in
+total against 22.073 s on R10e. All 54 saved levels matched R9c by
+SHA-256, including both complete level 0 payloads. All 64 level 0 rows
+matched their manifests at target resolution. The two previously slow
+1 MiB reads took 0.319 and 0.310 ms. On the two formerly degraded later
+opens no read exceeded 0.45 ms. All 70 levels checked on the seven older
+missing-colour textures matched R9c. The six former loading stalls each
+took at most 11.05 ms. The slowest read this time was 578.922 ms on
+`27920_14192_BI16` at 3,994.474 s.
+
+**Disk reads.** The process I/O counter exceeded the saved competitor
+by 108,558,860 bytes (103.53 MiB, 0.53%). R10f read 914.93 MiB during
+loading against 645.00 MiB and recovered 166.40 MiB of that difference
+in flight. Compared with R10e, 240.15 of the additional 273.56 MiB
+came during loading. The worker's cumulative counter was 12.75 MiB
+lower at 120 s and 243.48 MiB higher at 140 s. The six short controls
+and candidates ranged from 834.67 to 934.27 MiB at 140 s. Both builds
+reached similar totals in the short checks. The time window is clear,
+but the source of those reads remains unproven.
+
+**Decision.** Keep the early row enabled for testing. CPU was 46.2%
+lower than the saved competitor, downloads were 211 MB lower and no
+read exceeded one second. The whole tree still had more threads and
+page faults, separate from the busiest-process target. Attribute reads
+by file during the 120–140 s burst in short replays before changing
+prefetch or image quality. Keep defaults, heli1 and release on hold.
+
+Local evidence in `p17` includes `ref1-metrics.csv`, `ref1-review.txt`,
+`ref1-quality.txt`, `ref1-levels.csv`, `compare-r10f.json` and the
+run's scorecard. The full replay and comparison scripts are local.
 
 ## Feasibility
 

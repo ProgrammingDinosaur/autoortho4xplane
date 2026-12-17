@@ -40,8 +40,9 @@ Updated 2026-12-17. R10e completed cold ref1. The worker thread
 target passed. R10f restored the correct bytes in all 20 controlled
 timeout cases. Three loading pairs reduced wait and reads over 100 ms.
 The affected segments and seeded approach completed without read errors
-or reported substitutions. Quality and both loading targets still need
-full-flight validation.
+or reported substitutions. Cold ref1 on R10f passed all three R10
+targets with no read over one second. Disk reads exceeded the saved
+2.2.1 run by 103.53 MiB.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -56,7 +57,7 @@ changes state, change it here and in its plan's status line.
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c) and flown 2026-12-07, which closes K2; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged and flown 2026-12-07. R19 (the memory cleanup stopped all of Python) found on that flight, fixed the same day, replayed 2026-12-08; Python's own full collections are left |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6): design decided and stage 6a built 2026-12-09 ("P3 design"), replayed cold the same day (levels 1 to 3 ready, level 4 not; four fixes followed), also against OrthoStreamXP; next replay later in the week |
-| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R10e leads the saved 2.2.1 flight on the original performance rows and busiest-process threads. R10f completed controlled recovery, smoke, loading, affected reads and seeded approach. Cold ref1 pending |
+| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R10f completed cold ref1. Loading p99, reads over 100 ms and busiest-process threads lead the saved 2.2.1 flight. Disk reads trail by 0.53%. Check the 120–140 s loading burst |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; T1 and T2 (steps 4 and 5) in 3.6.0, for the writes against OrthoStreamXP (decided 2026-12-09); gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour) |
 
 ## The sequence
@@ -532,7 +533,7 @@ reduced median loading wait from 10.631 to 10.024 s, reads over
 100 ms from 21 to 15 and p99 from 20.173 to 19.307 ms. Loading cost
 rose by 23.27 MB downloaded and 7.34 CPU seconds at the median.
 Neither build repeated the one-second stalls. R10f beat the saved
-2.2.1 p99 in two of three pairs. Full ref1 has not run on R10f.
+2.2.1 p99 in two of three pairs.
 
 *R10f flight checks, 2026-12-17.* [Affected segments and seeded approach](orthostreamxp-gap-plan.md#r10f-flight-checks-on-2026-12-17)
 completed 10,525 R10f reads. No reported substitutions or waits over
@@ -543,19 +544,29 @@ coarser levels on one seeded texture. Check visual consistency in a
 real flight. R10f approach p99 fell from 65.85 to 61.80 ms, while the
 maximum rose from 156 to 307 ms and peak memory rose by 0.079 GiB.
 Keep the early level 1 row for the next candidate. Loading CPU was
-90.28 s against 153.34 s in the saved 2.2.1 sample. Confirm on ref1.
+90.28 s against 153.34 s in the saved 2.2.1 sample.
+
+*R10f cold ref1, 2026-12-17.* [Full results](orthostreamxp-gap-plan.md#r10f-cold-ref1-on-2026-12-17)
+cover all 75,277 reads. No read or scenery errors, reported
+substitutions or reads over one second. All 54 saved levels on the
+four previous timeout textures matched R9c. The six former loading
+stalls each took at most 11.05 ms. Loading wait was 9.10 s, p99 was
+16.988 ms and 16 reads exceeded 100 ms. The busiest process used
+139 median threads. Keep the early level 1 row for testing. CPU was
+1,160 s against 2,154 s and downloads were 9.268 against 9.479 GB.
+Disk reads rose to 19.116 GiB against 19.015 GiB. Whole-tree threads
+and page faults remain higher than on the competitor.
 
 ## Next action
 
 *2026-12-17.* What was first on this list on 2026-12-08 is done and kept below as history.
 In order now:
 
-1. **After approval and with an idle PC, run cold ref1 on R10f.**
-   Keep the exact R10f smoke settings including one early level 1
-   row. Repeat smoke after code changes. Check CPU, disk traffic,
-   peak memory, downloads, peak delays, all four textures and their
-   later opens. Include the full loading trace because smoke misses
-   four of the six previously slow reads.
+1. **Identify the files behind the extra disk reads during loading.**
+   Of the 273.56 MiB increase from R10e, 240.15 MiB came during
+   loading. Profile the 120–140 s burst on the complete loading
+   trace. Test changes in adjacent short runs on an idle PC.
+   Preserve exact imagery and repeat smoke before any long run.
 2. **Compare the complete flight against OrthoStreamXP.**
    Confirm both loading targets, the thread count and the original
    performance leads against an adjacent competitor run. Keep native and Python quality coverage separate.
