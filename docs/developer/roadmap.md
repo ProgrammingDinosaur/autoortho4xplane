@@ -32,8 +32,8 @@ OrthoStreamXP 2.2.1 became the version to beat. R6 had short replays. R7 finishe
 cold ref1 with two disk rows still behind. R8 closed both. Check stand-ins, flight
 waits and median memory before the final validation.
 Updated 2026-12-16. R9c completed smoke, the seeded approach and cold ref1.
-R10a and R10b completed short replays. R10b leads the three loading
-comparison medians. Full ref1 remains on hold.
+R10c completed short replays. R10b retains the lowest loading wait.
+R10c still trails 2.2.1 on p99. Full ref1 remains on hold.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -48,7 +48,7 @@ changes state, change it here and in its plan's status line.
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c) and flown 2026-12-07, which closes K2; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged and flown 2026-12-07. R19 (the memory cleanup stopped all of Python) found on that flight, fixed the same day, replayed 2026-12-08; Python's own full collections are left |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6): design decided and stage 6a built 2026-12-09 ("P3 design"), replayed cold the same day (levels 1 to 3 ready, level 4 not; four fixes followed), also against OrthoStreamXP; next replay later in the week |
-| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R9c leads the saved 2.2.1 run on the original performance rows. R10 targets loading p99, loading reads over 100 ms and worker threads. R10b leads the short-run medians. R10c recommended for margin before ref1 |
+| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R9c leads the saved 2.2.1 run on the original performance rows. R10 targets loading p99, loading reads over 100 ms and worker threads. R10c short runs complete. Isolate coarser preparation and measure first reads before ref1 |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; T1 and T2 (steps 4 and 5) in 3.6.0, for the writes against OrthoStreamXP (decided 2026-12-09); gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour) |
 
 ## The sequence
@@ -447,15 +447,34 @@ The earlier 2.2.1 flight had 37 such reads, p99 of 25.713 ms and
 144 median threads. R10b had 144 median threads on approach. R9c
 remains the last full flight. All three full-flight targets are open.
 
+*R10c, 2026-12-16.* The [19 short replays](orthostreamxp-gap-plan.md#r10c-short-replays-on-2026-12-16)
+included three smoke runs, three alternating loading rounds and
+four seeded approaches. All 138,185 reads completed without read
+or scenery errors. No defaults changed.
+
+| Cold loading medians | R10b | R10c original limit | R10c compact | 2.2.1 |
+|---|---:|---:|---:|---:|
+| Accumulated wait, s | 16.87 | 18.02 | 17.98 | 34.62 |
+| Reads over 100 ms | 30 | 35 | 35 | 37 |
+| Loading p99, ms | 33.04 | 31.00 | 34.48 | 28.96 |
+| Busiest process median threads | 126 | 126 | 126 | 187 |
+
+R10c avoided unused startup work on approach. Both variants had
+138 median worker threads there. R10b had two nearby stand-ins
+and two download timeouts in its first approach. Its repeat tied
+R10c with the original limit within 0.05 s of accumulated wait.
+All four retained the lower levels of all 23 seeded textures.
+
 ## Next action
 
 *2026-12-16.* What was first on this list on 2026-12-08 is done and kept below as history.
 In order now:
 
-1. **Hold before ref1 as requested.** Retain R10a and R10b. For R10c,
-   target the early level-2 row crossings and coarser-level transitions
-   behind 70 of 81 follow-ups at or above 25.713 ms. Check first reads,
-   late startup work on approach and the thread count after loading.
+1. **Hold before ref1 as requested.** Keep R10b as the loading control
+   and retain the original helper limit. Isolate coarser preparation
+   from row retries. Measure first data reads, which accounted for
+   82 of 105 waits over 100 ms on R10c with that limit. Check why slow
+   early level-2 crossings rose from 25 to 37 across three rounds.
 2. **Repeat short checks after changes.** Compare smoke, alternating cold
    loading runs and the seeded approach. Reserve ref1 for the final
    candidate when the user authorizes it and the PC is free.

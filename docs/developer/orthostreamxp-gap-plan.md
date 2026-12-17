@@ -13,10 +13,11 @@ Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.
 R9c (`25c64541`) fixed early-row admission and completed cold ref1 on 2026-12-16.
 All original performance rows lead the saved 2.2.1 run. Quality counts
 have different coverage. R10 analysis found repeat waits on levels 1 and 2
-and reproduced excess native threads. R10b led the three short-run
-medians against 2.2.1, with limited margin against the earlier full
-flight. Stopped before ref1.**
-See [R10 short replays](#r10-short-replays-on-2026-12-16).
+and reproduced excess native threads. R10c completed short replays.
+R10b still leads on total loading wait. R10c improved loading p99
+against R10b with the original helper limit but trails 2.2.1.
+Full ref1 remains on hold.**
+See [R10c short replays](#r10c-short-replays-on-2026-12-16).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1536,7 +1537,7 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 
 ## R10 investigation and proposed work
 
-*2026-12-16. R10 short replays complete. Full ref1 on hold.* Keep R9c
+*2026-12-16. R10c short replays complete. Full ref1 on hold.* Keep R9c
 (`25c64541`, selective idle warm, promotion, early rows and idle buffer
 release on, late tracing off) as the control. No defaults have changed.
 These three targets use the saved 2.2.1 flight. Repeat adjacent runs
@@ -1872,6 +1873,124 @@ for the approved candidate and idle window. No defaults changed.
 Under the bench root, see `p13/short.py`, `p13/short-results.csv`,
 `p13/load.csv`, `p13/verify.txt` and `p13/offsets.txt`. The three short
 scenarios are the only ones in this bench.
+
+### R10c short replays on 2026-12-16
+
+*17:00 to 18:03 local. Hold full ref1.* Retain R10b as the loading
+control. R10c with the original helper limit improved p99 by 2.04 ms
+against R10b's median but missed the adjacent 2.2.1 median by 2.04 ms.
+It gave up 1.15 s of accumulated wait and five reads over 100 ms against
+R10b. R9c remains the last full flight. No defaults changed.
+
+#### What ran
+
+R10c (`566bb005`, test adjustment `c89973c1`) prepares startup rows only
+with a startup plan. It can stage the ready prefix of a request, retry
+once when pending images arrive and skip rows already covered. It can
+build the next small level 3 from images already requested. This tests
+whether doing work earlier helps without asking for extra imagery.
+
+R10b (`e71097f1`) and both R10c runs used the same rebuilt native library,
+R9c bench settings and `AO_START_ROWS=1`. Standard (`R10cStd` in p14)
+kept the original idle helper limit. Compact (`R10c` in p14) enabled
+`AO_COMPACT_NATIVE_TEAMS=1` to halve the ordinary idle helper budget.
+Active limits and row scheduler reservations were unchanged.
+
+The full Windows suite on the production changes ran 197 files, with
+3,629 passes, 45 skips, 73 failures and 18 errors. The failing names
+matched R10b. A focused run with compact enabled found a test assuming
+the original budget. After testing both policies explicitly, 22 files
+passed with 572 passes on Windows and 570 on Linux (two Windows-only
+skips). The full suite preceded that test-only edit.
+
+All 19 short replays completed on an idle PC. The 138,185 reads matched
+by scenario on path, time, offset, length and bytes returned. No read or
+scenery errors. Other load averaged 0.20 to 0.53 cores per run. The
+native crash collector failed to start in all AutoOrtho source runs.
+The workers stopped cleanly. Wait is the sum of read durations.
+
+| Cold smoke, 7,671 reads | Wait, s | p99, ms | Over 100 ms | Max, ms |
+|---|---:|---:|---:|---:|
+| R10b | 6.176 | 11.45 | 10 | 269 |
+| Standard | 7.140 | 12.91 | 12 | 259 |
+| Compact | 6.726 | 12.37 | 10 | 356 |
+
+All passed smoke. Neither R10c variant improved smoke wait or p99.
+
+#### Cold loading, 9,098 reads each
+
+OrthoStreamXP 2.2.1 ran at Ultra. Order was R10b, Standard, Compact,
+2.2.1, then Compact, 2.2.1, Standard, R10b, then 2.2.1, R10b, Compact,
+Standard. Compare within these rounds. The earlier runs above had
+different network conditions.
+
+| Build | Wait, s | p99, ms | Reads over 100 ms |
+|---|---|---|---|
+| R10b | 15.95 / 17.96 / 16.87 | 27.28 / 34.86 / 33.04 | 28 / 39 / 30 |
+| Standard | 18.02 / 18.24 / 18.01 | 31.00 / 29.80 / 31.93 | 35 / 35 / 35 |
+| Compact | 17.98 / 23.24 / 17.08 | 34.26 / 44.09 / 34.48 | 35 / 53 / 33 |
+| 2.2.1 | 34.62 / 38.32 / 34.32 | 28.96 / 59.20 / 25.29 | 37 / 54 / 36 |
+
+| Median | R10b | Standard | Compact | 2.2.1 |
+|---|---:|---:|---:|---:|
+| Wait, s | 16.87 | 18.02 | 17.98 | 34.62 |
+| p99, ms | 33.04 | 31.00 | 34.48 | 28.96 |
+| Reads over 100 ms | 30 | 35 | 35 | 37 |
+| Busiest process / process tree threads | 126 / 194 | 126 / 194 | 126 / 194 | 187 / 187 |
+| CPU, s | 81.7 | 82.1 | 82.4 | 155.9 |
+| Memory median / peak, GiB | 1.096 / 1.967 | 1.092 / 2.126 | 1.097 / 2.060 | 1.181 / 3.901 |
+| Disk read / written, GB | 0.805 / 1.355 | 0.835 / 1.350 | 0.814 / 1.336 | 0.687 / 0.949 |
+| Downloads, GB | 0.5292 | 0.5291 | 0.5292 | 0.4235 |
+
+Downloads use AutoOrtho's `bytes_dl` and the competitor report's
+`Bytes`. R10b won accumulated wait every round. Standard beat 2.2.1
+on reads over 100 ms in all three rounds but on p99 in just one.
+Compact ended loading with 137 worker threads in each run versus
+143 to 144 for both other builds. It gave up p99 without reducing
+median loading threads. Keep the original helper limit.
+
+Across three rounds Standard used 690 of 696 prepared rows, shortened
+nine, retried 14 times and built 24 level-3 transitions. At the saved
+25.713 ms threshold the two coarser transitions improved from 44 to 24
+slow reads, while the early level-2 crossings rose from 25 to 37.
+All targeted follow-ups together rose from 78 to 80. First data reads
+accounted for 82 of Standard's 105 waits over 100 ms. These combined
+runs cannot attribute the changes to any single part of R10c.
+
+#### Seeded approach, 1,499 reads each
+
+| In run order | Wait, s | p99 / max, ms | Over 100 ms | Median worker threads | Nearby stand-ins | Full textures |
+|---|---:|---:|---:|---:|---:|---:|
+| R10b | 33.169 | 366.07 / 6028.69 | 80 | 144 | 2 | 9 |
+| Standard | 5.535 | 59.87 / 169.54 | 6 | 138 | 0 | 10 |
+| Compact | 6.099 | 81.56 / 299.38 | 11 | 138 | 0 | 10 |
+| R10b repeat | 5.493 | 57.84 / 221.42 | 8 | 142 | 0 | 10 |
+
+All four caches retained the lower levels of all 23 textures byte for
+byte, with no healing flags. R10b prepared 18 and 23 unused startup
+rows. Both R10c runs prepared zero. The first R10b run had four reads
+over a second, two broker timeouts and a degraded level-0 read on
+`28736_14512_BI16`. One timed-out image was inside that texture.
+The timeouts do not explain all earlier delays. The repeat had no
+timeouts and nearly the same wait as Standard. Keep both results.
+There is no evidence yet of a repeatable approach speedup.
+
+#### Decision before ref1
+
+Standard had 103 / 109 / 103 reads at or above 25.713 ms. Moving
+13 / 19 / 13 of these below that threshold would meet the saved
+p99 target. Keep the startup-plan check. Next, measure when the first
+images arrive, when the worker starts and when the first rows become
+readable. Compare coarser preparation alone against R10b before
+combining it with row retries. Count why pending first rows cannot
+retry in time. Recheck smoke, alternating loads and the seeded
+approach. Seek fewer than 37 reads over 100 ms and p99 below
+25.713 ms without losing wait or quality. Confirm fewer than 144
+median threads in the busiest process over the eventual full flight.
+Reserve that run for an approved candidate.
+
+Evidence under the bench root includes `p14/short-results.csv`,
+`p14/load.csv`, `p14/hotspots.txt`, `p14/verify.txt` and `p14/short.log`.
 
 ## Feasibility
 
