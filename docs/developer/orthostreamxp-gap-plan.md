@@ -28,11 +28,14 @@ Four short probes traced the loading reads. R11 (`7201dfce`) passed
 verification, smoke, two loading rounds and the affected flight segment.
 The 32 MiB setting completed cold ref1. All original performance targets
 and all three R10 targets lead the saved 2.2.1 flight. Read volume
-fell to 17.753 GiB. Adjacent confirmation and defaults remain open.**
+fell to 17.753 GiB. Six short diagnostics and a native builder test
+point to retained builder memory and timing-dependent staging.
+Adjacent confirmation and defaults remain open.**
 See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17),
 [read attribution](#r10f-read-attribution-on-2026-12-17),
-[R11 short checks](#r11-short-checks-on-2026-12-17) and
-[R11 cold ref1](#r11-cold-ref1-on-2026-12-17).
+[R11 short checks](#r11-short-checks-on-2026-12-17),
+[R11 cold ref1](#r11-cold-ref1-on-2026-12-17) and
+[R11 diagnostics](#r11-memory-and-build-diagnostics-on-2026-12-17).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -2997,6 +3000,112 @@ lacked the native crash collector manifest, as on R10f. No crash occurred.
 Local evidence under `p18` includes `ref1-metrics.csv`, `ref1-memory.csv`,
 `ref1-ram.png`, `ref1-review.txt`, `ref1-quality.txt`, `ref1-levels.csv`,
 `ref1-tails.csv`, `ref1-variants.txt`, `compare-r11m.json` and the scorecard.
+
+### R11 memory and build diagnostics on 2026-12-17
+
+**Recommendation.** Keep 32 MiB for release validation. No change to
+image quality, build concurrency, defaults or release state. Confirm
+on back-to-back flights and check frame times under memory pressure.
+The original ref1 targets lead the saved 2.2.1 sample. Tree thread
+count, total faults and kernel CPU still trail.
+
+**Landing memory.** The last tree sample was 104.35 MiB higher than
+R10f. The mount worker accounts for about 105 MiB. Closed tile buffers
+account for 13.67 MiB of that. No open buffer or queued image bytes
+remained. New admissions to the recent-read pool ended by 5,133 s.
+The full flight recorded its 31.91 MiB peak, with no allocation trace
+or final occupancy. The short checks below saw it return to zero.
+
+Two events matter. Around worker second 5,557, both runs switched back
+to a 4096-pixel staged build on the approach. The native builder replaces
+its 8192-pixel RGBA image with a smaller one, releasing 192 MiB net
+in isolation. Worker private resident memory fell by 279 MiB on R10f
+and 181 MiB on R11 over five seconds. R9c and R10e fell 184 and 191 MiB.
+The unusually large R10f drop started before the 4096 build. The logs
+cannot identify every allocation released then.
+
+Around second 5,678, two 4096 builds for tiles 111872_55792 and
+111872_55808 ran about 37 ms apart on R10f. Their logged build
+intervals overlapped by about 3 ms on R11. Worker private resident
+memory rose 0.59 vs 92.03 MiB in those samples. Private commit rose
+0.52 vs 92.20 MiB. The same pair ran sequentially on R9c and R10e.
+The two events above are snapshots at different times. Their deltas
+cannot be added as separate costs at landing.
+
+An isolated native test of both frozen libraries reproduced the second
+step. Reusing a builder for another 4096 build added essentially zero.
+A second file builder added 92 MiB (64 RGBA, 16 + 4 for mipmaps and
+8 for BC1 compression). Destroying it returned the memory. See
+`aodds_builder_reset`, `aodds_builder_finalize_to_file` and
+`StreamingBuilderPool._return_builder`. The pool keeps idle handles for
+reuse. This is the strongest explanation for the roughly 91 MiB
+remainder at landing. No per-handle trace proves its lifetime through
+shutdown. The gap did not keep growing. If this repeats under pressure,
+measure builder inventory and idle bytes before considering retirement
+of surplus idle builders. Keep active builds and read quality intact.
+
+**Texture variation.** Matched the ten changed tails to build logs and
+the first level 1 request for each tile. On the in-place side the job
+queued 16–42 s before that read. The tile went live 40–52 s after it.
+On the staged side the tile went live at the level 1 demand and the
+job queued 0.38–25.67 s later. A live tile bypasses the level 1 shortcut
+in `_try_prefetch_level1`. The streaming builder writes a whole mip
+chain. In-place completion preserves existing real levels. Eight
+switched to in-place and two to staging. All 12 staged large builds
+across both runs decoded 1,024 chunks each with zero fallback or
+missing chunks. All ten level 0 hashes matched. The scheduling cause
+upstream of the queue is unresolved. Avoid forcing one order.
+
+Large staged files numbered 2 / 10 / 9 / 3 on R9c / R10e / R10f / R11.
+At two 42.67 MiB reads per file, repeating R10f's count would add
+about 0.50 GiB to R11, giving 18.253 GiB against 19.015 if everything
+else stayed fixed. This sensitivity check is an estimate.
+
+**Short instrumented replays.** D1 loaded R11 first, D2 reversed the
+order. The affected segment ran R10f first. Each used a fresh cache.
+All 42,884 reads completed without errors, reported substitutions
+or one-second waits. Other load was 0.19–0.59 cores. Timing includes
+instrumentation. Worker RSS is measured 20 seconds into the separate
+idle period, before an experimental Python collection.
+
+| Check | Build | Sum of waits, s | p99, ms | Tree peak, MiB | Idle worker, MiB | Faults, M | Hard |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Loading D1 | R11 | 12.64 | 27.89 | 1,914 | 1,458 | 6.49 | 4 |
+| Loading D1 | R10f | 9.85 | 17.71 | 2,261 | 1,443 | 6.09 | 4 |
+| Flight D1 | R10f | 18.87 | 76.42 | 920 | 644 | 4.97 | 2 |
+| Flight D1 | R11 | 18.17 | 76.44 | 900 | 650 | 5.02 | 2 |
+| Loading D2 | R10f | 9.68 | 20.97 | 2,018 | 1,458 | 6.35 | 4 |
+| Loading D2 | R11 | 10.30 | 19.91 | 2,145 | 1,437 | 6.41 | 4 |
+
+Each R11 run ended with zero recent bytes. Collection did not reduce
+RSS. Loading wait was higher on R11 in both pairs. Recheck loading
+latency on the back-to-back flights. The instrumented R11 loading p99
+exceeded the saved 2.2.1 full-flight loading p99 in D1 only.
+
+Sampled the Windows process tree about every 0.26 s. Cumulative fault
+and CPU deltas agreed with the replay sampler within 0.1%. R11 had
+10 hard faults across 17.92 million faults. R10f also had 10. Hard
+faults occurred in the first seven seconds. None of the 49 R11
+loading reads over 100 ms overlapped a hard-fault interval. One of
+22 on the flight segment did, as did one of 23 on R10f. Alignment
+is approximate using ops file creation time and the sampler window.
+Coincidence cannot establish a cause. No full-flight hard counts exist.
+
+On R11, 99.66–99.82% of sampled thread states were waiting. The 95th
+percentile of running plus ready threads was four on loading and two
+in the flight segment. Short bursts can be missed. One-second CPU
+peaks reached 5.27 cores. Full ref1 median threads were 139 in the main
+worker and 183 across the tree, including the parent and four brokers.
+Nearly 99.8% of faults came from the worker. R10f already had 128.12 M.
+Kernel CPU cost was 298.14 s on R11 vs 121.58 s on 2.2.1. Total CPU was
+1,164.70 vs 2,154.06 s. These replays cannot measure simulator stutter.
+
+References include [Windows thread scheduling](https://learn.microsoft.com/en-us/windows/win32/procthread/context-switches),
+[working sets](https://learn.microsoft.com/en-us/windows/win32/memory/working-set)
+and the [process counter layout](https://ntdoc.m417z.com/system_process_information).
+Local evidence in `p18` includes `diagnostic.jsonl`, `census-review.txt`,
+`worker-ram.txt`, `builder-probe.txt`, `texture-timing.txt` and the
+matching scripts. No product changes.
 
 ## Feasibility
 

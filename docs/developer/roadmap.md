@@ -42,7 +42,9 @@ timeout cases. Three loading pairs reduced wait and reads over 100 ms.
 The affected segments and seeded approach completed without read errors
 or reported substitutions. Cold ref1 on R10f passed all three R10
 targets with no read over one second. Disk reads exceeded the saved
-2.2.1 run by 103.53 MiB.
+2.2.1 run by 103.53 MiB. R11 with 32 MiB closed the read gap on
+cold ref1. Six diagnostics and an isolated builder test support
+back-to-back flight tests. Defaults remain undecided.
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -584,19 +586,29 @@ up 51 / 78 MiB on R10f. Flight peak fell by 22 MiB and the last
 sample was 104 MiB higher. Whole-tree threads and page faults remain
 higher than the competitor. Keep the 32 MiB setting for confirmation.
 
+*R11 diagnostics, 2026-12-17.* [Six short checks and a builder test](orthostreamxp-gap-plan.md#r11-memory-and-build-diagnostics-on-2026-12-17)
+found 10 hard faults among R11's 17.92 million faults. More than
+99.6% of sampled thread states were waiting. Two overlapping builds
+coincided with a 92 MiB increase, reproduced with a second native
+builder. The recent-read pool emptied on each short run. Timing
+determined which of two build paths produced the ten changed tails.
+The finest levels matched. R11 loading waits exceeded R10f in both
+instrumented pairs. Keep the 32 MiB candidate for confirmation.
+
 ## Next action
 
 *2026-12-17.* What was first on this list on 2026-12-08 is done and kept below as history.
 In order now:
 
-1. **Confirm R11 and OrthoStreamXP in adjacent cold flights.**
+1. **Compare R11 and OrthoStreamXP in back-to-back cold flights.**
    Check the latest competitor release. Compare process read volume,
    quality, CPU and loading latency. Keep worker and native coverage
    separate. Check peak and end memory as well as the median.
-2. **Review variation.** The pool directly served about half the
-   read reduction from R10f. Check the split between in-place and
-   staged texture completion and any repeatable excess memory after
-   the last hits. Keep the existing quality checks.
+2. **Check the diagnosis in the same flights.** Count staged builds
+   and sample builder inventory, idle bytes, hard faults and memory
+   on approach. Reopen development if memory pressure, persistent
+   growth, quality loss or repeatable stalls appear. Check simulator
+   frame times in the real flight, especially on a lower-memory PC.
 3. **Resolve any gaps and agree on the defaults** before the final validation.
    Keep the test switches explicit until the user decides. Repeat smoke after changes.
 4. **Run heli1 on the candidate and on OrthoStreamXP 2.2.1.** Fixes come first.
