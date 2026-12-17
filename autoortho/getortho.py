@@ -5687,15 +5687,18 @@ class _BrokerDownloadStage(object):
         return len(removed)
 
     def cancel_deferred_chunks(self, chunk_ids):
-        chunk_ids = set(chunk_ids)
+        # A stale candidate may share an ID with a newer download. When
+        # the caller knows the objects, cancel only that exact generation.
+        owners = chunk_ids if isinstance(chunk_ids, dict) else None
+        ids = set(chunk_ids)
+
+        def stale(pending):
+            key = getattr(pending.obj, "chunk_id", None)
+            return (key in ids and (owners is None or owners[key] is pending.obj)
+                    and self._is_prefetch(pending.obj))
+
         with self._admit_cv:
-            removed = self._deferred.drain(
-                lambda pending: getattr(
-                    pending.obj, "chunk_id", None
-                )
-                in chunk_ids
-                and self._is_prefetch(pending.obj)
-            )
+            removed = self._deferred.drain(stale)
             self._admit_cv.notify_all()
         self._publish_live_pressure()
         for pending in removed:
@@ -5905,10 +5908,10 @@ class Getter(object):
                 except Exception as err:
                     resolved = False
                     error = err
-                self._finalize_attempt(obj, args, kwargs, resolved, error)
+                self._settle_attempt(obj, args, kwargs, resolved, error)
             except Exception as err:
                 log.exception("Unhandled chunk dispatch failure for %s", obj)
-                self._finalize_attempt(
+                self._settle_attempt(
                     obj,
                     args,
                     kwargs,
@@ -5936,19 +5939,20 @@ class Getter(object):
         return resolved
 
     def _settle_attempt(self, obj, args, kwargs, resolved, error=None, quiet=False):
-        """Terminal bookkeeping for an asynchronously dispatched attempt.
+        """Settle synchronous and broker attempts through the same path.
 
-        Mirrors what the synchronous worker path does after `self.get()`:
-        release coalescing state first (so a resubmit is not mistaken for a
-        duplicate), then resubmit/finalize.  ``quiet`` marks an unstarted
-        attempt being handed back (capacity backpressure or shutdown), which
-        is expected flow control rather than a download failure.
+        A transient failure keeps its owner registered through requeue.
+        Quiet attempts include backoff, capacity handback and shutdown.
         """
         try:
             self._settle_chunk(obj, resolved)
         except Exception:
             log.exception("Failed to settle chunk state for %s", obj)
         return self._finalize_attempt(obj, args, kwargs, resolved, error, quiet=quiet)
+
+    def _retry(self, obj, args, kwargs):
+        obj.in_flight = False
+        return self.submit(obj, *args, **kwargs)
 
     def _finalize_attempt(self, obj, args, kwargs, resolved, error=None, quiet=False):
         """Resubmit or retire one finished attempt and clear in-flight state."""
@@ -5964,18 +5968,14 @@ class Getter(object):
                 else:
                     if error is None and not quiet:
                         log.warning(f"Failed getting: {obj} {args} {kwargs}, re-submit.")
-                    # CRITICAL: Clear in_flight BEFORE re-submitting, otherwise
-                    # submit() sees in_flight=True and silently drops the chunk!
-                    obj.in_flight = False
                     bump('worker_resubmit')
-                    did_resubmit = bool(self.submit(obj, *args, **kwargs))
+                    did_resubmit = bool(self._retry(obj, args, kwargs))
                     if not did_resubmit:
                         bump("worker_resubmit_dropped")
-                        abandon = getattr(
-                            self, "_abandon_duplicate_waiters", None
-                        )
-                        if abandon is not None:
-                            abandon(obj)
+                if not did_resubmit:
+                    abandon = getattr(self, "_abandon_duplicate_waiters", None)
+                    if abandon is not None:
+                        abandon(obj)
         finally:
             if not did_resubmit:
                 # Normal completion — we still own in_flight and _inflight_objs
@@ -6329,31 +6329,9 @@ class ChunkGetter(Getter):
         for obj in cancelled:
             try:
                 obj.in_queue = False
-                chunk_id = getattr(obj, 'chunk_id', None)
-                waiters = []
-                if chunk_id:
-                    with self._queued_lock:
-                        self._queued_chunk_ids.discard(chunk_id)
-                        self._queued_chunk_objs.pop(chunk_id, None)
-                        waiters = self._queued_chunk_waiters.pop(
-                            chunk_id, [])
-                obj.cancel()
-                mark_settled = getattr(obj, "mark_settled", None)
-                if mark_settled is not None:
-                    mark_settled()
-                for waiter in waiters:
-                    try:
-                        waiter.in_queue = False
-                        waiter.cancel()
-                        mark_waiter_settled = getattr(
-                            waiter, "mark_settled", None
-                        )
-                        if mark_waiter_settled is not None:
-                            mark_waiter_settled()
-                    except Exception:
-                        pass
+                self._abandon_duplicate_waiters(obj, retry_live=prefetch_only)
             except Exception:
-                pass
+                log.exception("Failed to retire queued chunk %s", obj)
 
         if include_inflight:
             try:
@@ -6395,26 +6373,13 @@ class ChunkGetter(Getter):
             stage.cancel_deferred_chunks(by_id)
         cancelled = []
         for chunk_id, chunk in by_id.items():
-            item = self.prefetch_queue.remove(chunk_id)
-            if item is None:
-                continue
-            chunk.in_queue = False
             with self._queued_lock:
-                self._queued_chunk_ids.discard(chunk_id)
-                self._queued_chunk_objs.pop(chunk_id, None)
-                waiters = self._queued_chunk_waiters.pop(chunk_id, [])
-            chunk.cancel()
-            mark_settled = getattr(chunk, "mark_settled", None)
-            if mark_settled is not None:
-                mark_settled()
-            for waiter in waiters:
-                waiter.in_queue = False
-                waiter.cancel()
-                mark_waiter_settled = getattr(
-                    waiter, "mark_settled", None
-                )
-                if mark_waiter_settled is not None:
-                    mark_waiter_settled()
+                if self._queued_chunk_objs.get(chunk_id) is not chunk or not chunk.prefetch:
+                    continue
+                if self.prefetch_queue.remove(chunk_id) is None:
+                    continue
+            chunk.in_queue = False
+            self._abandon_duplicate_waiters(chunk)
             cancelled.append(chunk)
         if cancelled:
             bump("prefetch_cancelled", len(cancelled))
@@ -6453,6 +6418,9 @@ class ChunkGetter(Getter):
             bump('submit_skip_cancelled')
             return False
         
+        if not self.WORKING.is_set() or is_shutdown_requested():
+            return False
+
         # Per-object coalescing checks
         if obj.ready.is_set():
             bump('submit_skip_already_ready')
@@ -6475,7 +6443,15 @@ class ChunkGetter(Getter):
             reprioritize = False
             duplicate_queued = False
             with self._queued_lock:
-                if chunk_id in self._queued_chunk_ids:
+                # Claim the ID in the same critical section as the lookup.
+                # A reader can race another submit or a retry handoff.
+                if obj.in_queue or obj.in_flight or obj.ready.is_set():
+                    return False
+                if chunk_id not in self._queued_chunk_ids:
+                    self._queued_chunk_ids.add(chunk_id)
+                    self._queued_chunk_objs[chunk_id] = obj
+                    obj.in_queue = True
+                else:
                     duplicate_queued = True
                     queued_obj = self._queued_chunk_objs.get(chunk_id)
                     if queued_obj is not None:
@@ -6503,6 +6479,27 @@ class ChunkGetter(Getter):
                     self.reprioritize_queue()
                 return True
 
+        if self._queue_owner(obj, args, kwargs, revived):
+            return True
+        # The prefetch lane can refuse an initial submission after a
+        # concurrent reader has already joined it.
+        self._abandon_duplicate_waiters(obj, cancel_owner=False)
+        return False
+
+    def _retry(self, obj, args, kwargs):
+        # Keep the ID and waiters across the entire backoff. A stale
+        # completion must never requeue over another owner's work.
+        with self._queued_lock:
+            chunk_id = getattr(obj, "chunk_id", None)
+            if chunk_id and self._queued_chunk_objs.get(chunk_id) is not obj:
+                return False
+            if obj.cancelled or obj.ready.is_set():
+                return False
+            obj.in_queue = True
+            obj.in_flight = False
+        return self._queue_owner(obj, args, kwargs)
+
+    def _queue_owner(self, obj, args, kwargs, revived=False):
         _begin_download_cycle(obj, revived)
         if _late_trace is not None:
             _late_trace.queued(obj)
@@ -6511,22 +6508,12 @@ class ChunkGetter(Getter):
             # chunk the download stage handed back unstarted keeps its own.
             _note_admission_asked(obj)
         obj.in_queue = True
-
-        # Add to queue
-        if chunk_id:
-            with self._queued_lock:
-                self._queued_chunk_ids.add(chunk_id)
-                self._queued_chunk_objs[chunk_id] = obj
-        
         obj._profile_queued_at = time.monotonic()
-        if not self._enqueue(obj, args, kwargs):
+        if (not self.WORKING.is_set() or is_shutdown_requested()
+                or not self._enqueue(obj, args, kwargs)):
             obj.in_queue = False
             obj._profile_queued_at = None
             obj._admit_asked_at = None
-            if chunk_id:
-                with self._queued_lock:
-                    self._queued_chunk_ids.discard(chunk_id)
-                    self._queued_chunk_objs.pop(chunk_id, None)
             return False
         return True
 
@@ -6577,7 +6564,12 @@ class ChunkGetter(Getter):
         if not waiters:
             return
         for waiter in waiters:
-            if waiter is obj or waiter.ready.is_set():
+            if waiter is obj:
+                continue
+            if waiter.ready.is_set():
+                waiter.in_queue = False
+                if hasattr(waiter, "mark_settled"):
+                    waiter.mark_settled()
                 continue
             waiter.data = obj.data
             if _late_trace is not None:
@@ -6598,28 +6590,54 @@ class ChunkGetter(Getter):
             except Exception:
                 pass
 
-    def _abandon_duplicate_waiters(self, obj):
+    def _abandon_duplicate_waiters(self, obj, *, cancel_owner=True, retry_live=True):
+        """Retire an owner without stranding readers of the same image.
+
+        Reserve the most urgent live reader before releasing the ID lock.
+        Leave other readers attached to that one retry. Cancellation,
+        callbacks and queue operations run outside the lock.
+        """
         chunk_id = getattr(obj, "chunk_id", None)
-        if not chunk_id:
-            return
-        with self._queued_lock:
-            waiters = self._queued_chunk_waiters.pop(chunk_id, [])
-        obj.cancel()
-        mark_settled = getattr(obj, "mark_settled", None)
-        if mark_settled is not None:
-            mark_settled()
-        for waiter in waiters:
-            try:
+        successor = None
+        waiters = []
+        if chunk_id:
+            with self._queued_lock:
+                if self._queued_chunk_objs.get(chunk_id) is not obj:
+                    return
+                waiters = self._queued_chunk_waiters.pop(chunk_id, [])
+                if retry_live and self.WORKING.is_set() and not is_shutdown_requested():
+                    successor = min(
+                        (w for w in waiters if not w.prefetch and not w.cancelled
+                         and not w.permanent_failure and not w.ready.is_set()),
+                        key=lambda w: w.priority, default=None,
+                    )
+                if successor is None:
+                    self._queued_chunk_ids.discard(chunk_id)
+                    self._queued_chunk_objs.pop(chunk_id, None)
+                else:
+                    waiters.remove(successor)
+                    self._queued_chunk_objs[chunk_id] = successor
+                    if waiters:
+                        self._queued_chunk_waiters[chunk_id] = waiters
+
+        if successor is not None:
+            # Keep the image's retry budget even if the caller changed.
+            for name in ("attempt", "retry_count", "broker_timeout_count"):
+                setattr(successor, name, getattr(obj, name, 0))
+            if self._queue_owner(successor, (), {}):
+                bump("chunk_retry_handoff")
+            else:
+                self._abandon_duplicate_waiters(successor, retry_live=False)
+        else:
+            for waiter in waiters:
                 waiter.in_queue = False
-                waiter.in_flight = False
                 waiter.cancel()
-                mark_waiter_settled = getattr(
-                    waiter, "mark_settled", None
-                )
-                if mark_waiter_settled is not None:
-                    mark_waiter_settled()
-            except Exception:
-                pass
+                if hasattr(waiter, "mark_settled"):
+                    waiter.mark_settled()
+        if cancel_owner:
+            obj.cancel()
+            if hasattr(obj, "mark_settled"):
+                obj.mark_settled()
 
     def show_stats(self):
         while self.WORKING.is_set():
@@ -6635,32 +6653,31 @@ class ChunkGetter(Getter):
 
         kwargs['idx'] = self.localdata.idx
         kwargs['session'] = getattr(self.localdata, 'session', None) or requests
-        result = obj.get(*args, **kwargs)
-        self._settle_chunk(obj, result)
-        return result
+        return obj.get(*args, **kwargs)
 
     def _settle_chunk(self, obj, result):
-        """Release chunk_id coalescing state and fan out to duplicate waiters."""
+        """Publish a terminal result only from the current owner."""
+        if not result:
+            return False  # _finalize_attempt retries or hands off the ID.
+        if obj.cancelled and not obj.data and not obj.permanent_failure:
+            # Cancellation also sets ready. Empty bytes cannot satisfy a
+            # different, still-live request.
+            self._abandon_duplicate_waiters(obj)
+            return True
         chunk_id = getattr(obj, 'chunk_id', None)
         waiters = []
         if chunk_id:
             with self._queued_lock:
+                if self._queued_chunk_objs.get(chunk_id) is not obj:
+                    return True
                 self._queued_chunk_ids.discard(chunk_id)
-                if self._queued_chunk_objs.get(chunk_id) is obj:
-                    self._queued_chunk_objs.pop(chunk_id, None)
-                if result:
-                    waiters = self._queued_chunk_waiters.pop(chunk_id, [])
-                    bump('chunk_download_completed')
-
-        if result:
-            self._complete_duplicate_waiters(obj, waiters)
-
-        if result:
-            mark_settled = getattr(obj, "mark_settled", None)
-            if mark_settled is not None:
-                mark_settled()
-
-        return result
+                self._queued_chunk_objs.pop(chunk_id, None)
+                waiters = self._queued_chunk_waiters.pop(chunk_id, [])
+            bump('chunk_download_completed')
+        self._complete_duplicate_waiters(obj, waiters)
+        if hasattr(obj, "mark_settled"):
+            obj.mark_settled()
+        return True
 
     def _create_async_stage(self):
         if HTTP2Broker is None:
@@ -16426,6 +16443,9 @@ class Chunk(object):
         except Exception as err:
             return self._handle_attempt_error(request, err)
 
+        # This ratio measures HTTP statuses. The counters below track
+        # missing imagery and malformed content separately.
+        bump("req_ok")
         if _provider_has_no_imagery(response):
             # Bing answers 200 with a 1 KB PNG and "X-VE-Tile-Info: no-tile"
             # where it has no imagery at this zoom. Asking again never

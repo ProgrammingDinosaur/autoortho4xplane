@@ -422,6 +422,198 @@ class _StubGetter(getortho.Getter):
         self.abandoned.append(obj)
 
 
+@pytest.fixture
+def retries(monkeypatch):
+    # Drive both queues ourselves. No sockets, workers or real-time sleeps.
+    monkeypatch.setattr(getortho.ChunkGetter, "_create_async_stage", lambda self: None)
+    monkeypatch.setattr(getortho, "_prefetch_allowed_for", lambda obj: True)
+    monkeypatch.setattr(getortho, "_get_http2_client", lambda: None)
+    monkeypatch.setattr(getortho.Chunk, "get_cache", lambda self: False)
+    getter = getortho.ChunkGetter(0)
+    getter._queued_chunk_objs = {}
+    getter._queued_chunk_ids = set()
+    getter._queued_chunk_waiters = {}
+    return getter
+
+
+def _take(getter, obj):
+    queue = getter.prefetch_queue if obj.prefetch else getter.live_queue
+    item = queue.get_nowait()
+    queue.task_done()
+    assert item[0] is obj
+    obj.in_flight, obj.in_queue = True, False
+    getter._inflight_objs.add(obj)
+
+
+@pytest.mark.parametrize("cancel_first", [True, False])
+@pytest.mark.parametrize("failure", [500, 503, "timeout"])
+def test_cancelled_retry_hands_off_once_to_live_reader(
+    retries, chunk, tmp_path, failure, cancel_first
+):
+    getter = retries
+    chunk.prefetch = True
+    chunk.priority = getortho.PRIORITY_PREFETCH + 4
+    assert getter.submit(chunk)
+    _take(getter, chunk)
+    request = _prepare(chunk)
+    if failure == "timeout":
+        outcome = chunk.finish_network_attempt(
+            request, error=getortho.BrokerTimeoutError("timeout")
+        )
+    else:
+        outcome = chunk.finish_network_attempt(request, FakeResponse(failure))
+    assert outcome.requeue_delay > 0 and not outcome.resolved
+
+    def reader(priority):
+        return getortho.Chunk(1, 2, "BI", 13, priority=priority, cache_dir=str(tmp_path))
+
+    first, urgent, late = reader(18), reader(0), reader(7)
+    settled = []
+    for obj in (chunk, first, urgent, late):
+        obj.add_settled_callback(settled.append)
+    if cancel_first:
+        chunk.cancel()
+    assert getter.submit(first)
+    assert getter.submit(urgent)
+    if not cancel_first:
+        chunk.cancel()
+
+    # Run the delayed callback. The urgent read now owns exactly one retry.
+    getter._settle_attempt(chunk, (), {}, False, quiet=True)
+    assert getter._queued_chunk_objs.get(chunk.chunk_id) is urgent
+    assert getter.queue_depths() == {"live": 1, "prefetch": 0}
+    assert urgent.attempt == 1 and urgent.retry_count == chunk.retry_count
+    assert urgent.broker_timeout_count == chunk.broker_timeout_count
+    assert getter.submit(late)
+    # An obsolete completion cannot erase the new owner or wake its readers.
+    getter._settle_attempt(chunk, (), {}, True, quiet=True)
+    assert chunk.chunk_id in getter._queued_chunk_ids
+    assert not any(c.ready.is_set() for c in (first, urgent, late))
+    _take(getter, urgent)
+    again = urgent.finish_network_attempt(_prepare(urgent), FakeResponse(503))
+    assert again.requeue_delay > 0
+    assert getter._settle_attempt(urgent, (), {}, False, quiet=True)
+    _take(getter, urgent)
+    assert urgent.finish_network_attempt(_prepare(urgent), FakeResponse(200, JPEG)).resolved
+    getter._settle_attempt(urgent, (), {}, True, quiet=True)
+    assert all(c.ready.is_set() and c.data == JPEG for c in (first, urgent, late))
+    assert all(settled.count(c) == 1 and not c.in_queue and not c.in_flight
+               for c in (chunk, first, urgent, late))
+    assert not getter._inflight_objs
+    assert not getter._queued_chunk_objs and not getter._queued_chunk_ids
+    assert not getter._queued_chunk_waiters and getter.live_queue.empty()
+
+
+@pytest.mark.parametrize("shutdown", [True, False])
+def test_cancelled_owner_with_terminal_callback(retries, chunk, tmp_path, shutdown):
+    getter = retries
+    assert getter.submit(chunk)
+    _take(getter, chunk)
+    other = getortho.Chunk(1, 2, "BI", 13, cache_dir=str(tmp_path))
+    assert getter.submit(other)
+    chunk.cancel()
+    if shutdown:
+        getter.WORKING.clear()
+    getter._settle_attempt(chunk, (), {}, True, quiet=True)
+    if shutdown:
+        assert other.cancelled and other.ready.is_set() and not other.in_queue
+        assert not getter._queued_chunk_objs and getter.live_queue.empty()
+    else:
+        assert not other.ready.is_set()
+        _take(getter, other)
+        assert other.finish_network_attempt(_prepare(other), FakeResponse(200, JPEG)).resolved
+        getter._settle_attempt(other, (), {}, True, quiet=True)
+        assert other.data == JPEG
+    assert not getter._queued_chunk_waiters
+
+
+def test_broker_backoff_keeps_a_reader_after_owner_deadline(
+    retries, chunk, tmp_path, monkeypatch
+):
+    """Exercise the real scheduler, admission and completion threads."""
+    from concurrent.futures import Future
+
+    sent = []
+    backoff = threading.Event()
+
+    class Broker:
+        def submit_async(self, url, *, request_id, **kwargs):
+            sent.append(request_id)
+            future = Future()
+            future.request_id = request_id
+            future.set_result(FakeResponse(500) if len(sent) == 1 else FakeResponse(200, JPEG))
+            return future
+
+    monkeypatch.setattr(getortho, "_get_http2_client", lambda: Broker())
+    getter = retries
+    stage = getortho._BrokerDownloadStage(getter, 4, workers=1)
+    getter._async_stage = stage
+    schedule = stage._schedule
+
+    def after_error(delay, fn, *args):
+        if fn == getter._settle_attempt:
+            # The provider has replied. The retry timer now owns the work.
+            chunk.release_after_deadline()
+            assert getter.submit(other)
+            backoff.set()
+        schedule(delay, fn, *args)
+
+    monkeypatch.setattr(stage, "_schedule", after_error)
+    other = getortho.Chunk(1, 2, "BI", 13, cache_dir=str(tmp_path))
+    settled = threading.Event()
+    other.add_settled_callback(lambda _: settled.set())
+    try:
+        assert getter.submit(chunk)
+        _take(getter, chunk)
+        assert stage.dispatch(chunk, (), {}, 0)
+        assert backoff.wait(2) and chunk.cancelled
+        obj, args, kwargs = getter.live_queue.get(timeout=3)
+        getter.live_queue.task_done()
+        assert obj is other
+        obj.in_flight, obj.in_queue = True, False
+        assert stage.dispatch(obj, args, kwargs, 0)
+        assert settled.wait(2)
+        assert other.data == JPEG and len(sent) == 2
+        assert stage.outstanding() == 0 and getter.live_queue.empty()
+        assert not getter._queued_chunk_waiters and not getter._queued_chunk_objs
+    finally:
+        getter.stop()
+
+
+def test_cancelled_waiter_is_released_and_stale_cancel_leaves_new_owner(
+    retries, chunk, tmp_path
+):
+    getter = retries
+    assert getter.submit(chunk)
+    _take(getter, chunk)
+    duplicate = getortho.Chunk(1, 2, "BI", 13, cache_dir=str(tmp_path))
+    assert getter.submit(duplicate)
+    duplicate.cancel()
+    chunk.cancel()
+    getter._settle_attempt(chunk, (), {}, False, quiet=True)
+    assert not duplicate.in_queue and duplicate._settled
+    assert getter.live_queue.empty() and not getter._queued_chunk_objs
+
+    newer = getortho.Chunk(1, 2, "BI", 13, cache_dir=str(tmp_path),
+                          priority=getortho.PRIORITY_PREFETCH)
+    newer.prefetch = True
+    assert getter.submit(newer)
+    assert getter.cancel_chunks([chunk]) == 0
+    assert getter._queued_chunk_objs[chunk.chunk_id] is newer
+    assert getter.cancel_chunks([newer]) == 1
+    assert not getter._queued_chunk_objs and newer.cancelled
+
+
+def test_http_outcomes_count_successes_and_errors_once(chunk, monkeypatch):
+    from collections import Counter
+    counts = Counter()
+    monkeypatch.setattr(getortho, "bump_many", counts.update)
+    monkeypatch.setattr(getortho, "bump", lambda k, n=1: counts.update({k: n}))
+    for status in (500, 503, 200):
+        chunk.finish_network_attempt(_prepare(chunk), FakeResponse(status, JPEG))
+    assert (counts["req_ok"], counts["req_err"]) == (1, 2)
+
+
 def test_finalize_does_not_resubmit_cancelled_chunks(chunk):
     getter = _StubGetter()
     chunk.cancelled = True
@@ -548,6 +740,20 @@ def test_targeted_stale_cancel_keeps_promoted_deferred_work():
         )
         assert stage.cancel_deferred_chunks({obj.chunk_id}) == 0
         assert stage.deferred_depth() == 1
+    finally:
+        stage.stop(timeout=2.0)
+
+
+def test_stale_cancel_cannot_remove_a_new_deferred_prefetch():
+    _, stage = _make_stage(max_outstanding=4)
+    try:
+        obj = _fake_chunk(prefetch=True, priority=100)
+        obj.chunk_id = "replacement"
+        pending = getortho._DeferredDispatch(obj, (), {}, 0)
+        stage._deferred.put_nowait(pending, item_key=obj.chunk_id, item_priority=100)
+        assert stage.cancel_deferred_chunks({obj.chunk_id: object()}) == 0
+        assert stage.deferred_depth() == 1
+        assert stage.cancel_deferred_chunks({obj.chunk_id: obj}) == 1
     finally:
         stage.stop(timeout=2.0)
 
