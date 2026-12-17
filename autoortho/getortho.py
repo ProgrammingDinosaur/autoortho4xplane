@@ -14836,22 +14836,27 @@ MAX_BROKER_TIMEOUT_ATTEMPTS = 3
 class UnansweredChunks:
     """Images the provider did not answer a moment ago, for the session.
 
-    A chunk fails for good after MAX_BROKER_TIMEOUT_ATTEMPTS timeouts of
+    A chunk settles after MAX_BROKER_TIMEOUT_ATTEMPTS timeouts of
     12 s: about 39 s with the backoffs, which a read waits on X-Plane's
     loading screen (up to near_wait_seconds). That ends only that chunk
     object: the same image asked for again, by another open of the texture
     or a prefetch, started from nothing and waited 39 s more (twice for one
     texture in the ref1 replay of 2026-12-09). Now it settles at once and
     the lower-zoom fallbacks fill it, until ``hold_s`` has passed; then it is
-    tried again, as the provider may answer by then.
+    tried again, as the provider may answer by then. A successful
+    low-priority probe can end the hold early.
     """
 
     MAX_ENTRIES = 20000
+    MAX_PROBES = 64
+    PROBE_DELAY_S = 15.0
 
     def __init__(self, hold_s=300.0, clock=time.monotonic):
         self.hold_s = float(hold_s)
         self._clock = clock
         self._until = {}
+        self._probes = {}
+        self._active_probe = None
         self._lock = threading.Lock()
 
     @staticmethod
@@ -14869,10 +14874,71 @@ class UnansweredChunks:
                 self._until = {k: t for k, t in self._until.items() if t > now}
                 if len(self._until) >= self.MAX_ENTRIES:
                     self._until.pop(next(iter(self._until)))
-            self._until[key] = now + self.hold_s
+            until = now + self.hold_s
+            self._until[key] = until
+            # Store coordinates only. A failed prefetch must not pin a tile.
+            if len(self._probes) < self.MAX_PROBES and isinstance(chunk, Chunk):
+                self._probes[key] = (
+                    now + self.PROBE_DELAY_S, until, chunk.col, chunk.row,
+                    chunk.maptype, chunk.zoom, chunk.cache_dir,
+                )
+
+    def probe_one(self, getter):
+        """One background attempt during the hold, from the cache maintenance pass.
+
+        Live reads never wait for a probe. Only a JPEG from the current
+        attempt releases the hold early. Normal on-demand recovery works
+        even if prefetch is disabled or this request is refused.
+        """
+        if (not self._probes or self._active_probe is not None
+                or is_shutdown_requested() or not is_prefetch_runtime_allowed()):
+            return
+        with self._lock:
+            if self._active_probe is not None:
+                return
+            now = self._clock()
+            for key, entry in tuple(self._probes.items()):
+                due, until, col, row, maptype, zoom, directory = entry
+                if now >= until or self._until.get(key) != until:
+                    del self._probes[key]
+                    continue
+                if now < due:
+                    continue
+                probe = Chunk(col, row, maptype, zoom, priority=PRIORITY_NETWORK_HEALING,
+                              cache_dir=directory, skip_cache_check=True)
+                probe.prefetch = True
+                probe.fetch_purpose = "healing"
+                self._active_probe = probe
+                del self._probes[key]
+                break
+            else:
+                return
+
+        def finished(chunk):
+            with self._lock:
+                if self._active_probe is not chunk:
+                    return
+                self._active_probe = None
+                if (chunk.cancelled or not chunk.data
+                        or self._until.get(key) != until):
+                    return
+                del self._until[key]
+            bump("chunk_timeout_recovered")
+
+        probe.add_settled_callback(finished)
+        try:
+            status = getter.submit_prefetch(probe, max_attempts=1)
+            if status.owns_work:
+                bump("chunk_timeout_probes")
+                return
+        except Exception:
+            log.exception("Could not queue timeout recovery for %s", key)
+        finished(probe)
 
     def holds(self, chunk):
-        key = self._key(chunk)
+        return chunk is not self._active_probe and self.holds_key(self._key(chunk))
+
+    def holds_key(self, key):
         if key is None or not self._until:
             return False
         with self._lock:
@@ -14887,6 +14953,8 @@ class UnansweredChunks:
     def clear(self):
         with self._lock:
             self._until.clear()
+            self._probes.clear()
+            self._active_probe = None
 
 
 unanswered_chunks = UnansweredChunks()
@@ -15817,6 +15885,14 @@ class ChunkGrid:
             closed = self._closed
             for index in range(start, end):
                 chunk = None if closed else self._slots.get(index)
+                # A timeout ends one attempt, not the lifetime of a grid.
+                # Replace the settled slot under the lock so old consumers
+                # keep their completion event. Probe the cache again below.
+                if (chunk is not None and chunk.permanent_failure
+                        and chunk.failure_reason in ("broker_timeout", "unanswered")
+                        and not chunk.data and not chunk.in_queue and not chunk.in_flight
+                        and not is_shutdown_requested() and not unanswered_chunks.holds(chunk)):
+                    chunk = None
                 if chunk is None:
                     chunk = self._new_chunk(index)
                     if not closed:
@@ -17235,7 +17311,9 @@ class Tile(object):
         # persisted and are rebuilt when the texture is opened again.
         self._green_mipmaps = set()
         # Mipmaps above 0 with pixels stretched from a coarser level, and the
-        # same for the images in ``imgs``. For the statistics only.
+        # same for the images in ``imgs``.
+        # Whole builds release their grid. Keep only the failed image IDs.
+        self._level_timeouts = {}
         self._standin_mipmaps = set()
         self._standin_images = set()
         # Levels above 0 installed from the texture's cache file, byte for
@@ -17830,10 +17908,10 @@ class Tile(object):
             self._read_cursor.reset()
         if _start_rows_enabled:
             self._drop_start_rows()
-        green_levels = self._unseal_green_mipmaps()
+        reopened = self._unseal_recoverable_mipmaps()
         rows = self._mm0_rows.unseal_for_reopen()
         if not rows:
-            return green_levels
+            return reopened
         with self._mipmap_builds_guard:
             coordinator = self._mipmap_builds.get(0)
         if coordinator is not None:
@@ -17849,24 +17927,61 @@ class Tile(object):
             for row in rows:
                 self._deferred_healing_manifests.pop(row, None)
         bump("mm0_rows_unsealed_on_reopen", len(rows))
-        return len(rows) + green_levels
+        return len(rows) + reopened
 
-    def _unseal_green_mipmaps(self):
-        """Mark lower mipmaps holding missing color unbuilt so the next read
-        composes them again from chunks that arrived since.
+    def _unseal_recoverable_mipmaps(self):
+        """Rebuild missing colour and recoverable stretches on next use.
 
         The base level and every coarser one are one group: those are halved
         from the base, so when one of them holds missing color they are all
         built again, from the base down (``_unseal_levels``).
         """
         with self._lock:
+            if not self._green_mipmaps and not self._standin_mipmaps:
+                return 0
             levels = set(self._green_mipmaps)
+            stretched = {
+                level: (self.chunks.get(self.max_zoom - level), self._level_timeouts.get(level, ()))
+                for level in self._standin_mipmaps.difference(self._file_levels)
+                if level <= self.base_mipmap
+            }
+        # A cached stretch can outlive the timeout of its missing image.
+        # Reconsider it between opens, never while an open is reading it.
+        retry = set()
+        for level, (grid, timed_out) in stretched.items():
+            if any(not unanswered_chunks.holds_key(key) for key in timed_out):
+                retry.add(level)
+                continue
+            if grid is None:
+                continue
+            chunks = grid.materialized()
+            if chunks and (all(c.data for c in chunks) or any(
+                c.failure_reason in ("broker_timeout", "unanswered")
+                and not unanswered_chunks.holds(c) for c in chunks
+            )):
+                retry.add(level)
+        if retry:
+            retry.update(self._base_group(retry))
+            with self._dds_write_lock:
+                with self._lock:
+                    retry.difference_update(self._file_levels)
+                    for level in retry:
+                        # Old dense bytes would make the first replacement
+                        # row look complete and leave the rest stretched.
+                        mm = self.dds.mipmap_list[level]
+                        mm.retrieved = False
+                        mm.buffer = None
+                        self._standin_mipmaps.discard(level)
+                        self._standin_images.discard(level)
+                        self._level_timeouts.pop(level, None)
+            levels.update(retry)
+            bump("stretched_levels_reopened", len(retry))
         group = self._base_group(levels) if levels else ()
         if group:
             levels.update(group)
             # This rebuild replaces the header chunk's (_rebuild_header_base).
             self._header_painted_base = False
-        levels = sorted(levels)
+        levels = sorted(levels.difference(self._file_levels))
         self._unseal_levels(levels)
         if levels:
             bump("lower_mipmaps_unsealed_on_reopen", len(levels))
@@ -17965,6 +18080,10 @@ class Tile(object):
             # unsubmitted is neither ready nor queued, so nothing completes it.
             if submitted >= available:
                 break
+            # The timeout registry owns recovery during the hold. Resetting
+            # this slot would lose its reason if prefetch refuses admission.
+            if chunk.failure_reason == "no_imagery" or unanswered_chunks.holds(chunk):
+                continue
             if chunk.ready.is_set() and not chunk.reset_for_retry():
                 continue
             chunk.priority = PRIORITY_CACHE_REPAIR
@@ -20874,9 +20993,9 @@ class Tile(object):
             and self._last_wanted_mip <= mipmap
             and start_warm_state.accepting and start_warm_state.plans
         )
-        if start_range:
-            # Reads often straddle the previous row. Keep that row intact
-            # and look for only the part the next read still needs.
+        if start_range or (mipmap > 0 and mipmap in self._standin_mipmaps):
+            # The leading 128 bytes can overlap a previously served row.
+            # A timed-out image there must not cost another full deadline.
             span = self._get_mipmap_build_coordinator(mipmap).uncovered_span(startrow, endrow)
             if span is None:
                 return True
@@ -26410,6 +26529,13 @@ class Tile(object):
             if mipmap_zoom in self.chunks and not keep_for_healing:
                 log.debug(f"GET_MIPMAP: Closing chunks for mipmap {mipmap} (zoom {mipmap_zoom}).")
                 chunks_to_close = self.chunks.pop(mipmap_zoom)
+                if mipmap in self._standin_mipmaps and isinstance(chunks_to_close, ChunkGrid):
+                    failed = tuple(
+                        c.chunk_id for c in chunks_to_close.materialized()
+                        if c.failure_reason in ("broker_timeout", "unanswered")
+                    )
+                    if failed:
+                        self._level_timeouts[mipmap] = failed
         if isinstance(chunks_to_close, ChunkGrid):
             chunks_to_close.close()
         else:
@@ -26540,6 +26666,7 @@ class Tile(object):
         self._level1_skipped = False
         self._green_mipmaps.clear()
         self._standin_mipmaps.clear()
+        self._level_timeouts.clear()
         self._standin_images.clear()
         self._file_levels = frozenset()
         self._levels_read = 0
@@ -27366,6 +27493,10 @@ class TileCacher(object):
                 log.debug(f"Kept-tile trim failed: {exc}")
 
             self.show_stats()
+            try:
+                unanswered_chunks.probe_one(chunk_getter)
+            except Exception:
+                log.exception("Timeout recovery maintenance failed")
 
             if not self.enable_cache:
                 self._clean_stop.wait(poll_interval)
