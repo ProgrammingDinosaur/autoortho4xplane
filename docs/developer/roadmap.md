@@ -44,7 +44,9 @@ or reported substitutions. Cold ref1 on R10f passed all three R10
 targets with no read over one second. Disk reads exceeded the saved
 2.2.1 run by 103.53 MiB. R11 with 32 MiB closed the read gap on
 cold ref1. Six diagnostics and an isolated builder test support
-back-to-back flight tests. Defaults remain undecided.
+back-to-back flight tests. R11 is accepted for release preparation.
+The comparison is limited to ref1. See the
+[3.6.0 technical debt register](3.6.0-technical-debt.md).
 
 This file holds the order and the state of the work, nothing else. Each
 plan keeps its own evidence, design, gates and "done when". When a stage
@@ -597,30 +599,32 @@ instrumented pairs. Keep the 32 MiB candidate for confirmation.
 
 ## Next action
 
-*2026-12-17.* What was first on this list on 2026-12-08 is done and kept below as history.
-In order now:
+*2026-12-17.* R11 at 32 MiB is accepted for 3.6.0 release preparation.
+Use **ref1 only** for the performance comparison. Skip heli1 on both
+products this cycle. Historical plans below describe earlier decisions.
 
-1. **Compare R11 and OrthoStreamXP in back-to-back cold flights.**
-   Check the latest competitor release. Compare process read volume,
-   quality, CPU and loading latency. Keep worker and native coverage
-   separate. Check peak and end memory as well as the median.
-2. **Check the diagnosis in the same flights.** Count staged builds
-   and sample builder inventory, idle bytes, hard faults and memory
-   on approach. Reopen development if memory pressure, persistent
-   growth, quality loss or repeatable stalls appear. Check simulator
-   frame times in the real flight, especially on a lower-memory PC.
-3. **Resolve any gaps and agree on the defaults** before the final validation.
-   Keep the test switches explicit until the user decides. Repeat smoke after changes.
-4. **Run heli1 on the candidate and on OrthoStreamXP 2.2.1.** Fixes come first.
-5. **A flight by the user,** then the push and the pull request into `develop`. Everything
-   since `9505f2bc` is local, and the push needs `build_aopipeline.yml` run on the branch:
-   the committed native libraries are older than the C source.
-6. **The release check and notes for 3.6.0.** Look for a newer OrthoStreamXP first.
+1. **Publish the branch and open a draft pull request into `develop`.**
+   Rebuild the native libraries on the feature branch with
+   `build_aopipeline.yml` and review the checks before merging.
+2. **Compare back-to-back cold ref1 flights.** Check the latest
+   OrthoStreamXP version first. Record effective settings for both
+   applications. Verify the read signatures, errors, loading latency,
+   CPU, downloads, process I/O, peak and end memory and image quality.
+   Keep native and worker coverage separate. Check staged builds and
+   builder retention on approach. Record hard faults where supported.
+3. **Confirm shipped behavior.** Reconcile the measured R11 profile
+   with fresh and upgraded defaults. Repeat smoke after code changes
+   and confirm the final configuration on ref1 before making claims.
+   Reopen development for pressure, sustained growth, quality loss
+   or repeatable stalls. A replay cannot establish simulator frame times.
+4. **Review the results and release notes before merging.** Merge and
+   publication are separate decisions. Merging into `develop` starts
+   the public Unstable Release build.
 
-Open before the release: whether the ZL13 base images count against the cache limit
-(about 0.6 GB per 8,000 textures of new ground, kept for good); the power cost of the
-1 ms Windows timer; steps 4 and 5 (T1, T2), whose scope was to be decided again after
-the replay and which no row needs any more.
+The [3.6.0 technical debt register](3.6.0-technical-debt.md) tracks
+thread and fault costs, the ZL13 storage policy, power use, validation
+limits and deferred texture format work. Preserve image quality and
+stability when revisiting these trade-offs.
 
 ### Before 2026-12-15
 

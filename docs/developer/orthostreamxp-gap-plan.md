@@ -30,7 +30,8 @@ The 32 MiB setting completed cold ref1. All original performance targets
 and all three R10 targets lead the saved 2.2.1 flight. Read volume
 fell to 17.753 GiB. Six short diagnostics and a native builder test
 point to retained builder memory and timing-dependent staging.
-Adjacent confirmation and defaults remain open.**
+R11 at 32 MiB is accepted for 3.6.0 release preparation. Confirmation
+and defaults remain open. The release comparison is ref1 only.**
 See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17),
 [read attribution](#r10f-read-attribution-on-2026-12-17),
 [R11 short checks](#r11-short-checks-on-2026-12-17),
@@ -48,6 +49,15 @@ of both programs, our code and OrthoStreamXP's source (`D:/Programs/OrthoStreamX
 tag v2.1.1), and then checked by a critic who verified the main claims against the
 code and the data. Their scratch evidence is not kept in the repository; the numbers
 that matter are below.
+
+## Release scope on 2026-12-17
+
+Open the draft pull request before final validation. Run back-to-back
+cold ref1 comparisons. Skip heli1 for this release on both applications.
+Earlier mentions of heli1 below are historical. The
+[technical debt register](3.6.0-technical-debt.md) records the tested
+settings, trade-offs, unresolved risks and how to resume each investigation.
+See the [roadmap](roadmap.md#next-action) for the current sequence.
 
 ## The measurement
 
