@@ -14,10 +14,10 @@ R9c (`25c64541`) fixed early-row admission and completed cold ref1 on 2026-12-16
 All original performance rows lead the saved 2.2.1 run. Quality counts
 have different coverage. R10 analysis found repeat waits on levels 1 and 2
 and reproduced excess native threads. R10d led 2.2.1 in all three
-cold loading rounds on wait, p99 and reads over 100 ms. The approach
-showed a background rewrite of saved levels on both R10b and R10d.
-Full ref1 remains on hold.**
-See [R10d short replays](#r10d-short-replays-on-2026-12-16).
+cold loading rounds on wait, p99 and reads over 100 ms. R10d ref1
+stopped after 48.2 minutes with quality failures. A cancelled retry
+can strand a live read on R9c and R10d. Fix recovery before ref1.**
+See [R10d interrupted ref1](#r10d-interrupted-ref1-on-2026-12-16).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1537,7 +1537,7 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 
 ## R10 investigation and proposed work
 
-*2026-12-16. R10d short replays complete. Full ref1 on hold.* Keep R9c
+*2026-12-16. R10d ref1 stopped. Resolve quality failures first.* Keep R9c
 (`25c64541`, selective idle warm, promotion, early rows and idle buffer
 release on, late tracing off) as the control. No defaults have changed.
 These three targets use the saved 2.2.1 flight. Repeat adjacent runs
@@ -2144,6 +2144,95 @@ median on a separately authorized cold ref1. No defaults changed.
 Local evidence under `p15/` includes `short-results.csv`, `load.csv`,
 `detail.csv`, `hotspots.txt`, `verify.txt`, `quality.txt`, `files.txt`,
 `pixels.txt` and the corresponding scripts.
+
+### R10d interrupted ref1 on 2026-12-16
+
+*Quality failed. Stopped at the user's request at 21:30:35 local,
+48.2 minutes into the bench session. R9c remains the last complete ref1.*
+The replay driver was stopped intentionally. The harness shut down
+AutoOrtho cleanly at 21:30:40. Its failed exit code records the
+interruption. There is no whole-flight scorecard or new comparison.
+The R10d revision, library and switches matched the successful smoke
+and loading runs above. All 291 idle level-3 builds finished.
+
+#### What the worker recorded
+
+| Partial trace | Count |
+|---|---:|
+| Reads marked as using lower-detail imagery, near / middle | 240 / 61 |
+| Reads marked with missing colour, middle | 21 |
+| Distinct affected textures / open handles | 46 / 64 |
+| Reads over 5.9 s, all with a quality flag | 97 |
+| Wanted levels flagged by Python, levels 2 / 3 / 4 | 1 / 5 / 7 |
+| Level-0 compressed bytes served from lower zoom | 1,310,720 |
+| HTTP 500 / 503 responses | 734 / 7 |
+| Distinct image coordinates returning either HTTP status | 104 |
+| Broker timeout events / exhausted requests | 45 / 12 |
+
+The 13 wanted-level misses overlap the served-read counts. A read
+can span several levels. For levels above zero a flag can cover an
+entire level with one bad region. The counts cannot be translated
+to a number of visibly bad textures. Native reads have different
+coverage. The first 48 minutes of R9c's saved trace had zero such
+flags. R9c ran under different network conditions.
+
+The first substitution was around 20:54:39. The first affected
+texture had zoom-17 timeouts and a logged fallback of 32,764 bytes
+in a 1 MiB read. From 21:04:49 to 21:11:00, 291 of 322 affected
+reads coincided with the HTTP 500 burst. Using the texture footprint
+and a window from 60 s before to 10 s after a read, 308 affected
+reads across all 46 textures had a matching 5xx or timeout event.
+This establishes correlation. Exact per-image ownership was not
+traced. The last flagged read was around 21:22:49. Seven flagged
+reads later had a real read of the same path, offset and length.
+259 had no later identical request in the Python trace. The duration
+on screen is unknown. At shutdown 40 affected textures had metadata
+with no healing flag and six had no DDS metadata. Absence of a flag
+does not prove that every level is present.
+
+#### Reproduced failure and remaining uncertainty
+
+1. **A cancelled download can leave a live read waiting with no work
+   queued.** An HTTP error schedules a delayed retry. Its original
+   object can be cancelled while still registered under the image ID.
+   A live request for the same ID joins it as a duplicate. On the
+   unresolved completion, `ChunkGetter._settle_chunk` drops the owner
+   but leaves the waiting readers. `Getter._finalize_attempt` skips
+   the retry when that owner is cancelled. The duplicate remains
+   marked queued, has no data and cannot resubmit. The offline
+   reproduction reached empty queues and a stranded reader on both
+   R9c and R10d. Its uncancelled control completed normally.
+2. **All seven textures with missing colour matched this pattern.**
+   Each had a zoom-13 HTTP 500, a cancellation and a skipped retry
+   for the same image. Each first level-4 read took about six seconds
+   and three reads per texture were marked flat. This is strong
+   evidence for the cancellation bug in those seven cases. It does
+   not explain every near substitution. The near reads also faced
+   repeated timeouts and backoff past their read deadlines.
+3. **The 100% error warning has a broken denominator.** Failed
+   statuses increment `req_err`, but the success path does not
+   increment `req_ok`. Between the 21:04:55 and 21:11:08 statistics
+   samples the app counted 36,408 successful image downloads and 732
+   HTTP errors. The warning and the governor's error share use the
+   same counters. The trace does not establish a governor action or
+   why the remote requests returned errors.
+
+**Next.** Fix the cancelled-owner handoff under the queue lock. Ensure
+each live waiter gets a valid owner or can resubmit, including a new
+owner racing an old delayed callback. Test cancellation on either side
+of duplicate registration, exactly one retry, successful fan-out and
+shutdown. Restore HTTP success accounting. Exercise repeated 500/503
+and timeout sequences offline, then check that near reads recover
+without losing resolution or caching missing colour. Keep the R10d
+loading improvements for those comparisons. Repeat smoke and a short
+flight segment with the affected textures before another authorized
+ref1. No new defaults or product changes in this diagnosis.
+
+The local `p15/stopped-ref1-r10d/` folder holds a verified evidence
+archive, SHA-256 manifest, per-texture table, analysis and reproduction
+scripts, and both reproduction outputs. The original run and sparse
+cache were left in place. The archive includes local logs and stays
+outside the public repository. Use a fresh name for any future flight.
 
 ## Feasibility
 
