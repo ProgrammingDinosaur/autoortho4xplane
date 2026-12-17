@@ -70,6 +70,7 @@ def test_the_settings():
     assert s.idle_images == 12_000
     assert s.idle_radius_m == 87_000.0
     assert s.idle_keep_m == 66_000.0
+    assert s.idle_l1_rows == 0
     assert s.idle_l2_rows == 3
     assert s.idle_settle_s == 10.0
     s = start_focus.WarmSettings({
@@ -513,3 +514,30 @@ def test_selective_outer_level_already_in_file_needs_no_hold():
     warm = _idle(glue, clock, AO_START_IDLE_SELECTIVE=1)
     _settle(warm, clock)
     assert not glue.tails and not glue.tiles and not _idle_requests(glue)
+
+
+@pytest.mark.parametrize("budget,expected", [(80, 0), (95, 0), (96, 16), (200, 16)])
+def test_idle_head_reserves_coarser_levels_and_limits_level1_to_its_ring(budget, expected):
+    clock = Clock()
+    near, far = _ring(0)[0], _ring(1)[0]
+    lat, lon = _centre()
+    far.lat, far.lon = lat + 0.50, lon
+    glue = IdleGlue([near, far])
+    requests = []
+
+    def head(tile, level, count, priority):
+        assert priority == PRIORITY
+        chunks = tile.grid(level)[:count * (tile.width >> level)]
+        requests.append((tile.id, level, count))
+        return chunks, chunks, len(chunks)
+
+    glue.request_head = head
+    warm = _idle(glue, clock, AO_START_IDLE_HEAD=1, AO_START_IDLE_SELECTIVE=1,
+                 AO_START_IDLE_WARM_IMAGES=budget, AO_START_IDLE_WARM_L1_ROWS=1)
+    _settle(warm, clock)
+    assert warm.counts["start_idle_warm_images"] == 80 + expected
+    assert warm.counts["start_idle_warm_images_l3"] == 32
+    assert warm.counts["start_idle_warm_images_l2"] == 48
+    assert [key for key, level, rows in requests if level == 1] == ([near.key] if expected else [])
+    warm.idle_gap_hook.note_read(ROW, COL, ZOOM, 1)
+    assert warm.counts["start_idle_warm_images_read"] == 40 + expected

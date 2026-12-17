@@ -431,6 +431,7 @@ class WarmSettings:
         self.idle_keep_m = 1000.0 * _number(
             "AO_START_IDLE_WARM_KEEP_KM", IDLE_KEEP_M / 1000.0, 0.0, 500.0, environ
         )
+        self.idle_l1_rows = int(_number("AO_START_IDLE_WARM_L1_ROWS", 0, 0, 64, environ))
         self.idle_l2_rows = int(_number("AO_START_IDLE_WARM_L2_ROWS", IDLE_L2_ROWS, 0, 64, environ))
         self.idle_settle_s = _number("AO_START_IDLE_WARM_SETTLE_S", IDLE_SETTLE_S, 0.0, 600.0, environ)
         self.heavy_jobs = int(_number("AO_START_WARM_HEAVY", HEAVY_JOBS, 1, 64, environ))
@@ -2033,6 +2034,8 @@ class IdleGapWarm:
     AO_START_IDLE_HEAD spends that same budget on the first rows instead.
     AO_START_IDLE_BUILD_L3 uses the idle thread to build exact level 3
     before releasing its images. Neither adds requests to the idle pass.
+    AO_START_IDLE_WARM_L1_ROWS optionally spends spare image budget on
+    the first rows of level 1 inside its ring plus position uncertainty.
     While memory is tight (the glue's ``memory_tight()``) no
     texture is taken (``start_idle_warm_memory_tight``, per round); those
     past the radius are judged again when the centre moves.
@@ -2180,6 +2183,19 @@ class IdleGapWarm:
                 log.debug(f"Idle-gap warm: no paging estimate for {prep.key}: {exc}")
         return rows
 
+    def _idle_head_rows(self, prep, distance, spare):
+        """Only spend budget left after the queued level 2 and 3 work."""
+        side = max(1, (prep.width // 256) >> 1)
+        rows = min(self.settings.idle_l1_rows, side, spare // side)
+        if rows > 0:
+            near = max(0.0, distance - IDLE_POSITION_ALLOWANCE_M)
+            try:
+                if self.glue.mip_for(near, prep.size_m) <= 1:
+                    return rows
+            except Exception as exc:
+                log.debug(f"Idle-gap warm: no level 1 estimate for {prep.key}: {exc}")
+        return 0
+
     def _cost(self, prep, rows):
         side2 = max(1, (prep.width // 256) >> 2)
         return prep.level_images(RING_LEVEL) + min(rows, side2) * side2
@@ -2197,6 +2213,11 @@ class IdleGapWarm:
             # A hold keeps a tile in memory: none taken while it is tight.
             self._count("start_idle_warm_memory_tight")
             return
+        extra = self.settings.idle_head and self.settings.idle_l1_rows
+        reserved = sum(
+            self._cost(prep, self._idle_rows(prep, distance))
+            for distance, _, prep in self._queue
+        ) if extra else 0
         while (
             self._queue
             and acquired < IDLE_ACQUIRE_PER_CALL
@@ -2205,7 +2226,11 @@ class IdleGapWarm:
         ):
             distance, _seq, prep = self._queue.pop(0)
             rows = self._idle_rows(prep, distance)
-            if self._cost(prep, rows) > self._budget:
+            cost = self._cost(prep, rows)
+            if extra:
+                spare = self._budget - reserved
+                reserved -= cost
+            if cost > self._budget:
                 continue
             try:
                 if glue.in_file(prep, FINE_LEVEL):
@@ -2228,6 +2253,10 @@ class IdleGapWarm:
                 if rows > 0 and FINE_LEVEL <= base:
                     request = glue.request_head if self.settings.idle_head else glue.request_tail
                     self._ask(entry, FINE_LEVEL, request(tile, FINE_LEVEL, rows, IDLE_PRIORITY))
+                    if extra:
+                        head = self._idle_head_rows(prep, distance, spare)
+                        if head:
+                            self._ask(entry, 1, glue.request_head(tile, 1, head, IDLE_PRIORITY))
             except Exception as exc:
                 log.debug(f"Idle-gap warm could not ask for {prep.key}: {exc}")
             asked = sum(entry.asked.values())
@@ -2371,8 +2400,7 @@ class IdleGapWarm:
 
     def note_read(self, row, col, zoom, mip):
         """X-Plane wants level ``mip`` of a texture: the images asked for its
-        level 3 (``mip`` 3 or finer) and level 2 (2 or finer) count as read,
-        once."""
+        warmed levels count as read once for a read at that level or finer."""
         if not self._warmed or mip is None:
             return
         try:
