@@ -16,8 +16,10 @@ have different coverage. R10 analysis found repeat waits on levels 1 and 2
 and reproduced excess native threads. R10d led 2.2.1 in all three
 cold loading rounds on wait, p99 and reads over 100 ms. R10d ref1
 stopped after 48.2 minutes with quality failures. A cancelled retry
-can strand a live read on R9c and R10d. Fix recovery before ref1.**
-See [R10d interrupted ref1](#r10d-interrupted-ref1-on-2026-12-16).
+can strand a live read on R9c and R10d. R10e fixed that failure and
+passed controlled retries, smoke and the affected segment. Full ref1
+is on hold.**
+See [R10e retry recovery](#r10e-retry-recovery-on-2026-12-16).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -2233,6 +2235,83 @@ archive, SHA-256 manifest, per-texture table, analysis and reproduction
 scripts, and both reproduction outputs. The original run and sparse
 cache were left in place. The archive includes local logs and stays
 outside the public repository. Use a fresh name for any future flight.
+
+### R10e retry recovery on 2026-12-16
+
+**The cancelled retry reproduced on R10d and recovered on R10e
+(`be5d5238`). Smoke and the short flight segment passed. Full ref1 is
+on hold for the user's decision.**
+
+A transient failure keeps the image ID registered through backoff and
+resubmission. When its owner is cancelled, the most urgent live reader
+takes over under the queue lock. Other readers share the one download.
+The new owner inherits the attempt, transient error and broker timeout
+counts. A stale completion or targeted cancellation cannot remove a
+replacement object. Shutdown retires the readers. Synchronous and broker
+workers use the same settlement path. A received HTTP 200 with a readable
+body now increments `req_ok`. Missing imagery and invalid JPEGs retain
+their separate counters. The R10d loading features, quality settings,
+retry limits and wait budgets are unchanged.
+
+#### Recovery with controlled failures
+
+The first nine regression cases failed on the previous code. The final
+ten focused test files passed on Windows and Linux (492 tests each).
+They include the real broker scheduler with a simulated response,
+cancellation before and after a live reader joins, late callbacks,
+prefetch cancellation, shutdown, and HTTP counters. The full suite has
+not been rerun for R10e.
+
+A separate offline check used the seven zoom-13 coordinates that had
+skipped retries on R10d. Each had two readers. It ran the production
+queue, workers, broker scheduling and backoff with a simulated broker.
+The recovery responses used the seven original JPEGs from the R10e
+segment cache. Every successful reader had to return the exact bytes.
+
+| Version | Replies in order | Owner cancelled relative to readers joining | Correct reads | Stranded | Requests | Time to all correct reads |
+|---|---|---|---:|---:|---:|---:|
+| R10d | 500, then 200 available | before | 0/14 | 14 | 7 | never retried |
+| R10e | 500, 200 | before | 14/14 | 0 | 14 | 1.19 s |
+| R10e | 500, 503, 200 | after | 14/14 | 0 | 21 | 3.40 s |
+| R10e | timeout, 500, 200 | before | 14/14 | 0 | 21 | 2.40 s |
+
+R10d had empty queues and no registered owner after the callback.
+R10e issued one request per coordinate per attempt, with no outstanding
+work after success. These are simulated failure sequences. A prolonged
+provider outage can still exceed the read deadline.
+
+#### Two cold Windows checks
+
+Same native DLL, settings and switches as R10d. The second trace is
+1410 to 1530 seconds into the recorded flight. It retains the positions
+and complete opens in that interval, with native reads reconstructed
+before trimming. Both runs started with fresh, separate bench caches
+and shut down cleanly.
+
+| Check | Reads | Read / scenery errors | Total wait | p99 | Maximum | Over 1 s | Other cores |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Smoke | 7,671 | 0 / 0 | 5.86 s | 6.82 ms | 604 ms | 0 | 0.40 |
+| Affected segment | 3,246 | 0 / 0 | 40.63 s | 187.19 ms | 564 ms | 0 | 0.19 |
+
+Smoke completed all 291 idle level-3 builds. Python classified 181
+imagery reads in smoke and 823 in the segment as real, with 69 additional
+headers in the segment. Neither trace flagged lower detail or missing
+colour. HTTP successes were 30,584 and 15,812 respectively. Neither
+short run saw an HTTP error. The native crash collector lacked its
+packaging manifest in both development runs, as on R10d. No worker
+crash occurred.
+
+The segment included 506 reads across 29 of the 46 previously affected
+textures. All 29 had saved metadata without missing, fallback or healing
+flags. Native code served the 28 reads of the seven textures with previous
+missing colour. For those seven, all saved levels 4 through 13 were
+complete and matched the corresponding R9c DDS bytes by SHA-256 (70/70).
+The segment starts cold partway through the flight. It cannot establish
+full-flight quality, a performance lead or recovery from every outage.
+
+Local evidence in `p16` includes `short.log`, `segment.py`, `verify.txt`,
+`offline.py`, `checks/offline-r10d.txt` and `checks/offline-r10e.txt`.
+The interrupted R10d evidence and cache remain intact.
 
 ## Feasibility
 
