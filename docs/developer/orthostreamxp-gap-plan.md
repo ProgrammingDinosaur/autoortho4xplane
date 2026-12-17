@@ -19,8 +19,10 @@ stopped after 48.2 minutes with quality failures. A cancelled retry
 can strand a live read on R9c and R10d. R10e fixed that failure and
 passed controlled retries, smoke and the affected segment. Cold ref1
 completed on 2026-12-17. Median worker threads now lead the saved
-2.2.1 sample. Timeout recovery and two loading targets remain open.**
-See [R10e cold ref1](#r10e-cold-ref1-on-2026-12-17).
+2.2.1 sample. R10f passed 20 controlled recovery cases, smoke and
+three loading pairs. Loading p99 beat the saved sample in two pairs.
+Recovery and both loading targets still need flight validation.**
+See [R10f timeout recovery and loading](#r10f-timeout-recovery-and-loading-on-2026-12-17).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1540,9 +1542,10 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 
 ## R10 investigation and proposed work
 
-*2026-12-17. R10e ref1 completed. Resolve timeout recovery first.* Keep R9c
-(`25c64541`, selective idle warm, promotion, early rows and idle buffer
-release on, late tracing off) as the control. No defaults have changed.
+*2026-12-17. R10f passed controlled recovery and short replays.*
+R10e is the adjacent loading control. R9c (`25c64541`, selective idle
+warm, promotion, early rows and idle buffer release on, late tracing
+off) remains the original flight baseline. No defaults have changed.
 These three targets use the saved 2.2.1 flight. Repeat adjacent runs
 before treating a difference as reproducible.
 
@@ -2420,6 +2423,138 @@ above 25.713 ms must fall below it.
 Local evidence is in `p16` under `ref1-review.py`, `ref1-review.txt`,
 `ref1-affected.csv`, the run's scorecard and `compare-r10e.json`.
 Keep raw logs and environment data local.
+
+### R10f timeout recovery and loading on 2026-12-17
+
+**Controlled recovery passed. The loading experiment reduced total wait
+and reads over 100 ms in all three pairs. The full flight is pending.**
+R10f is `47ecbce9`, including the timeout fix `ef669c15`. Both builds used
+the R10e native library and the same quality, zoom and wait settings.
+The [latest OrthoStreamXP release](https://github.com/flysimdev/OrthoStreamXP/releases/latest)
+still pointed to 2.2.1. Its saved numbers below are reference values.
+Only R10e and R10f ran back to back today.
+
+#### Recovering an image after a timeout
+
+After three broker timeouts, a grid could keep a permanently failed
+image after the five-minute hold expired. A partial level could keep
+the stretched pixels. A whole level released its grid and lost the
+evidence of which images had failed. Both level 1 and level 3 still
+returned their old bytes on R10e after the hold.
+
+- The cache maintenance pass can try one image at a time after 15 s,
+  at healing priority, when the flight and network pressure rules
+  allow it. It keeps at most 64 candidates and gives each one attempt.
+  The queue holds coordinates without retaining a texture. A successful
+  response releases that image's current hold early. Failure or refusal
+  leaves the original expiry in place. Live reads can retry after expiry
+  even if the background pass never runs.
+- A grid replaces an eligible failed slot and checks the cache again.
+  Whole builds retain failed image IDs. On reopening, level 0 uses its
+  existing row records. Higher levels with recoverable stretches discard
+  stale bytes and coverage before rebuilding. Levels loaded from an
+  exact file stay protected. A provider response marking no imagery
+  does not trigger a timeout retry.
+- A 1 MiB read can start 128 bytes inside a row served by the previous
+  read. Keep the bytes already served in this open. Build only the
+  uncovered rows at the edges of the next request.
+
+**Controlled failures.** The offline broker injected three consecutive
+timeouts at each of the ten R10e coordinates, one coordinate per case.
+It either returned a JPEG on the early probe or timed out once more
+and succeeded on demand after the hold. The clock and backoffs were
+accelerated. Original failed JPEGs were unavailable, so each case
+used synthetic JPEGs for both the clean build and recovery. All 20
+reopened DDS row ranges at levels 0, 1 and 3 matched the corresponding
+clean bytes. There were four or five wire attempts per case and no
+remaining admissions or queued work. This tests recovery on a new
+open. It does not force the simulator to reload an existing texture.
+
+The two 1 MiB reads at offsets 35,651,584 and 36,700,160 on
+`27920_13984_BI16` were also replayed offline with image
+`13997_27925_16_BI` still in flight and a 150 ms read budget.
+
+| Version | First rows / wall time | Next rows / wall time | Levels reopened after arrival |
+|---|---|---|---:|
+| R10e | 3–5 / 167 ms | 5–7 / 157 ms | 0 |
+| R10f | 3–5 / 166 ms | 6–7 / 8 ms | 1 |
+
+The first deadline can still expire. The second read no longer waits
+again on row 5. R10f rebuilt level 1 without a substitution after
+reopening. The short deadline demonstrates the mechanism. A full
+flight must measure the change in seconds under real conditions.
+
+#### Loading burst
+
+The first 65,536-byte level 1 requests start at the head of the level.
+With `AO_START_IDLE_HEAD=1`, the new test switch
+`AO_START_IDLE_WARM_L1_ROWS=1` asks for one such row inside the level 1
+paging ring plus the existing position allowance. It first reserves
+the queued level 2 and 3 work within the 12,000-image cap. The switch
+defaults to zero. R10f used it in smoke and the loading pairs. All runs
+kept the R10e switches, including the exact level 3 builds.
+
+Smoke completed all 7,671 reads in the same ranges as R10e, with 5.442 s
+of total read wait, a 261 ms maximum and no reported substitutions or
+errors. Smoke includes 143 reads scheduled at or after 120 s on handles
+opened earlier. It covers two of the six R10e stalls and misses four.
+Use the complete loading trace to check this burst.
+
+Every retained load matched all 9,098 ref1 requests by time, path,
+offset, length, bytes returned, read stage and requested level. The
+bench rejected A2's R10e run for 1.18 other cores. Exclude both sides
+of A2. B2 repeats its order. Retained runs measured 0.33 to 0.63 other
+cores. Wait is the sum of read durations. Each cell lists R10e / R10f.
+
+| Pair in run order | Wait, s | p99, ms | Reads over 100 ms | Maximum, ms | First level 1 deferral, s |
+|---|---:|---:|---:|---:|---:|
+| A1, e then f | 21.297 / 13.190 | 35.301 / 25.783 | 38 / 19 | 827 / 308 | 4.288 / 0.065 |
+| B2, f then e | 10.187 / 10.024 | 17.832 / 19.307 | 17 / 12 | 292 / 332 | 0.919 / 0.028 |
+| A3, e then f | 10.631 / 9.595 | 20.173 / 18.369 | 21 / 15 | 342 / 294 | 1.120 / 0.000 |
+| Median | 10.631 / 10.024 | 20.173 / 19.307 | 21 / 15 | 342 / 308 | 1.120 / 0.028 |
+
+All six loads built 291 exact level 3 textures. No read or scenery
+errors, flat reads, reported substitutions, exhausted timeouts or
+reads over one second occurred. Worker traces cover only a subset of
+reads. Neither build reproduced the six long waits. For those six
+specific requests, the largest observed times were 338 ms on R10e
+and 189 ms on R10f. The previously slowest request at 120.781 s
+remained above 100 ms in two of the three R10f runs.
+
+The measurable improvement is in the first level 1 waits. Median
+deferral fell by 98%. Median pending row images rose from 24 to 32.
+Neither build had late level 1 or 2 rows, against ten on the full
+R10e flight. Mean worker image queue time fell from 240 to 166 ms in
+A1 and was close in B2 and A3. Broker HTTP times also varied. The
+largest gain came in the slowest pair. The original burst is consistent
+with a backlog, but these runs cannot isolate one cause for every stall.
+
+| Loading median | R10e | R10f |
+|---|---:|---:|
+| Idle image requests | 8,884 | 10,520 |
+| Downloads, MB | 528.70 | 551.97 |
+| Disk read / written, MB | 955.20 / 1,370.68 | 945.65 / 1,372.92 |
+| CPU, s | 82.94 | 90.28 |
+| Peak working set, MiB | 2,138 | 2,044 |
+
+The saved 2.2.1 flight had 34.625 s of loading wait, 37 reads over
+100 ms and p99 of 25.713 ms. R10f beat the first two values in every
+pair and p99 in two of three. A1 missed p99 by 0.070 ms. The added
+23.27 MB and 7.34 CPU seconds are loading medians. Their full-flight
+cost is unknown. The previous disk read lead was only 0.166 GiB.
+
+**Decision.** Keep timeout recovery. Carry one early level 1 row into
+the next flight candidate with the switch explicit. Check the affected
+flight reads and seeded approach before a new cold ref1. Watch later
+opens, flight waits, both loading thresholds, image bytes, disk reads
+and CPU. Keep defaults and heli1 on hold. A release comparison needs
+adjacent competitor runs.
+
+The 21 focused test files passed on Windows and Linux, 704 tests on
+each. The full suites have not run on R10f. Local evidence in `p17`
+includes `checks/controlled.txt`, `checks/overlap.txt`, `short.log`,
+`loading.csv`, `focus.txt` and `stages.txt`. The last three come from
+`score.py`, `focus.py` and `stages.py`. Raw logs stay local.
 
 ## Feasibility
 
