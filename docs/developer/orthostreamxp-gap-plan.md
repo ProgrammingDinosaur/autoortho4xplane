@@ -23,8 +23,11 @@ completed on 2026-12-17. Median worker threads now lead the saved
 three loading pairs. Loading p99 beat the saved sample in two pairs.
 Both affected flight checks, the seeded approach and cold ref1
 completed on R10f. All three R10 targets lead the saved 2.2.1 flight.
-Disk reads trail by 103.53 MiB. No reads exceeded one second.**
-See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17).
+Disk reads trail by 103.53 MiB. No reads exceeded one second.
+Four short probes traced the loading reads. Reuse of recently saved
+level 4 data is a proposal pending validation.**
+See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17) and
+[read attribution](#r10f-read-attribution-on-2026-12-17).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1545,7 +1548,7 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 ## R10 investigation and proposed work
 
 *2026-12-17. R10f completed cold ref1. All three targets below
-lead the saved sample. Recheck disk reads during loading.*
+lead the saved sample. Loading reads traced. Test exact byte reuse next.*
 R10e is the adjacent loading control. R9c (`25c64541`, selective idle
 warm, promotion, early rows and idle buffer release on, late tracing
 off) remains the original flight baseline. No defaults have changed.
@@ -2709,19 +2712,117 @@ in flight. Compared with R10e, 240.15 of the additional 273.56 MiB
 came during loading. The worker's cumulative counter was 12.75 MiB
 lower at 120 s and 243.48 MiB higher at 140 s. The six short controls
 and candidates ranged from 834.67 to 934.27 MiB at 140 s. Both builds
-reached similar totals in the short checks. The time window is clear,
-but the source of those reads remains unproven.
+reached similar totals in the short checks. The time window motivated the file probes below.
 
 **Decision.** Keep the early row enabled for testing. CPU was 46.2%
 lower than the saved competitor, downloads were 211 MB lower and no
 read exceeded one second. The whole tree still had more threads and
-page faults, separate from the busiest-process target. Attribute reads
-by file during the 120–140 s burst in short replays before changing
-prefetch or image quality. Keep defaults, heli1 and release on hold.
+page faults, separate from the busiest-process target. Keep defaults,
+heli1 and release on hold.
 
 Local evidence in `p17` includes `ref1-metrics.csv`, `ref1-review.txt`,
 `ref1-quality.txt`, `ref1-levels.csv`, `compare-r10f.json` and the
 run's scorecard. The full replay and comparison scripts are local.
+
+### R10f read attribution on 2026-12-17
+
+**Keep the early row and the recovery fix.** The benchmark counts
+Windows process read bytes, which can include data served by the OS
+cache. It cannot tell us physical drive traffic. The 103.53 MiB gap
+is against the saved 2.2.1 flight. The breakdown below explains
+variation between AutoOrtho runs. We have no equivalent file trace
+for the competitor.
+
+**Where the extra bytes went.** Match worker reads by texture, offset
+and length against the first 9,098 scheduled reads. Count the remaining
+nonzero-offset bytes as an estimate of native DDS payload. The request
+signatures and returned lengths match across both flights and all four
+probes. Native output counters include generated header padding, so
+their absolute values overstate file reads.
+
+| Loading, MiB | R10e ref1 | R10f ref1 | Change |
+|---|---:|---:|---:|
+| Native payload estimate | 434.91 | 613.09 | +178.17 |
+| Whole DDS loads in Python, from cache hit logs and layout | 10.67 | 85.33 | +74.67 |
+| Individual levels read in Python | 41.33 | 41.33 | 0 |
+| Other I/O and estimation difference, net change | | | −12.69 |
+| Process read bytes | 674.78 | 914.93 | +240.15 |
+
+Native reads on opens targeting levels 0, 1 and 2 accounted for
+106.17, 58.55 and 13.33 MiB of the increase. The pattern is consistent with
+more builds being ready to serve from the cache. Removing these reads by delaying work risks
+bringing back the waits. Python loaded `28944_14528_BI16` and
+`28944_14512_BI16` 133 and 283 ms after saving. Both requested level 1
+during loading. The whole-file path also checks every level 0 row.
+Skipping those checks would weaken integrity. Even eliminating both
+loads would save at most 85.33 MiB here.
+
+**Short checks.** Two adjacent cold pairs in opposite order, using
+a bench-only native file probe and Python file wrappers. Excluded I1
+at 1.46 other cores. The four valid runs used 0.46–0.57 other cores.
+Each completed 9,098 reads with zero read or scenery errors and no
+read over one second. Treat timings as diagnostic.
+
+| Run, MiB | Process | Native partial DDS | Native complete DDS | Python whole DDS | Python levels |
+|---|---:|---:|---:|---:|---:|
+| I3 R10f | 923.89 | 509.11 | 106.67 | 85.33 | 41.33 |
+| I3 R10e | 898.51 | 482.44 | 106.67 | 85.33 | 41.33 |
+| I2 R10e | 911.66 | 495.78 | 106.67 | 85.33 | 41.33 |
+| I2 R10f | 967.40 | 506.44 | 106.67 | 128.00 | 41.33 |
+
+The DDS columns exclude small header and last-block reads on partial
+files. The process column also includes startup and other I/O. Native
+partial payload was identical through worker second 120. The later
+difference was 26.67 MiB in I3 and 10.67 MiB in I2. I2 R10f also
+loaded `28912_14512_BI16` whole. The paired increases were 25.38 and
+55.74 MiB overall. The larger historical gap varies with readiness.
+
+**Opportunity.** Keep a short-lived copy of bytes already written for
+distant textures. This targets an expense common to both versions.
+Model only incremental saves of level 4 and every coarser level
+together. Use a first-in, first-out byte limit, a 10 s lifetime and
+the first native open at least 200 ms after the save. Discard the entry
+on a later logged store or eviction. Count only matching payload ranges.
+The short probes use actual file ranges. Full flights use aligned store
+logs and inferred native reads. No caching change ran in these tests.
+
+| Payload limit | Short loading ranges eligible, MiB | R10f ref1 loading estimate | R10f flight estimate |
+|---|---:|---:|---:|
+| 16 MiB | 56.86–57.65 | 57.88 | 295.17 |
+| 32 MiB | 123.09–124.11 | 122.99 | 568.79 |
+| 64 MiB | 201.45–203.30 | 198.38 | 757.39 |
+
+At 32 MiB the short trace estimates were within 0.55 MiB of the
+probe-based counts. All 3,021 eligible saved payloads across the
+four probes (767 distinct textures) matched the corresponding R10f
+flight files by SHA-256 from level 4 through the end. These are
+end-of-run checks. They cannot establish freshness at read time.
+The 691.78 MiB total represents potential reuse. Actual hits, memory
+overhead, contention and net process savings remain unmeasured.
+
+**Proposed experiment.** Start with 32 MiB behind a test switch.
+Publish immutable uncompressed bytes only after successful data and
+metadata publication. Keep normal open validation and colour handling.
+Match the file identity, generation, layout and range. On ambiguity,
+replacement, healing, eviction or memory pressure, take the current
+file path. Bound memory including in-flight references. Never replace
+a finer request with a coarser one. Leave whole-file verification and
+the eager installation of coarser levels alone for now. The latter
+accounts for 977 MiB marked unread after build, but those bytes can
+still protect fallback and persistence.
+
+First compare every proposed hit against the real file in a diagnostic
+build. Exercise concurrent opens, replacement, invalidation, pressure
+and timeout recovery. Require byte equality, clean shutdown and no
+new substitutions. Then measure with verification overhead removed,
+using smoke, alternating full loading checks and an affected flight
+segment. Look for a repeatable net reduction with margin, stable waits
+and bounded memory before requesting ref1. Keep R10f if quality or
+stability suffers.
+
+Local evidence under `p17` includes `probe-run.py`, `probe/`, `io.jsonl`,
+`io-attribution.txt`, `io-level4.txt` and `io-checksums.csv`, with their
+offline analysis scripts.
 
 ## Feasibility
 

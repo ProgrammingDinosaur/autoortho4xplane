@@ -557,16 +557,25 @@ stalls each took at most 11.05 ms. Loading wait was 9.10 s, p99 was
 Disk reads rose to 19.116 GiB against 19.015 GiB. Whole-tree threads
 and page faults remain higher than on the competitor.
 
+*R10f read attribution, 2026-12-17.* [Four loading probes](orthostreamxp-gap-plan.md#r10f-read-attribution-on-2026-12-17)
+traced most of the extra loading reads to native DDS delivery and
+whole-file loads. Keep the early row and all quality checks. A 32 MiB
+buffer for recently saved level 4 and coarser bytes would cover
+123–124 MiB of loading reads in the model. All 3,021 saved payloads
+checked matched the full flight by SHA-256. Net savings and stability
+with live reuse are untested.
+
 ## Next action
 
 *2026-12-17.* What was first on this list on 2026-12-08 is done and kept below as history.
 In order now:
 
-1. **Identify the files behind the extra disk reads during loading.**
-   Of the 273.56 MiB increase from R10e, 240.15 MiB came during
-   loading. Profile the 120–140 s burst on the complete loading
-   trace. Test changes in adjacent short runs on an idle PC.
-   Preserve exact imagery and repeat smoke before any long run.
+1. **Test bounded reuse of exact, recently saved DDS bytes.**
+   Compare proposed hits with the current file under concurrent
+   reads, eviction, healing and replacement. Keep the existing file
+   path on any uncertainty. Require identical bytes and stable
+   recovery, then smoke, paired loading and a short flight segment
+   on an idle PC. Reject any quality or stability regression.
 2. **Compare the complete flight against OrthoStreamXP.**
    Confirm both loading targets, the thread count and the original
    performance leads against an adjacent competitor run. Keep native and Python quality coverage separate.
