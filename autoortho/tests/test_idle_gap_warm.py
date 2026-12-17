@@ -66,6 +66,7 @@ def _settle(warm, clock, seconds=10.0):
 def test_the_settings():
     s = start_focus.WarmSettings({})
     assert s.idle_warm is False
+    assert not s.idle_head and not s.idle_build_l3
     assert s.idle_images == 12_000
     assert s.idle_radius_m == 87_000.0
     assert s.idle_keep_m == 66_000.0
@@ -379,8 +380,94 @@ def test_the_glue_asks_for_the_tail_rows_of_a_level():
     result = getortho._StartWarmGlue().request_tail(tile, 2, 3, PRIORITY)
     assert asked_rows == [(5, 7)]
     assert result[2] == 24 and requested == [(24, PRIORITY, "start")]
+    glue = getortho._StartWarmGlue()
+    glue.request_head(tile, 2, 3, PRIORITY)
+    glue.request_head(tile, 2, 12, PRIORITY)
+    assert asked_rows == [(5, 7), (0, 2), (0, 7)]
     grid.closed = True
-    assert getortho._StartWarmGlue().request_tail(tile, 2, 3, PRIORITY) is None
+    assert glue.request_tail(tile, 2, 3, PRIORITY) is None
+    assert glue.request_head(tile, 2, 3, PRIORITY) is None
+
+
+def test_idle_head_charges_the_same_rows_and_builds_before_releasing():
+    prep, = _ring(0)
+    glue = IdleGlue([prep])
+    clock = Clock()
+    actions = []
+
+    def head(tile, level, count, priority):
+        assert (level, count, priority) == (2, 3, PRIORITY)
+        chunks = tile.grid(level)[:count * (tile.width >> level)]
+        actions.append("head")
+        return chunks, chunks, len(chunks)
+
+    glue.request_head = head
+    glue.build_idle_level = lambda tile, level: actions.append(("build", level)) or True
+    glue.release_images = lambda tile: actions.append("release")
+    warm = _idle(glue, clock, AO_START_IDLE_HEAD=1, AO_START_IDLE_BUILD_L3=1)
+    _settle(warm, clock)
+    assert actions == ["head"] and not glue.tails
+    assert warm.counts["start_idle_warm_images"] == 40
+    glue.tiles[prep.key].settle(3)
+    warm.idle_gap_hook.poll(force=True)
+    assert actions == ["head"]
+    glue.tiles[prep.key].settle(2)
+    warm.idle_gap_hook.poll(force=True)
+    warm.idle_gap_hook.on_end("stopped")
+    assert actions == ["head", ("build", 3), "release"]
+    assert warm.counts["start_idle_built_l3"] == 1
+
+
+@pytest.mark.parametrize("case", ["off", "tight", "focus", "end", "open", "in_file", "exception"])
+def test_idle_build_skips_or_releases_on_failure(case):
+    prep, = _ring(0)
+    glue = IdleGlue([prep])
+    clock = Clock()
+    if case == "in_file":
+        glue.files[prep.key] = 3
+    warm = _idle(glue, clock, AO_START_IDLE_BUILD_L3=int(case != "off"))
+    calls = []
+
+    def fail(tile, level):
+        calls.append(tile.id)
+        raise RuntimeError("no native builder")
+
+    glue.build_idle_level = fail
+    _settle(warm, clock)
+    tile = glue.tiles[prep.key]
+    tile.settle(2)
+    tile.settle(3)
+    if case == "focus":
+        _level0_read(warm)
+    if case == "open":
+        glue.read_open.add(tile.id)
+    glue.tight = case == "tight"
+    if case != "end":
+        warm.idle_gap_hook.poll(force=True)
+    warm.idle_gap_hook.on_end("stopped")
+    assert calls == ([tile.id] if case == "exception" else [])
+    assert warm.counts.get("start_idle_build_error", 0) == int(case == "exception")
+    assert glue.let_go == [tile.id]
+
+
+def test_idle_level_uses_only_small_exact_resident_levels(monkeypatch):
+    glue = getortho._StartWarmGlue()
+    calls = []
+    tile = types.SimpleNamespace(
+        dds=types.SimpleNamespace(mipmap_list=range(14)), base_mipmap=4,
+        chunks_per_row=32, chunks_per_col=32, refs=0,
+        _build_level_exact=lambda level, **kw: calls.append((level, kw)) or True,
+    )
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", object())
+    monkeypatch.setattr(getortho, "_persist_partial_dds", True)
+    monkeypatch.setattr(glue, "whole_ready", lambda t, level: None)
+    assert not glue.build_idle_level(tile, 3)
+    monkeypatch.setattr(glue, "whole_ready", lambda t, level: "images")
+    assert not glue.build_idle_level(tile, 2)
+    assert glue.build_idle_level(tile, 3)
+    monkeypatch.setattr(getortho, "_persist_partial_dds", False)
+    assert not glue.build_idle_level(tile, 3)
+    assert calls == [(3, {"thread_cap": 1})]
 
 
 def test_reads_reach_the_idle_warm(monkeypatch):

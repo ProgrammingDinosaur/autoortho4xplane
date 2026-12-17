@@ -11747,11 +11747,20 @@ class _StartWarmGlue:
         """Ask for the images of the last ``rows`` rows of ``level`` at
         ``priority`` (the idle-gap warm: X-Plane's level-3 reads start in the
         tail of level 2). ``(chunks, pending, asked)`` as :meth:`request`."""
+        return self._request_idle_rows(tile, level, rows, priority, head=False)
+
+    def request_head(self, tile, level, rows, priority):
+        """Warm the rows used by the first data read and its continuations."""
+        return self._request_idle_rows(tile, level, rows, priority, head=True)
+
+    @staticmethod
+    def _request_idle_rows(tile, level, rows, priority, *, head):
         grid = tile._get_chunk_grid(tile.max_zoom - level)
-        if grid.closed:
+        if grid.closed or rows <= 0 or grid.height <= 0:
             return None
-        first = max(0, int(grid.height) - max(1, int(rows)))
-        chunks = grid.ensure_rows(first, int(grid.height) - 1)
+        count = min(int(grid.height), int(rows))
+        first = 0 if head else int(grid.height) - count
+        chunks = grid.ensure_rows(first, first + count - 1)
         pending = [
             chunk for chunk in chunks
             if not chunk.ready.is_set() and not chunk.permanent_failure
@@ -11760,6 +11769,17 @@ class _StartWarmGlue:
         if pending:
             asked = tile._request_row_images(pending, priority, purpose="start")
         return chunks, pending, asked
+
+    def build_idle_level(self, tile, level):
+        """Leave a completed level in the normal DDS cache, never a stand-in."""
+        if (dynamic_dds_cache is None or not _persist_partial_dds or ram_brake.engaged
+                or is_shutdown_requested() or self.gone(tile) or self.reading(tile)
+                or level > self.last_level(tile) or self.level_images(tile, level) > SMALL_LEVEL_MAX_IMAGES
+                or self.whole_ready(tile, level) != "images"):
+            return False
+        # Same exact-only builder and coordinator as the focused pass.
+        # A single thread avoids retaining a new OpenMP team in the gap.
+        return tile._build_level_exact(level, thread_cap=1)
 
     def release_images(self, tile):
         """End a hold whose images came: they are in the image store, so the
@@ -18640,10 +18660,11 @@ class Tile(object):
                 return
             with tile._read_ahead_lock:
                 watch = tile._start_row_watch
-                if watch is None or watch[0] is not token:
-                    return
                 remaining -= 1
                 if remaining:
+                    return
+                if watch is None or watch[0] is not token:
+                    bump("start_rows_retry_superseded")
                     return
             try:
                 if tile._prepare_start_rows(*request, retry=token) is not None:
@@ -18673,6 +18694,8 @@ class Tile(object):
                 for col in range(grid.width):
                     chunk = grid.peek(grid.col + col, grid.row + row)
                     if chunk is None or chunk.permanent_failure:
+                        if row == first:
+                            bump("start_rows_not_requested" if chunk is None else "start_rows_image_failed")
                         pending.clear()
                         break
                     if not chunk.ready.is_set():
@@ -20945,6 +20968,8 @@ class Tile(object):
             if start_range and not reduction_steps:
                 dxtdata = self._take_start_rows(mipmap, startrow, endrow, bytes_per_chunk_row)
             prepared = dxtdata is not None
+            measure_first = (_start_rows_enabled and mipmap in (1, 2) and startrow == 0
+                             and getattr(self, "_read_starting", False))
             if not prepared:
                 composed = self.get_img(
                     mipmap,
@@ -20956,6 +20981,9 @@ class Tile(object):
                     missing_out=composed_missing,
                     standin_out=composed_standin,
                 )
+                if measure_first:
+                    bump(f"start_first_composed_l{mipmap}")
+                    bump(f"start_first_compose_us_l{mipmap}", int((time.monotonic() - start_time) * 1e6))
                 source_manifest = None
                 if isinstance(composed, ComposedImageResult):
                     new_im = composed.image
@@ -21059,6 +21087,8 @@ class Tile(object):
                     return True
                 if prepared:
                     bump(f"start_rows_used_l{mipmap}", endrow - startrow + 1)
+                elif measure_first:
+                    bump(f"start_first_installed_us_l{mipmap}", int((time.monotonic() - start_time) * 1e6))
                 # Rows other than these may be clean, so a partial build
                 # only ever adds a mark.
                 if composed_standin and composed_standin[-1]:
@@ -22936,6 +22966,11 @@ class Tile(object):
                 chunk_to_wait = still_waiting[0][0]
                 time_budget.wait_with_budget(chunk_to_wait.ready, max_single_wait=wait_cap)
 
+            if (_start_rows_enabled and mipmap in (1, 2) and startrow == 0
+                    and endrow is not None and getattr(self, "_read_starting", False)):
+                # Includes decoding the deferred images as they arrive.
+                bump(f"start_first_deferred_l{mipmap}")
+                bump(f"start_first_deferred_us_l{mipmap}", int((time.monotonic() - pass2_start) * 1e6))
             # Update deferred_chunks for pass 3
             deferred_chunks = [(chunk, sx, sy) for chunk, sx, sy in deferred_chunks
                                if id(chunk) not in chunks_with_images]

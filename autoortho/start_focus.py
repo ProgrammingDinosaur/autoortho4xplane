@@ -414,6 +414,8 @@ class WarmSettings:
         self.read_levels = _flag("AO_START_WARM_READS", True, environ)
         self.idle_warm = _flag("AO_START_IDLE_WARM", False, environ)
         self.idle_selective = _flag("AO_START_IDLE_SELECTIVE", False, environ)
+        self.idle_head = _flag("AO_START_IDLE_HEAD", False, environ)
+        self.idle_build_l3 = _flag("AO_START_IDLE_BUILD_L3", False, environ)
         # X-Plane's first level-0 read of a texture native code opened
         # places the focus at once (getortho.note_start_focus_read), not at
         # the native read drain's next pass (up to a second later).
@@ -2028,6 +2030,9 @@ class IdleGapWarm:
     images are on disk by then. Levels the texture's cache file holds are
     not asked for. With AO_START_IDLE_SELECTIVE=1 the tail is only
     requested within the level-2 ring plus a position allowance.
+    AO_START_IDLE_HEAD spends that same budget on the first rows instead.
+    AO_START_IDLE_BUILD_L3 uses the idle thread to build exact level 3
+    before releasing its images. Neither adds requests to the idle pass.
     While memory is tight (the glue's ``memory_tight()``) no
     texture is taken (``start_idle_warm_memory_tight``, per round); those
     past the radius are judged again when the centre moves.
@@ -2103,7 +2108,8 @@ class IdleGapWarm:
             self._started = True
             log.info(
                 f"Idle-gap warm: the loaded DSFs' centre {centre[0]:.4f}, "
-                f"{centre[1]:.4f}; level 3 and the tail of level 2 within "
+                f"{centre[1]:.4f}; level 3 and the "
+                f"{'start' if self.settings.idle_head else 'tail'} of level 2 within "
                 f"{self.settings.idle_radius_m / 1000.0:.0f} km"
             )
         self._centre = centre
@@ -2159,7 +2165,7 @@ class IdleGapWarm:
             self._queue.append((distance, self._sequence, prep))
         self._queue.sort(key=lambda entry: (entry[0], entry[1]))
 
-    def _tail_rows(self, prep, distance):
+    def _idle_rows(self, prep, distance):
         """Keep level 3 in the whole search area. Only warm the more
         expensive level-2 rows inside their own ring plus position error.
         A later live read or the focused plan can always fetch the rest.
@@ -2198,7 +2204,7 @@ class IdleGapWarm:
             and self._budget > 0
         ):
             distance, _seq, prep = self._queue.pop(0)
-            rows = self._tail_rows(prep, distance)
+            rows = self._idle_rows(prep, distance)
             if self._cost(prep, rows) > self._budget:
                 continue
             try:
@@ -2220,7 +2226,8 @@ class IdleGapWarm:
                 if want3 and RING_LEVEL <= base:
                     self._ask(entry, RING_LEVEL, glue.request(tile, RING_LEVEL, IDLE_PRIORITY, True))
                 if rows > 0 and FINE_LEVEL <= base:
-                    self._ask(entry, FINE_LEVEL, glue.request_tail(tile, FINE_LEVEL, rows, IDLE_PRIORITY))
+                    request = glue.request_head if self.settings.idle_head else glue.request_tail
+                    self._ask(entry, FINE_LEVEL, request(tile, FINE_LEVEL, rows, IDLE_PRIORITY))
             except Exception as exc:
                 log.debug(f"Idle-gap warm could not ask for {prep.key}: {exc}")
             asked = sum(entry.asked.values())
@@ -2240,7 +2247,7 @@ class IdleGapWarm:
                 self._active.append(entry)
                 self._outstanding += len(entry.pending)
             else:
-                self._let_go(entry)
+                self._images_arrived(entry)
 
     def _ask(self, entry, level, result):
         if not result:
@@ -2249,6 +2256,29 @@ class IdleGapWarm:
         asked = int(result[2]) if len(result) > 2 else len(pending)
         entry.asked[level] = entry.asked.get(level, 0) + asked
         entry.pending.extend((level, chunk) for chunk in pending)
+
+    def _images_arrived(self, entry):
+        """Use the existing hold only while the aircraft position is unknown.
+
+        One synchronous, low-priority job at a time on the idle thread.
+        Recheck focus before each texture so new read evidence ends this
+        work even in the middle of a batch. Never build on withdrawal.
+        """
+        try:
+            if (not self.settings.idle_build_l3 or not self.settings.whole_levels
+                    or self._closed or not entry.held or RING_LEVEL not in entry.asked
+                    or self.warm.estimate.focus is not None or self.warm._stop.is_set()
+                    or self._memory_tight() or self.glue.reading(entry.tile)):
+                return
+            if self.glue.build_idle_level(entry.tile, RING_LEVEL):
+                self._count("start_idle_built_l3")
+            else:
+                self._count("start_idle_skipped_l3")
+        except Exception as exc:
+            self._count("start_idle_build_error")
+            log.debug(f"Idle-gap build skipped for {entry.prep.key}: {exc}")
+        finally:
+            self._let_go(entry)
 
     def _let_go(self, entry):
         if not entry.held:
@@ -2280,7 +2310,7 @@ class IdleGapWarm:
                 still.append(entry)
                 outstanding += len(entry.pending)
             else:
-                self._let_go(entry)
+                self._images_arrived(entry)
         self._active = still
         self._outstanding = outstanding
 
@@ -2365,6 +2395,7 @@ class IdleGapWarm:
     def on_end(self, reason):
         """The start ended (or the warm stopped): what still waits is taken
         back, the holds let go, the images never read counted."""
+        self._closed = True
         self.poll(force=True)
         with self._lock:
             entries = list(self._warmed.values())
