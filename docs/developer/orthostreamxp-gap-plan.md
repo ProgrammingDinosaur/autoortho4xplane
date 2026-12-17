@@ -13,11 +13,11 @@ Stand-ins and flight waits increased, and median memory trails by 3.91 MiB.
 R9c (`25c64541`) fixed early-row admission and completed cold ref1 on 2026-12-16.
 All original performance rows lead the saved 2.2.1 run. Quality counts
 have different coverage. R10 analysis found repeat waits on levels 1 and 2
-and reproduced excess native threads. R10c completed short replays.
-R10b still leads on total loading wait. R10c improved loading p99
-against R10b with the original helper limit but trails 2.2.1.
+and reproduced excess native threads. R10d led 2.2.1 in all three
+cold loading rounds on wait, p99 and reads over 100 ms. The approach
+showed a background rewrite of saved levels on both R10b and R10d.
 Full ref1 remains on hold.**
-See [R10c short replays](#r10c-short-replays-on-2026-12-16).
+See [R10d short replays](#r10d-short-replays-on-2026-12-16).
 
 *Decided by the user, 2026-12-09:* 3.6.0 must be ahead of OrthoStreamXP on every row
 of the comparison, with closing each gap as the floor, and a larger release is fine
@@ -1537,7 +1537,7 @@ Defer defaults, heli1 and release decisions until the evidence supports them.
 
 ## R10 investigation and proposed work
 
-*2026-12-16. R10c short replays complete. Full ref1 on hold.* Keep R9c
+*2026-12-16. R10d short replays complete. Full ref1 on hold.* Keep R9c
 (`25c64541`, selective idle warm, promotion, early rows and idle buffer
 release on, late tracing off) as the control. No defaults have changed.
 These three targets use the saved 2.2.1 flight. Repeat adjacent runs
@@ -1991,6 +1991,159 @@ Reserve that run for an approved candidate.
 
 Evidence under the bench root includes `p14/short-results.csv`,
 `p14/load.csv`, `p14/hotspots.txt`, `p14/verify.txt` and `p14/short.log`.
+
+### R10d short replays on 2026-12-16
+
+*19:04 to 20:13 local. Stopped before full ref1.* R10d (`e6ca3cf3`)
+with both changes and the original native helper limit is the strongest
+loading candidate. It led 2.2.1 on accumulated wait, p99 and reads over
+100 ms in every round. Its slowest read lost round two by 39 ms.
+Quality and consistency matter alongside speed. Preserve the target
+resolution and wait policy. R9c remains the last full flight.
+
+#### What changed and how it was checked
+
+The R10c first reads above 100 ms included 48 level-2 reads in three
+rounds. Another 81 first reads of level 3 reached 25.713 ms. The idle
+pass already requested these textures' level-3 images but released the
+tile when the images arrived. It also warmed the last three rows of
+level 2, while the first data read needs the first row. The 128 bytes
+before a level on an aligned read are incidental.
+
+- `AO_START_IDLE_BUILD_L3=1` runs one exact build at a time on the idle
+  thread while the position is unknown, before releasing the hold.
+  It needs the level's images in memory, the partial DDS cache and at
+  most 16 images. It skips open tiles and yields to memory pressure.
+  The existing builder handles the cache, native slot and quality checks.
+- `AO_START_IDLE_HEAD=1` moves the level-2 row budget to the start.
+  The radius, image cap and download priorities stay the same.
+- Both switches default off. The L3 column enables only the first.
+  R10d enables both. All AutoOrtho runs used the p14 standard settings
+  including `AO_START_ROWS=1` and `AO_COMPACT_NATIVE_TEAMS=0`, the same
+  rebuilt library, balanced waits and zoom 17/18. R10b and R10c are
+  `e71097f1` and `c89973c1`. OrthoStreamXP 2.2.1 ran at Ultra.
+
+Windows ran all 197 files separately. The 3,639 passes and 45 skips
+came with the same 73 failures and 18 errors by name as R10c, including
+the two older collection errors. With both switches on, 22 focused
+files passed on Windows (581) and Linux (579 plus two Windows skips).
+The native crash collector did not start in the AutoOrtho source runs.
+
+The bench checked for an idle PC. The first 2.2.1 launch in round
+three refused to replay on a busy PC. Its fresh-cache retry is L3r.
+All 22 completed runs matched the read requests and returned byte
+counts by scenario, with zero read or scenery errors in 171,651 reads.
+Other load averaged 0.20 to 0.54 cores per run. Wait sums individual
+read durations. It does not measure wall time on the loading screen.
+
+| Smoke, 7,671 reads each | Wait, s | p99, ms | Over 100 ms | Max, ms |
+|---|---:|---:|---:|---:|
+| R10b | 6.69 | 10.84 | 13 | 308 |
+| R10c | 6.92 | 15.84 | 11 | 386 |
+| L3 | 5.17 | 8.73 | 11 | 199 |
+| R10d | 4.69 | 9.57 | 5 | 215 |
+
+Two idle zoom-15 requests timed out twice on R10d smoke. Their BI16
+textures were read at level 4 on smoke and no finer than level 3 on
+the full loading trace. Neither needed the missed level-2 images.
+There were no broker timeouts in the completed R10d loading or approach runs.
+
+#### Three cold loading rounds
+
+Each used 9,098 reads per build. Order was R10b, R10c, L3, R10d,
+2.2.1, then R10d, 2.2.1, R10c, R10b, L3, then 2.2.1, L3, R10b,
+R10c, R10d. Retain the slower runs when judging consistency.
+
+| Build | Wait, s | p99, ms | Over 100 ms | Over 1 s | Max, ms |
+|---|---|---|---|---|---|
+| R10b | 17.85 / 16.86 / 22.28 | 32.05 / 29.46 / 28.18 | 33 / 32 / 41 | 0 / 0 / 2 | 469 / 505 / 1046 |
+| R10c | 17.35 / 22.52 / 18.62 | 30.84 / 32.31 / 29.70 | 33 / 45 / 39 | 0 / 0 / 0 | 986 / 825 / 417 |
+| L3 | 12.38 / 13.41 / 36.09 | 17.71 / 15.28 / 28.21 | 27 / 28 / 52 | 0 / 1 / 8 | 414 / 1316 / 2205 |
+| R10d | 10.36 / 11.56 / 10.34 | 17.80 / 18.06 / 18.29 | 17 / 19 / 19 | 0 / 1 / 0 | 405 / 1052 / 299 |
+| 2.2.1 | 59.69 / 44.84 / 36.21 | 61.31 / 32.82 / 33.82 | 72 / 55 / 40 | 6 / 1 / 0 | 3088 / 1013 / 633 |
+
+| Median | R10b | R10c | L3 | R10d | 2.2.1 |
+|---|---:|---:|---:|---:|---:|
+| Wait, s | 17.85 | 18.62 | 13.41 | 10.36 | 44.84 |
+| p99, ms | 29.46 | 30.84 | 17.71 | 18.06 | 33.82 |
+| Over 100 ms | 33 | 39 | 28 | 19 | 55 |
+| At or above 25.713 ms | 100 | 109 | 68 | 71 | 98 |
+| Busiest process / tree threads | 126 / 194 | 126 / 194 | 126 / 194 | 126 / 194 | 191 / 191 |
+| CPU, s | 80.9 | 82.2 | 82.9 | 81.9 | 153.3 |
+| Median / peak memory, GiB | 1.095 / 1.977 | 1.094 / 1.995 | 1.030 / 1.939 | 1.031 / 1.888 | 1.169 / 3.829 |
+| Disk read / written, GB | 0.788 / 1.353 | 0.827 / 1.340 | 0.955 / 1.378 | 0.960 / 1.375 | 0.641 / 0.959 |
+| Downloads, GB | 0.5292 | 0.5292 | 0.5288 | 0.5288 | 0.4300 |
+
+Downloads use AutoOrtho's `bytes_dl` and the competing app's reported
+bytes. Check the extra 0.133 GB read and 0.035 GB written against R10c
+over a flight. The whole process tree also has three more median threads
+than 2.2.1 during loading. R10d ended loading at 143 / 143 / 144 worker
+threads. A flight median below 144 remains to be demonstrated.
+
+Both R10d configurations built 291 exact level-3 textures in the idle
+gap each time. Across the three rounds first level-3 reads took 7.34 s
+on R10c, 0.24 s on L3 and 0.24 s on R10d. Moving the level-2 budget
+reduced first level-2 reads over 100 ms from 46 on L3 to 14 on R10d.
+First-row composition had 51 deferred level-2 calls on L3 and zero
+on R10d. Early level-2 crossings over 100 ms fell from 12 on R10c to
+zero on R10d, although 41 still reached 25.713 ms on each. The R10d
+second-round 1.052 s read was the first 64 KiB after the header chunk
+on `115712_58080_BI18`. It went from a partial cache file to a live
+level-0 build. The trace records real imagery. The exact cause of the
+long wait within this build is unresolved.
+
+#### Approach and quality checks
+
+| Seeded approach, 1,499 reads | R10b | R10d | R10c |
+|---|---:|---:|---:|
+| Wait, s | 14.26 | 9.44 | 10.66 |
+| p99 / max, ms | 250 / 503 | 125 / 834 | 174 / 449 |
+| Over 100 ms | 58 | 24 | 27 |
+| Busiest process median threads | 142 | 138 | 138 |
+| Median memory, GiB | 1.236 | 1.591 | 1.174 |
+| Unchanged lower-level hashes | 22/23 | 22/23 | 23/23 |
+
+No idle level-3 builds or startup row staging on R10d approach.
+Its worst read and median memory were higher than both controls.
+The approach is one sample per build. The startup changes cannot
+take credit for these flight timings.
+
+- No stand-ins in R10d's traced reads or Python wanted counters.
+  The three loading runs classified just 85 wanted reads in Python.
+  Native reads have different coverage. The 2.2.1 reports also show
+  zero stand-ins.
+- After each loading run, the saved DDS bytes at the classified finest
+  level matched both controls for all 1,894 texture/level pairs
+  (6 / 17 / 36 / 133 / 1,702 at levels 0 to 4). No healing flags.
+  This checks the cache after replay. It cannot certify every byte
+  delivered through the mount or the appearance in X-Plane.
+- All three approaches completed the same ten textures. All 320
+  finest-level row hashes per build matched their manifests, all
+  sources were at target resolution, and all ten level-0 payloads
+  matched across builds. The background streaming builder rewrote
+  levels 2 to 13 on R10d's `28752_14512` and 1 to 13 on R10b's
+  `28768_14496`. It reported 1,024 decoded images and zero missing
+  or fallback on each. This whole-file store bypasses the live
+  completion path that preserves saved levels.
+- Strict preservation failed on one texture per affected build.
+  To check detail, compare decoded BC1 channels against repeated
+  2-by-2 averaging of the shared level 0. Mean absolute error on a
+  0 to 255 scale fell from 5.87 to 3.51 at level 2 and 5.76 to 3.19
+  at level 3 on the changed R10d texture. All changed levels tested
+  through level 6 were closer to level 0. This supports consistency
+  with the detailed image. It does not prove that switching between
+  versions is invisible.
+
+**Before a full flight.** Keep both R10d switches for the candidate.
+Check for visible switches when the background builder replaces
+saved levels and repeat the seeded approach for stability. If a
+change is needed, repeat smoke and the short comparisons. Verify all
+R9c leads, disk traffic, memory, the slowest live reads and the thread
+median on a separately authorized cold ref1. No defaults changed.
+
+Local evidence under `p15/` includes `short-results.csv`, `load.csv`,
+`detail.csv`, `hotspots.txt`, `verify.txt`, `quality.txt`, `files.txt`,
+`pixels.txt` and the corresponding scripts.
 
 ## Feasibility
 
