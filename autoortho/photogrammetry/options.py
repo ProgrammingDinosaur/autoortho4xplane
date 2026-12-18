@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, replace
 
 
 MiB = 1 << 20
+MAX_MESH_MBPS = 16
 PRESETS = {
     # near, far, max level, target cells, graphics MiB
     "low": (2000, 8000, 16, 160, 256),
@@ -18,7 +19,7 @@ LIMITS = {
     "max_cells": (50, 2000),
     "vram_budget_mb": (128, 8192),
     "storage_gb": (1, 100),
-    "max_mbps": (0, 1000),
+    "max_mbps": (0, MAX_MESH_MBPS),
 }
 
 

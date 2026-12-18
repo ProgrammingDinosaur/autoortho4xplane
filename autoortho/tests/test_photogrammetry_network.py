@@ -175,3 +175,72 @@ def test_separate_worker_tokens_and_bounded_datagrams():
         unpack(data, os.urandom(16))
     with pytest.raises(ValueError):
         packet(key, "invalid", data="x"*8192)
+
+
+def test_outage_circuit_is_provider_wide_and_one_success_restores_it():
+    t = [1.]
+    failing = [True]
+
+    def response(request):
+        assert "Cookie" not in request.headers
+        return httpx.Response(503 if failing[0] else 200, stream=Stream([100]),
+                              headers={"Set-Cookie": "unused=thing"})
+
+    tx = r.Transport(lambda n: None, lambda n: None, httpx.MockTransport(response), lambda: t[0])
+    for i in range(20):
+        with pytest.raises(r.Retry):
+            tx("PlanetoidMetadata")
+    assert tx.until == 61.
+    with pytest.raises(r.Deferred):
+        tx("NodeData/pb=!1s023")
+    assert tx.requests == 20
+    t[0] = 61.
+    with pytest.raises(r.Retry):
+        tx("PlanetoidMetadata")
+    assert tx.requests == 21 and tx.until == 181.
+    failing[0] = False
+    t[0] = 181.
+    assert tx("PlanetoidMetadata") == b"a"*100
+    assert tx.until == tx.cooldown == 0
+    tx.close()
+
+
+def test_retry_after_blocks_other_cells_but_missing_data_does_not():
+    tx = client(503, headers={"Retry-After": "120"})
+    tx.clock = lambda: 10.
+    with pytest.raises(r.Retry):
+        tx("PlanetoidMetadata")
+    assert tx.until == 130.
+    with pytest.raises(r.Deferred):
+        tx("BulkMetadata/pb=!1m2")
+    assert tx.requests == 1
+    tx.close()
+    tx = client(404)
+    for i in range(23):
+        with pytest.raises(r.Missing):
+            tx("PlanetoidMetadata")
+    assert tx.until == 0
+    tx.close()
+
+
+def test_incompatible_revision_parks_after_ten_distinct_invalid_payloads():
+    data = [bytes([0])]
+    calls = []
+
+    def read(resource):
+        calls.append(resource)
+        return data[0]
+
+    source = r.Source(read)
+    for i in range(14):
+        with pytest.raises(ValueError):
+            source._read_packet("PlanetoidMetadata", r.root_epoch)
+    assert len(source.invalid) == 1
+    for i in range(1, 10):
+        data[0] = bytes([0, i])
+        with pytest.raises(r.Denied if i == 9 else ValueError):
+            source._read_packet("PlanetoidMetadata", r.root_epoch)
+    source.reset()
+    with pytest.raises(r.Denied):
+        source._read_packet("PlanetoidMetadata", r.root_epoch)
+    assert len(calls) == 23

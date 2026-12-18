@@ -307,6 +307,65 @@ def test_simple_view_shows_essentials_and_limits(qt_app, config_ui):
     assert "Advanced" in page.visible_category_names()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows photogrammetry settings")
+def test_photogrammetry_apply_revert_and_live_changes(qt_app, config_ui, tmp_path):
+    ui = config_ui
+    page = ui.photo_settings
+    original = page.snapshot()
+    assert not page.enabled.isChecked() and page.show_models.isChecked()
+    assert not page.show_models.isEnabled()
+    page.enabled.setChecked(True)
+    page.quality.setCurrentIndex(page.quality.findData("custom"))
+    page.near.setValue(5000)
+    page.far.setValue(2000)
+    page.speed.setValue(7)
+    qt_app.processEvents()
+    assert page.far.value() == 5000 and page.show_models.isEnabled()
+    assert ui.settings_session.dirty and ui.settings_session.restart_required
+    ui.on_revert()
+    assert page.snapshot() == original
+    page.enabled.setChecked(True)
+    page.quality.setCurrentIndex(page.quality.findData("high"))
+    page.speed.setValue(6)
+    ui.save_config(persist=True, refresh_scenery=False)
+    saved = AOConfig(str(tmp_path / ".autoortho")).photogrammetry
+    assert saved.enabled and saved.quality == "high" and saved.max_mbps == 6
+    ui.settings_session.mark_applied(ui._snapshot_settings())
+    page.show_models.setChecked(False)
+    qt_app.processEvents()
+    assert ui.settings_session.dirty and not ui.settings_session.restart_required
+    ui.save_config(persist=True, refresh_scenery=False)
+    assert not ui.cfg.photogrammetry.show_models
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not os.getenv("AO_TEST_PHOTO_PLUGIN"),
+                    reason="Requires the Windows plugin build")
+def test_photogrammetry_plugin_actions_in_settings(config_ui, tmp_path, monkeypatch):
+    from ui.runtime_state import RuntimeState
+    from ui.widgets.photogrammetry import install
+
+    monkeypatch.setenv("AO_PHOTO_PLUGIN", os.environ["AO_TEST_PHOTO_PLUGIN"])
+    monkeypatch.setattr(install, "_running", lambda: False)
+    ui = config_ui
+    page = ui.photo_settings
+    root = tmp_path / "X-Plane"
+    (root / "Resources/plugins").mkdir(parents=True)
+    (root / "X-Plane.exe").touch()
+    page.refresh_path()
+    assert page.install_button.isEnabled() and not page.remove_button.isEnabled()
+    page.install_button.click()
+    assert install.status(root) == "ready" and page.remove_button.isEnabled()
+    for state in (RuntimeState.STARTING, RuntimeState.RUNNING, RuntimeState.STOPPING):
+        ui.runtime_state = state
+        page._status()
+        assert not page.remove_button.isEnabled() and not page.install_button.isEnabled()
+    ui.runtime_state = RuntimeState.STOPPED
+    page._status()
+    page.enabled.setChecked(True)
+    page.remove_button.click()
+    assert install.status(root) == "missing" and not page.enabled.isChecked()
+
+
 def test_essentials_edits_drive_the_full_controls(qt_app, config_ui):
     ess = config_ui.essentials_page
     ess.zoom_spin.setValue(15)

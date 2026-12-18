@@ -1331,8 +1331,10 @@ class ConfigUI(QMainWindow):
             self.photo_settings = PhotoSettings(
                 getattr(self.cfg, "photogrammetry", None),
                 lambda: self.xplane_path_edit.text().strip(),
-                lambda: self.runtime_state == RuntimeState.RUNNING,
+                lambda: self.runtime_state in (
+                    RuntimeState.STARTING, RuntimeState.RUNNING, RuntimeState.STOPPING),
             )
+            self.xplane_path_edit.editingFinished.connect(self.photo_settings.refresh_path)
             self.photo_settings.changed.connect(self._on_settings_control_changed)
             self.categorized_settings_page.add_category(
                 "Photogrammetry",

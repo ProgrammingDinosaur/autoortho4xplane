@@ -16,7 +16,7 @@ import psutil
 from . import install
 from .admission import Observer, Sample
 from .coordination import LOCAL, MAX_CREDIT, MAX_PACKET, channel, packet, unpack
-from .options import MiB, Options
+from .options import MAX_MESH_MBPS, MiB, Options
 
 
 log = logging.getLogger(__name__)
@@ -212,7 +212,7 @@ class Supervisor:
     def _credit(self, demand, now, options):
         # Broker-owned tokens cover *all* origins. This secondary cap can
         # only reduce the grant. It never establishes bandwidth by itself.
-        limit = min(2_000_000, (options.max_mbps or 16)*125000)
+        limit = min(MAX_MESH_MBPS, options.max_mbps or MAX_MESH_MBPS)*125000
         elapsed = max(0., min(.25, now-self.last_credit))
         self.last_credit = now
         self.budget = min(limit*.2, self.budget+limit*elapsed)

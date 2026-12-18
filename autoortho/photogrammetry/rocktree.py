@@ -3,8 +3,10 @@
 All provider work happens in the optional mesh process. The receiver owns one
 stream at a time. It must check the shared resource allowance before each read.
 """
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+import hashlib
 import re
 import struct
 import time
@@ -42,7 +44,7 @@ class Deferred(Exception):
 
 
 class Transport:
-    def __init__(self, before_read, receive, transport=None):
+    def __init__(self, before_read, receive, transport=None, clock=time.monotonic):
         import httpx
         self.client = httpx.Client(
             http2=True, follow_redirects=False, trust_env=False, transport=transport,
@@ -54,16 +56,64 @@ class Transport:
         self.receive = receive
         self.denied = False
         self.requests = self.bytes = 0
+        self.clock = clock
+        self.history = deque(maxlen=2048)
+        self.until = self.cooldown = 0.
+
+    def _record(self, failed):
+        now = self.clock()
+        if self.until:
+            # One sequential probe after a pause. A new Retry-After set
+            # on that probe can only extend the wait.
+            if not failed:
+                self.cooldown = self.until = 0.
+                self.history.clear()
+            elif self.until <= now:
+                self.cooldown = min(600., max(60., self.cooldown*2))
+                self.until = now+self.cooldown
+            return
+        while self.history and self.history[0][0] < now-60:
+            self.history.popleft()
+        self.history.append((now, failed))
+        if failed and len(self.history) >= 20 and sum(f for _, f in self.history)*2 > len(self.history):
+            self.cooldown = 60.
+            self.until = now+self.cooldown
+
+    def _retry_after(self, text):
+        if not text:
+            return
+        try:
+            delay = int(text) if text.isdecimal() else parsedate_to_datetime(text).timestamp()-time.time()
+            if delay > 0:
+                self.until = max(self.until, self.clock()+delay)
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
 
     def __call__(self, path):
-        import httpx
         if self.denied:
             raise Denied("Google declined this session")
+        if self.clock() < self.until:
+            raise Deferred("Google requests are cooling down")
         if not re.fullmatch(r"(?:PlanetoidMetadata|(?:BulkMetadata|NodeData)/pb=[!a-z0-9]+)", path):
             raise ValueError("Invalid provider path")
+        try:
+            body = self._request(path)
+        except (Retry, ValueError):
+            self._record(True)
+            raise
+        except Missing:
+            # A valid absence is not a server outage.
+            self._record(False)
+            raise
+        self._record(False)
+        return body
+
+    def _request(self, path):
+        import httpx
         self.before_read(0)
         self.requests += 1
         start = time.monotonic()
+        self.client.cookies.clear()
         try:
             with self.client.stream("GET", BASE + path) as response:
                 if response.status_code in (401, 403, 429, 451) or response.is_redirect:
@@ -72,6 +122,7 @@ class Transport:
                 if response.status_code in (404, 410):
                     raise Missing("Google tile absent")
                 if response.status_code != 200:
+                    self._retry_after(response.headers.get("retry-after"))
                     raise Retry(f"Google HTTP {response.status_code}")
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise ValueError("Unexpected content encoding")
@@ -218,6 +269,26 @@ class Source:
         self.nodes = OrderedDict()
         self.entries = self.decoded = 0
         self.refreshed = -float("inf")
+        self.invalid = OrderedDict()
+        self.suspended = False
+
+    def _read_packet(self, resource, parse):
+        if self.suspended:
+            raise Denied("Unsupported Google mesh format")
+        data = self.get(resource)
+        try:
+            return parse(data)
+        except (struct.error, ValueError, TypeError, OverflowError) as exc:
+            now = self.clock()
+            while self.invalid and next(iter(self.invalid.values())) < now-300:
+                self.invalid.popitem(last=False)
+            key = hashlib.sha256(data).digest()
+            self.invalid[key] = now
+            self.invalid.move_to_end(key)
+            if len(self.invalid) >= 10:
+                self.suspended = True
+                raise Denied("Repeated invalid Google responses") from exc
+            raise ValueError("Invalid Google scenery response") from exc
 
     def reset(self):
         self.epoch = self.expires = self.entries = self.decoded = 0
@@ -229,7 +300,8 @@ class Source:
         if key in self.bulks:
             self.bulks.move_to_end(key)
             return self.bulks[key]
-        tree = parse_bulk(self.get(f"BulkMetadata/pb=!1m2!1s{prefix}!2u{epoch}"), prefix)
+        tree = self._read_packet(f"BulkMetadata/pb=!1m2!1s{prefix}!2u{epoch}",
+                                 lambda packet: parse_bulk(packet, prefix))
         self.bulks[key] = tree
         self.entries += len(tree)
         while len(self.bulks) > 192 or self.entries > 80000:
@@ -240,7 +312,7 @@ class Source:
         if level not in (16, 18):
             raise ValueError("Unsupported detail level")
         if self.clock() >= self.expires:
-            epoch = root_epoch(self.get("PlanetoidMetadata"))
+            epoch = self._read_packet("PlanetoidMetadata", root_epoch)
             if epoch != self.epoch:
                 self.reset()
             self.epoch, self.expires = epoch, self.clock() + 900
@@ -278,6 +350,8 @@ class Source:
         visit(Node("", self.epoch, self.epoch, 0, 8), None)
         if not work:
             raise Unavailable("No Google mesh at this level")
+        if level == 18 and all(len(node.path) <= 16 for node, mask in work):
+            raise Unavailable("No finer local coverage")
         return work
 
     def _decode(self, node, mask, cell, check):
@@ -285,17 +359,19 @@ class Source:
         if key in self.nodes:
             self.nodes.move_to_end(key)
             return self.nodes[key][0]
-        packet = self.get(node.resource())
-        check()
-        parts = []
-        size = 256
-        for piece in decode(packet, mask, cell):
-            size += (piece.xyz.nbytes + piece.faces.nbytes + piece.uv.nbytes +
-                     len(piece.jpeg) + 1024)
-            if size > 32 << 20:
-                raise ValueError("Decoded node too large")
-            parts.append(piece)
+        def read(packet):
             check()
+            parts = []
+            size = 256
+            for piece in decode(packet, mask, cell):
+                size += (piece.xyz.nbytes + piece.faces.nbytes + piece.uv.nbytes +
+                         len(piece.jpeg) + 1024)
+                if size > 32 << 20:
+                    raise ValueError("Decoded node too large")
+                parts.append(piece)
+                check()
+            return parts, size
+        parts, size = self._read_packet(node.resource(), read)
         self.nodes[key] = parts, size
         self.decoded += size
         while self.decoded > 48 << 20 or len(self.nodes) > 256:

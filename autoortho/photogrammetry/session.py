@@ -2,11 +2,12 @@
 from collections import OrderedDict
 import logging
 import os
-from queue import Empty
+from queue import Empty, Full as QueueFull
 import struct
 import time
 
 from . import protocol as wire
+from .adaptive import Governor
 from .builder import Builder, Job
 from .coordination import LOCAL, TTL, Gate, channel
 from .demand import Demand
@@ -30,6 +31,7 @@ class Session:
         self.gate = Gate()
         self.builder = Builder(root, mounts, self.store, self.gate, synthetic)
         self.demand = Demand(synthetic)
+        self.governor = Governor()
         self.sock = channel()
         self.token = os.urandom(16)
         self.peer = self.view = self.state = self.job = self.probe = None
@@ -50,6 +52,8 @@ class Session:
         self.failure_ids = set()
         self.last_failure_count = 0
         self.test_keys = set()
+        self.rank_after = 0.
+        self.slowest_plan = self.last_plan = 0.
         self.generation = 0
         self._announce()
 
@@ -87,6 +91,8 @@ class Session:
             self.offered = ()
             self.cleared = False
             self.began_busy = 0.
+            self.governor = Governor()
+            self.rank_after = 0.
             self.test_keys.clear()
         if v.frame_ms > 50:
             self.slow_until = now + (2. if v.frame_ms > 100 else .6)
@@ -125,19 +131,16 @@ class Session:
             self.problem = "X-Plane could not load an object"
             # Retry scheduling is owned by XPLM's host. A failed callback
             # alone is not evidence of a damaged file.
+            self.failure_ids.intersection_update(state.failed.values())
             for asset in state.failed.values():
                 if asset not in self.failure_ids:
+                    try:
+                        self.builder.audit.put_nowait(asset)
+                    except QueueFull:
+                        break
                     self.failure_ids.add(asset)
-                    if not self.store.verify(asset):
-                        self.store.retired.add(asset)
-                        rec = self.store.records.get(asset)
-                        if rec:
-                            rec.valid = False
-                            self.cache.pop((rec.row.key, rec.row.level), None)
-                            self.demand.validated.discard(rec.row.key)
-                            self.demand.ready.pop(rec.row.key, None)
-                        self.need_publish = True
         self.state = state
+        self.rank_after = 0.
         self.cleared = (self.mode == wire.CLEAR and state.applied == self.seq and not state.pinned)
 
     def _heights(self, data, addr):
@@ -258,6 +261,23 @@ class Session:
         self.need_publish = False
 
     def _collect(self):
+        while True:
+            try:
+                damaged = self.builder.damaged.get_nowait()
+            except Empty:
+                break
+            rec = self.store.records.get(damaged)
+            if rec:
+                rec.valid = False
+                self.store.retired.add(damaged)
+                tag = rec.row.key, rec.row.level
+                if self.cache.get(tag) == damaged:
+                    self.cache.pop(tag)
+                if self.demand.ready.get(rec.row.key) == rec.row:
+                    self.demand.validated.discard(rec.row.key)
+                    self.demand.ready.pop(rec.row.key)
+                    self.need_publish = True
+                self.rank_after = 0.
         if not self.job:
             return
         try:
@@ -266,6 +286,7 @@ class Session:
             return
         job = self.job
         self.job = None
+        self.rank_after = 0.
         key = job.pick.key
         if outcome.row:
             self.cache[key, job.level] = outcome.row.asset
@@ -309,15 +330,22 @@ class Session:
             return
         if self.job and self.builder.stage == "indexing airports":
             return
-        pressure = (self.began_busy and now-self.began_busy > 5) or self.view.used_mb > self.graphics*.7
-        choices = self.demand.rank(now, self.graphics, self.view.used_mb, pressure)
+        if now < self.rank_after:
+            return
+        pressure = self.governor.level > 0 or self.view.used_mb > self.graphics*.7
+        tx = self.builder.transport
+        waiting_for_network = not self.synthetic and (
+            self.denied or (tx and tx.until > now) or not self.gate.clear("network"))
+        choices = self.demand.rank(now, self.graphics, self.view.used_mb, pressure,
+                                   self.governor.far_fraction, self.cache if waiting_for_network else None)
         if self.job:
             choices = [(p, l) for p, l in choices if p.key != self.job.pick.key]
         if self.max_test_cells:
             if not self.test_keys and choices:
                 self.test_keys.update(p.key for p in list(self.demand.picks.values())[:self.max_test_cells])
             choices = [(p, l) for p, l in choices if p.key in self.test_keys]
-        waiting_for_network = not self.synthetic and (self.denied or not self.gate.clear("network"))
+        if not choices and not self.job and not self.probe:
+            self.rank_after = now + (.25 if waiting_for_network else .75)
         for pick, level in choices:
             key = pick.key
             cached = self.cache.get((key, level))
@@ -350,6 +378,8 @@ class Session:
                 self.stopping != control["stop"]):
             self.need_publish = True
             self.cleared = False
+            self.demand.no_room.clear()
+            self.rank_after = 0.
         self.options = options
         self.graphics = max(0, min(options.vram_budget_mb, control["graphics"]))
         self.store.limit = self.options.storage_gb << 30
@@ -378,8 +408,14 @@ class Session:
         self.guard = self._budget(now)
         self.gate.allow(not self.guard, self.guard)
         self._collect()
+        self.governor.observe(now, self.view, self.guard, self.gate.blocks,
+                              now-self.job.created if self.job else 0., got_view)
         if self.view and not self.guard:
+            plan_start = time.perf_counter()
             if self.demand.update(self.view, self.options, now):
+                self.last_plan = 1000*(time.perf_counter()-plan_start)
+                self.slowest_plan = max(self.last_plan, self.slowest_plan)
+                self.rank_after = 0.
                 self.need_publish = True
                 if self.job and self.job.pick.key not in self.demand.picks:
                     self.job.cancel.set()
@@ -399,11 +435,13 @@ class Session:
         if now-self.last_poll >= .09 or got_view:
             self.last_poll = now
             self._schedule(now)
-        if (now-self.last_trim > 2 and self.state and not self.job and
-                (self.store.retired or self.store.used > self.store.limit) and self.gate.clear("disk")):
-            self.store.trim()
+        if now-self.last_trim > 2 and self.state:
+            if (self.store.retired or self.store.draining or
+                    self.store.used >= self.store.limit*.95) and self.gate.clear("disk"):
+                self.builder.maintenance.set()
             self.last_trim = now
-            self.cache = {tag: asset for tag, asset in self.cache.items() if asset in self.store.records}
+            if len(self.cache) > len(self.store.records):
+                self.cache = {tag: asset for tag, asset in self.cache.items() if asset in self.store.records}
 
     def status(self):
         now = time.monotonic()
@@ -412,10 +450,14 @@ class Session:
         blocks = self.gate.blocks
         busy = [item for group in ("network", "cpu", "disk") for item in blocks.get(group, [])]
         stage = self.builder.stage
+        tx = self.builder.transport
+        retry_after = max(0, int(tx.until-now+.99)) if tx else 0
         if self.guard:
             message = self.guard
         elif self.denied:
             message = self.denied + ". Network requests stopped"
+        elif retry_after:
+            message = f"Google scenery temporarily unavailable. Retrying in {retry_after} s"
         elif busy and not (self.synthetic and not blocks.get("cpu") and not blocks.get("disk")):
             message = "Waiting for imagery (" + busy[0].replace("_", " ") + ")"
         elif self.problem:
@@ -435,11 +477,16 @@ class Session:
         pins = self.store.pins()
         return dict(
             protocol=wire.VERSION, message=message, stage=stage, source="fixture" if self.synthetic else "Google Earth",
+            admission=self.governor.state, limiting=self.governor.reason, reductions=self.governor.level,
+            transitions=self.governor.transitions, transition_time=round(self.governor.changed_at, 3),
+            plan_ms=round(self.last_plan, 3), peak_plan_ms=round(self.slowest_plan, 3),
+            graphics_deferred=len(self.demand.no_room),
             linked=bool(v and now-self.last_view <= 2), camera=bool(v and v.moving and now-self.last_view <= 2),
             active=v.active if v else 0,
             loading=v.pending if v else 0, load_failures=v.failures if v else 0, tiles=len(self.offered),
             wanted=len(self.demand.picks), completed=self.demand.successes, reused=self.reused,
             errors=self.errors, deferred=self.parked, skipped=self.skipped, denied=bool(self.denied),
+            retry_after_s=retry_after,
             last_error=self.problem, latest=self.last_metrics, probes_missed=self.probe_misses,
             first_detail_s=round(self.first_visible, 3), requests=requests, source_bytes=received,
             pinned=len(pins), disk_mb=round(self.store.used/MiB, 2), reserved_mb=round(self.store.reserved/MiB, 2),

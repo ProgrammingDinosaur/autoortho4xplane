@@ -139,6 +139,7 @@ class Store:
         self.reconciled = False
         self.used = CONTROL
         self.reserved = self.trimmed = self.last_offer = 0
+        self.draining = False
         try:
             self._claim()
             self.tiles = _folder(self.root, "tiles")
@@ -264,41 +265,60 @@ class Store:
         with self._lock:
             if not self.reconciled:
                 return
-            pinned = self.pins()
-            count = 0
-            for key in list(self.records):
-                if count >= maximum:
-                    return
-                if key in pinned:
+            if self.used+self.reserved+required >= self.limit*.95:
+                self.draining = True
+            if not all_unused and not self.draining and not self.retired:
+                return
+            keys = list(self.records)
+        count = 0
+        for key in keys:
+            if count >= maximum:
+                break
+            with self._lock:
+                if not self.reconciled:
+                    break
+                if (key in self.queued or key in self.owned or key in self.offered
+                        or key not in self.records):
                     continue
                 if (not all_unused and key not in self.retired and
-                        self.used+self.reserved+required <= self.limit):
+                        self.used+self.reserved+required <= (self.limit*.8 if self.draining else self.limit)):
                     continue
                 path = self.folder(key)
                 trash = self.tiles / (".work-" + uuid.uuid4().hex)
                 try:
                     _check_folder(path, incomplete=True)
                     path.rename(trash)
-                    try:
-                        _remove(trash)
-                    except OSError:
-                        trash.rename(path)
-                        self.records[key].valid = False
-                        self.retired.add(key)
-                        continue
                 except OSError:
                     continue
+                self.records[key].valid = False
+            # No file deletion inside the snapshot/ownership lock. Until the
+            # trash really disappears its full size remains charged.
+            try:
+                _remove(trash)
+            except OSError:
+                with self._lock:
+                    trash.rename(path)
+                    self.retired.add(key)
+                continue
+            with self._lock:
                 self.retired.discard(key)
                 self.used -= self.records.pop(key).size
                 self.trimmed += 1
                 count += 1
+        with self._lock:
+            if self.used+self.reserved+required <= self.limit*.8 or not self.records:
+                self.draining = False
 
     def reserve(self, amount):
+        if amount <= 0:
+            raise ValueError("Invalid workspace reservation")
+        self.trim(amount)
+        free = shutil.disk_usage(self.root).free
         with self._lock:
-            self.trim(amount)
-            if not self.reconciled or self.used+self.reserved+amount > self.limit:
+            ceiling = self.limit*.9 if self.draining else self.limit
+            if not self.reconciled or self.used+self.reserved+amount > ceiling:
                 raise Full("Storage ceiling or active simulator references")
-            if shutil.disk_usage(self.root).free < self.free_space+self.reserved+amount:
+            if free < self.free_space+self.reserved+amount:
                 raise Full("Low free space on the simulator drive")
             self.reserved += amount
 
@@ -335,9 +355,10 @@ class Store:
         row = Row(asset=asset, **fields)
         row.pack()
         dest = self.folder(asset)
-        with self._lock:
-            if asset in self.records:
-                if not self.verify(asset):
+        if asset in self.records:
+            valid = self.verify(asset)
+            with self._lock:
+                if not valid:
                     self.records[asset].valid = False
                     self.retired.add(asset)
                     raise Full("Damaged mesh still referenced")
@@ -349,14 +370,26 @@ class Store:
         self.reserve(size)
         try:
             staging.mkdir()
+            stamps = []
             for name, data in zip(FILES, files):
                 with (staging / name).open("xb") as f:
                     for start in range(0, len(data), 1 << 20):
                         check()
-                        f.write(memoryview(data)[start:start+(1 << 20)])
+                        chunk = memoryview(data)[start:start+(1 << 20)]
+                        if f.write(chunk) != len(chunk):
+                            raise OSError("Incomplete mesh write")
                     f.flush()
                     os.fsync(f.fileno())
+                stamp = (staging / name).stat()
+                stamps.append((stamp.st_ino, stamp.st_mtime_ns, len(data)))
             check()
+            _check_folder(staging)
+            for name, stamp in zip(FILES, stamps):
+                st = (staging / name).stat()
+                if (st.st_ino, st.st_mtime_ns, st.st_size) != stamp:
+                    raise OSError("Staged mesh changed before publication")
+            if shutil.disk_usage(self.root).free < self.free_space:
+                raise Full("Simulator drive filled during conversion")
             with self._lock:
                 if self.used + self.reserved > self.limit:
                     raise Full("Storage ceiling changed")

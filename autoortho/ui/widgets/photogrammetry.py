@@ -71,7 +71,7 @@ class PhotoSettings(QWidget):
                               "data. No API key is used. The source may change or become unavailable. "
                               "Use only where permitted."))
         layout.addWidget(self.show_models)
-        layout.addWidget(text("Apply with Show models off to hide the scenery and pause 3D downloads."))
+        layout.addWidget(text("Clear Show models and select Apply to hide 3D scenery and pause downloads."))
         self.quality = QComboBox()
         for name in ("Low", "Medium", "High", "Custom"):
             self.quality.addItem(name, name.lower())
@@ -79,7 +79,8 @@ class PhotoSettings(QWidget):
         form.addRow("Quality", self.quality)
         self.storage = spin("storage_gb", "GiB", 1)
         self.speed = spin("max_mbps", "Mbit/s", 1)
-        self.speed.setSpecialValueText("Shared limit")
+        self.speed.setSpecialValueText(f"Automatic (up to {self.speed.maximum()} Mbit/s)")
+        self.speed.setToolTip("Only unused bandwidth is available. The satellite imagery limit still applies.")
         form.addRow("Session storage", self.storage)
         form.addRow("Download ceiling", self.speed)
         layout.addLayout(form)
@@ -122,9 +123,12 @@ class PhotoSettings(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.refresh_path()
+        self.timer.start()
+
+    def refresh_path(self):
         self._check_plugin()
         self._status()
-        self.timer.start()
 
     def hideEvent(self, event):
         self.timer.stop()
@@ -170,6 +174,8 @@ class PhotoSettings(QWidget):
         elif not running:
             message = ("Ready for the next streaming start." if self.enabled.isChecked()
                        else "Photogrammetry is off.")
+        elif not self.enabled.isChecked() and not info.get("protocol"):
+            message = "Photogrammetry is off."
         else:
             message = info.get("message", "Start streaming again to enable photogrammetry.")
         self.summary.setText(message)
@@ -181,7 +187,9 @@ class PhotoSettings(QWidget):
                 f"{info['disk_mb']:.1f} MiB stored  ·  {info['protected_mb']:.1f} MiB in use\n"
                 f"Worker {info.get('worker_mb', 0):.0f} MiB  ·  "
                 f"Estimated graphics {info['graphics_mb']} / {info['graphics_limit_mb']} MiB  ·  "
-                f"{info['frame_over_50']} frames over 50 ms"
+                f"{info['frame_over_50']} frames over 50 ms\n"
+                f"{info.get('completed', 0)} models ready  ·  {info.get('reused', 0)} reused  ·  "
+                f"{info.get('skipped', 0)} skipped  ·  {info.get('errors', 0)} errors"
             )
         else:
             self.details.setText("Working files stay under Output/AutoOrthoPhoto. "

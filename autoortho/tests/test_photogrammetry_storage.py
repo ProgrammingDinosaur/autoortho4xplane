@@ -169,3 +169,45 @@ def test_install_update_lock_and_uninstall(tmp_path, monkeypatch):
         assert not list(dest.iterdir())
     finally:
         (plugins / install.NAME).rmdir()
+
+
+def test_staged_tamper_is_not_published(tmp_path):
+    with Store(tmp_path, 16 << 20, free_space=0) as s:
+        s.reconcile(state(0))
+        def change_staged_output():
+            for manifest in s.tiles.glob(".work-*/manifest.json"):
+                if manifest.stat().st_size:
+                    manifest.with_name("mesh.obj").write_bytes(b"replaced content")
+        with pytest.raises(OSError, match="Staged mesh"):
+            tile(s, check=change_staged_output)
+        assert s.reserved == 0 and not s.records and not list(s.tiles.iterdir())
+
+
+def test_high_water_reclaims_unprotected_revisions_only(tmp_path):
+    with Store(tmp_path, 20 << 20, free_space=0) as s:
+        s.reconcile(state(0))
+        entries = []
+        for i in range(12):
+            r = tile(s, i, Fixture(bytes(1 << 20)))
+            entries.append(r)
+            s.release(r.asset)
+        s.offer(1, entries[:3])
+        s.reconcile(state(1, entries[:3]))
+        s.limit = s.used
+        before = s.used
+        s.trim()
+        assert s.used <= before*.8 and not s.draining
+        assert all(s.verify(r.asset) for r in entries[:3])
+        assert not s.verify(entries[3].asset)
+        assert s.verify(entries[-1].asset)
+        s.limit = 4 << 20
+        with pytest.raises(Full):
+            s.reserve(4096)
+        assert s.draining and s.trimmed == 9
+        assert all(s.verify(r.asset) for r in entries[:3])
+        s.offer(2, [])
+        s.reconcile(state(2))
+        s.trim()
+        assert not s.draining and s.used <= s.limit*.8 and len(s.records) == 1
+        s.trim(all_unused=True)
+        assert not s.draining and not s.records

@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
-from queue import Empty, Queue
+from queue import Empty, Full as QueueFull, Queue
 import threading
 import time
 
@@ -57,6 +57,9 @@ class Builder:
         self.source = self.transport = self.airports = None
         self.index_epoch = 0
         self.jobs, self.results = Queue(maxsize=1), Queue(maxsize=1)
+        self.audit = Queue(maxsize=32)
+        self.damaged = Queue(maxsize=32)
+        self.maintenance = threading.Event()
         self.shutdown = threading.Event()
         self.trim_buffers = threading.Event()
         self.current = None
@@ -130,7 +133,7 @@ class Builder:
                 rec.valid = False
                 self.store.retired.add(job.cached)
         # A cheap precheck prevents large transfers into a full workspace.
-        preflight = (26 if job.level == 18 else 4) * MiB
+        preflight = (52 if job.level == 18 else 6) * MiB
         self.store.reserve(preflight)
         self.store.release_space(preflight)
         self.stage = "receiving"
@@ -168,6 +171,16 @@ class Builder:
                     if self.source:
                         self.source.reset()
                     self.trim_buffers.clear()
+                if self.maintenance.is_set() and self.gate.clear("disk"):
+                    self.maintenance.clear()
+                    self.store.trim()
+                if not self.audit.empty() and self.gate.clear("disk"):
+                    asset = self.audit.get_nowait()
+                    if not self.store.verify(asset):
+                        try:
+                            self.damaged.put_nowait(asset)
+                        except QueueFull:
+                            pass  # A failed load remains parked in the plugin.
                 try:
                     job = self.jobs.get(timeout=.5)
                 except Empty:
