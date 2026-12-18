@@ -688,6 +688,39 @@ class TestDynamicDDSCache:
         # Stats should show a store
         assert dds_cache.stats['stores'] == 1
 
+    @pytest.mark.parametrize("case", ["good", "wrong_hash", "changed"])
+    def test_staging_callback_checks_the_single_read(
+        self, dds_cache, mock_tile, sample_dds_bytes, monkeypatch, case
+    ):
+        import builtins
+        source = dds_cache.get_staging_path(mock_tile.id, mock_tile.max_zoom, mock_tile)
+        with open(source, "wb") as output:
+            output.write(sample_dds_bytes)
+        opens = []
+        real_open = builtins.open
+
+        def observe(path, mode="r", *args, **kwargs):
+            if path == source and mode == "rb":
+                opens.append(path)
+            return real_open(path, mode, *args, **kwargs)
+
+        def describe(data):
+            assert data == sample_dds_bytes
+            if case == "changed":
+                with real_open(source, "ab") as output:
+                    output.write(b"x")
+            if case == "wrong_hash":
+                data = data[:128] + b"x" + data[129:]
+            return _manifest_rows(mock_tile, mock_tile.max_zoom, data)
+
+        monkeypatch.setattr(builtins, "open", observe)
+        stored = dds_cache.store_from_file(
+            mock_tile.id, mock_tile.max_zoom, source, mock_tile, mm0_manifest=describe
+        )
+        assert stored == (case == "good")
+        assert opens == [source]
+        assert not os.path.exists(source)
+
     def test_store_from_file_missing_source(self, dds_cache, mock_tile):
         """Test store_from_file with non-existent source returns False."""
         result = dds_cache.store_from_file(

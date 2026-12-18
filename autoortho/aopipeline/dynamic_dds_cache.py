@@ -4015,8 +4015,11 @@ class DynamicDDSCache:
                         mm0_missing_indices: Optional[List[int]] = None,
                         mm0_fallback_indices: Optional[List[int]] = None,
                         mm0_manifest=None) -> bool:
-        """``_store_from_file_whole``; a failed or refused store lets the
-        texture's held rows go (``_release_held_rows``)."""
+        """Store a staged texture, releasing held rows on failure.
+
+        mm0_manifest can be a row mapping or a synchronous function that
+        builds it from the source bytes. Both undergo the same validation.
+        """
         stored = self._store_from_file_whole(
             tile_id, max_zoom, source_path, tile, mm0_missing_indices,
             mm0_fallback_indices, mm0_manifest)
@@ -4146,8 +4149,13 @@ class DynamicDDSCache:
             return False
         try:
             with open(source_path, "rb") as source_file:
+                original = os.fstat(source_file.fileno())
                 source_bytes = source_file.read()
-        except OSError:
+            if len(source_bytes) != source_size:
+                return False
+            if callable(mm0_manifest):
+                mm0_manifest = mm0_manifest(source_bytes)
+        except (OSError, ValueError):
             return False
         if not self._validate_mm0_manifest_bytes(
             tile,
@@ -4160,6 +4168,13 @@ class DynamicDDSCache:
         completed = self._complete_mip_chain(tile, source_bytes)
 
         try:
+            # The builder may have spent time classifying and hashing rows.
+            # Never promote a replacement or a modified staging file.
+            current = os.stat(source_path)
+            if (not os.path.samestat(original, current)
+                    or original.st_mtime_ns != current.st_mtime_ns
+                    or original.st_size != current.st_size):
+                return False
             dds_path, ddm_path = self._paths_for(
                 tile.row, tile.col, tile.maptype,
                 tile.tilename_zoom, max_zoom

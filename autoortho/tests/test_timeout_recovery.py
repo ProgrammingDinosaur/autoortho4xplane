@@ -324,3 +324,91 @@ def test_level_zero_healing_leaves_held_and_no_imagery_slots_alone(retry, tmp_pa
         assert chunks[1].failure_reason == "no_imagery"
     finally:
         tile.close()
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_only_one_extra_probe_after_a_transport_timeout(retry, tmp_path, recovered):
+    registry, clock = retry
+    original = g.Chunk(1, 2, "BI", 17, cache_dir=str(tmp_path))
+    failure(original)
+    attempts = []
+
+    def submit(probe, **kwargs):
+        assert kwargs == {"max_attempts": 1}
+        attempts.append(probe)
+        if len(attempts) == 2 and recovered:
+            probe.set_cached_data(b"jpeg")
+        else:
+            probe.broker_timeout_count = 1
+        probe.mark_settled()
+        return g.PrefetchSubmitStatus.ACCEPTED
+
+    getter = types.SimpleNamespace(submit_prefetch=submit)
+    for clock.now, count in [(15, 1), (59, 1), (60, 2), (290, 2)]:
+        registry.probe_one(getter)
+        assert len(attempts) == count
+        assert registry.holds(original) == (count == 1 or not recovered)
+    assert not registry._probes and not registry._active_probe
+    clock.now = 300
+    assert not registry.holds(original)
+
+
+def test_fast_attempts_require_healthy_flight_prefetch(retry, monkeypatch):
+    stage = g._BrokerDownloadStage.__new__(g._BrokerDownloadStage)
+    stage._lock = threading.Lock()
+    stage._fast_bi_responses = g.deque(maxlen=16)
+    stage._bi_timeouts = g.deque(maxlen=4)
+    obj = types.SimpleNamespace(prefetch=True, maptype="BI", attempt=1, priority=111, data=b"jpeg")
+    regular = (5, 10)
+
+    def budget(offset=0):
+        return stage._prefetch_timeout(obj, regular, g.time.monotonic() + offset)
+
+    assert budget() == regular
+    for _ in range(16):
+        stage._note_bi_result(obj, None, 80)
+    assert budget() == (3, 4)
+    assert budget(13) == regular
+    for priority in (1, 100, 109, 161, 500, 600):
+        obj.priority = priority
+        assert budget() == regular
+    obj.priority = 111
+    obj.attempt = 2
+    assert budget() == (3, 4)
+    obj.attempt = 3
+    assert budget() == regular
+    obj.attempt = 1
+    obj.prefetch = False
+    assert budget() == regular
+    obj.prefetch = True
+    monkeypatch.setattr(g, "_initial_load", lambda: True)
+    assert budget() == regular
+    monkeypatch.setattr(g, "_initial_load", lambda: False)
+    for _ in range(4):
+        stage._note_bi_result(obj, g.BrokerTimeoutError("timeout"), 7000)
+    assert budget() == regular
+    stage._bi_timeouts.clear()
+    stage._note_bi_result(obj, None, 1500)
+    assert budget() == regular
+
+
+def test_timeout_retry_uses_another_active_pool_and_preserves_owner():
+    class Pool:
+        alive = True
+
+        def submit_async(self, url, headers, request_id):
+            future = Future()
+            future.request_id = request_id
+            return future
+
+    a, b = Pool(), Pool()
+    broker = g.MultiBrokerClient([a, b], balanced=False)
+    url = "https://example.test/tile"
+    home = broker._client_for(url)
+    alternate = a if home is b else b
+    retry = broker.submit_async(url, request_id="retry", retry_offset=1)
+    assert broker._owner("retry") is alternate
+    retry.set_result(None)
+    assert broker._owner("retry") is None
+    alternate.alive = False
+    assert broker._client_for(url, 1) is home
+    assert broker._client_for(url) is home

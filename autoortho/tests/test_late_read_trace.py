@@ -92,3 +92,62 @@ def test_snapshot_gauge_tracks_queued_bytes_and_failed_admission(tmp_path, monke
         assert callbacks == [1] and cache.stats["snapshot_bytes"] == 0
     finally:
         cache.close()
+
+
+@pytest.mark.parametrize("case", [
+    "saved", "reopened", "wrong_hash", "unflushed", "missing", "in_flight", "no_hold",
+    "new_metadata", "other_hole", "no_coarse", "active", "busy", "lease", "disabled",
+])
+def test_partial_release_needs_durable_exact_rows_and_independent_retry(monkeypatch, case):
+    from autoortho.dds_manifest import RowBuildManifest, manifests_to_dict
+
+    def manifest(data):
+        return RowBuildManifest.create(
+            tile_id="tile", target_zoom=17, mipmap=0, row_index=0,
+            build_generation=1, sources=bytes([1, 1]), compressed_data=data,
+        )
+
+    row = manifest(b"correct")
+    tile = NS(
+        id="tile", row=0, col=0, maptype="BI", tilename_zoom=16, max_zoom=17,
+        refs=int(case == "active"), _open_generation=1, _dds_needs_healing=True,
+        _build_holds=0, _source_lease_count=int(case == "lease"),
+        _has_downloads_under_way=lambda: False, _mipmap_builds={0: None},
+        _coordinator_busy=lambda i: case == "busy", _dds_persistence_accepted=False,
+        _persisted_exact_rows=set() if case == "unflushed" else {0},
+        _mm0_manifest_rows=lambda: {0: row}, _standin_mipmaps=set(), _green_mipmaps=set(),
+        _dds_missing_indices=[3] if case == "other_hole" else [], _dds_fallback_indices=[2],
+        _max_zoom_chunk_coords=lambda i: (i % 2, i // 2),
+        exact_rows_in_flight=lambda: int(case == "in_flight"), _future_healing_rows=set(),
+        dds=NS(total_size=500, mipmap_list=[]),
+    )
+    saved = manifest(b"wrong") if case == "wrong_hash" else row
+    meta = {"mm0_manifest": manifests_to_dict({0: saved}, target_zoom=17),
+            "partial_mipmaps": {"0": {"in_file": [] if case == "missing" else [0]}}}
+    cacher = go.TileCacher.__new__(go.TileCacher)
+    cacher.tc_lock = threading.RLock()
+    cacher.tiles = {"key": tile}
+    cacher._close_evicted = len
+    pins = []
+    signatures = iter([1, 2 if case == "new_metadata" else 1])
+
+    def open_direct(*args, min_level):
+        assert min_level == 1
+        if case == "no_coarse":
+            return None
+        if case == "reopened":
+            tile._open_generation += 1
+        pins.append("pinned")
+        return {"key": "pinned"}
+
+    monkeypatch.setattr(go, "_release_idle_buffers", case != "disabled")
+    monkeypatch.setattr(go.CFG.autoortho, "persist_partial_dds_cache", True, raising=False)
+    monkeypatch.setattr(go.unanswered_chunks, "holds_key",
+                        lambda key: case != "no_hold" and key == "0_1_17_BI")
+    monkeypatch.setattr(go, "dynamic_dds_cache", NS(
+        serve_from_disk=True, open_direct=open_direct, unpin=pins.remove,
+        metadata_signature=lambda *args: next(signatures), load_metadata=lambda *args: meta,
+        _rows_in_file=DynamicDDSCache._rows_in_file))
+    assert cacher._drop_disk_backed() == int(case == "saved")
+    assert bool(cacher.tiles) == (case != "saved")
+    assert not pins

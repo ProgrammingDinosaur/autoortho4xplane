@@ -732,16 +732,6 @@ def _jpeg_decodes(data):
     return True
 
 
-def _staged_mm0_reader(tile, path):
-    """Callable returning mipmap 0's compressed bytes from a staged DDS."""
-    def read():
-        mm0 = tile.dds.mipmap_list[0]
-        with open(path, "rb") as staged:
-            staged.seek(mm0.startpos)
-            return staged.read(mm0.length)
-    return read
-
-
 def _dds_mm0_reader(tile, dds_bytes):
     """Callable returning mipmap 0's compressed bytes from DDS bytes."""
     def read():
@@ -4825,6 +4815,8 @@ class _BrokerDownloadStage(object):
         self._admit_cv = threading.Condition(self._lock)
         self._outstanding = 0
         self._background_outstanding = 0
+        self._fast_bi_responses = deque(maxlen=16)
+        self._bi_timeouts = deque(maxlen=4)
         # X-Plane's middle- and far-band reads in flight, and the slots they
         # may take ahead of the near reads (AO_DL_FAR_SHARE, off).
         self._share_outstanding = 0
@@ -5363,6 +5355,45 @@ class _BrokerDownloadStage(object):
             pending.obj, pending.args, pending.kwargs, False, quiet=True
         )
 
+    def _prefetch_timeout(self, obj, timeout, now):
+        """Fit speculative retries inside the flight lead on a fast link.
+
+        curl counts connect + read. Three 15 s attempts plus backoff take
+        48 s, longer than our look-ahead. Two 7 s attempts and a full final
+        attempt take 32 s. Leave live, promoted and slow-link work alone.
+        """
+        if (timeout != (5, 10) or not getattr(obj, "prefetch", False)
+                or getattr(obj, "maptype", None) != "BI" or _initial_load()
+                or getattr(obj, "attempt", 0) >= MAX_BROKER_TIMEOUT_ATTEMPTS):
+            return timeout
+        # Leave enough lead for the full last try. Undated jobs, healing
+        # probes and near-term reads must retain their original budgets.
+        priority = getattr(obj, "priority", 0)
+        if not (prefetch_corridor.deadline_priority(30) <= priority
+                < prefetch_corridor.deadline_priority(None)):
+            return timeout
+        with self._lock:
+            fast = self._fast_bi_responses
+            if len(fast) < fast.maxlen or now - fast[0] > 12:
+                return timeout
+            failures = self._bi_timeouts
+            if len(failures) == failures.maxlen and now - failures[0] < 15:
+                return timeout
+        return (3, 4)
+
+    def _note_bi_result(self, obj, error, duration_ms):
+        if getattr(obj, "maptype", None) != "BI":
+            return
+        if isinstance(error, BrokerTimeoutError):
+            with self._lock:
+                self._bi_timeouts.append(time.monotonic())
+        elif error is None and getattr(obj, "data", None):
+            with self._lock:
+                if duration_ms < 1000:
+                    self._fast_bi_responses.append(time.monotonic())
+                else:
+                    self._fast_bi_responses.clear()
+
     def _send(self, state):
         broker = _get_http2_client()
         if broker is None:
@@ -5411,13 +5442,23 @@ class _BrokerDownloadStage(object):
             priority = self._broker_priority(
                 state.obj, getattr(state.obj, "priority", 0)
             )
+            timeout = request.timeout
+            if (state.kwargs.get("max_attempts") or MAX_TOTAL_ATTEMPTS) >= MAX_BROKER_TIMEOUT_ATTEMPTS:
+                timeout = self._prefetch_timeout(state.obj, timeout, state.started_at)
+            offset = (getattr(state.obj, "broker_timeout_count", 0)
+                      or getattr(state.obj, "_probe_route", 0))
+            route = ({"retry_offset": offset} if offset and MultiBrokerClient is not None
+                     and isinstance(broker, MultiBrokerClient) else {})
             future = broker.submit_async(
                 request.url,
                 headers=request.headers,
                 priority=priority,
-                timeout=_broker_timeout(request.timeout),
+                timeout=_broker_timeout(timeout),
                 request_id=request_id,
+                **route,
             )
+            if timeout != request.timeout:
+                bump("prefetch_fast_attempts")
         except BrokerCapacityError:
             # Another client filled the shared pending budget; re-offer soon
             # instead of failing the chunk. Our own outstanding counter caps
@@ -5491,6 +5532,7 @@ class _BrokerDownloadStage(object):
                     response,
                     error,
                 )
+                self._note_bi_result(obj, error, duration_ms)
             finally:
                 if response is not None:
                     response.close()
@@ -13035,12 +13077,23 @@ class BackgroundDDSBuilder:
             for result in results
         }
 
-    @classmethod
-    def _manifest_rows_for_file(cls, tile, path, sources):
-        with open(path, "rb") as dds_file:
-            dds_bytes = dds_file.read()
-        return cls._manifest_rows_for_dds(tile, dds_bytes, sources)
-    
+    def _store_staged(self, tile, tile_id, path, builder, sources, missing_color):
+        """Classify and hash the same bytes the cache checks before publication."""
+        manifests = {}
+
+        def describe(data):
+            tile._mark_painted_chunks_missing(
+                builder, _dds_mm0_reader(tile, data), sources, missing_color,
+            )
+            manifests.update(self._manifest_rows_for_dds(tile, data, sources))
+            return manifests
+
+        if self._dds_cache.store_from_file(
+            tile_id, tile.max_zoom, path, tile, mm0_manifest=describe,
+        ):
+            return manifests
+        return None
+
     def _try_prefetch_level1(self, tile):
         """Leave level 0 in the image store for a live build (R8).
 
@@ -13351,20 +13404,10 @@ class BackgroundDDSBuilder:
                     )
                 
                 if success and bytes_written >= 128:
-                    tile._mark_painted_chunks_missing(
-                        builder,
-                        _staged_mm0_reader(tile, staging_path),
-                        prefetch_sources,
-                        missing_color,
+                    manifests = self._store_staged(
+                        tile, tile_id, staging_path, builder, prefetch_sources, missing_color,
                     )
-                    manifests = self._manifest_rows_for_file(
-                        tile,
-                        staging_path,
-                        prefetch_sources,
-                    )
-                    stored = self._dds_cache.store_from_file(
-                        tile_id, tile.max_zoom, staging_path, tile,
-                        mm0_manifest=manifests)
+                    stored = manifests is not None
 
                     build_time = (time.monotonic() - build_start) * 1000
                     status = builder.get_status()
@@ -13563,21 +13606,10 @@ class BackgroundDDSBuilder:
                                         )
 
                                     if result.success and result.bytes_written >= 128:
-                                        tile._mark_painted_chunks_missing(
-                                            None,
-                                            _staged_mm0_reader(tile, staging_path),
-                                            hybrid_sources,
-                                            missing_color,
+                                        manifests = self._store_staged(
+                                            tile, tile_id, staging_path, None, hybrid_sources, missing_color,
                                         )
-                                        manifests = self._manifest_rows_for_file(
-                                            tile,
-                                            staging_path,
-                                            hybrid_sources,
-                                        )
-                                        if not self._dds_cache.store_from_file(
-                                            tile_id, tile.max_zoom, staging_path, tile,
-                                            mm0_manifest=manifests,
-                                        ):
+                                        if manifests is None:
                                             self._note_build_not_stored(
                                                 tile_id, "Direct-to-disk"
                                             )
@@ -13694,21 +13726,10 @@ class BackgroundDDSBuilder:
                             )
 
                         if result.success and result.bytes_written >= 128:
-                            tile._mark_painted_chunks_missing(
-                                None,
-                                _staged_mm0_reader(tile, staging_path),
-                                native_sources,
-                                missing_color,
+                            manifests = self._store_staged(
+                                tile, tile_id, staging_path, None, native_sources, missing_color,
                             )
-                            manifests = self._manifest_rows_for_file(
-                                tile,
-                                staging_path,
-                                native_sources,
-                            )
-                            if not self._dds_cache.store_from_file(
-                                tile_id, tile.max_zoom, staging_path, tile,
-                                mm0_manifest=manifests,
-                            ):
+                            if manifests is None:
                                 self._note_build_not_stored(
                                     tile_id, "Native direct-to-disk"
                                 )
@@ -14850,6 +14871,7 @@ class UnansweredChunks:
     MAX_ENTRIES = 20000
     MAX_PROBES = 64
     PROBE_DELAY_S = 15.0
+    RETRY_DELAY_S = 45.0
 
     def __init__(self, hold_s=300.0, clock=time.monotonic):
         self.hold_s = float(hold_s)
@@ -14880,11 +14902,11 @@ class UnansweredChunks:
             if len(self._probes) < self.MAX_PROBES and isinstance(chunk, Chunk):
                 self._probes[key] = (
                     now + self.PROBE_DELAY_S, until, chunk.col, chunk.row,
-                    chunk.maptype, chunk.zoom, chunk.cache_dir,
+                    chunk.maptype, chunk.zoom, chunk.cache_dir, 0,
                 )
 
     def probe_one(self, getter):
-        """One background attempt during the hold, from the cache maintenance pass.
+        """One background request at a time, with one delayed retry on timeout.
 
         Live reads never wait for a probe. Only a JPEG from the current
         attempt releases the hold early. Normal on-demand recovery works
@@ -14898,7 +14920,7 @@ class UnansweredChunks:
                 return
             now = self._clock()
             for key, entry in tuple(self._probes.items()):
-                due, until, col, row, maptype, zoom, directory = entry
+                due, until, col, row, maptype, zoom, directory, retry = entry
                 if now >= until or self._until.get(key) != until:
                     del self._probes[key]
                     continue
@@ -14908,6 +14930,7 @@ class UnansweredChunks:
                               cache_dir=directory, skip_cache_check=True)
                 probe.prefetch = True
                 probe.fetch_purpose = "healing"
+                probe._probe_route = retry + 1
                 self._active_probe = probe
                 del self._probes[key]
                 break
@@ -14919,8 +14942,16 @@ class UnansweredChunks:
                 if self._active_probe is not chunk:
                     return
                 self._active_probe = None
-                if (chunk.cancelled or not chunk.data
-                        or self._until.get(key) != until):
+                if chunk.cancelled or self._until.get(key) != until:
+                    return
+                if not chunk.data:
+                    # Never extend the hold, retry a permanent response or
+                    # keep a tile alive. The next pass rechecks shutdown.
+                    due = self._clock() + self.RETRY_DELAY_S
+                    if (not retry and chunk.broker_timeout_count == 1
+                            and chunk.failure_reason != "no_imagery"
+                            and due < until and len(self._probes) < self.MAX_PROBES):
+                        self._probes[key] = (due, until, col, row, maptype, zoom, directory, 1)
                     return
                 del self._until[key]
             bump("chunk_timeout_recovered")
@@ -17225,6 +17256,7 @@ class Tile(object):
         self._mipmap_builds_guard = threading.Lock()
         self._source_lease_lock = threading.Lock()
         self._source_lease_count = 0
+        self._open_generation = 0
         self.refs = 0
         # Background level builds that hold this tile (level_builder.py).
         # Eviction skips a held tile, and unlike ``refs`` a hold is not an
@@ -27327,12 +27359,45 @@ class TileCacher(object):
     # Tiles checked per cleaner pass for a finished DDS on disk.
     _DISK_BACKED_SCAN = 256
 
+    @staticmethod
+    def _saved_timeout_rows(tile, cache):
+        """A pinned level-1 file may also cover every exact level-0 row.
+
+        Release a partial texture only for holes owned by the session's
+        timeout registry. Probes survive the tile. Reopening restores the
+        exact rows through normal hash checks and rebuilds only the holes.
+        """
+        if (tile.exact_rows_in_flight() or tile._future_healing_rows
+                or tile._dds_persistence_accepted or tile._standin_mipmaps
+                or tile._green_mipmaps or not _get_bool_config(
+                    CFG.autoortho, "persist_partial_dds_cache", _persist_partial_dds)):
+            return False
+        holes = tuple(tile._dds_missing_indices or ()) + tuple(tile._dds_fallback_indices or ())
+        if not holes:
+            return False
+        for index in holes:
+            col, row = tile._max_zoom_chunk_coords(index)
+            if not unanswered_chunks.holds_key(f"{col}_{row}_{tile.max_zoom}_{tile.maptype}"):
+                return False
+        exact = {r: m for r, m in tile._mm0_manifest_rows().items() if m.is_exact}
+        if not exact or not exact.keys() <= tile._persisted_exact_rows:
+            return False
+        sig = cache.metadata_signature(tile.id, tile.max_zoom, tile)
+        if sig is None:
+            return False
+        meta = cache.load_metadata(tile.id, tile.max_zoom, tile)
+        if not meta or meta.get("needs_healing") or not exact.keys() <= cache._rows_in_file(meta):
+            return False
+        saved = manifests_from_dict(meta["mm0_manifest"], tile_id=tile.id)
+        return (all(saved.get(r) == manifest for r, manifest in exact.items())
+                and sig == cache.metadata_signature(tile.id, tile.max_zoom, tile))
+
     def _drop_disk_backed(self, recent=False) -> int:
         """Drop closed tiles whose finished DDS is in the disk cache.
 
-        With direct reads on ([pydds] serve_from_disk), every later open of
-        such a texture is served from its cache file, so keeping the tile in
-        memory only costs RAM.
+        Complete files can serve every later open directly. On a regular
+        maintenance pass also release timeout tiles whose exact rows and
+        coarser levels are saved. Their holes go back to the live path.
         """
         cache = dynamic_dds_cache
         if cache is None or not getattr(cache, "serve_from_disk", False):
@@ -27343,17 +27408,25 @@ class TileCacher(object):
                 self._idle_candidates.clear()
             else:
                 items = self.tiles.items()
-            candidates = [
-                (idx, t) for idx, t in items
-                if t is not None and t.refs <= 0 and getattr(t, "_build_holds", 0) <= 0
-                and (
-                    getattr(t, "_dds_persisted", False)
-                    or getattr(t, "_dds_persistence_accepted", False)
-                )
-                and not getattr(t, "_dds_needs_healing", False)
-            ][: self._DISK_BACKED_SCAN]
-        on_disk = []
-        for idx, t in candidates:
+            candidates = []
+            for idx, t in items:
+                if t is None or t.refs > 0 or getattr(t, "_build_holds", 0) > 0:
+                    continue
+                partial = getattr(t, "_dds_needs_healing", False)
+                if partial:
+                    # The ordinary sweep retries after the row writer flushes.
+                    if recent or not _release_idle_buffers or not getattr(t, "_persisted_exact_rows", None):
+                        continue
+                elif not (getattr(t, "_dds_persisted", False)
+                          or getattr(t, "_dds_persistence_accepted", False)):
+                    continue
+                candidates.append((idx, t, partial, getattr(t, "_open_generation", 0)))
+                if len(candidates) >= self._DISK_BACKED_SCAN:
+                    break
+
+        batch = []
+        for idx, t, partial, generation in candidates:
+            entry = None
             try:
                 if _release_idle_buffers and (
                     getattr(t, "_source_lease_count", 0) or t._has_downloads_under_way()
@@ -27361,30 +27434,30 @@ class TileCacher(object):
                     or any(t._coordinator_busy(i) for i in tuple(t._mipmap_builds))
                 ):
                     continue
-                # The same check a direct open makes: dropping a tile whose
-                # entry cannot be read directly would force a rebuild.
                 entry = cache.open_direct(
                     t.row, t.col, t.maptype, t.tilename_zoom, t.max_zoom,
-                    t.dds.total_size,
+                    t.dds.total_size, **({"min_level": 1} if partial else {}),
                 )
+                if entry is None:
+                    continue
+                if partial and not self._saved_timeout_rows(t, cache):
+                    continue
+                with self.tc_lock:
+                    if (self.tiles.get(idx) is not t or t.refs > 0
+                            or getattr(t, "_build_holds", 0) > 0
+                            or getattr(t, "_open_generation", 0) != generation
+                            or getattr(t, "_dds_needs_healing", False) != partial
+                            or getattr(t, "_source_lease_count", 0)):
+                        continue
+                    batch.append((idx, self.tiles.pop(idx)))
+                if partial:
+                    bump("timeout_tiles_released")
+                    bump("timeout_buffer_bytes_released", _tile_level_bytes(t))
+            except Exception as exc:
+                log.debug("Could not check backing file for %s: %s", idx, exc)
+            finally:
                 if entry is not None:
-                    on_disk.append((idx, t, entry["key"]))
-            except Exception:
-                continue
-        if not on_disk:
-            return 0
-        batch = []
-        try:
-            with self.tc_lock:
-                for idx, t, _ in on_disk:
-                    if (self.tiles.get(idx) is t and t.refs <= 0
-                            and getattr(t, "_build_holds", 0) <= 0
-                            and not getattr(t, "_dds_needs_healing", False)
-                            and not getattr(t, "_source_lease_count", 0)):
-                        batch.append((idx, self.tiles.pop(idx)))
-        finally:
-            for _, _, key in on_disk:
-                cache.unpin(key)
+                    cache.unpin(entry["key"])
         if recent and batch:
             bump("idle_buffers_released", len(batch))
             bump("idle_buffer_bytes_released", sum(_tile_level_bytes(t) for _, t in batch))
@@ -27808,6 +27881,7 @@ class TileCacher(object):
                 reopened = True
 
             tile.refs += 1
+            tile._open_generation = getattr(tile, "_open_generation", 0) + 1
             if by_xplane:
                 if getattr(tile, "_early_reserved", 0):
                     tile._early_opened = True

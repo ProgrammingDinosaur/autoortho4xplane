@@ -5108,10 +5108,17 @@ class MultiBrokerClient:
         except Exception:
             return False
 
-    def _client_for(self, url: str):
+    def _client_for(self, url: str, retry_offset: int = 0):
         active = self._active or self._clients
         count = len(active)
         index = zlib.crc32(url.encode("utf-8", "surrogatepass")) % count
+        if retry_offset and count > 1:
+            # A retry of the same URL normally hashes to the same connection
+            # pool. Rotate only on provider timeouts, keeping load balancing,
+            # cancellation and priority changes with the actual owner.
+            alternate = (index + retry_offset) % count
+            if self._usable(active[alternate]):
+                index = alternate
         home = active[index]
         if count == 1 or not self.balanced:
             return home
@@ -5235,8 +5242,8 @@ class MultiBrokerClient:
         future.add_done_callback(forget)
         return future
 
-    def submit_async(self, url: str, headers=None, **kwargs):
-        client = self._client_for(url)
+    def submit_async(self, url: str, headers=None, *, retry_offset=0, **kwargs):
+        client = self._client_for(url, retry_offset)
         return self._remember(client.submit_async(url, headers, **kwargs), client)
 
     def get(self, url: str, headers=None, *, request_id: Optional[str] = None, **kwargs):
