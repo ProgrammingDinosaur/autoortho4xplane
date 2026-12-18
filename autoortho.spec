@@ -191,6 +191,15 @@ else:  # Linux
 # Data files
 # =============================================================================
 datas = []
+if sys.platform == "win32":
+    plugin = os.path.join(aopipeline_lib_path, "AutoOrthoPhoto.xpl")
+    if not os.path.isfile(plugin):
+        plugin = os.path.join(SPECPATH, "build", "photogrammetry", "AutoOrthoPhoto.xpl")
+    if not os.path.isfile(plugin):
+        raise FileNotFoundError("Build the photogrammetry plugin with tools/photogrammetry/build_plugin.py")
+    # The plugin loads in X-Plane, never in the Python process. Treat it as
+    # opaque data. In particular, do not search for or bundle XPLM_64.dll.
+    datas.append((plugin, "photogrammetry"))
 datas.append((os.path.join(aopipeline_lib_path, 'native-build.json'),
               'autoortho/aopipeline/lib/' + platform_name))
 
@@ -359,6 +368,13 @@ if sys.platform == 'darwin':
 elif sys.platform == 'win32':
     hiddenimports.extend([
         'winsetup',
+        'photogrammetry.worker',
+        'photogrammetry.fixtures',
+        'PIL.DdsImagePlugin',
+        'PIL.JpegImagePlugin',
+        'shapely',
+        'shapely.affinity',
+        'shapely.geometry',
         'winfspy',
         'winfspy.plumbing',
     ])

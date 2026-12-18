@@ -391,6 +391,7 @@ class ConfigUI(QMainWindow):
         "sun_day_threshold_spin",
     )
     RESTART_REQUIRED_SETTINGS = {
+        "photo_enabled",
         "expert_settings",
         "scenery_path_edit",
         "xplane_path_edit",
@@ -473,6 +474,16 @@ class ConfigUI(QMainWindow):
     # tests/test_expert_settings_page.py checks this against every
     # "self.cfg.<section>.<key> =" assignment in this module.
     WIDGET_BOUND_SETTINGS = frozenset({
+        "photogrammetry.enabled",
+        "photogrammetry.show_models",
+        "photogrammetry.quality",
+        "photogrammetry.near_m",
+        "photogrammetry.far_m",
+        "photogrammetry.max_level",
+        "photogrammetry.max_cells",
+        "photogrammetry.vram_budget_mb",
+        "photogrammetry.storage_gb",
+        "photogrammetry.max_mbps",
         "autoortho.background_builder_workers",
         "autoortho.buffer_pool_size",
         "autoortho.download_dispatch_workers",
@@ -1315,6 +1326,23 @@ class ConfigUI(QMainWindow):
             restore_defaults=False,
             essential=True,
         )
+        if self.system == "windows":
+            from .widgets.photogrammetry import PhotoSettings
+            self.photo_settings = PhotoSettings(
+                getattr(self.cfg, "photogrammetry", None),
+                lambda: self.xplane_path_edit.text().strip(),
+                lambda: self.runtime_state == RuntimeState.RUNNING,
+            )
+            self.photo_settings.changed.connect(self._on_settings_control_changed)
+            self.categorized_settings_page.add_category(
+                "Photogrammetry",
+                [self.photo_settings],
+                recommendation=(
+                    "Add Google Earth 3D scenery in X-Plane 12. Satellite imagery keeps priority. "
+                    "Coverage varies and some objects may overlap existing scenery."
+                ),
+                restore_defaults=False, essential=True,
+            )
         self._build_tuning_page()
         self.categorized_settings_page.add_category(
             "Auto-Tuning",
@@ -3071,6 +3099,9 @@ class ConfigUI(QMainWindow):
             snapshot["expert_live_settings"] = live
         if hasattr(self, "limits_editor"):
             snapshot["limits_editor"] = self.limits_editor.snapshot()
+        if hasattr(self, "photo_settings"):
+            snapshot["photo_enabled"] = self.photo_settings.enabled.isChecked()
+            snapshot["photo_options"] = self.photo_settings.snapshot()
         if hasattr(self, "tuning_page"):
             snapshot["governor_mode"] = self.tuning_page.mode_combo.currentData()
         return snapshot
@@ -3188,6 +3219,8 @@ class ConfigUI(QMainWindow):
                 )
             if "limits_editor" in snapshot and hasattr(self, "limits_editor"):
                 self.limits_editor.set_values(dict(snapshot["limits_editor"]))
+            if "photo_options" in snapshot and hasattr(self, "photo_settings"):
+                self.photo_settings.restore(dict(snapshot["photo_options"]))
             if "governor_mode" in snapshot and hasattr(self, "tuning_page"):
                 self.tuning_page.set_mode(snapshot["governor_mode"])
             self._sync_essentials()
@@ -11025,6 +11058,9 @@ class ConfigUI(QMainWindow):
             self.cfg.windows.prefer_winfsp = self.winfsp_check.isChecked()
 
         # Save Settings tab values
+        if hasattr(self, "photo_settings"):
+            for key, value in self.photo_settings.snapshot():
+                self.cfg.set_value("photogrammetry", key, value)
         if hasattr(self, 'file_cache_slider'):
             # Cache settings
             self.cfg.cache.file_cache_size = str(

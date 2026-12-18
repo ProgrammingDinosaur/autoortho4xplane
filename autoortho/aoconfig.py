@@ -733,6 +733,28 @@ cpu_cores = auto
 # streaming, auto-tuning (Auto mode) eases off background work first.
 protect_sim_fps = True
 
+[photogrammetry]
+# Stream Google Earth 3D scenery with the Windows X-Plane 12 plugin.
+enabled = False
+# Hide models and stop new work without changing satellite scenery.
+show_models = True
+# Low, Medium, High or Custom. Automatic reductions protect satellite imagery.
+quality = medium
+# Custom high-detail radius in metres.
+near_m = 3000
+# Custom outer radius in metres.
+far_m = 12000
+# Custom maximum geometry level. Choose 16 or 18.
+max_level = 18
+# Custom upper bound on displayed cells.
+max_cells = 400
+# Custom limit on estimated object and texture memory in MiB.
+vram_budget_mb = 512
+# Session files in X-Plane Output, separate from the imagery cache.
+storage_gb = 8
+# Extra mesh download ceiling in Mbit/s. Zero uses the shared limit.
+max_mbps = 0
+
 [time_exclusion]
 # Enable sun-position-based AutoOrtho exclusion.
 # When active, AutoOrtho scenery is disabled at night and X-Plane uses its default scenery.

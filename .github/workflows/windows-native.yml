@@ -10,6 +10,8 @@ on:
       - 'autoortho/native_build.py'
       - 'autoortho/windows_crash.py'
       - 'autoortho/process_supervisor.py'
+      - 'autoortho/photogrammetry/**'
+      - 'tools/photogrammetry/**'
       - 'autoortho/__main__.py'
       - 'autoortho.spec'
       - 'autoortho/tests/test_windows_crash*'
@@ -28,6 +30,23 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Windows cross compiler
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64-posix make
+      - name: Fetch X-Plane SDK 4.4.0-r2
+        uses: actions/checkout@v4
+        with:
+          repository: X-Plane/xpsdk
+          ref: ed88aed734106466436ba9efd9a87332fbd9808e
+          path: build/xpsdk
+          persist-credentials: false
+      - name: Build the X-Plane photogrammetry host
+        run: |
+          python3 tools/photogrammetry/build_plugin.py --sdk build/xpsdk --gcc x86_64-w64-mingw32-gcc-posix --output autoortho/aopipeline/lib/windows
+          python3 tools/photogrammetry/build_plugin.py --sdk build/xpsdk --gcc x86_64-w64-mingw32-gcc-posix --output build/photogrammetry --fake
+      - name: Store private SDK test shim separately
+        uses: actions/upload-artifact@v4
+        with:
+          name: photogrammetry-test-host
+          path: build/photogrammetry/fake/XPLM_64.dll
+          if-no-files-found: error
       - name: Compile DLL and crash collector from this checkout
         working-directory: autoortho/aopipeline
         run: make -B -f Makefile.mingw64 windows-bundle CC=x86_64-w64-mingw32-gcc-posix LD=x86_64-w64-mingw32-gcc-posix
@@ -40,6 +59,7 @@ jobs:
             autoortho/aopipeline/lib/windows/*.dll
             autoortho/aopipeline/lib/windows/ao-crash-collector.exe
             autoortho/aopipeline/lib/windows/native-build.json
+            autoortho/aopipeline/lib/windows/AutoOrthoPhoto.xpl
           if-no-files-found: error
 
   verify:
@@ -58,6 +78,18 @@ jobs:
         run: |
           python autoortho/native_build.py verify --source-root . --directory autoortho/aopipeline/lib/windows
           python -m unittest discover -s autoortho/tests -p test_windows_crash_integration.py -v
+      - uses: actions/download-artifact@v4
+        with:
+          name: photogrammetry-test-host
+          path: build/photogrammetry/fake
+      - name: Verify plugin lifetime and storage
+        run: |
+          Copy-Item autoortho/aopipeline/lib/windows/AutoOrthoPhoto.xpl build/photogrammetry/
+          $env:AO_TEST_PHOTO_PLUGIN = (Resolve-Path build/photogrammetry/AutoOrthoPhoto.xpl).Path
+          python -m pip install pytest psutil
+          python -m pytest -q autoortho/tests/test_photogrammetry_plugin.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest -q autoortho/tests/test_photogrammetry_storage.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:

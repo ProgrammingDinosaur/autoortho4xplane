@@ -298,7 +298,10 @@ def config_ui(qt_app, monkeypatch, tmp_path):
 def test_simple_view_shows_essentials_and_limits(qt_app, config_ui):
     page = config_ui.categorized_settings_page
     assert page.show_all is False
-    assert page.visible_category_names() == ["Essentials", "Limits"]
+    expected = ["Essentials", "Limits"]
+    if config_ui.system == "windows":
+        expected.append("Photogrammetry")
+    assert page.visible_category_names() == expected
     page.set_show_all(True)
     assert config_ui.cfg.general.show_all_settings is True
     assert "Advanced" in page.visible_category_names()

@@ -332,6 +332,9 @@ def test_settings_schema_renders_and_each_category_is_navigable(
         },
     }
 
+    if config_ui.system == "windows":
+        expected.insert(expected.index("Auto-Tuning"), "Photogrammetry")
+        expected_groups["Photogrammetry"] = {"X-Plane plugin", "3D scenery", "Live status"}
     assert page.category_names() == expected
     config_ui.resize(1280, 850)
     config_ui.show()

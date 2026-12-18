@@ -292,7 +292,7 @@ _GOVERNED = {
 _MEASURED = {"streaming.paging_k"}
 _USER_SECTIONS = (
     "paths", "seasons", "terrain", "time_exclusion", "simbrief", "guards",
-    "tuning", "governor", "windows",
+    "tuning", "governor", "windows", "photogrammetry",
 )
 _USER = {
     "streaming.texture_wait_policy",
@@ -306,6 +306,15 @@ _USER = {
 # write buffer, per-tile image cache for new tiles) or resized through
 # live_settings (phase 4 of the settings refactor).
 _LIVE = {
+    "photogrammetry.show_models",
+    "photogrammetry.quality",
+    "photogrammetry.near_m",
+    "photogrammetry.far_m",
+    "photogrammetry.max_level",
+    "photogrammetry.max_cells",
+    "photogrammetry.vram_budget_mb",
+    "photogrammetry.storage_gb",
+    "photogrammetry.max_mbps",
     "streaming.texture_wait_policy",
     "streaming.near_wait_seconds",
     "streaming.band_max_wait_seconds",
