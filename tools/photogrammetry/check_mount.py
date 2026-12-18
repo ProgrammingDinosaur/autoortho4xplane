@@ -55,8 +55,32 @@ def local_mount_main():
     app.main()
 
 
+def whole_dds(path):
+    """Read every BC1 mip through WinFsp and reject truncated or malformed streams."""
+    with path.open("rb", buffering=0) as f:
+        header = f.read(128)
+        assert header[:4] == b"DDS " and header[84:88] == b"DXT1"
+        size = int.from_bytes(header[12:16], "little")
+        assert size == int.from_bytes(header[16:20], "little") == 4096
+        levels = int.from_bytes(header[28:32], "little")
+        assert levels == size.bit_length()
+        digest = hashlib.sha256(header)
+        total = len(header)
+        for _ in range(levels):
+            remaining = ((size + 3) // 4)**2 * 8
+            while remaining:
+                data = f.read(min(65536, remaining))
+                assert data, f"Truncated imagery after {total} bytes"
+                digest.update(data)
+                total += len(data)
+                remaining -= len(data)
+            size //= 2
+        assert not f.read(1)
+    return total, digest.hexdigest()
+
+
 def check(app, plugin, enabled=True, warm=True, imagery=False, parked=False, live_database=None,
-          layout="single"):
+          layout="single", complete=False):
     if sys.platform != "win32":
         raise RuntimeError("Windows with WinFsp is required")
     scratch = Path(tempfile.mkdtemp(prefix="ao-photo-mount-"))
@@ -89,7 +113,8 @@ def check(app, plugin, enabled=True, warm=True, imagery=False, parked=False, liv
     src.mkdir(parents=True)
     mnt.mkdir()
     (src / "check.txt").write_text("mounted")
-    texture = seed_texture(scratch, src) if imagery else None
+    texture = seed_texture(scratch, src) if imagery or complete else None
+    revisit = texture if complete else None
     udp = free_port(socket.SOCK_DGRAM)
     config = f"""[general]
 config_revision = 3
@@ -124,7 +149,7 @@ quality = medium
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AO_", "PYTHON"))}
     env.update(AO_PHOTO_TEST_SOURCE="live" if live_database else "fixture",
                AO_PHOTO_TEST_CELLS="1" if live_database else "2")
-    if enabled:
+    if enabled and (extra or not complete):
         env["AO_PHOTOGRAMMETRY_TRACE"] = str(scratch / "trace")
     if not warm:
         env["AO_START_WARM"] = "0"
@@ -182,6 +207,10 @@ quality = medium
                             print("Native DDS", hashlib.sha256(data).hexdigest(), flush=True)
                             texture = None
                     host.step()
+                    if ready and revisit and (host.stats["instances"] if enabled else now-start > 6):
+                        print("Whole mounted DDS (instances, bytes, SHA-256)", host.stats["instances"],
+                              *whole_dds(mnt / revisit), flush=True)
+                        revisit = None
                     if host.stats["pending"]:
                         mesh = root / host.path
                         dds = mesh.with_name("texture.dds")
@@ -205,7 +234,7 @@ quality = medium
                         break
                     time.sleep(.015)
                 print("Host", host.stats, flush=True)
-                assert ready and texture is None
+                assert ready and texture is None and revisit is None
                 if live_database:
                     assert high and host.stats["credits"] > 0 and host.stats["errors"] == 0
                     assert len(shown) == 2 and shown[0][1] == 512
@@ -247,10 +276,12 @@ if __name__ == "__main__":
     parser.add_argument("--off", action="store_true")
     parser.add_argument("--no-warm", action="store_true")
     parser.add_argument("--imagery", action="store_true")
+    parser.add_argument("--whole-dds", action="store_true",
+                        help="Reopen the complete satellite texture with active scenery or in the off control")
     parser.add_argument("--parked", action="store_true")
     parser.add_argument("--layout", choices=("single", "shared", "separate"), default="single")
     parser.add_argument("--live-database", type=Path, metavar="XPLANE_ROOT",
                         help="Use a single live Google cell with read-only default New York terrain")
     args = parser.parse_args()
     check(args.app.resolve(), args.plugin.resolve(), not args.off, not args.no_warm,
-          args.imagery, args.parked, args.live_database, args.layout)
+          args.imagery, args.parked, args.live_database, args.layout, args.whole_dds)
