@@ -607,6 +607,27 @@ def test_retire_waits_two_routing_polls_after_draining_before_it_drains():
     assert removed_at - drained_at >= 0.29 and extra.stopped
 
 
+def test_retirement_rechecks_deadline_after_an_early_timer_tick(monkeypatch):
+    extra = TimedBroker()
+    group = BrokerGroup([FakeBroker()], factory=lambda: extra, max_brokers=2,
+                        routing_settle_s=0.3)
+    group.start()
+    assert group.add_broker()
+    now = [0.0]
+    waits = []
+
+    def early_once(seconds):
+        waits.append(seconds)
+        now[0] += seconds - (0.015 if len(waits) == 1 else 0)
+        return False
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(group._stop_event, "wait", early_once)
+    assert group.retire_broker()
+    assert waits == pytest.approx([0.3, 0.015])
+    assert extra.asked_at == pytest.approx([0.3])
+
+
 def test_the_default_settle_is_two_worker_polls():
     from autoortho import http2_broker
 

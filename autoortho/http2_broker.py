@@ -4515,7 +4515,12 @@ class BrokerGroup:
         # Requests it already holds finish (or reach the broker's queue
         # timeout); workers retry what it could not finish elsewhere.
         if self.routing_settle_s > 0:
-            self._stop_event.wait(self.routing_settle_s)
+            # A timed Windows wait can expire a timer tick early. Check the
+            # elapsed interval before assuming both routing polls ran.
+            settled_at = time.monotonic() + self.routing_settle_s
+            while (remaining := settled_at - time.monotonic()) > 0:
+                if self._stop_event.wait(remaining):
+                    break
         deadline = time.monotonic() + max(0.0, drain_timeout)
         while time.monotonic() < deadline:
             try:
