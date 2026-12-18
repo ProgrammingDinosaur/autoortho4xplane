@@ -399,10 +399,13 @@ class _CountingProcess:
 
 
 def test_uss_and_thread_count_are_read_at_most_every_detail_interval(monkeypatch):
+    """Where no cheap USS read exists (Linux, macOS) the working-set walk and
+    the thread count both run every detail interval, as they always did."""
     from autoortho import diagnostics
 
     clock = [100.0]
     monkeypatch.setattr(diagnostics.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(diagnostics.sys, "platform", "linux")
     process, cache = _CountingProcess(), {}
 
     assert diagnostics._detail_fields(process, cache) == (1234, 7)
@@ -414,3 +417,139 @@ def test_uss_and_thread_count_are_read_at_most_every_detail_interval(monkeypatch
     clock[0] += diagnostics._DETAIL_SAMPLE_SECONDS
     diagnostics._detail_fields(process, cache)
     assert (process.full_info_calls, process.thread_calls) == (2, 2)
+
+    clock[0] += diagnostics._DETAIL_SAMPLE_SECONDS
+    diagnostics._detail_fields(process, cache)
+    assert (process.full_info_calls, process.thread_calls) == (3, 3)
+
+
+class _WindowsProcess(_CountingProcess):
+    pid = 4242
+
+
+def test_on_windows_the_uss_is_the_private_working_set_read_at_every_sample(monkeypatch):
+    from autoortho import diagnostics
+
+    clock = [100.0]
+    monkeypatch.setattr(diagnostics.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(diagnostics.sys, "platform", "win32")
+    reads = []
+    sizes = iter((5_000, 6_000, 7_000))
+
+    def private_working_set(pid=None):
+        reads.append(pid)
+        return next(sizes)
+
+    monkeypatch.setattr(diagnostics, "windows_private_working_set", private_working_set)
+    process, cache = _WindowsProcess(), {}
+
+    assert diagnostics._detail_fields(process, cache) == (5_000, 7)
+    clock[0] += 1.0
+    assert diagnostics._detail_fields(process, cache) == (6_000, 7)
+    clock[0] += 1.0
+    assert diagnostics._detail_fields(process, cache) == (7_000, 7)
+    assert reads == [4242, 4242, 4242]
+    assert process.full_info_calls == 0 and process.thread_calls == 1
+
+
+def test_a_failed_private_working_set_read_falls_back_every_detail_interval(monkeypatch):
+    from autoortho import diagnostics
+
+    clock = [100.0]
+    monkeypatch.setattr(diagnostics.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(diagnostics.sys, "platform", "win32")
+    monkeypatch.setattr(diagnostics, "windows_private_working_set", lambda pid=None: 0)
+    process, cache = _WindowsProcess(), {}
+
+    for _ in range(int(diagnostics._DETAIL_SAMPLE_SECONDS)):
+        assert diagnostics._detail_fields(process, cache)[0] == 1234
+        clock[0] += 1.0
+    assert process.full_info_calls == 1
+    diagnostics._detail_fields(process, cache)
+    assert process.full_info_calls == 2
+
+
+class _ObservedProcess(_WindowsProcess):
+    def memory_info(self):
+        return type("Memory", (), {"rss": 10, "vms": 20})()
+
+    def io_counters(self):
+        return type("Io", (), {"read_bytes": 1, "write_bytes": 2})()
+
+    def cpu_percent(self, interval=None):
+        return 0.0
+
+
+def test_a_process_the_parent_samples_has_its_threads_counted_once_a_minute(
+    tmp_path, monkeypatch
+):
+    from autoortho import diagnostics
+
+    clock = [100.0]
+    monkeypatch.setattr(diagnostics.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(diagnostics.sys, "platform", "win32")
+    monkeypatch.setattr(diagnostics, "windows_private_working_set", lambda pid=None: 999)
+    profiler = PerformanceProfiler(tmp_path, "session", "parent")
+    process = _ObservedProcess()
+    entry = {"process": process, "samples": [], "detail": {}}
+
+    for _ in range(12):  # a minute at the parent's 5 s
+        profiler._sample_observed_process(entry)
+        clock[0] += 5.0
+    assert process.thread_calls == 1 and process.full_info_calls == 0
+    assert len(entry["samples"]) == 12
+    assert all(sample[3] == 999 and sample[7] == 7 for sample in entry["samples"])
+    profiler._sample_observed_process(entry)
+    assert process.thread_calls == 2
+
+
+def test_off_windows_the_parent_samples_another_process_every_detail_interval(
+    tmp_path, monkeypatch
+):
+    from autoortho import diagnostics
+
+    clock = [100.0]
+    monkeypatch.setattr(diagnostics.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(diagnostics.sys, "platform", "linux")
+    profiler = PerformanceProfiler(tmp_path, "session", "parent")
+    process = _ObservedProcess()
+    entry = {"process": process, "samples": [], "detail": {}}
+
+    for _ in range(12):  # a minute at the parent's 5 s
+        profiler._sample_observed_process(entry)
+        clock[0] += 5.0
+    assert (process.full_info_calls, process.thread_calls) == (6, 6)
+    assert all(sample[3] == 1234 for sample in entry["samples"])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows API")
+def test_the_private_working_set_of_another_process_matches_its_uss():
+    import psutil
+
+    from autoortho import diagnostics
+
+    child = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import sys\n"
+            "block = bytearray(64 * 2**20)\n"
+            "for i in range(0, len(block), 4096): block[i] = 1\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.readline()\n",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        fast = diagnostics.windows_private_working_set(child.pid)
+        uss = psutil.Process(child.pid).memory_full_info().uss
+        assert fast > 64 * 2**20
+        assert abs(fast - uss) < max(16 * 2**20, uss * 0.05)
+    finally:
+        child.stdin.write("\n")
+        child.stdin.flush()
+        child.wait(timeout=30)
+    # A process that cannot be opened (the idle process): nothing to read.
+    assert diagnostics.windows_private_working_set(0) == 0

@@ -12,6 +12,7 @@ import heapq
 import itertools
 import logging
 import math
+import os
 import queue
 import random
 import threading
@@ -27,6 +28,7 @@ except ImportError:
     from prefetch_corridor import deadline_priority
 
 log = logging.getLogger(__name__)
+_TRACE_LATE = os.environ.get("AO_LATE_READ_TRACE", "").strip().lower() in ("1", "true", "yes", "on")
 
 # The coordinator's gauges are published at most this often (performance plan,
 # item 2): every chunk event used to publish nine of them, two summed over
@@ -35,6 +37,29 @@ _REPORT_INTERVAL_SECONDS = 0.25
 # A deferred pass keeps its lease at most this long for the exact row builds
 # it queued (performance plan, item 7).
 _ROW_BUILD_HOLD_SECONDS = 10.0
+
+
+def _drop_rest_on_corridor_exit() -> bool:
+    """Whether a candidate that leaves the corridor part fetched is dropped
+    (``AO_CORRIDOR_DROP_REST=1``; OrthoStreamXP gap plan, item 10) instead of
+    kept fetching the rest of its level 0 at a 600 s ETA. Off by default: a
+    texture X-Plane reads at level 0 after all then fetches the rest on its
+    reads (``prefetch_dropped_then_opened`` bounds them). Read at each use."""
+    return os.environ.get("AO_CORRIDOR_DROP_REST", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _rest_of(candidate: Any) -> int:
+    """Images of ``candidate``'s level 0 not fetched yet."""
+    order = getattr(candidate, "chunk_order", None)
+    total = len(order.indices) if order is not None else 0
+    if not total:
+        tile = getattr(getattr(candidate, "lease", None), "tile", None)
+        chunks = getattr(tile, "chunks", None)
+        grid = chunks.get(tile.max_zoom) if chunks else None
+        total = int(getattr(grid, "logical_length", 0) or 0)
+    return max(0, total - len(getattr(candidate, "exact_coverage", ()) or ()))
 
 
 def _rows_in_flight(tile: Any) -> int:
@@ -648,6 +673,38 @@ class IndexedPriorityQueue:
     ) -> Any:
         return self.get(block=False, predicate=predicate)
 
+    def peek_head(self) -> Any:
+        """The payload ``get_nowait()`` would return next, left in place, or
+        None when empty. Amortized O(log n): stale heap records on top are
+        dropped, as ``get`` would drop them (``peek()`` scans every entry)."""
+        with self._condition:
+            record = self._head_locked()
+            return None if record is None else record.payload
+
+    def head_priority(self, default: Any = None) -> Any:
+        """The priority of the entry ``get_nowait()`` would return next, or
+        ``default`` when empty. Amortized O(log n), like ``peek_head``."""
+        with self._condition:
+            record = self._head_locked()
+            return default if record is None else record.priority
+
+    def payload(self, key: Hashable, default: Any = None) -> Any:
+        """The payload queued under ``key``, left in place, or ``default``."""
+        with self._condition:
+            record = self._entries.get(key)
+            return default if record is None else record.payload
+
+    def _head_locked(self) -> Optional[_IndexedRecord]:
+        heap = self._heap
+        while heap:
+            _priority, _sequence, revision, key = heap[0]
+            record = self._entries.get(key)
+            if record is not None and record.revision == revision:
+                return record
+            heapq.heappop(heap)
+            self._tombstones = max(0, self._tombstones - 1)
+        return None
+
     def peek(self, predicate: Optional[Callable[[Any], bool]] = None) -> Any:
         with self._condition:
             candidates = (
@@ -910,6 +967,7 @@ class PrefetchCoordinator:
         max_candidates: int = 256,
         max_tile_leases: int = 96,
         max_materialized_chunks: int = 512,
+        whole_tile_chunks: int = 0,
         max_jpeg_bytes: int = 512 * 1024 * 1024,
         metric: Optional[Callable[[str, int], None]] = None,
         gauge: Optional[Callable[[str, int], None]] = None,
@@ -930,6 +988,11 @@ class PrefetchCoordinator:
         self.max_candidates = max(1, int(max_candidates))
         self.max_tile_leases = max(1, int(max_tile_leases))
         self.max_materialized_chunks = max(1, int(max_materialized_chunks))
+        # One velocity candidate can finish an entire grid without losing
+        # its first rows to a pass boundary. It still competes for the
+        # same JPEG byte, download queue, lease and admission budgets.
+        self.whole_tile_chunks = max(0, int(whole_tile_chunks))
+        self._whole_candidate = None
         self.max_jpeg_bytes = max(1, int(max_jpeg_bytes))
         self._metric_cb = metric or (lambda _name, _value=1: None)
         self._gauge_cb = gauge or (lambda _name, _value: None)
@@ -961,6 +1024,10 @@ class PrefetchCoordinator:
             PrefetchKey, tuple[PrefetchSource, Hashable, float, float]
         ] = OrderedDict()
         self._rediscovery_limit = max(64, self.max_candidates * 4)
+        # Textures (row, col, terrain zoom) that left the corridor part
+        # fetched and were dropped (the AO_CORRIDOR_DROP_REST lever), for
+        # prefetch_dropped_then_opened.
+        self._dropped: OrderedDict[tuple[int, int, int], float] = OrderedDict()
         self._rediscovery_ttl = 120.0
         self._materialized_chunks = 0
         self._resident_jpeg_bytes = 0
@@ -1194,6 +1261,27 @@ class PrefetchCoordinator:
                             if (
                                 candidate.exact_coverage
                                 or candidate.persisted_exact_rows
+                            ) and _drop_rest_on_corridor_exit():
+                                # Left the corridor part fetched: what it has
+                                # stays (the images in the store, the rows in
+                                # the texture's file), the rest is not
+                                # fetched, and its queued images go.
+                                self._metric(
+                                    "prefetch_candidates_dropped_with_progress"
+                                )
+                                self._metric(
+                                    "prefetch_dropped_rest_images",
+                                    _rest_of(candidate),
+                                )
+                                self._dropped[
+                                    (key.tile_row, key.tile_col, key.terrain_zoom)
+                                ] = time.monotonic()
+                                while len(self._dropped) > self._rediscovery_limit:
+                                    self._dropped.popitem(last=False)
+                                self._stale_locked(candidate)
+                            elif (
+                                candidate.exact_coverage
+                                or candidate.persisted_exact_rows
                             ):
                                 candidate.evidence[
                                     PrefetchSource.PARTIAL_CACHE_PROMOTION
@@ -1295,7 +1383,11 @@ class PrefetchCoordinator:
                 )
             candidate = self._candidates.get(key) if key is not None else None
             if candidate is None or candidate.terminal:
+                self._note_dropped_read_locked(tile)
                 return False
+            if candidate.sources == {PrefetchSource.PARTIAL_CACHE_PROMOTION}:
+                # Kept fetching after it left the corridor, and read.
+                self._metric("prefetch_retained_then_read")
             eta_at_promotion = candidate.eta_seconds
             grid = tile.chunks.get(tile.max_zoom)
             logical_length = getattr(grid, "logical_length", 0)
@@ -1347,6 +1439,8 @@ class PrefetchCoordinator:
                 exact_count / logical_length if logical_length else 0.0
             )
         for chunk in chunks:
+            if _TRACE_LATE and not chunk.ready.is_set():
+                chunk._trace_promotion = time.monotonic()
             chunk.priority = 0
             chunk.prefetch = False
         for chunk in retry_chunks:
@@ -1394,6 +1488,29 @@ class PrefetchCoordinator:
         self._wake.set()
         return True
 
+    def _note_dropped_read_locked(self, tile: Any) -> None:
+        """X-Plane read a texture dropped part fetched when it left the
+        corridor (AO_CORRIDOR_DROP_REST), at any level, the first time:
+        ``prefetch_dropped_then_opened``, an upper bound of the textures
+        whose level-0 reads that lever may have made wait."""
+        if not self._dropped:
+            return
+        try:
+            texture = (
+                int(getattr(tile, "row", -1)),
+                int(getattr(tile, "col", -1)),
+                int(getattr(tile, "tilename_zoom", -1)),
+            )
+        except (TypeError, ValueError):
+            return
+        if self._dropped.pop(texture, None) is not None:
+            self._metric("prefetch_dropped_then_opened")
+
+    def completed(self, key: PrefetchKey) -> bool:
+        """The coordinator finished this target within the completion TTL."""
+        with self._lock:
+            return key in self._completed
+
     def release_live_tile(self, tile: Any) -> None:
         with self._lock:
             key = self._live_tile_keys.pop(
@@ -1429,6 +1546,26 @@ class PrefetchCoordinator:
                 key in self._candidates
                 or key in self._completed
                 or key in self._live_owned
+            )
+
+    def downloads_level0_of(self, tile: Any) -> bool:
+        """Whether a candidate holds ``tile`` and is downloading its level 0:
+        it holds the tile's lease, is not finished, and targets the tile's
+        zoom. getortho's paging prefetch then need not fetch level 1, which
+        the level-0 build halves from level 0 (OrthoStreamXP gap plan, item
+        10a). Reads the coordinator's state only."""
+        with self._lock:
+            mapped = self._tile_keys.get(getattr(tile, "id", ""))
+            if mapped is None:
+                return False
+            key, sequence = mapped
+            candidate = self._candidates.get(key)
+            return (
+                candidate is not None
+                and candidate.sequence == sequence
+                and not candidate.terminal
+                and candidate.lease is not None
+                and key.target_zoom == int(getattr(tile, "max_zoom", -1))
             )
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -1922,6 +2059,23 @@ class PrefetchCoordinator:
                 result[index] = chunk
         return result
 
+    @property
+    def whole_tile_enabled(self) -> bool:
+        return bool(self.whole_tile_chunks and self._builder)
+
+    def _chunk_room(self, candidate):
+        """The extra slots belong to just one leased grid. The ordinary
+        pool stays available to other candidates, even if its builder waits.
+        """
+        if not self.whole_tile_chunks:
+            return self.max_materialized_chunks - self._materialized_chunks
+        with self._lock:
+            owner = self._whole_candidate
+            reserved = len(owner.lease.chunks) if owner is not None else 0
+            if owner is candidate:
+                return self.whole_tile_chunks - reserved
+            return self.max_materialized_chunks - (self._materialized_chunks - reserved)
+
     def _admit_candidate(
         self, candidate: PrefetchCandidate
     ) -> PrefetchBatchResult:
@@ -1967,10 +2121,7 @@ class PrefetchCoordinator:
         scan_budget = min(
             self.admission_burst,
             snapshot.admission_available,
-            max(
-                0,
-                self.max_materialized_chunks - self._materialized_chunks,
-            ),
+            max(0, self._chunk_room(candidate)),
             max(
                 0,
                 (self.max_jpeg_bytes - self._resident_jpeg_bytes)
@@ -2022,6 +2173,15 @@ class PrefetchCoordinator:
                 cursor,
                 PrefetchBatchReason.STALE,
             )
+        if (
+            self.whole_tile_enabled
+            and self.max_materialized_chunks < grid.logical_length <= self.whole_tile_chunks
+            and PrefetchSource.VELOCITY in candidate.sources
+        ):
+            with self._lock:
+                if self._whole_candidate is None and candidate.lease is lease:
+                    self._whole_candidate = candidate
+                    self._metric("prefetch_whole_passes")
         order = self._ensure_candidate_order(candidate, grid)
         now = time.monotonic()
         due_retries = [
@@ -2122,6 +2282,16 @@ class PrefetchCoordinator:
                 )
                 chunk.prefetch = True
                 chunk.prefetch_imminent = candidate.imminent
+            # For download accounting (download_ledger.py); a download a read
+            # already queued keeps the read's label.
+            if not (getattr(chunk, "in_queue", False) or getattr(chunk, "in_flight", False)):
+                chunk.fetch_purpose = "sharp"
+                if _TRACE_LATE:
+                    generation = candidate.generations.get(PrefetchSource.VELOCITY)
+                    chunk._trace_plan = (
+                        generation if isinstance(generation, int) else None,
+                        candidate.last_updated_at + candidate.eta_seconds,
+                    )
             status = self.chunk_getter.submit_prefetch(
                 chunk,
                 timeout=(5, 10),
@@ -2263,7 +2433,12 @@ class PrefetchCoordinator:
             self._metric("prefetch_candidates_already_cached")
             self._finish_candidate(candidate, CandidateState.COMPLETE)
             return None
-        tile = self.tile_cacher._open_tile(
+        # An open of ours, not X-Plane's (a tile kept after a level build
+        # stays counted as kept).
+        opener = getattr(self.tile_cacher, "_open_tile_background", None)
+        if not callable(opener):
+            opener = self.tile_cacher._open_tile
+        tile = opener(
             key.tile_row,
             key.tile_col,
             key.resolved_maptype,
@@ -2432,7 +2607,10 @@ class PrefetchCoordinator:
                     )
             self._report()
             return
-        if row_to_schedule is not None and tile is not None:
+        # A whole pass submits one exact build. Avoid building and
+        # persisting every row too, including on the cache-hit path below.
+        if (row_to_schedule is not None and tile is not None
+                and self._whole_candidate is not candidate):
             schedule_row = getattr(tile, "schedule_exact_prefetch_row", None)
             if schedule_row is not None:
                 schedule_row(row_to_schedule)
@@ -2487,7 +2665,7 @@ class PrefetchCoordinator:
                     )
                 ):
                     row_index = None
-        if tile is not None and row_index is not None:
+        if tile is not None and row_index is not None and self._whole_candidate is not candidate:
             schedule_row = getattr(tile, "schedule_exact_prefetch_row", None)
             if schedule_row is not None:
                 schedule_row(row_index)
@@ -2838,6 +3016,8 @@ class PrefetchCoordinator:
         self, candidate: PrefetchCandidate
     ) -> Optional[PrefetchLease]:
         with self._lock:
+            if self._whole_candidate is candidate:
+                self._whole_candidate = None
             lease, candidate.lease = candidate.lease, None
             candidate.rows_hold_started_at = 0.0
             if lease is None:

@@ -77,6 +77,31 @@ class PagingFit:
     samples: int
 
 
+def load_level(max_mipmap):
+    """The level X-Plane's load read of a texture needs.
+
+    ``max_mipmap`` counts the texture's levels above 256 px: 5 for 8192 px,
+    4 for 4096, 3 for 2048. Windows reads the file's last 16 pages along with
+    X-Plane's load read (read_pattern.py, R20), and they lie in the 512 px
+    level: 4 for 8192 px, 3 for 4096, 2 for 2048. Never coarser than
+    :data:`BASE_LEVEL`, never level 0.
+    """
+    return max(1, min(BASE_LEVEL, int(max_mipmap) - 1))
+
+
+def load_level_for_width(width_px, block_bytes=8):
+    """:func:`load_level` of a square texture ``width_px`` pixels wide.
+
+    By the width, not ``Tile.max_mipmap``: that is 4 for every texture of
+    4096 px or less, which would give level 3 to a 2048 px texture whose
+    last 16 pages lie in level 2. ``block_bytes``: 8 for BC1, 16 for BC3,
+    whose levels are twice the bytes, so its last 16 pages lie one level
+    coarser (the 256 px level).
+    """
+    levels = max(0, int(width_px).bit_length() - 9)
+    return load_level(levels + (1 if int(block_bytes) >= 16 else 0))
+
+
 def guess_k(screen_width_px, fov_deg):
     return SCREEN_GUESS_FACTOR * screen_width_px / (
         2 * math.tan(math.radians(fov_deg) / 2)

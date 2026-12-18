@@ -598,6 +598,7 @@ def test_queue_wait_does_not_consume_network_timeout():
     gate.set()
     assert gate_future.result(timeout=5.0).content == b"/gate"
     assert queued.result(timeout=5.0).content == b"/queued"
+    assert queued.started_at - queued.created_at >= 1.0
 
 
 def test_queue_timeout_is_reported_separately():

@@ -499,12 +499,14 @@ missing_color = [66, 77, 55]
 # bytes are answered from what is at hand instead of downloading max-zoom rows.
 read_classifier = True
 # Keep the low-zoom chunks (this zoom and coarser) on disk for good and never
-# evict them. One ZL12 chunk covers a whole ZL16 tile, so far scenery and
-# placeholders always have real imagery after the first visit.
+# evict them. The four ZL13 chunks of a ZL16 tile make its coarsest levels,
+# so far scenery and placeholders always have real imagery after the first
+# visit.
 low_zoom_base = True
-low_zoom_base_max_zoom = 12
+low_zoom_base_max_zoom = 13
 # Prefetch each tile only to the mipmap X-Plane will want at its distance,
-# instead of every mipmap. Far tiles then cost one low-zoom chunk.
+# instead of every mipmap. Far tiles then cost their base level's four
+# low-zoom chunks.
 paging_prefetch = True
 # Paging constant k: X-Plane wants mipmap n while the distance over the ground
 # to the tile's near edge, in pixels of a 4096 px texture, is below 2^n * k.
@@ -570,6 +572,11 @@ native_direct_reads = True
 # open that reads calls Python. Needs native_direct_reads and
 # max_zoom_mode = fixed. Takes effect at the next start.
 native_open = True
+# Build the distant, less detailed levels of the textures ahead of the
+# aircraft as soon as their imagery has arrived, and save them in the
+# texture's cache file, instead of building them when X-Plane reads them.
+# Needs predictive_dds_enabled. Takes effect when streaming starts.
+build_ahead_levels = True
 
 [pydds]
 # ISPC or STB for dds file compression
@@ -1775,9 +1782,31 @@ def _migrate_config_revision(cfg, user_config):
         # window to the tray on streaming start, which left Mac users unable
         # to find the window; it now defaults off.
         cfg.config.set("general", "hide", "False")
+        # The low-zoom base reaches ZL13 since 3.6.0 (the four images a ZL16
+        # texture's base level is built from). A full file's 12 was the old
+        # default, not a choice: the setting was never in the settings window.
+        # Reset, it is not custom (nor in kept_values) and the next save
+        # writes it as a default.
+        _reset_old_default(cfg, "streaming", "low_zoom_base_max_zoom", 12)
     if revision < 3:
         _carry_over_raised_maxwait(cfg, user_config)
     cfg.config.set("general", "config_revision", str(CONFIG_REVISION))
+
+
+def _reset_old_default(cfg, section, key, old):
+    """Set ``section.key`` to its default when it holds ``old``, a former
+    default a full (pre-sparse) config wrote for everyone."""
+    current = cfg.config.get(section, key, fallback=None)
+    try:
+        if current is None or float(current) != float(old):
+            return
+    except (TypeError, ValueError):
+        return
+    spec = cfg.registry().get(section, key)
+    if spec is None:
+        return
+    cfg.config.set(section, key, spec.default_text)
+    log.info(f"Reset {section}.{key} = {current} to the default {spec.default_text}")
 
 
 # 2.x waited about this many times [autoortho] maxwait for a near read in

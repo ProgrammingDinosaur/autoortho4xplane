@@ -114,7 +114,9 @@ def in_flight(policy, monkeypatch, tmp_path):
 
 
 def _base(tile):
-    return min(tile.max_mipmap, len(tile.dds.mipmap_list) - 1)
+    # The load level, four ZL13 images for this 4096 px texture
+    # (getortho._base_level; OrthoStreamXP gap plan, item 7).
+    return tile.base_mipmap
 
 
 def _chunks_arrive_after(monkeypatch, data, delay=CHUNK_DELAY_S):
@@ -182,6 +184,9 @@ def test_part_of_the_base_level_waits_too(in_flight, monkeypatch, tmp_path):
     as a build of all of it does, instead of building a missing-colour
     row."""
     tile, _submitted, bumps = in_flight
+    # The row path: otherwise the base level is built whole on its first
+    # partial read (test_small_level_whole_build.py, which checks it waits).
+    monkeypatch.setattr(CFG.streaming, "small_level_whole_build", False, raising=False)
     _chunks_arrive_after(monkeypatch, _jpeg(tmp_path))
     mm = tile.dds.mipmap_list[_base(tile)]
     tile.get_bytes(mm.startpos, max(1, mm.length // 2),

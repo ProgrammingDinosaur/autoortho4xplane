@@ -10,9 +10,9 @@ from multiprocessing.managers import BaseManager
 import psutil
 
 try:
-    from autoortho.diagnostics import profile_gauge
+    from autoortho.diagnostics import profile_gauge, windows_private_working_set
 except ImportError:
-    from diagnostics import profile_gauge
+    from diagnostics import profile_gauge, windows_private_working_set
 
 # Handle imports for both frozen (PyInstaller) and direct Python execution
 try:
@@ -165,6 +165,7 @@ class _SharedConnectionStore:
         method = getattr(self._proxy, name)
 
         def call(*args):
+            _count_rpc(name)
             with self._lock:
                 try:
                     return method(*args)
@@ -174,6 +175,30 @@ class _SharedConnectionStore:
                     self._drop_connection()
                     raise
         return call
+
+
+# Calls this process made to the shared store, by method (``inc_many``, ``get``,
+# ``set``, ...): the parent serves each one. Counted here and handed to the
+# parent in the next batch StatsBatcher sends anyway, as
+# ``stats_rpc_calls:<method>``, so counting costs no call of its own.
+_rpc_calls = {}
+_rpc_lock = threading.Lock()
+
+
+def _count_rpc(method):
+    try:
+        with _rpc_lock:
+            _rpc_calls[method] = _rpc_calls.get(method, 0) + 1
+    except Exception:  # statistics only
+        pass
+
+
+def take_rpc_counts():
+    """The calls counted since the last take, as ``stats_rpc_calls:<method>``."""
+    global _rpc_calls
+    with _rpc_lock:
+        counts, _rpc_calls = _rpc_calls, {}
+    return {f"stats_rpc_calls:{method}": n for method, n in counts.items()}
 
 
 def _connect_manager_from_env():
@@ -342,54 +367,23 @@ _macos_lib = None
 _macos_phys_footprint_ok = None  # None = untested, True/False = cached result
 
 
-_win_memory_info = None
-
-
 def _get_windows_private_working_set():
     """Return the current process's private working set in bytes (Windows only).
 
-    This is the same figure as psutil's USS, read in microseconds from
-    ``GetProcessMemoryInfo`` (``PROCESS_MEMORY_COUNTERS_EX2``, Windows 10 1809
-    and later) instead of walking the whole working set, which takes several
-    milliseconds per call for a process of a few GB. Returns 0 when unavailable.
+    This is the same figure as psutil's USS, read in microseconds
+    (``diagnostics.windows_private_working_set``) instead of walking the whole
+    working set. Returns 0 when unavailable.
     """
-    global _win_memory_info
     if sys.platform != 'win32':
         return 0
-    try:
-        if _win_memory_info is None:
-            from ctypes import wintypes
-
-            class _Counters(ctypes.Structure):
-                _fields_ = [('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD)] + [
-                    (name, ctypes.c_size_t) for name in (
-                        'PeakWorkingSetSize', 'WorkingSetSize',
-                        'QuotaPeakPagedPoolUsage', 'QuotaPagedPoolUsage',
-                        'QuotaPeakNonPagedPoolUsage', 'QuotaNonPagedPoolUsage',
-                        'PagefileUsage', 'PeakPagefileUsage', 'PrivateUsage',
-                        'PrivateWorkingSetSize', 'SharedCommitUsage',
-                    )
-                ]
-
-            kernel32 = ctypes.WinDLL('kernel32')
-            psapi = ctypes.WinDLL('psapi')
-            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
-            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
-            _win_memory_info = (_Counters, kernel32.GetCurrentProcess, psapi.GetProcessMemoryInfo)
-        counters_type, current_process, get_memory_info = _win_memory_info
-        counters = counters_type()
-        counters.cb = ctypes.sizeof(counters)
-        if not get_memory_info(current_process(), ctypes.byref(counters), counters.cb):
-            return 0
-        return int(counters.PrivateWorkingSetSize)
-    except Exception:
-        return 0
+    return windows_private_working_set()
 
 
 # A thread count on Windows lists every process on the system (about 1.5 ms), so
-# the published count is refreshed at most this often.
-_THREAD_COUNT_SECONDS = 10.0
+# the published count is refreshed at most this often. Nothing reads it but the
+# performance report's gauge (proc_threads is kept out of the STATS lines); the
+# profiler's own samples hold the count every 10 s.
+_THREAD_COUNT_SECONDS = 60.0
 _thread_count = (0.0, 0)
 
 
@@ -800,6 +794,11 @@ class StatsBatcher:
             self._buf = {}
             return
         payload, self._buf = self._buf, {}
+        try:
+            for key, n in take_rpc_counts().items():
+                payload[key] = payload.get(key, 0) + n
+        except Exception:  # statistics only
+            pass
         try:
             inc_many(payload)
         except (ConnectionResetError, BrokenPipeError, EOFError, OSError):

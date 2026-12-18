@@ -272,6 +272,16 @@ if not _MP_CHILD:
             pass
 
 
+def _log_backup_count():
+    """Rotated log files kept beside autoortho.log (5). Internal: the
+    benchmark harness keeps more (AO_LOG_BACKUP_COUNT), so a two-hour run at
+    DEBUG keeps its first file, where the session starts."""
+    try:
+        return max(1, min(100, int(os.environ.get("AO_LOG_BACKUP_COUNT", "5"))))
+    except ValueError:
+        return 5
+
+
 def setuplogs():
     log_dir = os.path.join(os.path.expanduser("~"), ".autoortho-data", "logs")
     if not os.path.isdir(log_dir):
@@ -306,7 +316,7 @@ def setuplogs():
     file_handler = rotating_file_handler(
         os.path.join(log_dir, "autoortho.log"),
         max_bytes=10485760,
-        backup_count=5,
+        backup_count=_log_backup_count(),
     )
     file_handler.setLevel(file_log_level)
     file_handler.setFormatter(file_formatter)

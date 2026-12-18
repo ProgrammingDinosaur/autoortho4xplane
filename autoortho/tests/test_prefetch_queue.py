@@ -66,6 +66,80 @@ def test_prefetch_is_rejected_until_flight_connection(monkeypatch):
     assert getter.queue_depths() == {"live": 1, "prefetch": 0}
 
 
+@pytest.fixture
+def loading_screen(monkeypatch):
+    """X-Plane is loading scenery: the flight gate is closed, prefetch is
+    switched on, and there is no live pressure unless a test sets it."""
+    state = {"flight": False, "pressure": False, "tokens": 0}
+    monkeypatch.setattr(getortho, "is_flight_runtime_allowed", lambda: state["flight"])
+    monkeypatch.setattr(getortho, "_prefetch_switched_on", lambda: True)
+    controller = getortho.live_pressure_controller
+    monkeypatch.setattr(
+        controller, "is_under_pressure", lambda kind="network": state["pressure"]
+    )
+
+    def allow_imminent(consume=False):
+        if state["tokens"] <= 0:
+            return False
+        if consume:
+            state["tokens"] -= 1
+        return True
+
+    monkeypatch.setattr(controller, "allow_imminent", allow_imminent)
+    monkeypatch.setattr(controller, "refund_imminent", lambda: None, raising=False)
+    return state
+
+
+def _load_ahead_chunk(chunk_id, priority=getortho.PRIORITY_PREFETCH + 50):
+    chunk = FakeChunk(chunk_id, prefetch=True, priority=priority)
+    chunk.prefetch_imminent = True
+    chunk.prefetch_load_ahead = True
+    return chunk
+
+
+def test_the_load_ahead_alone_may_run_before_the_flight(loading_screen):
+    assert getortho.is_load_ahead_allowed() is True
+    assert getortho.is_prefetch_runtime_allowed(imminent=True) is False
+    assert getortho._prefetch_allowed_for(_load_ahead_chunk("ter")) is True
+    guess = FakeChunk("corridor", prefetch=True)
+    guess.prefetch_imminent = True
+    assert getortho._prefetch_allowed_for(guess) is False
+
+
+def test_under_live_pressure_the_load_ahead_takes_the_imminent_share(loading_screen):
+    """Live reads go first on the loading screen too."""
+    loading_screen["pressure"] = True
+    assert getortho.is_load_ahead_allowed() is False
+    loading_screen["tokens"] = 1
+    assert getortho.is_load_ahead_allowed(consume_token=True) is True
+    assert getortho.is_load_ahead_allowed() is False
+
+
+def test_switching_prefetch_off_stops_the_load_ahead(loading_screen, monkeypatch):
+    monkeypatch.setattr(getortho, "_prefetch_switched_on", lambda: False)
+    assert getortho.is_load_ahead_allowed() is False
+
+
+def test_before_the_flight_only_load_ahead_downloads_are_queued_and_taken(loading_screen):
+    getter = getortho.ChunkGetter(0)
+    loading_screen["flight"] = True
+    guess = FakeChunk("corridor", prefetch=True, priority=getortho.PRIORITY_PREFETCH + 1)
+    guess.prefetch_imminent = True
+    assert getter.submit(guess)
+    loading_screen["flight"] = False  # back on a loading screen
+    later_guess = FakeChunk("corridor-2", prefetch=True, priority=getortho.PRIORITY_PREFETCH + 2)
+    later_guess.prefetch_imminent = True
+    assert getter.submit(later_guess) is False
+    ter = _load_ahead_chunk("ter")
+    assert getter.submit(ter)
+
+    work_queue, item = getter._get_next_work()
+
+    assert work_queue is getter.prefetch_queue and item[0] is ter
+    assert getter._get_next_work() == (None, None), "the guess waits for the flight"
+    assert getter.queue_depths()["prefetch"] == 1
+
+
 def test_prefetch_policy_requires_a_valid_connected_flight(monkeypatch):
     monkeypatch.setattr(
         getortho.datareftracker, "has_ever_connected", False
@@ -517,6 +591,80 @@ def test_dsf_prefetch_reports_runtime_pressure_as_deferred(monkeypatch):
     }
 
 
+def _live_tile(*grids):
+    tile = getortho.Tile.__new__(getortho.Tile)
+    tile.id = "live"
+    tile._is_live = False
+    tile._lock = threading.RLock()
+    tile._read_band = None
+    tile._live_transition_event = threading.Event()
+    tile.chunks = dict(enumerate(grids))
+    return tile
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_live_transition_updates_only_own_downloads_and_coalesced_owner(
+    monkeypatch, active,
+):
+    monkeypatch.setattr(getortho, "_prefetch_allowed_for", lambda obj: True)
+    monkeypatch.setattr(getortho, "prefetch_coordinator", None)
+    getter = getortho.ChunkGetter(0)
+    monkeypatch.setattr(getortho, "chunk_getter", getter)
+    owner, waiter, nearby, unrelated = [
+        FakeChunk(k, prefetch=True, priority=100)
+        for k in ("shared", "shared", "nearby", "other")
+    ]
+    for chunk in (owner, waiter, nearby, unrelated):
+        assert getter.submit(chunk)
+    if active:
+        assert getter.prefetch_queue.remove(owner.chunk_id)
+        owner.in_queue, owner.in_flight = False, True
+        owner._broker_request_id = "in-progress"
+
+    sent = []
+
+    def promote(obj, priority):
+        assert not getter._queued_lock.locked()
+        sent.append((obj, priority))
+
+    monkeypatch.setattr(getter, "_async_stage", SimpleNamespace(promote=promote))
+    tile = _live_tile([waiter], [nearby, waiter])
+    tile.mark_live()
+    tile.mark_live()
+    assert tile._live_transition_event.is_set()
+    assert sent == [(owner, 0), (nearby, 0)]
+    assert not owner.prefetch and not waiter.prefetch and not nearby.prefetch
+    assert unrelated.prefetch and unrelated.priority == 100
+    assert getter.queue_depths() == {"live": 1 if active else 2, "prefetch": 1}
+    if active:
+        assert owner._broker_request_id == "in-progress"
+        owner.data = b"original"
+        owner.ready.set()
+        getter._settle_chunk(owner, True)
+        assert waiter.ready.is_set() and waiter.data == owner.data
+
+
+def test_live_transition_skips_reused_id_and_preserves_higher_priority(monkeypatch):
+    monkeypatch.setattr(getortho, "_prefetch_allowed_for", lambda obj: True)
+    monkeypatch.setattr(getortho, "prefetch_coordinator", None)
+    getter = getortho.ChunkGetter(0)
+    monkeypatch.setattr(getortho, "chunk_getter", getter)
+    stale = FakeChunk("reused", prefetch=True, priority=100)
+    stale.in_queue = True
+    new = FakeChunk("reused", prefetch=True, priority=100)
+    urgent = FakeChunk("urgent", priority=-1)
+    assert getter.submit(new)
+    assert getter.submit(urgent)
+    sent = []
+    monkeypatch.setattr(getter, "_async_stage", SimpleNamespace(
+        promote=lambda c, p: sent.append((c, p)),
+    ))
+    _live_tile([stale, urgent]).mark_live()
+    assert sent == [(urgent, -1)]
+    assert getter.prefetch_queue.get_nowait()[0] is new
+    assert new.prefetch and new.priority == 100
+
+
 def test_mark_live_checks_coordinator_even_when_tile_is_already_live(
     monkeypatch,
 ):
@@ -585,3 +733,39 @@ def test_worker_says_why_it_has_no_flight_position(monkeypatch, caplog):
     getortho._note_flight_state("stale", None, now=getortho._flight_state_reason_logged_at + 1)
     assert caplog.text.count("No flight position") == 1
     assert bumps[-2:] == ["flight_state_stale", "flight_state_stale"]
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_next_row_raises_only_existing_owner_then_live_waiter_inherits(monkeypatch, active):
+    monkeypatch.setattr(getortho, "_imminent_promotion", True)
+    monkeypatch.setattr(getortho, "_prefetch_allowed_for", lambda obj: True)
+    getter = getortho.ChunkGetter(0)
+    grid = SimpleNamespace(col=10, row=20, zoom=17, width=3, height=10,
+                           closed=False, maptype="BI")
+    owner = FakeChunk("10_21_17_BI", prefetch=True, priority=100)
+    cancelled = FakeChunk("11_21_17_BI", prefetch=True, priority=100)
+    far = FakeChunk("10_22_17_BI", prefetch=True, priority=100)
+    waiter = FakeChunk(owner.chunk_id, prefetch=True, priority=100)
+    for chunk in (owner, cancelled, far, waiter):
+        assert getter.submit(chunk)
+    cancelled.cancelled = True
+    calls = []
+    if active:
+        assert getter.prefetch_queue.remove(owner.chunk_id)
+        owner.in_queue, owner.in_flight = False, True
+        owner._broker_request_id = "original"
+    stage = SimpleNamespace(promote=lambda c, p: calls.append((c, p)) or active)
+    monkeypatch.setattr(getter, "_async_stage", stage)
+    assert getter.promote_next_row(grid, 1) == 1
+    assert getter.promote_next_row(grid, 1) == 0
+    assert getter.promote(waiter, 0)
+    assert calls == [(owner, 1), (owner, 0)]
+    assert far.priority == cancelled.priority == 100
+    assert getter._queued_chunk_waiters[owner.chunk_id] == [waiter]
+    assert getter.queue_depths() == {"live": int(not active), "prefetch": 2}
+    owner.data = b"late JPEG"
+    owner.ready.set()
+    getter._settle_chunk(owner, True)
+    assert waiter.ready.is_set() and waiter.data == owner.data
+    assert getter.promote_next_row(grid, 1) == 0
+    assert not getter._queued_chunk_waiters

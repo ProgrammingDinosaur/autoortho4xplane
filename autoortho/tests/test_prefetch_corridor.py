@@ -388,3 +388,293 @@ def test_waste_is_counted_from_the_ledger(flight, monkeypatch):
     flight.now += 400.0
     flight.prefetcher._settle_waste()
     assert counted == {"prefetch_ledger_read_chunks": 16, "prefetch_ledger_unread_chunks": 64}
+
+
+# ------------------------------------- the tight rule (AO_PAGING_TIGHT, item 10)
+# OrthoStreamXP gap plan, levers 2 and 4: the paging and full-detail prefetch
+# fetched levels X-Plane never read. The tight rule plans with the rings as
+# measured (no RING_MARGIN) and the coarse levels at most 45 s ahead; level 0
+# keeps the whole lead.
+
+from autoortho.prefetch_corridor import Need, deferred_levels, needs, tight_needs  # noqa: E402
+
+WIDE_K = K * prefetch_corridor.RING_MARGIN
+
+
+def test_the_tight_rule_leaves_out_the_ring_margin():
+    ring = paging_model.ring_m(K, SIZE_M, 1)
+    wide = paging_model.ring_m(WIDE_K, SIZE_M, 1)
+    between = (ring + wide) / 2.0
+    # Abeam a little ahead, nearest between the ring and the widened ring.
+    assert min(n.level for n in needs(5000.0, between, SIZE_M, 200.0, 90.0, WIDE_K)) == 1
+    assert min(n.level for n in tight_needs(5000.0, between, SIZE_M, 200.0, 90.0, K)) == 2
+    # Inside the ring: level 1 either way.
+    inside = ring - 300.0
+    assert min(n.level for n in tight_needs(5000.0, inside, SIZE_M, 200.0, 90.0, K)) == 1
+
+
+def test_the_tight_rule_plans_the_coarse_levels_45_s_ahead():
+    ring1 = paging_model.ring_m(K, SIZE_M, 1)
+    speed = 100.0
+    # Ring 1 crossed in 60 s, ring 0 beyond the lead: today level 1, tight 2.
+    in_60 = ring1 + 60.0 * speed
+    assert min(n.level for n in needs(in_60, 0.0, SIZE_M, speed, 90.0, WIDE_K)) == 1
+    assert min(n.level for n in tight_needs(in_60, 0.0, SIZE_M, speed, 90.0, K)) == 2
+    # Crossed in 30 s: level 1 under both.
+    in_30 = ring1 + 30.0 * speed
+    found = tight_needs(in_30, 0.0, SIZE_M, speed, 90.0, K)
+    assert min(n.level for n in found) == 1
+    assert all(n.level > 0 for n in found)
+    # A shorter lead than the rule's own is kept.
+    assert min(n.level for n in tight_needs(in_30, 0.0, SIZE_M, speed, 20.0, K)) == 2
+
+
+def test_the_tight_rule_keeps_the_whole_lead_for_level_0():
+    ring0 = paging_model.ring_m(K, SIZE_M, 0)
+    speed = 100.0
+    in_60 = ring0 + 60.0 * speed  # inside ring 1 already
+    found = tight_needs(in_60, 0.0, SIZE_M, speed, 90.0, K)
+    assert [n.level for n in found] == [1, 0]
+    assert found[-1].when_s == pytest.approx(60.0, abs=0.01)
+    # With 30 s lead for level 0 it would not be wanted yet: it is the
+    # lead given, not the coarse one, that plans level 0.
+    assert all(n.level > 0 for n in tight_needs(in_60, 0.0, SIZE_M, speed, 30.0, K))
+
+
+def test_with_todays_numbers_the_tight_rule_is_todays_rule():
+    ring3 = paging_model.ring_m(K, SIZE_M, 3)
+    for along in range(-20_000, int(ring3) + 30_000, 1500):
+        for across in (0.0, 4000.0, 11_000.0, 20_000.0, 40_000.0):
+            today = needs(along, across, SIZE_M, 200.0, 90.0, WIDE_K)
+            tight = tight_needs(along, across, SIZE_M, 200.0, 90.0, K,
+                                margin=prefetch_corridor.RING_MARGIN, coarse_lead_s=90.0)
+            assert tight == today, (along, across)
+
+
+def test_the_levels_left_for_later():
+    assert deferred_levels((Need(1, 50.0),), (Need(2, 0.0),)) == (1,)
+    assert deferred_levels((Need(3, 0.0), Need(1, 50.0)), (Need(3, 0.0),)) == (1, 2)
+    assert deferred_levels((Need(2, 5.0), Need(0, 60.0)), (Need(2, 5.0), Need(1, 30.0))) == (0,)
+    assert deferred_levels((Need(1, 50.0),), (Need(1, 40.0),)) == ()
+    assert deferred_levels((Need(2, 5.0),), (Need(2, 5.0), Need(0, 60.0))) == ()
+    assert deferred_levels((), (Need(2, 0.0),)) == ()
+
+
+def test_the_tight_switch_is_off_by_default_and_reads_its_numbers(monkeypatch):
+    for name in ("AO_PAGING_TIGHT", "AO_PAGING_TIGHT_MARGIN", "AO_PAGING_TIGHT_LEAD"):
+        monkeypatch.delenv(name, raising=False)
+    assert getortho._paging_tight() is None
+    monkeypatch.setenv("AO_PAGING_TIGHT", "1")
+    assert getortho._paging_tight() == (1.0, 45.0)
+    monkeypatch.setenv("AO_PAGING_TIGHT_MARGIN", "1.03")
+    monkeypatch.setenv("AO_PAGING_TIGHT_LEAD", "60")
+    assert getortho._paging_tight() == (1.03, 60.0)
+    monkeypatch.setenv("AO_PAGING_TIGHT_LEAD", "5")
+    monkeypatch.setenv("AO_PAGING_TIGHT_MARGIN", "wide")
+    assert getortho._paging_tight() == (1.0, 10.0)
+    monkeypatch.setenv("AO_PAGING_TIGHT", "0")
+    assert getortho._paging_tight() is None
+
+
+def _counted(monkeypatch):
+    counted = {}
+
+    def bump(name, n=1):
+        counted[name] = counted.get(name, 0) + n
+
+    monkeypatch.setattr(getortho, "bump", bump)
+    monkeypatch.setattr(
+        getortho, "bump_many", lambda items: [bump(k, n) for k, n in items.items()]
+    )
+    return counted
+
+
+def _followed(flight):
+    return {
+        (tile, level): images
+        for tile, levels in flight.prefetcher._tight_deferred.items()
+        for level, (_when, images) in levels.items()
+    }
+
+
+def _crossing_s(flight, tile, level):
+    """Seconds until the aircraft, flying on, crosses ``level``'s ring of
+    ``tile`` (None: never), with the rings as measured."""
+    along, across = flight.offsets(tile)
+    lat, _lon = paging_model.tile_centre(tile[0], tile[1], tile[3])
+    ring = paging_model.ring_m(K, paging_model.tile_size_m(lat, tile[3]), level)
+    if abs(across) >= ring:
+        return None
+    return (along - math.sqrt(ring * ring - across * across)) / flight.aircraft.spd
+
+
+def test_the_tight_rule_fetches_coarser_now_and_keeps_level_0(tmp_path, monkeypatch):
+    monkeypatch.delenv("AO_PAGING_TIGHT", raising=False)
+    (tmp_path / "off").mkdir()
+    (tmp_path / "on").mkdir()
+    off = _Flight(tmp_path / "off", monkeypatch)
+    off.prefetcher.MIN_CORRIDOR_CHUNKS = 100_000  # the whole plan in one batch
+    off.cycle()
+    monkeypatch.setenv("AO_PAGING_TIGHT", "1")
+    counted = _counted(monkeypatch)
+    on = _Flight(tmp_path / "on", monkeypatch)
+    on.prefetcher.MIN_CORRIDOR_CHUNKS = 100_000
+    on.cycle()
+    sharp_off, sharp_on = set(off.coordinator.plans[0]), set(on.coordinator.plans[0])
+    # Level 0: the rings as measured only take textures away.
+    assert sharp_on and sharp_on <= sharp_off
+    ahead = [
+        tile for tile in on.tiles
+        if (_crossing_s(off, tile, 0) or -1.0) > 50.0 and _crossing_s(off, tile, 0) < 85.0
+    ]
+    assert ahead and all(tile in sharp_on for tile in ahead)
+    # The coarse levels: never finer than today's but beside level 0, and
+    # coarser for some.
+    coarser = 0
+    for tile in on.tiles:
+        if tile in sharp_off:
+            continue
+        assert on.coarse.get(tile, 99) >= off.coarse.get(tile, 99), tile
+        coarser += on.coarse.get(tile, 99) > off.coarse.get(tile, 99)
+    assert coarser >= 5
+    followed = _followed(on)
+    assert followed and counted["paging_tight_deferred_l1"] > 0
+    assert sum(n for k, n in counted.items() if k.startswith("paging_tight_deferred_l")) == len(followed)
+    assert counted["paging_tight_deferred_images"] == sum(followed.values())
+    assert set(followed.values()) <= {getortho._level_images((0, 0, "BI", 16, 16), lv) for lv in range(4)}
+
+
+def test_with_the_tight_switch_off_nothing_is_followed(flight, monkeypatch):
+    monkeypatch.delenv("AO_PAGING_TIGHT", raising=False)
+    counted = _counted(monkeypatch)
+    for _ in range(12):
+        flight.cycle()
+    assert flight.queued
+    assert not flight.prefetcher._tight_deferred
+    assert not [name for name in counted if name.startswith("paging_tight")]
+
+
+def test_a_level_read_before_the_tight_rule_asked_for_it_is_counted(flight, monkeypatch):
+    monkeypatch.setenv("AO_PAGING_TIGHT", "1")
+    counted = _counted(monkeypatch)
+    flight.cycle()
+    followed = _followed(flight)
+    (tile, level), _images = sorted(followed.items())[0]
+    # Read at that level: it and the coarser levels left for later were
+    # all fetched by the read.
+    expected = sum(n for (t, lv), n in followed.items() if t == tile and lv >= level)
+    flight.ledger.note_read(prefetch_ledger.ledger_key(tile[0], tile[1], tile[3]),
+                            level, flight.now)
+    flight.now += prefetch_corridor.PLAN_EVERY_S
+    flight.cycle()
+    assert counted[f"paging_tight_read_first_l{level}"] == 1
+    assert counted["paging_tight_read_first_images"] == expected
+    assert not [lv for lv in flight.prefetcher._tight_deferred.get(tile, {}) if lv >= level]
+
+
+def test_a_level_nobody_asked_for_again_is_counted_saved(flight, monkeypatch):
+    monkeypatch.setenv("AO_PAGING_TIGHT", "1")
+    counted = _counted(monkeypatch)
+    flight.cycle()
+    first = _followed(flight)
+    assert first
+    flight.now += flight.prefetcher.TIGHT_FOLLOW_S + 1.0
+    flight.cycle()
+    # Settled before the new plan, which may leave some for later again.
+    assert counted["paging_tight_saved_images"] == sum(first.values())
+    assert all(
+        when == flight.now - 1.0
+        for levels in flight.prefetcher._tight_deferred.values()
+        for when, _images in levels.values()
+    )
+
+
+def test_a_level_the_tight_rule_asks_for_later_is_let_go(flight, monkeypatch):
+    monkeypatch.setenv("AO_PAGING_TIGHT", "1")
+    counted = _counted(monkeypatch)
+    flight.cycle()
+    first = _followed(flight)
+    for _ in range(60):
+        flight.cycle()
+    let_go = set(first) - set(_followed(flight))
+    assert let_go and counted["paging_tight_wanted_later_images"] > 0
+    assert "paging_tight_read_first_images" not in counted
+    assert "paging_tight_saved_images" not in counted
+    for tile, level in let_go:
+        if level == 0:
+            assert any(tile in plan for plan in flight.coordinator.plans)
+        else:
+            assert flight.coarse.get(tile, 99) <= level
+
+
+def test_every_ring_crossed_was_prefetched_before_under_the_tight_rule(flight, monkeypatch):
+    """As test_every_ring_crossed_was_prefetched_before, with the switch on:
+    the rings as measured and 45 s of lead still put every level X-Plane
+    asks for in a plan before it asks."""
+    monkeypatch.setenv("AO_PAGING_TIGHT", "1")
+    asked = 0
+    for second in range(120):
+        flight.cycle()
+        if second < 30:
+            continue
+        for tile in flight.tiles:
+            along, across = flight.offsets(tile)
+            distance = math.hypot(along, across)
+            lat, _lon = paging_model.tile_centre(tile[0], tile[1], tile[3])
+            size_m = paging_model.tile_size_m(lat, tile[3])
+            for level in range(paging_model.BASE_LEVEL):
+                ring = paging_model.ring_m(K, size_m, level)
+                if not ring - 200.0 < distance <= ring or along < 0:
+                    continue
+                asked += 1
+                planned = any(tile in plan for plan in flight.coordinator.plans)
+                assert (planned if level == 0 else flight.coarse.get(tile, 99) <= level), (
+                    second, level, along, across)
+    assert asked > 50
+
+
+def test_adaptive_lead_keeps_near_deadlines_and_rechecks_level1():
+    early = (Need(2, 0), Need(1, 36), Need(0, 74))
+    def adjust(plan, across, size, speed, turn, k, lead=90):
+        return prefetch_corridor.adaptive_needs(plan, across, size, speed, turn, k, lead)
+
+    # Level 1 can arrive one cycle before the full-detail plan.
+    first = (Need(1, 45),)
+    assert adjust(first, 0, SIZE_M, 125, 0, K) == ((), True)
+    assert adjust(first, 0, SIZE_M, 125, 0, K, 60) == (first, False)
+    assert adjust(first, 0, SIZE_M, 50, 0, K) == (first, False)
+    assert adjust(first, 0, SIZE_M, 125, 1, K) == (first, False)
+    assert adjust(early, 0, SIZE_M, 170, 0, K) == ((early[0], early[2]), True)
+    due = (Need(1, 28), Need(0, 66))
+    assert adjust(due, 0, SIZE_M, 170, 0, K) == (due, False)
+    for speed, across, turn in [(60, 0, 0), (170, -8400, 0), (170, 0, -0.6)]:
+        assert adjust(early, across, SIZE_M, speed, turn, K) == (early[:2], False)
+        soon = (Need(1, 5), Need(0, 43))
+        assert adjust(soon, across, SIZE_M, speed, turn, K) == (soon, False)
+    assert adjust((early[2],), 0, SIZE_M, 100, 1, K) == ((early[2],), False)
+
+
+@pytest.mark.parametrize("built", [False, True])
+def test_adaptive_level1_checks_the_file_again_before_its_deadline(flight, monkeypatch, built):
+    monkeypatch.setenv("AO_PAGING_TIGHT", "1")
+    monkeypatch.setattr(getortho, "dynamic_dds_cache", object())
+    flight.coordinator.whole_tile_enabled = True
+    pf = flight.prefetcher
+    tile = next(iter(flight.tiles))
+    speed = 200.0
+    lat = LAT + 0.2
+    size = paging_model.tile_size_m(lat, tile[3])
+    ahead = paging_model.ring_m(K, size, 1) + speed * 35
+    aircraft = lat - ahead / 111320.0
+    monkeypatch.setattr(pf, "_corridor_tiles", lambda _: {tile: (lat, LON)})
+    finest = [2]
+    monkeypatch.setattr(pf, "_cached_level", lambda *a: finest[0])
+    pf._plan_corridor(aircraft, LON, 0, speed, flight.now)
+    assert tile in pf._level1_recheck
+    assert not pf._corridor_queue
+    assert tile in flight.coordinator.plans[-1]
+    if built:
+        finest[0] = 0
+    pf._plan_corridor(aircraft + speed * 12 / 111320.0, LON, 0, speed, flight.now + 12)
+    assert tile not in pf._level1_recheck
+    assert [level for _, level, _ in pf._corridor_queue] == ([] if built else [1])

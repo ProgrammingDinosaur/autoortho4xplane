@@ -56,6 +56,47 @@ except ImportError:
 
 from .disk_usage import allocated_size
 
+
+_recent_dds = os.environ.get("AO_RECENT_DDS_MB") in ("16", "32")
+
+
+def _forget_tail(file):
+    """Invalidate before an in-place write, including a repair of missing imagery."""
+    from . import AoFast
+    native = AoFast.load()
+    if native is not None:
+        native.forget_tail(file)
+
+
+def _remember_tail(path, writer, data, offsets, total_size, count):
+    """Only contiguous, newly written level 4 through the end, under the store lock."""
+    try:
+        if writer is None or memory_tight() or set(data) != set(range(4, count)):
+            return
+        start = pos = offsets[4][0]
+        parts = []
+        for i in range(4, count):
+            part = data[i]
+            if not isinstance(part, bytes) or offsets[i][0] != pos or len(part) != offsets[i][1]:
+                return
+            parts.append(part)
+            pos += len(part)
+        if pos != total_size:
+            return
+        from . import AoFast
+        native = AoFast.load()
+        if native is None or not native.recent_enabled:
+            return
+        # Windows stamps the final write time on close. Check the identity
+        # against the actual writer before sampling the closed generation.
+        with open(path, "rb") as f:
+            saved = os.fstat(f.fileno())
+            if saved.st_size == total_size and saved.st_ino and os.path.samestat(writer, saved):
+                native.remember_tail(f, start, parts)
+    except Exception:
+        logging.getLogger(__name__).debug("Recent DDS admission skipped", exc_info=True)
+
+
 try:
     import zstandard
     _HAS_ZSTD = True
@@ -128,6 +169,35 @@ class _SizeShim:
         self.dds = self._DDS(total_size)
 
 
+class _QueuedRowTile:
+    """What persisting a queued row needs of its tile, taken when the row is
+    queued. Rows now wait up to ``ROW_PERSIST_GRACE_S``, and a tile closed
+    meanwhile has dropped its DDS (``Tile.close``), from which a new row
+    file's metadata takes the texture's size."""
+
+    class _DDS:
+        def __init__(self, dds):
+            self.width = dds.width
+            self.height = dds.height
+            self.mipMapCount = dds.mipMapCount
+
+    def __init__(self, tile):
+        self.id = getattr(tile, "id", None)
+        self.row = tile.row
+        self.col = tile.col
+        self.maptype = tile.maptype
+        self.tilename_zoom = tile.tilename_zoom
+        self.max_zoom = getattr(tile, "max_zoom", None)
+        self.dds = self._DDS(tile.dds)
+
+    @classmethod
+    def of(cls, tile):
+        try:
+            return cls(tile)
+        except AttributeError:
+            return tile
+
+
 class _DirectInfo(NamedTuple):
     """The parts of an entry's .ddm a direct open needs (see open_direct)."""
 
@@ -144,6 +214,10 @@ class _DirectInfo(NamedTuple):
     dds_size: int
     dds_mtime_ns: int
     no_imagery_chunks: int  # lower-zoom chunks where the provider has none
+    # The levels the entry says it holds (populated_mipmaps), and how many
+    # it has; for live tiles reading levels from the file (held_levels).
+    populated: frozenset = frozenset()
+    mm_count: int = 0
 
 
 def mm0_row_layout(width: int, height: int, fmt) -> Tuple[int, int, int]:
@@ -152,6 +226,20 @@ def mm0_row_layout(width: int, height: int, fmt) -> Tuple[int, int, int]:
     length = max(1, (width * height) >> 4) * block
     rows = max(1, (height + 255) // 256)
     return DDS_HEADER_BYTES, length // rows, rows
+
+
+def level_layout(width: int, height: int, fmt) -> List[Tuple[int, int]]:
+    """(start, length) of every level of a DDS file, as pydds lays them out."""
+    block = 16 if str(fmt).upper() in ("BC3", "DXT5") else 8
+    out = []
+    start = DDS_HEADER_BYTES
+    while width >= 1 and height >= 1:
+        length = max(1, (width * height) >> 4) * block
+        out.append((start, length))
+        start += length
+        width >>= 1
+        height >>= 1
+    return out
 
 
 def _rows_match(raw: bytes, manifests, width: int, height: int, fmt) -> bool:
@@ -173,6 +261,16 @@ def _writes_allowed_default() -> bool:
 # Replaced by getortho with the disk brake's check: new DDS entries are
 # skipped while the cache drive is nearly full.
 writes_allowed = _writes_allowed_default
+
+
+def _memory_tight_default() -> bool:
+    return False
+
+
+# Replaced by getortho with the RAM brake's last state (no new sample): no
+# rows are held in memory past their grace while it is on. Called under the
+# row queue's lock: it must take no lock of the cache's.
+memory_tight = _memory_tight_default
 
 # Current DDM schema version. Bump when the metadata format changes
 # in a backwards-incompatible way.
@@ -199,6 +297,64 @@ REPLACE_WAIT_S = 2.0
 # texture's lock: fewer, shorter tries.
 DDM_REPLACE_RETRY_S = 0.01
 DDM_REPLACE_TRIES = 5
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
+# OrthoStreamXP gap plan, A1: an exact mipmap-0 row waits this long in the
+# queue before it is appended to the texture's .ddm.rows file, and is dropped
+# when the whole texture is stored meanwhile (its file holds the row). On ref1
+# 96 % of complete stores landed within 60 s of the texture's first level-0
+# read, the median 1.2 s, so writing every row at once wrote level 0 twice
+# (9.2 GB). A crash loses at most this much of rows; they are built again from
+# their images. Internal switch AO_ROW_PERSIST_GRACE_S (0: write at once).
+ROW_PERSIST_GRACE_S = _env_seconds("AO_ROW_PERSIST_GRACE_S", 60.0)
+# Write-once rows (OrthoStreamXP gap plan, item 8). When a texture's grace
+# ends while its level 0 is still on its way to the complete store (a job
+# builds the rest of the level, the complete store is queued, or level 0 is
+# whole in a tile X-Plane has open), its rows wait one more grace instead of
+# going to the row file, up to ROW_PERSIST_HOLD_MAX_S after its first row was
+# queued. On ref1 (R3) 605 rows (0.59 GiB) went to row files after their
+# grace and all but 0.07 GiB of them belonged to textures stored whole later,
+# which wrote level 0 a second time. The tile answers (``hold_while``: no
+# locks, it runs under the queue's); a flush, the shutdown and the queue's
+# soft limit write them as before. A crash loses at most this much of rows,
+# built again from their images. Internal switches
+# AO_ROW_HOLD_WHILE_LEVEL0_QUEUED (0: off) and AO_ROW_PERSIST_HOLD_MAX_S.
+ROW_HOLD_WHILE_LEVEL0_QUEUED = _env_flag("AO_ROW_HOLD_WHILE_LEVEL0_QUEUED", True)
+ROW_PERSIST_HOLD_MAX_S = _env_seconds("AO_ROW_PERSIST_HOLD_MAX_S", 300.0)
+# The row queue's memory. Past the soft limit (half of the hard one) the
+# oldest texture's rows are written before their grace ends; past the hard
+# limit a row is not queued (the tile counts it as not persisted).
+PARTIAL_ROW_QUEUE_HARD_BYTES = 512 * 1024 * 1024
+# Textures stored complete in this session: a row queued for one later is
+# dropped at once. Forgotten when the entry goes.
+_COMPLETE_KEYS_MAX = 4096
+# A3: a complete store over a partial uncompressed entry writes only the
+# levels the file lacks, in place. Internal switch AO_DDS_COMPLETE_IN_PLACE.
+COMPLETE_IN_PLACE = _env_flag("AO_DDS_COMPLETE_IN_PLACE", True)
+# Write-once rows, part 2 (OrthoStreamXP gap plan, item 8): a row of an
+# entry whose file the in-place complete store may write into (A3: plain,
+# full size, this zoom, format and compressor, some levels but not level 0)
+# is written at its place in that file instead of a row record, synced, and
+# only then named in the metadata (``partial_mipmaps["0"]["in_file"]``). The
+# complete store later reads such rows back and keeps those equal to its
+# own instead of writing level 0 again. Every row read from the file is
+# checked against its manifest, as row records are. Internal switch
+# AO_DDS_ROWS_IN_PLACE.
+ROWS_IN_PLACE = _env_flag("AO_DDS_ROWS_IN_PLACE", True)
 _SUPPORTED_DDM_VERSIONS = frozenset((DDM_VERSION,))
 
 # A row record is deliberately endian-explicit and contains no native-sized
@@ -342,8 +498,12 @@ class DynamicDDSCache:
         *,
         cleanup_source_jpegs_after_store: bool = False,
         maintenance_workers: int = 2,
-        partial_row_queue_bytes: int = 16 * 1024 * 1024,
+        partial_row_queue_bytes: int = PARTIAL_ROW_QUEUE_HARD_BYTES,
         partial_row_shutdown_timeout: float = 2.0,
+        partial_row_queue_soft_bytes: Optional[int] = None,
+        partial_row_grace_s: Optional[float] = None,
+        partial_row_hold_max_s: Optional[float] = None,
+        partial_row_hold_queue_bytes: Optional[int] = None,
     ):
         """
         Args:
@@ -352,6 +512,19 @@ class DynamicDDSCache:
                          DDM metadata, and partial-row sidecars.
                          Set to 0 for unlimited cache size.
             enabled: Master enable flag. When False, all methods are no-ops.
+            partial_row_queue_bytes: Rows queued for persistence past this
+                         many bytes are refused (the hard limit).
+            partial_row_queue_soft_bytes: Past this many queued bytes rows
+                         are written before their grace ends (default: half
+                         the hard limit).
+            partial_row_grace_s: How long a queued row waits for its
+                         texture's complete store (``ROW_PERSIST_GRACE_S``).
+            partial_row_hold_max_s: How long after a texture's first queued
+                         row its rows may still be held while its level 0
+                         is on its way (``ROW_PERSIST_HOLD_MAX_S``).
+            partial_row_hold_queue_bytes: Above this many queued bytes no
+                         rows are held past their grace (default: half the
+                         soft limit).
         """
         self._cache_dir = cache_dir
         self._dds_root = os.path.join(cache_dir, "dds_cache")
@@ -371,10 +544,51 @@ class DynamicDDSCache:
         self._maintenance_lock = threading.Lock()
         self._incremental_pending_lock = threading.Lock()
         self._incremental_pending_bytes = 0
+        self._snapshot_bytes = 0
+        self._trace_snapshots = os.environ.get("AO_LATE_READ_TRACE", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
         self._closed = False
         self._scan_complete = threading.Event()
         self._partial_row_queue_limit = max(0, int(partial_row_queue_bytes))
+        self._partial_row_queue_soft = (
+            self._partial_row_queue_limit // 2
+            if partial_row_queue_soft_bytes is None
+            else max(0, int(partial_row_queue_soft_bytes))
+        )
+        self._partial_row_grace = max(0.0, float(
+            ROW_PERSIST_GRACE_S if partial_row_grace_s is None
+            else partial_row_grace_s
+        ))
+        self._partial_row_hold_max = max(0.0, float(
+            ROW_PERSIST_HOLD_MAX_S if partial_row_hold_max_s is None
+            else partial_row_hold_max_s
+        ))
+        self._partial_row_hold_bytes = (
+            self._partial_row_queue_soft // 2
+            if partial_row_hold_queue_bytes is None
+            else max(0, int(partial_row_hold_queue_bytes))
+        )
+        # Graces a texture's rows were held for (write-once rows), and the
+        # counters of those holds waiting for the worker to send them.
+        self._partial_row_held = 0
+        self._partial_row_hold_counts: Dict[str, int] = {}
+        # Queue keys whose complete store failed or was refused in this
+        # session: never held again (their tile still says level 0 is on
+        # its way), and those whose held rows are written next.
+        self._partial_row_no_hold: OrderedDict = OrderedDict()
+        self._partial_row_released: OrderedDict = OrderedDict()
+        # The grace's clock (tests replace it).
+        self._partial_row_clock = time.monotonic
+        # Callers of flush_partial_rows waiting: the worker skips the grace.
+        self._partial_row_flushers = 0
+        self._partial_row_queue_peak = 0
+        self._partial_row_superseded = 0
+        # Keys (as _tile_key) of textures stored complete in this session.
+        self._complete_keys: OrderedDict = OrderedDict()
         self._partial_row_shutdown_timeout = max(0.0, partial_row_shutdown_timeout)
+        # key -> {"tile", "rows", "since"}; keys in the order they were first
+        # queued, so the first is the one whose grace ends first.
         self._partial_row_queue = {}
         self._partial_row_queue_bytes = 0
         self._partial_row_condition = threading.Condition()
@@ -446,6 +660,11 @@ class DynamicDDSCache:
         # sidecar: half a millisecond of Python per open.
         self._direct_memo: OrderedDict = OrderedDict()
         self._direct_memo_lock = threading.Lock()
+        # dds path -> {(size, mtime_ns) after a level-0 row written into the
+        # file: the (size, mtime_ns) before the row writes that led to it}.
+        # read_levels takes such a write for no change to levels 1 and up
+        # (they are outside level 0's range). Guarded by _direct_memo_lock.
+        self._row_write_sigs: OrderedDict = OrderedDict()
 
         if self._enabled:
             os.makedirs(self._dds_root, exist_ok=True)
@@ -592,6 +811,7 @@ class DynamicDDSCache:
     ) -> int:
         """Delete one entry and keep both accounting layers synchronized."""
         self._tell("entry_gone", key)
+        self._forget_complete_key(key)
         with self._lock:
             tracked = self._entries.pop(key, None)
             if tracked is not None:
@@ -656,14 +876,17 @@ class DynamicDDSCache:
         mm0_missing_indices=None,
         mm0_fallback_indices=None,
         mm0_manifest=None,
+        on_stored=None,
     ) -> bool:
-        """Transfer a DDS snapshot to the maintenance pool without blocking."""
+        """Transfer a DDS snapshot to the maintenance pool without blocking.
+
+        ``on_stored()`` runs on the pool once the store has landed, never
+        after a failed one (see ``stored_callbacks``)."""
         try:
             snapshot = bytes(dds_bytes)
         except (TypeError, ValueError):
             return False
-        return self._submit_maintenance(
-            self.store,
+        args = (
             tile_id,
             max_zoom,
             snapshot,
@@ -672,6 +895,47 @@ class DynamicDDSCache:
             mm0_fallback_indices,
             mm0_manifest,
         )
+        if self._trace_snapshots:
+            size = len(snapshot)
+
+            def release():
+                with self._incremental_pending_lock:
+                    self._snapshot_bytes -= size
+
+            def measured_store():
+                try:
+                    if self.store(*args) and on_stored is not None:
+                        self._run_stored_callback(on_stored, tile_id)
+                finally:
+                    release()
+
+            with self._incremental_pending_lock:
+                self._snapshot_bytes += size
+            if self._submit_maintenance(measured_store):
+                return True
+            release()
+            return False
+
+        if on_stored is None:
+            return self._submit_maintenance(self.store, *args)
+
+        def run():
+            if self.store(*args):
+                self._run_stored_callback(on_stored, tile_id)
+
+        return self._submit_maintenance(run)
+
+    # The stores below take ``on_stored``: callers may pass it.
+    stored_callbacks = True
+    # enqueue_partial_row takes ``hold_while`` (write-once rows).
+    row_holds = True
+
+    @staticmethod
+    def _run_stored_callback(on_stored, tile_id) -> None:
+        try:
+            on_stored()
+        except Exception as exc:
+            log.debug(f"DDS cache store callback for {tile_id} failed: {exc}")
 
     def enqueue_incremental(self, tile_id: str, max_zoom: int,
                             row: int, col: int, maptype: str,
@@ -679,8 +943,12 @@ class DynamicDDSCache:
                             header_bytes: bytes, total_size: int,
                             width: int, height: int, mm_count: int,
                             mipmap_data: dict,
-                            mipmap_offsets: dict) -> bool:
+                            mipmap_offsets: dict,
+                            on_stored=None) -> bool:
         """``store_incremental`` on the maintenance pool.
+
+        ``on_stored()`` runs once the levels have landed (or were saved
+        already), never after a failed store.
 
         The level store reads, merges and compresses the whole texture
         file; on the read that completed the level that was time X-Plane
@@ -706,10 +974,12 @@ class DynamicDDSCache:
         if queued:
             def run():
                 try:
-                    self.store_incremental(*args)
+                    stored = self.store_incremental(*args)
                 finally:
                     with self._incremental_pending_lock:
                         self._incremental_pending_bytes -= size
+                if stored and on_stored is not None:
+                    self._run_stored_callback(on_stored, tile_id)
 
             if self._submit_maintenance(run):
                 self._bump("dds_cache_incremental_queued")
@@ -717,7 +987,10 @@ class DynamicDDSCache:
             with self._incremental_pending_lock:
                 self._incremental_pending_bytes -= size
         self._bump("dds_cache_incremental_inline")
-        return self.store_incremental(*args)
+        stored = self.store_incremental(*args)
+        if stored and on_stored is not None:
+            self._run_stored_callback(on_stored, tile_id)
+        return stored
 
     # ------------------------------------------------------------------
     # Path helpers
@@ -858,6 +1131,14 @@ class DynamicDDSCache:
                 return False
             if any(not isinstance(revision, int) or revision < 0
                    for revision in revisions.values()):
+                return False
+            # Rows written into the entry's file (ROWS_IN_PLACE): covered
+            # rows, each named once.
+            in_file = entry.get("in_file", [])
+            if (not isinstance(in_file, list)
+                    or any(not isinstance(row, int) for row in in_file)
+                    or len(set(in_file)) != len(in_file)
+                    or not set(in_file) <= set(covered)):
                 return False
             if int(mipmap) in populated:
                 return False
@@ -1386,15 +1667,23 @@ class DynamicDDSCache:
             return None
 
     @staticmethod
-    def _read_row_records(records_path: str) -> dict:
-        """Read valid records, retaining only the newest revision for each row."""
+    def _read_row_records(records_path: str, wanted=None) -> dict:
+        """Read valid records, retaining only the newest revision for each row.
+
+        With ``wanted`` (a set of rows), the records of other rows are
+        skipped by their header: neither read nor hashed (OrthoStreamXP gap
+        plan, A2). STATS ``partial_rows_read_calls``, ``partial_rows_read_bytes``
+        (headers and data read) and ``partial_rows_read_skipped_bytes``.
+        """
         rows = {}
+        read = skipped = 0
         try:
             with open(records_path, "rb") as records:
                 while True:
                     header = records.read(_ROW_RECORD_HEADER.size)
                     if not header:
                         break
+                    read += len(header)
                     if len(header) != _ROW_RECORD_HEADER.size:
                         break
                     magic, schema, row, revision, length, checksum = (
@@ -1402,7 +1691,12 @@ class DynamicDDSCache:
                     if (magic != _ROW_RECORD_MAGIC or schema != _ROW_RECORD_SCHEMA or
                             length > _MAX_ROW_RECORD_SIZE):
                         break
+                    if wanted is not None and row not in wanted:
+                        records.seek(length, os.SEEK_CUR)
+                        skipped += length
+                        continue
                     data = records.read(length)
+                    read += len(data)
                     if len(data) != length:
                         break
                     if hashlib.sha256(data).digest() != checksum:
@@ -1412,6 +1706,11 @@ class DynamicDDSCache:
                         rows[row] = (revision, data)
         except (FileNotFoundError, OSError):
             pass
+        DynamicDDSCache._bump("partial_rows_read_calls")
+        if read:
+            DynamicDDSCache._bump("partial_rows_read_bytes", read)
+        if skipped:
+            DynamicDDSCache._bump("partial_rows_read_skipped_bytes", skipped)
         return rows
 
     @staticmethod
@@ -1429,6 +1728,184 @@ class DynamicDDSCache:
             os.fsync(records.fileno())
         DynamicDDSCache._count_write("rows", len(header) + len(data), fsyncs=1)
 
+    @staticmethod
+    def _rows_in_file(meta) -> set:
+        """Rows of mipmap 0 the metadata names in the entry's own file."""
+        try:
+            entry = (meta.get("partial_mipmaps") or {}).get("0") or {}
+            return {int(row) for row in entry.get("in_file") or ()}
+        except (AttributeError, TypeError, ValueError):
+            return set()
+
+    @staticmethod
+    def _mm0_rows_in_file_layout(meta):
+        """(start, row bytes, rows, file size) of mipmap 0's rows in the
+        entry's file, from its metadata; None when it cannot be told."""
+        try:
+            width, height = int(meta["w"]), int(meta["h"])
+            count, fmt = int(meta["mm"]), meta["fmt"]
+        except (KeyError, TypeError, ValueError):
+            return None
+        levels = level_layout(width, height, fmt)
+        if not 0 < count <= len(levels):
+            return None
+        start, row_bytes, rows = mm0_row_layout(width, height, fmt)
+        if row_bytes <= 0 or row_bytes * rows != levels[0][1] or start != levels[0][0]:
+            return None
+        return start, row_bytes, rows, levels[count - 1][0] + levels[count - 1][1]
+
+    def _row_in_place_offset(self, meta, max_zoom, dds_path, row_index,
+                             row_len, total) -> Optional[int]:
+        """Where a row goes in the entry's file instead of a row record
+        (``ROWS_IN_PLACE``), or None: the entry is one the in-place complete
+        store writes into (``_in_place_eligible``: plain, of this zoom,
+        format and compressor, full size, some levels and not level 0, not
+        being healed), and the row is one of its rows."""
+        if not ROWS_IN_PLACE or not COMPLETE_IN_PLACE or self._compression != "none":
+            return None
+        if (not meta or meta.get("v") != DDM_VERSION
+                or meta.get("max_zl") != max_zoom
+                or meta.get("disk_compression", "none") != "none"
+                or meta.get("needs_healing")):
+            return None
+        populated = meta.get("populated_mipmaps") or []
+        if not populated or 0 in populated:
+            return None
+        dds_format, compressor = self._get_format_and_compressor()
+        if meta.get("fmt") != dds_format or meta.get("comp") != compressor:
+            return None
+        layout = self._mm0_rows_in_file_layout(meta)
+        if layout is None:
+            return None
+        start, row_bytes, rows, size = layout
+        if rows != total or row_len != row_bytes:
+            return None
+        try:
+            if os.path.getsize(dds_path) != size:
+                return None
+        except OSError:
+            return None
+        return start + row_index * row_bytes
+
+    @staticmethod
+    def _write_row_in_file(dds_path: str, offset: int, data: bytes):
+        """A row written at its place in the entry's file (``ROWS_IN_PLACE``).
+
+        Synced before the caller's metadata names it, the order of A3 and
+        of row records: until then the metadata names no row there, or an
+        older revision whose checksum the new bytes do not match, so a crash
+        midway leaves a row that is refused and built again.
+
+        Returns the file's ``(size, mtime_ns)`` before and after the write,
+        for ``_note_row_write``."""
+        with open(dds_path, "r+b") as f:
+            before = os.fstat(f.fileno())
+            f.seek(offset)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            after = os.fstat(f.fileno())
+        # Counted with the row records (scorecard's texture writes).
+        DynamicDDSCache._count_write("rows", len(data), fsyncs=1)
+        DynamicDDSCache._bump("partial_rows_written_in_place")
+        DynamicDDSCache._bump("partial_rows_written_in_place_bytes", len(data))
+        return ((before.st_size, before.st_mtime_ns),
+                (after.st_size, after.st_mtime_ns))
+
+    # Signatures kept per file, and files, for read_levels (_row_write_sigs).
+    _ROW_WRITE_SIGS_PER_FILE = 64
+    _ROW_WRITE_SIGS_FILES = 4096
+
+    def _note_row_write(self, dds_path: str, sigs) -> None:
+        """Remember that the file's change from ``sigs[0]`` to ``sigs[1]``
+        was a level-0 row written in place, under the texture's lock; a run
+        of them leads back to the signature before the first."""
+        try:
+            before, after = sigs
+        except (TypeError, ValueError):
+            return
+        if before[0] != after[0]:
+            return  # the size changed: not a row write alone
+        with self._direct_memo_lock:
+            known = self._row_write_sigs.get(dds_path)
+            if known is None:
+                known = self._row_write_sigs[dds_path] = {}
+            else:
+                self._row_write_sigs.move_to_end(dds_path)
+            base = known.get(before, before)
+            known.pop(after, None)
+            known[after] = base
+            while len(known) > self._ROW_WRITE_SIGS_PER_FILE:
+                del known[next(iter(known))]
+            while len(self._row_write_sigs) > self._ROW_WRITE_SIGS_FILES:
+                self._row_write_sigs.popitem(last=False)
+
+    def _levels_sig(self, dds_path: str, sig):
+        """``sig`` ((size, mtime_ns) of the file) with the level-0 row writes
+        since the last other change taken out (``_note_row_write``)."""
+        with self._direct_memo_lock:
+            known = self._row_write_sigs.get(dds_path)
+            return known.get(sig, sig) if known else sig
+
+    def _levels_changed(self, dds_path: str, was, now) -> bool:
+        """Whether the file's levels above 0 may have changed from ``was``
+        to ``now`` (each (size, mtime_ns)): any change but level-0 rows
+        written in place by this process."""
+        if was == now:
+            return False
+        if self._levels_sig(dds_path, was) == self._levels_sig(dds_path, now):
+            self._bump("dds_file_level_row_writes_passed")
+            return False
+        return True
+
+    @staticmethod
+    def _read_rows_in_file(dds_path: str, rows, start: int, row_bytes: int) -> dict:
+        """The bytes at the places of ``rows`` in the entry's file, unchecked.
+        STATS ``partial_rows_in_file_read_calls`` and ``_bytes``."""
+        out = {}
+        read = 0
+        try:
+            with open(dds_path, "rb") as f:
+                for row in sorted(rows):
+                    f.seek(start + row * row_bytes)
+                    data = f.read(row_bytes)
+                    read += len(data)
+                    if len(data) == row_bytes:
+                        out[row] = data
+        except OSError:
+            pass
+        DynamicDDSCache._bump("partial_rows_in_file_read_calls")
+        if read:
+            DynamicDDSCache._bump("partial_rows_in_file_read_bytes", read)
+        return out
+
+    @staticmethod
+    def _drop_rows_in_file(meta) -> int:
+        """Forget the rows ``meta`` names in the entry's file: the file no
+        longer holds them where they were written (a new file, or one
+        stored compressed). They are built again. Returns how many."""
+        try:
+            partial = meta.get("partial_mipmaps") or {}
+            entry = partial.get("0")
+            if not isinstance(entry, dict):
+                return 0
+            gone = {int(row) for row in entry.pop("in_file", None) or ()}
+        except (AttributeError, TypeError, ValueError):
+            return 0
+        if not gone:
+            return 0
+        entry["covered"] = [row for row in entry.get("covered", []) if row not in gone]
+        entry["degraded"] = [row for row in entry.get("degraded", []) if row not in gone]
+        revisions = entry.get("row_revisions") or {}
+        manifest_rows = (meta.get("mm0_manifest") or {}).get("rows") or {}
+        for row in gone:
+            revisions.pop(str(row), None)
+            manifest_rows.pop(str(row), None)
+        if not entry["covered"]:
+            del partial["0"]
+        DynamicDDSCache._bump("partial_rows_in_file_dropped", len(gone))
+        return len(gone)
+
     def _new_partial_ddm(self, tile, max_zoom: int) -> dict:
         dds_format, compressor = self._get_format_and_compressor()
         dds_ref = getattr(tile, "dds", None)
@@ -1442,7 +1919,8 @@ class DynamicDDSCache:
                            *, manifest: Optional[RowBuildManifest] = None,
                            degraded: bool = False,
                            revision: Optional[int] = None,
-                           provenance: Optional[bytes] = None) -> bool:
+                           provenance: Optional[bytes] = None,
+                           fill_missing_only: bool = False) -> bool:
         """Append one exact mipmap-zero row and atomically expose its manifest.
 
         ``total`` is the number of chunk rows in mipmap 0.  A row becomes
@@ -1476,11 +1954,32 @@ class DynamicDDSCache:
             os.makedirs(os.path.dirname(ddm_path), exist_ok=True)
             with self._tile_file_lock(ddm_path):
                 meta = self._read_ddm(ddm_path)
+                if fill_missing_only:
+                    # A delayed probe has no live tile lease. Under the same
+                    # lock as the write, require the original layout and a
+                    # still empty row. Never recreate an evicted entry.
+                    partial = (meta or {}).get("partial_mipmaps", {}).get("0")
+                    mm0 = (meta or {}).get("mm0_manifest", {})
+                    if (not partial or partial.get("total") != total
+                            or row_index in partial.get("covered", ())
+                            or str(row_index) in mm0.get("rows", {})
+                            or mm0.get("target_zoom") != max_zoom
+                            or meta.get("map") != tile.maptype
+                            or meta.get("tile_col") != tile.col or meta.get("tile_row") != tile.row
+                            or meta.get("zl") != tile.tilename_zoom
+                            or self._row_in_place_offset(
+                                meta, max_zoom, dds_path, row_index, len(row_data), total,
+                            ) is None):
+                        return False
                 if meta is None:
                     meta = self._new_partial_ddm(tile, max_zoom)
                 elif meta.get("v") != DDM_VERSION or 0 in meta.get(
                         "populated_mipmaps", []):
                     return False
+                # Metadata naming levels, or rows in the file, describes the
+                # texture's file (a rows-only entry has none by design).
+                needs_file = bool(meta.get("populated_mipmaps")) or bool(
+                    self._rows_in_file(meta))
 
                 partial = meta.setdefault("partial_mipmaps", {})
                 entry = partial.get("0")
@@ -1506,8 +2005,23 @@ class DynamicDDSCache:
                 if row_revision < entry["row_revisions"].get(str(row_index), -1):
                     return True
 
-                self._append_row_record(
-                    records_path, row_index, row_revision, row_data)
+                # Into the entry's file where the complete store will write
+                # it anyway (ROWS_IN_PLACE), else a row record.
+                offset = self._row_in_place_offset(
+                    meta, max_zoom, dds_path, row_index, len(row_data), total)
+                in_file = self._rows_in_file(meta)
+                if offset is not None:
+                    self._note_row_write(
+                        dds_path, self._write_row_in_file(dds_path, offset, row_data))
+                    in_file.add(row_index)
+                else:
+                    self._append_row_record(
+                        records_path, row_index, row_revision, row_data)
+                    in_file.discard(row_index)
+                if in_file:
+                    entry["in_file"] = sorted(in_file)
+                else:
+                    entry.pop("in_file", None)
                 covered = set(entry["covered"])
                 covered.add(row_index)
                 entry["covered"] = sorted(covered)
@@ -1534,6 +2048,9 @@ class DynamicDDSCache:
                 if meta.get("mipmaps"):
                     meta["mipmaps"][0]["complete"] = False
                 self._write_ddm(ddm_path, meta)
+                if needs_file and self._entry_gone_under_write(dds_path, ddm_path):
+                    self._bump("partial_rows_entry_gone_while_written")
+                    return False
             key = self._tile_key(tile_id, max_zoom)
             self._record_store(
                 key,
@@ -1546,39 +2063,108 @@ class DynamicDDSCache:
             log.debug("DDS partial-row append failed for %s: %s", tile_id, exc)
             return False
 
-    def load_partial_rows(self, tile_id: str, max_zoom: int, tile) -> dict:
-        """Return DDM-referenced mipmap-0 partial rows keyed by chunk-row."""
+    def load_partial_rows(self, tile_id: str, max_zoom: int, tile,
+                          rows=None, manifests_out: Optional[dict] = None) -> dict:
+        """Return DDM-referenced mipmap-0 partial rows keyed by chunk-row.
+
+        ``rows``, when given, are the rows the caller lacks: only their
+        records are read (A2). Rows still waiting in the persistence queue
+        (A1) are returned too, newest revision first; their manifests, which
+        the file's metadata does not hold yet, go into ``manifests_out``.
+        """
         if not self._enabled:
             return {}
+        wanted = None if rows is None else {int(row) for row in rows}
+        loaded = {}
+        revisions = {}
         try:
-            _, ddm_path = self._paths_for(
+            dds_path, ddm_path = self._paths_for(
                 tile.row, tile.col, tile.maptype, tile.tilename_zoom, max_zoom)
             meta = self._read_ddm(ddm_path)
-            if meta is None or meta.get("v") != DDM_VERSION:
-                return {}
-            entry = meta.get("partial_mipmaps", {}).get("0")
-            if entry is None:
-                return {}
-            records = self._read_row_records(self._row_records_path(ddm_path))
-            referenced = entry["row_revisions"]
-            manifests = manifests_from_dict(
-                meta["mm0_manifest"],
-                tile_id=tile_id,
-            )
-            loaded = {}
-            for row, record in records.items():
-                manifest = manifests.get(row)
-                if (
-                    str(row) in referenced
-                    and referenced[str(row)] == record[0]
-                    and manifest is not None
-                    and manifest.is_exact
-                    and manifest.validate_data(record[1])
-                ):
-                    loaded[row] = record[1]
-            return loaded
+            entry = None
+            if meta is not None and meta.get("v") == DDM_VERSION:
+                entry = meta.get("partial_mipmaps", {}).get("0")
+            if entry is not None:
+                # Rows written into the entry's file (ROWS_IN_PLACE) are read
+                # from it, the others from the row records.
+                in_file = self._rows_in_file(meta)
+                if wanted is not None:
+                    in_file &= wanted
+                from_file = {}
+                if in_file:
+                    layout = self._mm0_rows_in_file_layout(meta)
+                    if (layout is not None
+                            and meta.get("disk_compression", "none") == "none"):
+                        from_file = self._read_rows_in_file(
+                            dds_path, in_file, layout[0], layout[1])
+                    # The covered rows not in the file are in the records.
+                    covered = {int(row) for row in entry.get("covered") or ()}
+                    record_rows = (
+                        covered if wanted is None else covered & wanted
+                    ) - in_file
+                else:
+                    record_rows = wanted
+                records = {}
+                if record_rows is None or record_rows:
+                    records = self._read_row_records(
+                        self._row_records_path(ddm_path), record_rows)
+                referenced = entry["row_revisions"]
+                for row, data in from_file.items():
+                    if str(row) in referenced:
+                        records[row] = (referenced[str(row)], data)
+                manifests = manifests_from_dict(
+                    meta["mm0_manifest"],
+                    tile_id=tile_id,
+                )
+                for row, record in records.items():
+                    manifest = manifests.get(row)
+                    if (
+                        str(row) in referenced
+                        and referenced[str(row)] == record[0]
+                        and manifest is not None
+                        and manifest.is_exact
+                        and manifest.validate_data(record[1])
+                    ):
+                        loaded[row] = record[1]
+                        revisions[row] = record[0]
+                if from_file:
+                    good = sum(1 for row in from_file if row in loaded)
+                    if good:
+                        self._bump("partial_rows_loaded_in_file", good)
+                    if good < len(from_file):
+                        # Torn by a crash, or the file was written since:
+                        # built again.
+                        self._bump("partial_rows_in_file_refused", len(from_file) - good)
         except (OSError, ValueError, TypeError):
-            return {}
+            loaded, revisions = {}, {}
+        try:
+            self._merge_queued_rows(
+                tile_id, max_zoom, tile, wanted, loaded, revisions, manifests_out)
+        except Exception as exc:
+            log.debug("Queued partial rows not merged for %s: %s", tile_id, exc)
+        return loaded
+
+    def _merge_queued_rows(self, tile_id, max_zoom, tile, wanted, loaded,
+                           revisions, manifests_out) -> None:
+        """Add the rows of this texture still in the persistence queue."""
+        key = (tile_id, max_zoom, tile.row, tile.col, tile.maptype,
+               tile.tilename_zoom)
+        with self._partial_row_condition:
+            pending = self._partial_row_queue.get(key)
+            items = list(pending["rows"].items()) if pending else ()
+        merged = 0
+        for row, item in items:
+            if wanted is not None and row not in wanted:
+                continue
+            manifest = item["manifest"]
+            if manifest.build_generation < revisions.get(row, -1):
+                continue
+            loaded[row] = item["data"]
+            if manifests_out is not None:
+                manifests_out[row] = manifest
+            merged += 1
+        if merged:
+            self._bump("partial_rows_loaded_from_queue", merged)
 
     def enqueue_partial_row(self, tile_id: str, max_zoom: int, tile,
                             row_index: int, data: bytes, total: int,
@@ -1586,8 +2172,16 @@ class DynamicDDSCache:
                             degraded: bool = False,
                             revision: Optional[int] = None,
                             provenance: Optional[bytes] = None,
-                            completion_callback=None) -> bool:
-        """Queue a row for non-blocking, coalesced background persistence."""
+                            completion_callback=None,
+                            hold_while=None) -> bool:
+        """Queue a row for non-blocking, coalesced background persistence.
+
+        ``hold_while()``: whether the texture's level 0 is still on its way
+        to the complete store; while it says so, the texture's rows wait
+        beyond their grace (``ROW_HOLD_WHILE_LEVEL0_QUEUED``). It is called
+        under the queue's lock and must take none of its own. The latest
+        row's answers for the whole texture.
+        """
         if not self._enabled or self._partial_row_queue_limit <= 0:
             return False
         try:
@@ -1605,45 +2199,242 @@ class DynamicDDSCache:
             return False
         key = (tile_id, max_zoom, tile.row, tile.col, tile.maptype,
                tile.tilename_zoom)
+        complete_key = self._tile_key(tile_id, max_zoom)
+        full = False
         with self._partial_row_condition:
             if self._partial_row_stop or self._closed:
                 return False
-            pending = self._partial_row_queue.setdefault(
-                key, {"tile": tile, "rows": {}})
-            old = pending["rows"].get(row_index)
-            queued_bytes = self._partial_row_queue_bytes - (
-                len(old["data"]) if old is not None else 0)
-            if queued_bytes + len(row_data) > self._partial_row_queue_limit:
-                self._partial_row_dropped += 1
-                if not pending["rows"]:
-                    self._partial_row_queue.pop(key, None)
-                return False
-            if old is not None:
-                self._partial_row_coalesced += 1
-            pending["rows"][row_index] = {
-                "data": row_data, "total": total, "manifest": manifest,
-                "completion_callback": completion_callback,
-                # When the row was first built: until it is persisted, no
-                # file can serve it (a newer revision keeps the first time).
-                "queued": old["queued"] if old is not None else time.monotonic(),
-            }
-            self._partial_row_queue_bytes = queued_bytes + len(row_data)
-            self._partial_row_condition.notify()
+            superseded = complete_key in self._complete_keys
+            if superseded:
+                self._partial_row_superseded += 1
+            else:
+                pending = self._partial_row_queue.get(key)
+                old = pending["rows"].get(row_index) if pending else None
+                queued_bytes = self._partial_row_queue_bytes - (
+                    len(old["data"]) if old is not None else 0)
+                full = queued_bytes + len(row_data) > self._partial_row_queue_limit
+                if full:
+                    self._partial_row_dropped += 1
+                else:
+                    if pending is None:
+                        # Keys are added in the order their grace ends.
+                        since = self._partial_row_clock()
+                        pending = self._partial_row_queue[key] = {
+                            "tile": _QueuedRowTile.of(tile), "rows": {},
+                            "since": since,
+                            # When its first row was queued: a hold ends
+                            # ROW_PERSIST_HOLD_MAX_S after it.
+                            "first": since,
+                            "hold": None,
+                            "held": 0,
+                        }
+                    if hold_while is not None:
+                        pending["hold"] = hold_while
+                    if old is not None:
+                        self._partial_row_coalesced += 1
+                    pending["rows"][row_index] = {
+                        "data": row_data, "total": total, "manifest": manifest,
+                        "completion_callback": completion_callback,
+                        # When the row was first built: until it is persisted, no
+                        # file can serve it (a newer revision keeps the first time).
+                        "queued": old["queued"] if old is not None else time.monotonic(),
+                    }
+                    self._partial_row_queue_bytes = queued_bytes + len(row_data)
+                    self._partial_row_queue_peak = max(
+                        self._partial_row_queue_peak, self._partial_row_queue_bytes)
+                    # notify_all: flush_partial_rows waits on this condition too.
+                    self._partial_row_condition.notify_all()
+        if superseded:
+            # Stored complete in this session: its file holds the row.
+            self._bump("partial_rows_superseded")
+            self._bump("partial_rows_superseded_bytes", len(row_data))
+            self._call_row_callback(completion_callback, True, row_index)
+            return True
+        if full:
+            self._bump("partial_rows_dropped_full")
+            return False
         return True
+
+    @staticmethod
+    def _call_row_callback(callback, success: bool, row_index: int) -> None:
+        if callback is None:
+            return
+        try:
+            callback(success, row_index)
+        except Exception:
+            log.exception("Partial-row completion callback failed")
+
+    def _take_due_rows_locked(self):
+        """``(key, pending, reason)`` of the texture whose rows are written
+        now, or None. The caller holds the queue's condition.
+
+        The first key is the oldest: keys are added in the order their grace
+        ends, and a key held for another grace goes to the end. Its rows go
+        when a flush or shutdown waits (``on_flush``), when their grace has
+        ended (``after_grace``; ``after_hold`` when they were held for one
+        more grace at least once), or when the queue holds its soft limit or
+        more (``early_pressure``). A texture whose grace ended while its
+        level 0 is on its way is held instead (``_hold_rows_locked``). Held
+        rows whose complete store failed go first (``hold_released``), and
+        on a flush or shutdown the held rows go before the others.
+        """
+        queue = self._partial_row_queue
+        released = self._partial_row_released
+        while released:
+            # Held rows whose complete store failed: written now.
+            key, _ = released.popitem(last=False)
+            pending = queue.pop(key, None)
+            if pending is not None:
+                self._partial_row_queue_bytes -= sum(
+                    len(item["data"]) for item in pending["rows"].values())
+                return key, pending, "hold_released"
+        looked = 0
+        while queue and looked <= len(queue):
+            looked += 1
+            key = next(iter(queue))
+            pending = queue[key]
+            if self._partial_row_stop or self._partial_row_flushers:
+                # Held rows first: they have waited longest, and a shutdown
+                # may end before the queue is empty.
+                for queued_key, queued in queue.items():
+                    if queued.get("held"):
+                        key, pending = queued_key, queued
+                        break
+                reason = "on_flush"
+            elif self._partial_row_clock() >= pending["since"] + self._partial_row_grace:
+                if self._hold_rows_locked(key, pending):
+                    # One more grace, at the end of the queue.
+                    del queue[key]
+                    pending["since"] = self._partial_row_clock()
+                    queue[key] = pending
+                    continue
+                reason = "after_hold" if pending.get("held") else "after_grace"
+            elif self._partial_row_queue_bytes >= self._partial_row_queue_soft:
+                reason = "early_pressure"
+            else:
+                return None
+            del queue[key]
+            self._partial_row_queue_bytes -= sum(
+                len(item["data"]) for item in pending["rows"].values())
+            return key, pending, reason
+        return None
+
+    def _hold_rows_locked(self, key, pending) -> bool:
+        """Whether a texture whose grace ended keeps its rows queued for one
+        more grace: its level 0 is on its way to the complete store, which
+        will hold them (write-once rows, ``ROW_HOLD_WHILE_LEVEL0_QUEUED``).
+
+        Not with the switch off or no grace, without the tile's answer
+        (``hold_while``), at the queue's soft limit, nor past
+        ``ROW_PERSIST_HOLD_MAX_S`` after the texture's first row. Nor, when
+        the tile says to hold (counted as ``partial_rows_hold_refused_*``):
+        above half the soft limit (``_partial_row_hold_bytes``), while the
+        RAM brake is on (``memory_tight``), or once the texture's complete
+        store failed or was refused (``_release_held_rows``). The caller
+        holds the queue's condition; the counters wait in
+        ``_partial_row_hold_counts`` for the worker.
+        """
+        hold = pending.get("hold")
+        if (
+            hold is None
+            or not ROW_HOLD_WHILE_LEVEL0_QUEUED
+            or self._partial_row_grace <= 0
+            or self._partial_row_queue_bytes >= self._partial_row_queue_soft
+        ):
+            return False
+        counts = self._partial_row_hold_counts
+        first = pending.get("first", pending["since"])
+        if self._partial_row_clock() - first >= self._partial_row_hold_max:
+            if pending.get("held"):
+                counts["partial_rows_hold_cap_reached"] = (
+                    counts.get("partial_rows_hold_cap_reached", 0) + 1)
+            return False
+        try:
+            wait = bool(hold())
+        except Exception:
+            wait = False
+        if not wait:
+            return False
+        refused = None
+        if key in self._partial_row_no_hold:
+            refused = "store_failed"
+        elif self._partial_row_queue_bytes > self._partial_row_hold_bytes:
+            refused = "queue"
+        else:
+            try:
+                if memory_tight():
+                    refused = "memory"
+            except Exception:
+                refused = "memory"
+        if refused is not None:
+            name = f"partial_rows_hold_refused_{refused}"
+            counts[name] = counts.get(name, 0) + 1
+            return False
+        pending["held"] = pending.get("held", 0) + 1
+        self._partial_row_held += 1
+        rows = len(pending["rows"])
+        counts["partial_rows_held_level0_queued"] = (
+            counts.get("partial_rows_held_level0_queued", 0) + 1)
+        counts["partial_rows_held_level0_queued_rows"] = (
+            counts.get("partial_rows_held_level0_queued_rows", 0) + rows)
+        counts["partial_rows_held_level0_queued_bytes"] = (
+            counts.get("partial_rows_held_level0_queued_bytes", 0)
+            + sum(len(item["data"]) for item in pending["rows"].values()))
+        return True
+
+    def _grace_left_locked(self) -> Optional[float]:
+        """Seconds until the oldest queued texture's grace ends, None when
+        nothing is queued. At most a few seconds, so a clock replaced in a
+        test (or one that jumps) is looked at again."""
+        queue = self._partial_row_queue
+        if not queue:
+            return None
+        since = queue[next(iter(queue))]["since"]
+        left = since + self._partial_row_grace - self._partial_row_clock()
+        return min(5.0, max(0.001, left))
+
+    def _send_hold_counts(self) -> None:
+        """The counters of the holds since the last call (write-once rows)."""
+        with self._partial_row_condition:
+            counts, self._partial_row_hold_counts = self._partial_row_hold_counts, {}
+        for name, n in counts.items():
+            self._bump(name, n)
 
     def _partial_row_worker_main(self) -> None:
         while True:
+            taken = None
+            stop = False
             with self._partial_row_condition:
-                while not self._partial_row_queue and not self._partial_row_stop:
-                    self._partial_row_condition.wait()
-                if self._partial_row_stop and not self._partial_row_queue:
-                    return
-                _key, pending = self._partial_row_queue.popitem()
-                self._partial_row_queue_bytes -= sum(
-                    len(item["data"]) for item in pending["rows"].values())
-                self._partial_row_active = True
+                while True:
+                    if self._partial_row_stop and not self._partial_row_queue:
+                        stop = True
+                        break
+                    taken = self._take_due_rows_locked()
+                    if taken is not None or self._partial_row_hold_counts:
+                        break
+                    self._partial_row_condition.wait(self._grace_left_locked())
+                held = bool(self._partial_row_hold_counts)
+                if taken is not None:
+                    self._partial_row_active = True
+            if held:
+                self._send_hold_counts()
+            if stop:
+                return
+            if taken is None:
+                continue  # holds only: look at the queue again
+            _key, pending, reason = taken
             try:
+                complete_key = self._tile_key(_key[0], _key[1])
                 for row_index, item in pending["rows"].items():
+                    if complete_key in self._complete_keys:
+                        # Stored complete while this batch was being written.
+                        with self._partial_row_condition:
+                            self._partial_row_superseded += 1
+                        self._bump("partial_rows_superseded")
+                        self._bump("partial_rows_superseded_bytes", len(item["data"]))
+                        self._call_row_callback(
+                            item.get("completion_callback"), True, row_index)
+                        continue
                     success = self._persist_queued_row(
                         _key, pending["tile"], row_index, item)
                     with self._partial_row_condition:
@@ -1651,26 +2442,115 @@ class DynamicDDSCache:
                             self._partial_row_persisted += 1
                         else:
                             self._partial_row_not_persisted += 1
+                    if success:
+                        self._bump(f"partial_rows_persisted_{reason}")
                     if success and item.get("queued") is not None:
-                        # Row built to servable from the file (prediction
-                        # plan, "P0 in detail").
                         waited_ms = int((time.monotonic() - item["queued"]) * 1000)
-                        self._bump("row_servable_ms_total", waited_ms)
-                        self._bump("row_servable_count")
-                        if waited_ms > 1000:
-                            self._bump("row_servable_over_1s")
-                    callback = item.get("completion_callback")
-                    if callback is not None:
-                        try:
-                            callback(success, row_index)
-                        except Exception:
-                            log.exception("Partial-row completion callback failed")
+                        # Queue to file, by why the row was written.
+                        self._bump(f"row_file_ms_total_{reason}", waited_ms)
+                        self._bump(f"row_file_count_{reason}")
+                        if reason not in ("after_grace", "after_hold", "hold_released"):
+                            # Row built to servable from the file (prediction
+                            # plan, "P0 in detail"). A row held for its grace
+                            # (or longer) was servable from the queue all
+                            # along, so its wait is not counted here.
+                            self._bump("row_servable_ms_total", waited_ms)
+                            self._bump("row_servable_count")
+                            if waited_ms > 1000:
+                                self._bump("row_servable_over_1s")
+                    self._call_row_callback(
+                        item.get("completion_callback"), success, row_index)
             finally:
                 # Left set, flush_partial_rows() and close() would wait on a
                 # batch that is no longer running.
                 with self._partial_row_condition:
                     self._partial_row_active = False
                     self._partial_row_condition.notify_all()
+
+    def _supersede_queued_rows(self, tile_id: str, max_zoom: int, tile,
+                               exact: bool = True) -> int:
+        """Drop the queued rows of a texture whose complete file just landed.
+
+        With ``exact`` (every mipmap-0 row of the file is real imagery) the
+        file holds every row, so they are reported persisted without being
+        written (A1), and rows queued for it later in this session are
+        dropped the same way until the entry goes. Otherwise they are
+        dropped as not persisted: a row record is never added to a complete
+        entry (``append_partial_row``). Returns the rows dropped.
+        """
+        try:
+            key = (tile_id, max_zoom, tile.row, tile.col, tile.maptype,
+                   tile.tilename_zoom)
+        except AttributeError:
+            return 0
+        complete_key = self._tile_key(tile_id, max_zoom)
+        with self._partial_row_condition:
+            if exact:
+                self._complete_keys[complete_key] = True
+                self._complete_keys.move_to_end(complete_key)
+                while len(self._complete_keys) > _COMPLETE_KEYS_MAX:
+                    self._complete_keys.popitem(last=False)
+            pending = self._partial_row_queue.pop(key, None)
+            items = list(pending["rows"].items()) if pending else []
+            if items:
+                self._partial_row_queue_bytes -= sum(
+                    len(item["data"]) for _row, item in items)
+                if exact:
+                    self._partial_row_superseded += len(items)
+                else:
+                    self._partial_row_not_persisted += len(items)
+                # flush_partial_rows may be waiting for the queue to empty.
+                self._partial_row_condition.notify_all()
+        if not items:
+            return 0
+        if exact:
+            self._bump("partial_rows_superseded", len(items))
+            self._bump("partial_rows_superseded_bytes",
+                       sum(len(item["data"]) for _row, item in items))
+        else:
+            self._bump("partial_rows_dropped_complete_not_exact", len(items))
+        for row_index, item in items:
+            self._call_row_callback(item.get("completion_callback"), exact, row_index)
+        return len(items)
+
+    def _release_held_rows(self, tile_id: str, max_zoom: int, tile) -> None:
+        """A complete store of the texture failed or was refused (the disk
+        brake, ``real_only``, an error): its rows are not held again in this
+        session, and those held now are written at once rather than at the
+        end of their cap. STATS ``partial_rows_hold_released``."""
+        try:
+            key = (tile_id, max_zoom, tile.row, tile.col, tile.maptype,
+                   tile.tilename_zoom)
+        except AttributeError:
+            return
+        released = False
+        with self._partial_row_condition:
+            self._partial_row_no_hold[key] = True
+            self._partial_row_no_hold.move_to_end(key)
+            while len(self._partial_row_no_hold) > _COMPLETE_KEYS_MAX:
+                self._partial_row_no_hold.popitem(last=False)
+            pending = self._partial_row_queue.get(key)
+            if pending is not None and pending.get("held"):
+                self._partial_row_released[key] = True
+                released = True
+                self._partial_row_condition.notify_all()
+        if released:
+            self._bump("partial_rows_hold_released")
+
+    def _allow_row_holds(self, tile_id: str, max_zoom: int, tile) -> None:
+        """A complete store of the texture landed: holds are allowed again."""
+        try:
+            key = (tile_id, max_zoom, tile.row, tile.col, tile.maptype,
+                   tile.tilename_zoom)
+        except AttributeError:
+            return
+        with self._partial_row_condition:
+            self._partial_row_no_hold.pop(key, None)
+
+    def _forget_complete_key(self, key) -> None:
+        """The entry is gone: rows queued for it are written again."""
+        with self._partial_row_condition:
+            self._complete_keys.pop(key, None)
 
     @profiled_stage("cache.dds_store_row", tile_arg=1)
     def _persist_queued_row(self, key, tile, row_index: int, item: dict) -> bool:
@@ -1702,11 +2582,17 @@ class DynamicDDSCache:
         """Wait for queued rows to persist, stopping after ``timeout`` seconds."""
         deadline = None if timeout is None else time.monotonic() + max(0, timeout)
         with self._partial_row_condition:
-            while self._partial_row_queue or getattr(self, "_partial_row_active", False):
-                remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is not None and remaining <= 0:
-                    return False
-                self._partial_row_condition.wait(remaining)
+            # Queued rows are written now, without waiting for their grace.
+            self._partial_row_flushers += 1
+            self._partial_row_condition.notify_all()
+            try:
+                while self._partial_row_queue or getattr(self, "_partial_row_active", False):
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        return False
+                    self._partial_row_condition.wait(remaining)
+            finally:
+                self._partial_row_flushers -= 1
         return True
 
     # ------------------------------------------------------------------
@@ -1942,6 +2828,11 @@ class DynamicDDSCache:
             dds_size=dds_stat.st_size,
             dds_mtime_ns=dds_stat.st_mtime_ns,
             no_imagery_chunks=no_imagery,
+            populated=frozenset(
+                range(mm_count) if populated is None
+                else (int(level) for level in populated)
+            ),
+            mm_count=mm_count,
         )
 
     @staticmethod
@@ -2193,6 +3084,151 @@ class DynamicDDSCache:
             log.debug(f"DDS cache level lookup failed: {exc}")
             return None
 
+    # ------------------------------------------------------------------
+    # Levels read from the file by live tiles (round 2, item 4)
+    # ------------------------------------------------------------------
+
+    def _level_read_info(self, tile_id, dds_path, ddm_path, max_zoom,
+                         expected_size):
+        """``(info, None)`` when a live tile may read the entry's levels,
+        else ``(None, reason)``: what :meth:`open_direct` asks of a partial
+        entry, without asking for any level."""
+        info = self._direct_info(tile_id, dds_path, ddm_path)
+        if info is None:
+            return None, "no_entry"
+        if info.max_zl != max_zoom:
+            return None, "zoom"
+        size = info.dds_size if expected_size is None else int(expected_size)
+        if self._direct_info_stale(info, size):
+            return None, "stale"
+        if info.disk_compression != "none":
+            return None, "compressed"
+        if info.dds_size != size:
+            return None, "size"
+        if info.needs_healing:
+            # Level 0 holds fallbacks, and coarser levels built down from it
+            # hold them too: not exact. Healing rebuilds the texture from its
+            # images (finest_level gives no level either).
+            return None, "healing"
+        return info, None
+
+    def held_levels(self, row: int, col: int, maptype: str,
+                    tilename_zoom: int, max_zoom: int,
+                    expected_size: Optional[int] = None):
+        """The levels above 0 a live tile may read from this texture's file.
+
+        Returns ``(levels, first)``: the levels the entry holds (a cache file
+        holds real levels only, never painted ones: ready share plan, R23),
+        and the first level of the run that goes on to the last one (None
+        without such a run), as :meth:`finest_level` gives it. Nothing for an
+        entry being healed, compressed, stale, or of another size than
+        ``expected_size`` (when given). Two ``stat`` calls; never raises.
+        """
+        empty = (frozenset(), None)
+        if not self._enabled:
+            return empty
+        tile_id = f"{row}_{col}_{maptype}_{tilename_zoom}"
+        try:
+            dds_path, ddm_path = self._paths_for(
+                row, col, maptype, tilename_zoom, max_zoom
+            )
+            info, _reason = self._level_read_info(
+                tile_id, dds_path, ddm_path, max_zoom, expected_size
+            )
+            if info is None:
+                return empty
+            levels = frozenset(
+                level for level in info.populated if 1 <= level < info.mm_count
+            )
+            run = 0 if info.full else info.finest_run
+            return levels, (None if run is None else max(1, run))
+        except Exception as exc:
+            log.debug(f"DDS cache held levels of {tile_id} unknown: {exc}")
+            return empty
+
+    def read_levels(self, row: int, col: int, maptype: str,
+                    tilename_zoom: int, max_zoom: int, expected_size: int,
+                    wanted) -> Dict[int, bytes]:
+        """Bytes of levels this texture's file holds, exactly as they are there.
+
+        ``wanted`` maps a level (1 and coarser) to None for the whole level,
+        or to ``(offset, length)`` inside it for a part (the block rows a
+        lower-zoom fallback paints from). Only levels :meth:`held_levels`
+        names are read, and a part must lie inside its level. Returns
+        ``{level: bytes}`` for what was read; nothing when the file changed
+        while it was read (a rewrite, healing, another store). Never raises.
+        """
+        if not self._enabled or not wanted:
+            return {}
+        tile_id = f"{row}_{col}_{maptype}_{tilename_zoom}"
+        try:
+            dds_path, ddm_path = self._paths_for(
+                row, col, maptype, tilename_zoom, max_zoom
+            )
+            for attempt in (0, 1):
+                info, reason = self._level_read_info(
+                    tile_id, dds_path, ddm_path, max_zoom, expected_size
+                )
+                if info is None:
+                    self._bump(f"dds_file_level_skip_{reason}")
+                    return {}
+                layout = level_layout(info.width, info.height, info.fmt)
+                plan = []
+                for level, part in sorted(dict(wanted).items()):
+                    level = int(level)
+                    if level < 1 or level >= len(layout) or level not in info.populated:
+                        continue
+                    start, length = layout[level]
+                    if part is not None:
+                        offset, size = int(part[0]), int(part[1])
+                        if offset < 0 or size <= 0 or offset + size > length:
+                            continue
+                        start, length = start + offset, size
+                    plan.append((level, start, length))
+                if not plan:
+                    return {}
+                out = {}
+                with open(dds_path, "rb") as f:
+                    before = os.fstat(f.fileno())
+                    # Level-0 rows written into the file meanwhile change its
+                    # time but no level read here (_levels_changed).
+                    if self._levels_changed(
+                        dds_path, (info.dds_size, info.dds_mtime_ns),
+                        (before.st_size, before.st_mtime_ns),
+                    ):
+                        # Written since it was last looked at: look again.
+                        self._forget_direct_info(ddm_path)
+                        if attempt == 0:
+                            continue
+                        self._bump("dds_file_level_changed_while_read")
+                        return {}
+                    for level, start, length in plan:
+                        f.seek(start)
+                        data = f.read(length)
+                        if len(data) != length:
+                            self._bump("dds_file_level_short_read")
+                            return {}
+                        out[level] = data
+                    after = os.fstat(f.fileno())
+                if self._levels_changed(
+                    dds_path, (before.st_size, before.st_mtime_ns),
+                    (after.st_size, after.st_mtime_ns),
+                ):
+                    self._bump("dds_file_level_changed_while_read")
+                    return {}
+                self._bump("dds_file_level_reads", len(out))
+                self._bump(
+                    "dds_file_level_read_bytes", sum(len(d) for d in out.values())
+                )
+                return out
+        except OSError as exc:
+            log.debug(f"Levels of {tile_id} not read from its file: {exc}")
+            self._bump("dds_file_level_read_failed")
+        except Exception as exc:
+            log.debug(f"Levels of {tile_id} not read from its file: {exc}")
+            self._bump("dds_file_level_read_failed")
+        return {}
+
     def get_staging_path(self, tile_id: str, max_zoom: int, tile) -> Optional[str]:
         """Get a temp file path for native direct-to-disk writes.
 
@@ -2356,6 +3392,23 @@ class DynamicDDSCache:
               mm0_missing_indices: Optional[List[int]] = None,
               mm0_fallback_indices: Optional[List[int]] = None,
               mm0_manifest=None) -> bool:
+        """``_store_whole``; a failed or refused store lets the texture's
+        held rows go (``_release_held_rows``)."""
+        stored = self._store_whole(
+            tile_id, max_zoom, dds_bytes, tile, mm0_missing_indices,
+            mm0_fallback_indices, mm0_manifest)
+        if self._enabled:
+            if stored:
+                self._allow_row_holds(tile_id, max_zoom, tile)
+            else:
+                self._release_held_rows(tile_id, max_zoom, tile)
+        return stored
+
+    def _store_whole(self, tile_id: str, max_zoom: int, dds_bytes: bytes,
+                     tile,
+                     mm0_missing_indices: Optional[List[int]] = None,
+                     mm0_fallback_indices: Optional[List[int]] = None,
+                     mm0_manifest=None) -> bool:
         """
         Store a DDS build result in the persistent cache.
         
@@ -2427,33 +3480,35 @@ class DynamicDDSCache:
                                    dds_format, compressor,
                                    mm0_manifest=mm0_manifest,
                                    disk_compression=disk_compression)
+            # Over a partial uncompressed entry only the levels the file
+            # lacks are written, in place (A3); otherwise the whole file.
+            in_place = disk_compression == "none" and self._store_complete_in_place(
+                tile_id, tile, max_zoom, dds_bytes, meta, mm0_manifest,
+                dds_path, ddm_path,
+            )
             # The file and its metadata change in one step under the
             # texture's lock: a level store of the same texture between the
             # two (store_incremental) could otherwise replace this file with
             # its own copy and leave metadata naming levels the file lacks.
             # The temp name is per thread: two threads storing one texture
             # wrote the same temp file.
-            tmp_dds = dds_path + f".tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp_dds, "wb") as f:
-                f.write(disk_bytes)
-                f.flush()
-                os.fsync(f.fileno())
-            with self._put_in_place(tmp_dds, dds_path, ddm_path):
-                tmp_dds = None
-                self._count_write("complete", len(disk_bytes), fsyncs=1)
-                if disk_compression == "none":
-                    # The bytes were checked against their row manifests above.
-                    self._remember_rows_checked(dds_path, mm0_manifest, len(dds_bytes))
-                self._write_ddm(ddm_path, meta)
-                try:
-                    os.remove(self._row_records_path(ddm_path))
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    log.debug(
-                        "Could not remove promoted partial rows for %s",
-                        tile_id,
-                    )
+            if not in_place:
+                tmp_dds = dds_path + f".tmp.{os.getpid()}.{threading.get_ident()}"
+                with open(tmp_dds, "wb") as f:
+                    f.write(disk_bytes)
+                    f.flush()
+                    os.fsync(f.fileno())
+                with self._put_in_place(tmp_dds, dds_path, ddm_path):
+                    tmp_dds = None
+                    self._count_write("complete", len(disk_bytes), fsyncs=1)
+                    if disk_compression == "none":
+                        # The bytes were checked against their row manifests above.
+                        self._remember_rows_checked(dds_path, mm0_manifest, len(dds_bytes))
+                    self._write_ddm(ddm_path, meta)
+                    self._remove_row_records(ddm_path, tile_id)
+            # Rows still queued for this texture are in the file now (A1).
+            self._supersede_queued_rows(
+                tile_id, max_zoom, tile, exact=self._mm0_cache_complete(meta))
 
             # Update LRU tracking using the DDS, metadata, and row sidecar.
             key = self._tile_key(tile_id, max_zoom)
@@ -2483,6 +3538,173 @@ class DynamicDDSCache:
                     os.remove(tmp_dds)
                 except OSError:
                     pass
+            return False
+
+    def _remove_row_records(self, ddm_path: str, tile_id: str) -> None:
+        """Delete a texture's row records: its complete file holds the rows."""
+        try:
+            os.remove(self._row_records_path(ddm_path))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.debug("Could not remove promoted partial rows for %s", tile_id)
+
+    def _store_complete_in_place(self, tile_id, tile, max_zoom, dds_bytes, meta,
+                                 mm0_manifest, dds_path, ddm_path) -> bool:
+        """Write only the levels a partial entry's file lacks, in place (A3).
+
+        Level stores (``store_incremental``) leave a sparse file holding some
+        levels. The complete store wrote the whole texture again to a temp
+        file and moved it over that one: levels the file held were written
+        twice (2.6 GB on ref1), and the move waited while the old file was
+        open (R21). Here the levels the file holds are kept (both are real
+        imagery from the same images). The header, when it differs, and the
+        levels the file lacks are written into it and synced, and only then
+        is the metadata naming them written, as ``store_incremental`` orders
+        it, all under the texture's lock. Native readers hold the file open
+        with share-write (aofast.c) and read only levels the old metadata
+        names, which are not touched. If anything fails midway the old
+        metadata still names only levels the file holds, and the caller
+        stores the whole file instead.
+
+        Only for an uncompressed entry at this zoom, of this size, format
+        and compressor, without level 0. True when the texture was stored.
+        """
+        if not COMPLETE_IN_PLACE or self._compression != "none":
+            return False
+        try:
+            dds = tile.dds
+            mipmaps = list(dds.mipmap_list)
+            if (not mipmaps or len(dds_bytes) != dds.total_size
+                    or mipmaps[-1].endpos > len(dds_bytes)):
+                return False
+        except (AttributeError, TypeError):
+            return False
+        with self._tile_file_lock(ddm_path):
+            existing = self._read_ddm(ddm_path)
+            if not self._in_place_eligible(existing, tile, max_zoom, dds_path,
+                                           len(dds_bytes)):
+                return False
+            have = {int(level) for level in existing.get("populated_mipmaps", [])}
+            in_file = self._rows_in_file(existing)
+            layout = self._mm0_rows_in_file_layout(existing) if in_file else None
+            written = kept = 0
+            rows_kept = [0, 0, 0]  # rows kept, bytes read back, rows that differed
+            view = memoryview(dds_bytes)
+            try:
+                with open(dds_path, "r+b") as f:
+                    if _recent_dds:
+                        _forget_tail(f)
+                    header = bytes(view[:DDS_HEADER_BYTES])
+                    if f.read(DDS_HEADER_BYTES) != header:
+                        f.seek(0)
+                        f.write(header)
+                        written += len(header)
+                    for mm in mipmaps:
+                        if mm.idx in have:
+                            kept += mm.length
+                            continue
+                        if (mm.idx == 0 and layout is not None
+                                and layout[0] == mm.startpos
+                                and layout[1] * layout[2] == mm.length):
+                            w, k = self._write_level0_around_rows(
+                                f, view, layout[0], layout[1], layout[2],
+                                in_file, rows_kept)
+                            written += w
+                            kept += k
+                            continue
+                        f.seek(mm.startpos)
+                        f.write(view[mm.startpos:mm.endpos])
+                        written += mm.length
+                    # On disk before the metadata names them. This also makes
+                    # the rows kept above durable, whatever of them was only
+                    # in the system's cache.
+                    f.flush()
+                    os.fsync(f.fileno())
+                self._count_write("complete", written, fsyncs=1)
+                # The bytes were checked against their row manifests.
+                self._remember_rows_checked(dds_path, mm0_manifest, len(dds_bytes))
+                self._write_ddm(ddm_path, meta)
+            except Exception as exc:
+                log.debug(f"DDS cache in-place store failed for {tile_id}: {exc}")
+                self._bump("dds_cache_complete_in_place_failed")
+                return False
+            self._remove_row_records(ddm_path, tile_id)
+        self._bump("dds_cache_complete_in_place")
+        if kept:
+            self._bump("cache_write_bytes_complete_kept", kept)
+        if rows_kept[0]:
+            self._bump("dds_cache_complete_rows_in_file_kept", rows_kept[0])
+        if rows_kept[1]:
+            self._bump("dds_cache_complete_rows_in_file_read_bytes", rows_kept[1])
+        if rows_kept[2]:
+            self._bump("dds_cache_complete_rows_in_file_differed", rows_kept[2])
+        return True
+
+    @staticmethod
+    def _write_level0_around_rows(f, view, start, row_bytes, rows, in_file,
+                                  counts) -> Tuple[int, int]:
+        """Write mipmap 0 into the entry's file but for the rows already
+        there (``ROWS_IN_PLACE``): each row the metadata names in the file
+        is read back and kept only when its bytes equal the new ones, so the
+        decision rests on the file's bytes, never on the metadata alone (a
+        crash while a row was written leaves bytes that differ, and they are
+        written). Runs of other rows are written in one go.
+
+        Returns (bytes written, bytes kept); ``counts`` gets the rows kept,
+        the bytes read back and the rows that differed.
+        """
+        written = kept = 0
+        run = None  # first row of the run to write
+
+        def flush(upto):
+            nonlocal written
+            if run is None:
+                return
+            begin, end = start + run * row_bytes, start + upto * row_bytes
+            f.seek(begin)
+            f.write(view[begin:end])
+            written += end - begin
+
+        for row in range(rows):
+            if row in in_file:
+                begin = start + row * row_bytes
+                f.seek(begin)
+                old = f.read(row_bytes)
+                counts[1] += len(old)
+                if old == view[begin:begin + row_bytes]:
+                    flush(row)
+                    run = None
+                    kept += row_bytes
+                    counts[0] += 1
+                    continue
+                counts[2] += 1
+            if run is None:
+                run = row
+        flush(rows)
+        return written, kept
+
+    def _in_place_eligible(self, existing, tile, max_zoom, dds_path, size) -> bool:
+        """Whether a complete store may write into the entry's file (A3)."""
+        if not existing or existing.get("v") != DDM_VERSION:
+            return False
+        if (existing.get("max_zl") != max_zoom
+                or existing.get("disk_compression", "none") != "none"):
+            return False
+        populated = existing.get("populated_mipmaps") or []
+        if not populated or 0 in populated:
+            return False
+        try:
+            dds = tile.dds
+            if (existing.get("w"), existing.get("h"), existing.get("mm")) != (
+                    dds.width, dds.height, dds.mipMapCount):
+                return False
+            if os.path.getsize(dds_path) != size:
+                return False
+            return not self._is_stale(existing, tile, dds_path)
+        except (AttributeError, TypeError, OSError):
+            # The tile closed meanwhile, or the file went: the whole-file
+            # path stores it instead.
             return False
 
     @profiled_stage("cache.dds_store_coarser", tile_arg=1)
@@ -2644,11 +3866,21 @@ class DynamicDDSCache:
         """
         tmp = None
         try:
-            # 1. Read existing DDM to find already-populated mipmaps
+            # 1. Read existing DDM to find already-populated mipmaps. They
+            # are in the texture's file only while it is there: a file
+            # deleted under its metadata (evicted while a row was written,
+            # removed by hand) leaves metadata naming levels no file holds,
+            # and a new skeleton holds zeros there. The new file holds the
+            # new levels only.
             existing_meta = self._read_ddm(ddm_path)
             already_populated = set()
+            file_there = os.path.isfile(dds_path)
             if existing_meta is not None:
-                already_populated = set(existing_meta.get("populated_mipmaps", []))
+                named = set(existing_meta.get("populated_mipmaps", []))
+                if file_there:
+                    already_populated = named
+                elif named:
+                    self._bump("dds_cache_store_levels_without_file")
 
             # 2. Filter out mipmaps that are already saved, and any whose
             # length does not match its place: those were skipped below but
@@ -2668,12 +3900,16 @@ class DynamicDDSCache:
             # 3. Build the DDS content with new mipmaps, then compress
             use_compression = self._compression == "zstd" and _HAS_ZSTD
             merged_populated = sorted(already_populated | set(new_mipmaps.keys()))
+            # Rows written into the file (ROWS_IN_PLACE) stay where they are
+            # only on the plain path over the same file.
+            rows_moved = use_compression
+            writer = None
 
             if use_compression:
                 # Compressed path: work in memory, compress, write atomically.
                 # Partial DDS files (mostly zeros) compress extremely well
                 # (~43 MB skeleton → ~200 KB compressed).
-                if os.path.isfile(dds_path):
+                if file_there:
                     with open(dds_path, "rb") as f:
                         raw = f.read()
                     was_compressed = (existing_meta or {}).get(
@@ -2685,6 +3921,11 @@ class DynamicDDSCache:
                         except Exception:
                             dds_data = bytearray(total_size)
                             dds_data[:len(header_bytes)] = header_bytes
+                            # The old levels are lost with it.
+                            if already_populated:
+                                self._bump("dds_cache_store_levels_without_file")
+                            already_populated = set()
+                            merged_populated = sorted(new_mipmaps)
                     else:
                         dds_data = bytearray(raw)
                         # Pad if file is shorter than expected (truncated)
@@ -2718,12 +3959,20 @@ class DynamicDDSCache:
                 # Uncompressed path: seek-write in place (original behavior)
                 if not os.path.isfile(dds_path):
                     self._create_dds_skeleton(dds_path, header_bytes, total_size)
+                    rows_moved = True
 
                 with open(dds_path, "r+b") as f:
+                    if _recent_dds and file_there:
+                        _forget_tail(f)
                     for idx, data in new_mipmaps.items():
                         startpos, _length = mipmap_offsets[idx]
                         f.seek(startpos)
                         f.write(data)
+                    if _recent_dds and 4 in new_mipmaps and not already_populated:
+                        try:
+                            writer = os.fstat(f.fileno())
+                        except OSError:
+                            pass
                 self._count_write(
                     "level", sum(len(data) for data in new_mipmaps.values())
                 )
@@ -2742,6 +3991,10 @@ class DynamicDDSCache:
             if (existing_meta is not None and
                     existing_meta.get("v") == DDM_VERSION and
                     0 not in new_mipmaps):
+                if rows_moved:
+                    # A new or compressed file: its rows are not where the
+                    # metadata says; they are built again.
+                    self._drop_rows_in_file(existing_meta)
                 partial_mipmaps = existing_meta.get("partial_mipmaps", {})
                 mm0_manifest = existing_meta.get("mm0_manifest")
             meta = self._build_ddm_incremental(
@@ -2752,6 +4005,8 @@ class DynamicDDSCache:
                 mm0_manifest=mm0_manifest,
             )
             self._write_ddm(ddm_path, meta)
+            if self._entry_gone_under_write(dds_path, ddm_path):
+                raise FileNotFoundError(f"{dds_path} deleted while its levels were stored")
             if 0 in merged_populated:
                 try:
                     os.remove(self._row_records_path(ddm_path))
@@ -2762,6 +4017,8 @@ class DynamicDDSCache:
                         "Could not remove promoted partial rows for %s",
                         tile_id,
                     )
+            if writer is not None and disk_compression == "none":
+                _remember_tail(dds_path, writer, new_mipmaps, mipmap_offsets, total_size, mm_count)
             return sorted(new_mipmaps.keys()), merged_populated, disk_size, disk_compression
         finally:
             if tmp is not None:
@@ -2776,6 +4033,26 @@ class DynamicDDSCache:
                         mm0_missing_indices: Optional[List[int]] = None,
                         mm0_fallback_indices: Optional[List[int]] = None,
                         mm0_manifest=None) -> bool:
+        """Store a staged texture, releasing held rows on failure.
+
+        mm0_manifest can be a row mapping or a synchronous function that
+        builds it from the source bytes. Both undergo the same validation.
+        """
+        stored = self._store_from_file_whole(
+            tile_id, max_zoom, source_path, tile, mm0_missing_indices,
+            mm0_fallback_indices, mm0_manifest)
+        if self._enabled:
+            if stored:
+                self._allow_row_holds(tile_id, max_zoom, tile)
+            else:
+                self._release_held_rows(tile_id, max_zoom, tile)
+        return stored
+
+    def _store_from_file_whole(self, tile_id: str, max_zoom: int,
+                               source_path: str, tile,
+                               mm0_missing_indices: Optional[List[int]] = None,
+                               mm0_fallback_indices: Optional[List[int]] = None,
+                               mm0_manifest=None) -> bool:
         """
         Store a DDS build result from an existing file on disk.
         
@@ -2890,8 +4167,13 @@ class DynamicDDSCache:
             return False
         try:
             with open(source_path, "rb") as source_file:
+                original = os.fstat(source_file.fileno())
                 source_bytes = source_file.read()
-        except OSError:
+            if len(source_bytes) != source_size:
+                return False
+            if callable(mm0_manifest):
+                mm0_manifest = mm0_manifest(source_bytes)
+        except (OSError, ValueError):
             return False
         if not self._validate_mm0_manifest_bytes(
             tile,
@@ -2904,6 +4186,13 @@ class DynamicDDSCache:
         completed = self._complete_mip_chain(tile, source_bytes)
 
         try:
+            # The builder may have spent time classifying and hashing rows.
+            # Never promote a replacement or a modified staging file.
+            current = os.stat(source_path)
+            if (not os.path.samestat(original, current)
+                    or original.st_mtime_ns != current.st_mtime_ns
+                    or original.st_size != current.st_size):
+                return False
             dds_path, ddm_path = self._paths_for(
                 tile.row, tile.col, tile.maptype,
                 tile.tilename_zoom, max_zoom
@@ -3006,6 +4295,9 @@ class DynamicDDSCache:
                         "Could not remove promoted partial rows for %s",
                         tile_id,
                     )
+            # Rows still queued for this texture are in the file now (A1).
+            self._supersede_queued_rows(
+                tile_id, max_zoom, tile, exact=self._mm0_cache_complete(meta))
 
             # Update LRU tracking using the complete cache-entry footprint.
             key = self._tile_key(tile_id, max_zoom)
@@ -3365,10 +4657,12 @@ class DynamicDDSCache:
         # Delete files outside the lock
         for key, dds_path, ddm_path in to_delete:
             self._tell("entry_gone", key)
+            self._forget_complete_key(key)
             self._delete_pair(dds_path, ddm_path)
 
         if freed > 0:
             self._bump("dds_cache_evicted", len(to_delete))
+            self._bump("dds_cache_evicted_bytes", freed)
             log.debug(f"DDS cache evicted {len(to_delete)} entries, freed {freed / (1024*1024):.1f}MB")
             if self._budget_manager is not None:
                 self._budget_manager.account_dds(-freed)
@@ -3396,6 +4690,9 @@ class DynamicDDSCache:
             partial_persisted = self._partial_row_persisted
             partial_not_persisted = self._partial_row_not_persisted
             partial_worker_exceptions = self._partial_row_worker_exceptions
+            partial_queue_peak = self._partial_row_queue_peak
+            partial_superseded = self._partial_row_superseded
+            partial_held = self._partial_row_held
         return {
             "hits": self._hits,
             "misses": self._misses,
@@ -3407,12 +4704,16 @@ class DynamicDDSCache:
             "max_size_mb": self._max_size / (1024 * 1024),
             "hit_rate": hit_rate,
             "partial_row_queue_bytes": partial_queue_bytes,
+            "snapshot_bytes": self._snapshot_bytes,
             "partial_row_queue_rows": partial_queue_rows,
             "partial_row_coalesced": partial_coalesced,
             "partial_row_dropped": partial_dropped,
             "partial_row_persisted": partial_persisted,
             "partial_row_not_persisted": partial_not_persisted,
             "partial_row_worker_exceptions": partial_worker_exceptions,
+            "partial_row_queue_peak_bytes": partial_queue_peak,
+            "partial_row_superseded": partial_superseded,
+            "partial_row_held": partial_held,
         }
 
     # ------------------------------------------------------------------
@@ -3701,6 +5002,9 @@ class DynamicDDSCache:
                         self._count_write("recompress", len(compressed))
 
                         meta["disk_compression"] = self._compression
+                        # Rows written into the plain file are not at their
+                        # places in the compressed one.
+                        self._drop_rows_in_file(meta)
                         self._write_ddm(ddm_path, meta)
 
                         # Update LRU size tracking
@@ -3916,6 +5220,8 @@ class DynamicDDSCache:
                 # Uncompressed: seek-write in place (original path)
                 healed_bytes = 0
                 with open(dds_path, "r+b") as f:
+                    if _recent_dds:
+                        _forget_tail(f)
                     for idx, jpeg_data in chunk_jpegs.items():
                         cx = idx % chunks_per_row
                         cy = idx // chunks_per_row
@@ -4310,6 +5616,23 @@ class DynamicDDSCache:
         key = self._tile_key(tile_id, max_zoom)
         with self._lock:
             self._network_healing_in_progress.discard(key)
+
+    def _entry_gone_under_write(self, dds_path: str, ddm_path: str) -> bool:
+        """After the texture's metadata was written under its lock: whether
+        its file was deleted meanwhile, and then the entry is deleted whole.
+
+        Eviction takes no texture lock (``evict_lru``): it deletes the .dds,
+        then the .ddm and the row records. A writer that wrote the .ddm after
+        that would leave metadata naming levels (or rows in the file) no file
+        holds. Looked at after the write: a .dds still there is deleted before
+        the .ddm, so the eviction deletes the metadata just written too. Not
+        for a rows-only entry, which has no .dds."""
+        if os.path.isfile(dds_path):
+            return False
+        self._delete_pair(dds_path, ddm_path)
+        self._forget_direct_info(ddm_path)
+        self._bump("dds_cache_entry_gone_under_write")
+        return True
 
     @staticmethod
     def _delete_pair(dds_path: str, ddm_path: str) -> None:

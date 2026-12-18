@@ -59,9 +59,9 @@ class LoadAhead:
         self._clock = clock
         self._lock = threading.Lock()
         self._waiting = OrderedDict()  # key -> (row, col, maptype, zoom, lat, lon)
-        # (row, col, zoom) -> map types waiting: a texture request removes
-        # its entries without scanning the queue, which holds thousands
-        # while X-Plane loads, under the lock every texture open takes.
+        # (row, col, zoom) -> map types waiting, kept in step with the queue.
+        # A texture request removed its entries through it; it keeps them
+        # now (note_texture_request).
         self._by_tile = {}
         # Grid cell -> keys waiting there: take_next looks at the cells near
         # the focus, not at the whole queue (0.5 ms per take with 3,000
@@ -95,14 +95,17 @@ class LoadAhead:
         self._wake.set()
 
     def note_texture_request(self, row, col, zoom):
-        """X-Plane asked for a texture: it is loading around there now."""
+        """X-Plane asked for a texture: it is loading around there now.
+
+        Its entry stays queued, so it is warmed next (it is nearest the new
+        focus) while X-Plane reads it: the warm fetches its load level unless
+        that is already in its cache file or its tile, and the read joins
+        the downloads in flight. Dropping it left the whole texture to the
+        read (OrthoStreamXP keeps warming; orthostreamxp-gap-plan.md).
+        """
         lat, lon = _tile_centre(int(row), int(col), int(zoom))
-        row, col, zoom = int(row), int(col), int(zoom)
         with self._lock:
             self._focus = (lat, lon, self._clock())
-            for maptype in list(self._by_tile.get((row, col, zoom), ())):
-                # Being built on request now.
-                self._remove((row, col, maptype, zoom))
 
     # ------------------------------------------------------------ queue
 
@@ -242,6 +245,16 @@ class LoadAhead:
     def waiting(self):
         with self._lock:
             return len(self._waiting)
+
+    def textures(self):
+        """The textures whose ``.ter`` X-Plane opened, waiting or warmed:
+        ``(row, col, maptype, zoom, lat, lon)`` each (for start_focus.py)."""
+        with self._lock:
+            waiting = list(self._waiting.values())
+            warmed = [key for key in self._warmed_at if key not in self._waiting]
+        return waiting + [
+            (*key, *_tile_centre(key[0], key[1], key[3])) for key in warmed
+        ]
 
     def run_once(self):
         """Warm the next texture. Returns False when nothing could be started."""

@@ -39,6 +39,18 @@ Writes are queued and committed by one writer thread in batches (up to
 ``batch_rows`` chunks or ``batch_seconds``, whichever comes first). A queued
 chunk is readable from the pending map until its batch commits.
 
+With a write policy (``configure_write_policy``, set once at startup), a
+downloaded image put with a ``hold`` waits ``delay_s`` in the pending map
+before it is written. Once the texture level it belongs to is saved, the
+caller ``consume``s it: it is never written, and a row already written is
+deleted unless kept. At the end of its window an image nothing consumed is
+written (``HOLD_PERSIST``) or dropped (``HOLD_DROP``, unless the policy's
+predicate keeps it). A ``HOLD_PERSIST`` image is dropped too when the
+policy's ``persist_drop_predicate`` gives a reasoned drop (its level is in
+the texture's cache file). Kept rows and "no imagery" marks are written at once.
+Over the policy's byte cap the oldest held images are written early; only
+past twice the cap is a write refused (orthostreamxp-gap-plan.md, B1 and B2).
+
 The store is safe to share between processes (WAL journal, busy timeout): on
 macOS each mount runs its own worker. It is not meant for network shares
 (SQLite's WAL needs shared memory), which is why the long-term cache, often on
@@ -61,9 +73,10 @@ import math
 import os
 import queue
 import sqlite3
+import struct
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from functools import lru_cache
 from typing import Callable, Iterable, Iterator, Optional
 
@@ -73,6 +86,43 @@ STATUS_DATA = 1
 STATUS_NO_IMAGERY = 2
 _STATUS_KIND = 3
 FLAG_KEEP = 4
+
+# How a held write ends when its window is up and no saved level consumed
+# it: written, or dropped (an image fetched ahead that nothing used).
+HOLD_PERSIST = "persist"
+HOLD_DROP = "drop"
+
+
+class _DropVerdict:
+    """A keep predicate's "drop", with the reason counted beside it."""
+
+    __slots__ = ("reason",)
+
+    def __init__(self, reason):
+        self.reason = reason
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return f"DROP({self.reason})"
+
+
+# The keep predicate's answer for a HOLD_DROP image whose texture level is
+# already in its cache file: dropped, and counted as
+# ``writes_dropped_saved_level`` / ``bytes_dropped_saved_level`` too.
+DROP_SAVED_LEVEL = _DropVerdict("saved_level")
+# The same for an image fetched for a read (HOLD_PERSIST: the policy's
+# ``persist_drop_predicate``), and for an image of a level consumed before in
+# this session that the file holds again (either kind).
+DROP_SAVED_LEVEL_READ = _DropVerdict("saved_level_read")
+DROP_SAVED_LEVEL_AGAIN = _DropVerdict("saved_level_again")
+
+
+def is_drop_verdict(verdict) -> bool:
+    """Whether a predicate's answer is a drop with its reason."""
+    return isinstance(verdict, _DropVerdict)
+
 
 STORE_DIRNAME = "chunks"
 # Present while ``<cache_dir>`` may still hold chunk files of the old layout.
@@ -87,11 +137,120 @@ _BUSY_TIMEOUT_MS = 10_000
 # Rows read again after this long have their ``fetched`` time refreshed, so
 # eviction drops what has not been used, not what was downloaded first.
 _TOUCH_AFTER_SECONDS = 6 * 3600
+# WAL frames each band's database appends and checkpoints into the database
+# file (fewer-writes round, item 3): every page a commit writes is written
+# twice, once to the WAL and once more when SQLite's automatic checkpoint
+# (1000 pages, run inside a commit) copies it back. The store makes no
+# checkpoint calls of its own, and adding some would change when and how
+# often SQLite checkpoints and syncs, so the counts are read, after each
+# write transaction, from the wal-index header SQLite keeps in the
+# database's "-shm" file (sqlite.org/walformat.html, "The WAL-Index
+# Header": native byte order, two copies of 48 bytes, then nBackfill). STATS
+# chunk_store_wal_frames_appended, _wal_bytes_appended, _wal_frames_
+# checkpointed and _wal_bytes_checkpointed; chunk_store_wal_index_unread
+# counts the looks that found no header. Only the first 100 bytes are read:
+# SQLite's locks on Windows are byte ranges from offset 120 on, and are held
+# per handle there, so opening and closing the file for each look leaves
+# them alone. Not so elsewhere: POSIX (fcntl) locks belong to the process,
+# and closing any descriptor of a file drops all of the process's locks on
+# it, those of SQLite's connections included. There a band keeps one
+# descriptor of its "-shm" and reads it with pread; it is closed only once
+# the band's connections are (_Band.close, _set_aside). On by default on
+# Windows only, until that is proven elsewhere: AO_CHUNK_STORE_WAL_COUNTERS
+# =1 turns it on, =0 off.
+
+
+def _wal_counters_on(environ=os.environ, windows: bool = os.name == "nt") -> bool:
+    value = str(environ.get("AO_CHUNK_STORE_WAL_COUNTERS", "")).strip().lower()
+    if not value:
+        return bool(windows)
+    return value not in ("0", "false", "no", "off")
+
+
+WAL_COUNTERS = _wal_counters_on()
+
+
+def _miss_memo_seconds(environ=os.environ) -> float:
+    """``AO_CHUNK_MISS_MEMO_S``: how long :func:`lookup_chunk_path` trusts an
+    earlier read's answer that a chunk is not stored (30 s; 0: not at all).
+
+    A texture's images are looked up together when it asks for them, then
+    each alone right before its download: on a cold loading screen 18,000
+    queries that found nothing, 1.2 s of the 9 s the worker's Python code ran
+    in the burst (ref1load, 2026-12-15). Short, as another process may store
+    the chunk meanwhile; it is downloaded again then, nothing worse."""
+    try:
+        value = float(environ.get("AO_CHUNK_MISS_MEMO_S", "") or 30.0)
+    except ValueError:
+        value = 30.0
+    return value if 0.0 < value <= 600.0 else 0.0
+
+
+_MISS_MEMO_MAX = 65536  # chunks remembered as not stored, then all forgotten
+_WAL_INDEX_VERSION = 3007000
+_WAL_INDEX_BYTES = 100
+# One descriptor kept open per band and read with pread (see WAL_COUNTERS).
+_WAL_KEEP_DESCRIPTOR = os.name != "nt"
+
+
+def _wal_index_from(read):
+    """``(salt, mxFrame, nBackfill, page size)`` from the wal-index header
+    ``read()`` gives (its first 100 bytes), or None: not there, not
+    initialised, or changing under three looks in a row (its two copies
+    differ)."""
+    for _look in range(3):
+        raw = read()
+        if len(raw) < _WAL_INDEX_BYTES:
+            return None
+        if raw[:48] != raw[48:96]:
+            continue  # a writer is changing it
+        (version,) = struct.unpack_from("=I", raw, 0)
+        if version != _WAL_INDEX_VERSION or raw[12] != 1:
+            return None
+        (page,) = struct.unpack_from("=H", raw, 14)
+        (frames,) = struct.unpack_from("=I", raw, 16)
+        (backfill,) = struct.unpack_from("=I", raw, 96)
+        return bytes(raw[32:40]), frames, backfill, (65536 if page == 1 else page)
+    return None
+
+
+def _read_wal_index(shm_path: str, fd: Optional[int] = None):
+    """The wal-index header of ``shm_path`` (see ``_wal_index_from``): with
+    ``fd``, read from that descriptor with pread, which closes nothing;
+    without, the file is opened and closed (Windows only: see
+    WAL_COUNTERS)."""
+    try:
+        if fd is not None:
+            return _wal_index_from(lambda: os.pread(fd, _WAL_INDEX_BYTES, 0))
+        with open(shm_path, "rb") as f:
+
+            def read():
+                f.seek(0)
+                return f.read(_WAL_INDEX_BYTES)
+
+            return _wal_index_from(read)
+    except OSError:
+        return None
+
+
 # A provider's "no imagery here" is trusted this long, then asked again:
 # providers add coverage.
 NO_IMAGERY_TTL_SECONDS = 30 * 24 * 3600
 _IN_BATCH = 400
 _BAND_ZOOM = 12
+# Upper edges, in seconds, of the age buckets of reads served from the
+# database (since the row was written or last touched): ``hits_db_age_*``.
+_HIT_AGE_EDGES_S = (120, 600, 3600)
+_HIT_AGE_LABELS = tuple(f"lt{edge}s" for edge in _HIT_AGE_EDGES_S) + (
+    f"ge{_HIT_AGE_EDGES_S[-1]}s",
+)
+
+
+def _hit_age_label(age_s: float) -> str:
+    for edge, label in zip(_HIT_AGE_EDGES_S, _HIT_AGE_LABELS):
+        if age_s < edge:
+            return label
+    return _HIT_AGE_LABELS[-1]
 
 # Row id layout: | maptype number (10 bits) | zoom (5 bits) | Morton (48 bits) |
 _MORTON_BITS = 48
@@ -281,6 +440,15 @@ class _Band:
         self._maptypes: dict[str, int] = {}
         self._maptype_names: dict[int, str] = {}
         self.recreated = 0
+        # The wal-index header last seen (salt, frames, backfilled), and on
+        # POSIX the descriptor of the "-shm" it is read from, with the file
+        # it is of ((device, inode)) and those of earlier "-shm" files, closed
+        # with the band's connections: see WAL_COUNTERS.
+        self._wal_last = None
+        self._wal_lock = threading.Lock()
+        self._wal_fd: Optional[int] = None
+        self._wal_fd_file = None
+        self._wal_stale_fds: list = []
 
     def _connect(self) -> sqlite3.Connection:
         os.makedirs(self.store.directory, exist_ok=True)
@@ -307,7 +475,84 @@ class _Band:
             # A connection left open keeps a damaged file from being moved.
             conn.close()
             raise
+        if WAL_COUNTERS and self._wal_last is None:
+            self.note_wal(first=True)
         return conn
+
+    def note_wal(self, first: bool = False) -> None:
+        """Count the WAL frames appended and checkpointed since the last look
+        (``WAL_COUNTERS``). Within one WAL the frame count and the backfill
+        only grow; when SQLite starts the WAL over (new salt), the last one
+        had been checkpointed whole first. ``first``: a baseline, nothing
+        counted. Never raises."""
+        try:
+            with self._wal_lock:
+                sample = self._wal_sample_locked()
+                if sample is None:
+                    if not first:
+                        self.store._count({"wal_index_unread": 1})
+                    return
+                salt, frames, backfill, page = sample
+                last, self._wal_last = self._wal_last, (salt, frames, backfill)
+            if last is None:
+                return
+            last_salt, last_frames, last_backfill = last
+            if salt == last_salt:
+                appended = max(0, frames - last_frames)
+                checkpointed = max(0, backfill - last_backfill)
+            else:
+                appended = frames
+                checkpointed = max(0, last_frames - last_backfill) + backfill
+            self.store._count({
+                "wal_frames_appended": appended,
+                "wal_bytes_appended": appended * page,
+                "wal_frames_checkpointed": checkpointed,
+                "wal_bytes_checkpointed": checkpointed * page,
+            })
+        except Exception:
+            log.debug("Chunk store band %s: WAL not counted", self.name, exc_info=True)
+
+    def _wal_sample_locked(self):
+        """The wal-index header now (``_read_wal_index``). On POSIX from the
+        band's one descriptor of the "-shm", opened at the first look (opening
+        takes no lock away). A "-shm" that is another file by now (SQLite
+        removes it when the last connection of every process closes, and
+        makes a new one) gets a descriptor of its own and a new baseline;
+        the old descriptor waits for the band's connections to close. The
+        caller holds ``_wal_lock``."""
+        shm = self.path + "-shm"
+        if not _WAL_KEEP_DESCRIPTOR:
+            return _read_wal_index(shm)
+        try:
+            st = os.stat(shm)
+        except OSError:
+            return None
+        if self._wal_fd is not None and self._wal_fd_file != (st.st_dev, st.st_ino):
+            self._wal_stale_fds.append(self._wal_fd)
+            self._wal_fd = None
+            self._wal_last = None
+        if self._wal_fd is None:
+            fd = os.open(shm, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            self._wal_fd = fd
+            opened = os.fstat(fd)
+            self._wal_fd_file = (opened.st_dev, opened.st_ino)
+        return _read_wal_index(shm, self._wal_fd)
+
+    def _close_wal_descriptors(self) -> None:
+        """Close the band's "-shm" descriptors and forget the header last
+        seen. Only once none of the band's connections is open: on POSIX the
+        close drops the process's locks on the file (WAL_COUNTERS)."""
+        with self._wal_lock:
+            fds = self._wal_stale_fds + ([self._wal_fd] if self._wal_fd is not None else [])
+            self._wal_stale_fds = []
+            self._wal_fd = None
+            self._wal_fd_file = None
+            self._wal_last = None
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def checkout(self) -> Optional[sqlite3.Connection]:
         with self._lock:
@@ -368,6 +613,9 @@ class _Band:
             except OSError as exc:
                 moved = False
                 log.warning("Could not set aside damaged %s: %s", source, exc)
+        # Every connection is closed (checkin): the "-shm" descriptors may go,
+        # and the recreated file's WAL starts from a new baseline.
+        self._close_wal_descriptors()
         with self._lock:
             if moved:
                 self._broken = False
@@ -384,6 +632,13 @@ class _Band:
                 conn.close()
             except sqlite3.Error:
                 pass
+        with self._lock:
+            unused = self._in_use == 0
+        if unused:
+            # After the connections: closing a descriptor of the "-shm" on
+            # POSIX would drop their locks (WAL_COUNTERS). A connection still
+            # in use keeps it open to the end of the process.
+            self._close_wal_descriptors()
 
     def run(self, function: Callable[[sqlite3.Connection], object], default=None):
         """Run ``function(conn)``; a database error costs ``default``."""
@@ -392,7 +647,12 @@ class _Band:
             return default
         error = None
         try:
-            return function(conn)
+            changes = conn.total_changes if WAL_COUNTERS else None
+            result = function(conn)
+            if changes is not None and conn.total_changes != changes:
+                # A write transaction: how far the WAL moved (WAL_COUNTERS).
+                self.note_wal()
+            return result
         except sqlite3.Error as exc:
             error = exc
             if not _is_corruption(exc):
@@ -441,15 +701,41 @@ class _Band:
 
 
 class _Write:
-    __slots__ = ("key", "status", "data", "fetched", "on_commit", "touch_only")
+    __slots__ = (
+        "key", "status", "data", "fetched", "on_commit", "touch_only",
+        "hold", "owner", "due", "forgotten",
+    )
 
-    def __init__(self, key, status, data, fetched, on_commit=None, touch_only=False):
+    def __init__(self, key, status, data, fetched, on_commit=None, touch_only=False,
+                 hold=None, owner=None):
         self.key = key
         self.status = status
         self.data = data
         self.fetched = fetched
         self.on_commit = on_commit
         self.touch_only = touch_only
+        # The write policy's: how a held write ends (HOLD_*), whose it is
+        # (for the policy's predicate), and when its window ends (None: not
+        # waiting, queued for the writer).
+        self.hold = hold
+        self.owner = owner
+        self.due = None
+        # Consumed while queued: the commit that skips it releases its bytes
+        # (one that had already begun lands it, and the delete that follows
+        # releases them).
+        self.forgotten = False
+
+
+class _Consume:
+    """Queued for the writer: delete the stored rows of a saved level."""
+
+    __slots__ = ("maptype", "zoom", "keys", "kind")
+
+    def __init__(self, maptype, zoom, keys, kind=None):
+        self.maptype = maptype
+        self.zoom = zoom
+        self.keys = keys
+        self.kind = kind
 
 
 class ChunkStore:
@@ -483,14 +769,49 @@ class ChunkStore:
         # Recently touched keys, so a hot chunk is not touched on every read.
         self._touched: OrderedDict = OrderedDict()
         self._legacy_state = (0.0, False)
+        # Chunks a read found not stored -> when that is no longer trusted
+        # (monotonic). Under _pending_lock; a put of the chunk forgets it.
+        self._missed: dict[tuple, float] = {}
+        self._miss_memo_s = _miss_memo_seconds()
         self.stats = {
             "rows_written": 0,
             "batches": 0,
             "writes_dropped": 0,
             "reads": 0,
+            "reads_known_missing": 0,
             "hits": 0,
             "legacy_imported": 0,
+            # OrthoStreamXP gap plan: what the store writes, what reads it
+            # serves from memory and from disk, and how old those are (they
+            # size a write-behind window, B1). Published as chunk_store_*.
+            "commits": 0,
+            "data_bytes_written": 0,
+            "touches_written": 0,
+            "hits_pending": 0,
+            "hit_pending_bytes": 0,
+            "hits_db": 0,
+            "hit_db_bytes": 0,
+            **{f"hits_db_age_{label}": 0 for label in _HIT_AGE_LABELS},
+            "evictions": 0,
+            "evicted_rows": 0,
+            "evicted_bytes": 0,
         }
+        # The write policy (set_write_policy). Delay 0: every write is queued
+        # at once, as before it existed.
+        self._delay_s = 0.0
+        self._policy_cap = 256 * 1024 * 1024
+        self._keep_predicate: Optional[Callable[[object], bool]] = None
+        self._persist_drop_predicate: Optional[Callable[[object], object]] = None
+        self._on_released: Optional[Callable[[int], None]] = None
+        self._on_dropped: Optional[Callable[[str, list], None]] = None
+        self._counter: Optional[Callable[[str, int], None]] = None
+        # Held writes in the order put (all share one delay, so by due time).
+        # Entries consumed or replaced stay until they reach the head.
+        self._delayed: deque = deque()
+        self._delayed_bytes = 0
+        # Held by a commit from its check of the pending map to its end, and
+        # by a delete: a write deleted meanwhile cannot land after the delete.
+        self._commit_lock = threading.RLock()
         os.makedirs(self.directory, exist_ok=True)
 
     # ----------------------------------------------------------- plumbing
@@ -558,13 +879,16 @@ class ChunkStore:
         keys: Iterable[tuple[int, int]],
         *,
         no_imagery: Optional[set] = None,
+        trust_missed: bool = False,
     ) -> dict[tuple[int, int], bytes]:
         """Bytes of the stored chunks among ``keys`` ((col, row) pairs).
 
         A texture's chunks are one aligned square, so a band's keys usually
         form one id range and are read with a single range scan.
         ``no_imagery``, when given, receives the keys stored as having none
-        (within ``NO_IMAGERY_TTL_SECONDS``).
+        (within ``NO_IMAGERY_TTL_SECONDS``). ``trust_missed``: a key another
+        read found not stored moments ago (``_miss_memo_seconds``) is not
+        looked up again.
         """
         maptype = str(maptype)
         zoom = int(zoom)
@@ -584,6 +908,17 @@ class ChunkStore:
                     elif no_imagery is not None:
                         no_imagery.add((col, row))
                     wanted.discard((col, row))
+            if trust_missed and self._missed:
+                fresh = time.monotonic()
+                for col, row in list(wanted):
+                    if self._missed.get((maptype, zoom, col, row), 0.0) > fresh:
+                        wanted.discard((col, row))
+                        self.stats["reads_known_missing"] += 1
+        if found:
+            self.stats["hits_pending"] += len(found)
+            self.stats["hit_pending_bytes"] += sum(len(data or b"") for data in found.values())
+        db_hits = db_bytes = 0
+        db_ages: dict[str, int] = {}
         by_band: dict[str, list[tuple[int, int]]] = {}
         for col, row in wanted:
             by_band.setdefault(band_for(col, row, zoom), []).append((col, row))
@@ -593,10 +928,12 @@ class ChunkStore:
         to_touch = []
         for band_name, positions in by_band.items():
             band = self._band(band_name)
+            answered = []
 
-            def query(conn, band=band, positions=positions):
+            def query(conn, band=band, positions=positions, answered=answered):
                 number = band.maptype_number(conn, maptype, create=False)
                 if number is None:
+                    answered.append(True)
                     return {}, []
                 ids = {row_id(number, zoom, c, r): (c, r) for c, r in positions}
                 low, high = min(ids), max(ids)
@@ -619,9 +956,14 @@ class ChunkStore:
                                 part,
                             ).fetchall()
                         )
+                answered.append(True)
                 return ids, rows
 
             ids, rows = band.run(query, ({}, []))
+            if answered and self._miss_memo_s:
+                self._note_missed(
+                    maptype, zoom, positions, {ids.get(entry[0]) for entry in rows}
+                )
             for identifier, status, data, fetched in rows:
                 position = ids.get(identifier)
                 if position is None:
@@ -629,6 +971,10 @@ class ChunkStore:
                 kind = int(status) & _STATUS_KIND
                 if kind == STATUS_DATA and data:
                     found[position] = bytes(data)
+                    db_hits += 1
+                    db_bytes += len(data)
+                    label = _hit_age_label(now - int(fetched))
+                    db_ages[label] = db_ages.get(label, 0) + 1
                     if int(fetched) < stale_before:
                         to_touch.append(position)
                 elif (
@@ -638,9 +984,27 @@ class ChunkStore:
                 ):
                     no_imagery.add(position)
         self.stats["hits"] += len(found)
+        if db_hits:
+            self.stats["hits_db"] += db_hits
+            self.stats["hit_db_bytes"] += db_bytes
+            for label, count in db_ages.items():
+                self.stats[f"hits_db_age_{label}"] += count
         for col, row in to_touch:
             self._touch(col, row, zoom, maptype, now)
         return found
+
+    def _note_missed(self, maptype, zoom, positions, stored) -> None:
+        """A query found no row for those of ``positions`` not in ``stored``."""
+        until = time.monotonic() + self._miss_memo_s
+        with self._pending_lock:
+            if len(self._missed) > _MISS_MEMO_MAX:
+                self._missed.clear()
+            for position in positions:
+                if position in stored:
+                    continue
+                key = (maptype, zoom, *position)
+                if key not in self._pending:  # put since the query looked
+                    self._missed[key] = until
 
     def contains_many(
         self, maptype: str, zoom: int, keys: Iterable[tuple[int, int]]
@@ -720,8 +1084,16 @@ class ChunkStore:
         *,
         keep: bool = False,
         on_commit: Optional[Callable[[], None]] = None,
+        hold: Optional[str] = None,
+        owner=None,
     ) -> bool:
-        """Queue a chunk for the next batch. False when the queue is full."""
+        """Queue a chunk for the next batch. False when the queue is full.
+
+        ``hold`` (HOLD_PERSIST or HOLD_DROP): with a write policy, the write
+        waits its window first (see the module notes); ``owner`` is handed to
+        the policy's predicate then. Kept writes and writes with ``on_commit``
+        are never held.
+        """
         if not data:
             return False
         status = STATUS_DATA | (FLAG_KEEP if keep else 0)
@@ -732,6 +1104,8 @@ class ChunkStore:
                 bytes(data),
                 int(self._clock()),
                 on_commit,
+                hold=hold,
+                owner=owner,
             )
         )
 
@@ -769,19 +1143,330 @@ class ChunkStore:
 
     def _enqueue(self, write: _Write) -> bool:
         size = len(write.data or b"")
+        to_queue = []
+        released = 0
+        counts = {}
         with self._pending_lock:
             if self._closed:
                 return False
+            policy = self._delay_s > 0
             previous = self._pending.get(write.key)
             previous_size = len(previous.data or b"") if previous is not None else 0
-            if size and self._pending_bytes - previous_size + size > self.max_pending_bytes:
+            # A held write waits only past a cap of its own; the refusal
+            # comes at twice that cap (see the module notes).
+            limit = 2 * self._policy_cap if policy else self.max_pending_bytes
+            if size and self._pending_bytes - previous_size + size > limit:
                 self.stats["writes_dropped"] += 1
                 return False
+            if previous is not None:
+                # The write it replaces will not land (see _commit): its keep
+                # mark carries over, as the upsert would have kept it.
+                write.status |= previous.status & FLAG_KEEP
+                if previous.due is not None:
+                    self._delayed_bytes -= previous_size
+                    previous.due = None
+                    previous.data = None
+                if previous.hold is not None:
+                    released += previous_size
             self._pending[write.key] = write
+            self._missed.pop(write.key, None)
             self._pending_bytes += size - previous_size
-        self._queue.put(write)
+            if (
+                policy
+                and write.hold is not None
+                and write.on_commit is None
+                and write.status == STATUS_DATA
+            ):
+                write.due = self._clock() + self._delay_s
+                self._delayed.append(write)
+                self._delayed_bytes += size
+                counts["writes_delayed"] = 1
+            else:
+                to_queue.append(write)
+            if policy and self._delayed_bytes > self._policy_cap:
+                # Memory pressure: the oldest held writes go to the writer
+                # now instead of being dropped. Held bytes stay within the
+                # cap; those on their way to disk leave at its pace, and
+                # past twice the cap in all, writes are refused (above).
+                while self._delayed_bytes > self._policy_cap and self._delayed:
+                    oldest = self._delayed.popleft()
+                    if oldest.due is None or self._pending.get(oldest.key) is not oldest:
+                        continue
+                    oldest_size = len(oldest.data or b"")
+                    oldest.due = None
+                    self._delayed_bytes -= oldest_size
+                    to_queue.append(oldest)
+                    counts["pressure_commits"] = counts.get("pressure_commits", 0) + 1
+                    counts["bytes_pressure_committed"] = (
+                        counts.get("bytes_pressure_committed", 0) + oldest_size
+                    )
+        for item in to_queue:
+            self._queue.put(item)
         self._ensure_writer()
+        self._count(counts)
+        self._release(released)
         return True
+
+    # ------------------------------------------------------- the write policy
+
+    def set_write_policy(
+        self,
+        delay_s: float = 0.0,
+        max_pending_bytes: int = 256 * 1024 * 1024,
+        *,
+        keep_predicate: Optional[Callable[[object], bool]] = None,
+        on_released: Optional[Callable[[int], None]] = None,
+        counter: Optional[Callable[[str, int], None]] = None,
+        persist_drop_predicate: Optional[Callable[[object], object]] = None,
+        on_dropped: Optional[Callable[[str, list], None]] = None,
+    ) -> None:
+        """How held writes are treated (see the module notes).
+
+        ``delay_s`` 0 turns holding off. ``max_pending_bytes``: past it the
+        oldest held writes are written early; past twice it writes are
+        refused. ``keep_predicate(owner)``: whether a HOLD_DROP write is
+        written after all at its window's end. ``persist_drop_predicate(
+        owner)``: a reasoned drop (``DROP_SAVED_LEVEL_READ``...) for a
+        HOLD_PERSIST write that is not to be written after all; anything
+        else writes it. ``on_released(bytes)``: bytes of held writes that
+        will not reach the disk, and of rows deleted by ``consume`` (for the
+        disk budget). ``on_dropped(reason, keys)``: the keys ``(maptype,
+        zoom, col, row)`` of held writes dropped with a reason, off the
+        store's lock. ``counter(name, n)``: each change of the counters this
+        policy adds to ``stats``.
+        """
+        with self._pending_lock:
+            self._delay_s = max(0.0, float(delay_s or 0.0))
+            self._policy_cap = max(1, int(max_pending_bytes))
+            self._keep_predicate = keep_predicate
+            self._persist_drop_predicate = persist_drop_predicate
+            self._on_released = on_released
+            self._on_dropped = on_dropped
+            self._counter = counter
+
+    @property
+    def delayed_bytes(self) -> int:
+        """Bytes of held writes waiting for their window to end."""
+        return self._delayed_bytes
+
+    def _count(self, counts: dict) -> None:
+        counter = self._counter
+        for name, amount in counts.items():
+            if not amount:
+                continue
+            self.stats[name] = self.stats.get(name, 0) + amount
+            if counter is not None:
+                try:
+                    counter(name, amount)
+                except Exception:
+                    log.debug("Chunk store counter %s failed", name, exc_info=True)
+
+    def _release(self, nbytes: int) -> None:
+        callback = self._on_released
+        if nbytes > 0 and callback is not None:
+            try:
+                callback(int(nbytes))
+            except Exception:
+                log.debug("Chunk store release callback failed", exc_info=True)
+
+    def consume(self, maptype: str, zoom: int, keys: Iterable[tuple[int, int]],
+                kind: Optional[str] = None) -> int:
+        """The level these images make up is saved: they are not kept.
+
+        Their pending writes are forgotten (never written; kept writes and
+        "no imagery" marks still land), and their stored rows that are not
+        kept are deleted by the writer thread, never on the caller's.
+        Returns how many pending writes were forgotten. ``kind`` (a word)
+        counts them a second time under ``<counter>_<kind>``.
+        """
+        maptype = str(maptype)
+        zoom = int(zoom)
+        keys = tuple({(int(col), int(row)) for col, row in keys})
+        if not keys:
+            return 0
+        forgotten = 0
+        forgotten_bytes = 0
+        released = 0
+        with self._pending_lock:
+            if self._closed:
+                return 0
+            for col, row in keys:
+                write = self._pending.get((maptype, zoom, col, row))
+                if (
+                    write is None
+                    or write.touch_only
+                    or write.on_commit is not None
+                    or write.status != STATUS_DATA
+                ):
+                    continue
+                del self._pending[write.key]
+                size = len(write.data or b"")
+                self._pending_bytes -= size
+                forgotten += 1
+                forgotten_bytes += size
+                if write.due is not None:
+                    # Waiting: nothing else holds it.
+                    self._delayed_bytes -= size
+                    write.due = None
+                    write.data = None
+                    if write.hold is not None:
+                        released += size
+                else:
+                    # Queued, perhaps in a commit's hands already: that
+                    # commit skips it, or lands it before the delete below.
+                    write.forgotten = True
+        self._queue.put(_Consume(maptype, zoom, keys, kind))
+        self._ensure_writer()
+        counts = {
+            "consumes": 1,
+            "writes_forgotten": forgotten,
+            "bytes_forgotten": forgotten_bytes,
+        }
+        if kind:
+            counts.update({f"{name}_{kind}": value for name, value in list(counts.items())})
+        self._count(counts)
+        self._release(released)
+        return forgotten
+
+    def release_due(self, everything: bool = False) -> int:
+        """End the window of the held writes whose time is up (``everything``:
+        all of them). Each is written, or dropped if it is HOLD_DROP and the
+        policy's predicate does not keep it. Returns how many were queued to
+        be written. Runs on the writer thread; flush and close call it too.
+        """
+        if not self._delayed:
+            return 0
+        now = self._clock()
+        due = []
+        with self._pending_lock:
+            while self._delayed:
+                write = self._delayed[0]
+                if write.due is None or self._pending.get(write.key) is not write:
+                    self._delayed.popleft()  # consumed, replaced or written early
+                    continue
+                if not everything and write.due > now:
+                    break
+                self._delayed.popleft()
+                due.append(write)
+        if not due:
+            return 0
+        verdicts: dict = {}
+        persist_verdicts: dict = {}
+        persist_predicate = self._persist_drop_predicate
+        keep = []
+        for write in due:
+            if write.hold != HOLD_DROP:
+                if write.hold != HOLD_PERSIST or persist_predicate is None:
+                    keep.append(True)
+                    continue
+                # A HOLD_PERSIST write is dropped only with a reason; one
+                # verdict per owner and call.
+                try:
+                    verdict = persist_verdicts.get(write.owner)
+                    if verdict is None:
+                        verdict = persist_verdicts[write.owner] = self._persist_keeps(
+                            write.owner)
+                except TypeError:
+                    verdict = self._persist_keeps(write.owner)
+                keep.append(verdict)
+                continue
+            # One verdict per owner (texture) and call.
+            owner = write.owner
+            try:
+                verdict = verdicts.get(owner)
+                if verdict is None:
+                    verdict = verdicts[owner] = self._keeps(owner)
+            except TypeError:  # an unhashable owner: asked each time
+                verdict = self._keeps(owner)
+            keep.append(verdict)
+        persisted = []
+        counts = {}
+        dropped_bytes = 0
+        unconsumed_bytes = 0
+        dropped_keys: dict = {}
+        with self._pending_lock:
+            for write, kept in zip(due, keep):
+                if write.due is None or self._pending.get(write.key) is not write:
+                    continue  # consumed meanwhile: counted there
+                size = len(write.data or b"")
+                self._delayed_bytes -= size
+                write.due = None
+                if kept:
+                    persisted.append(write)
+                    counts["writes_persisted_after_window"] = (
+                        counts.get("writes_persisted_after_window", 0) + 1
+                    )
+                    counts["bytes_persisted_after_window"] = (
+                        counts.get("bytes_persisted_after_window", 0) + size
+                    )
+                else:
+                    del self._pending[write.key]
+                    self._pending_bytes -= size
+                    write.data = None
+                    dropped_bytes += size
+                    if write.hold == HOLD_DROP:
+                        unconsumed_bytes += size
+                        counts["writes_dropped_unconsumed"] = (
+                            counts.get("writes_dropped_unconsumed", 0) + 1
+                        )
+                    else:
+                        # Fetched for a read, its level in the file.
+                        counts["writes_dropped_read_fetched"] = (
+                            counts.get("writes_dropped_read_fetched", 0) + 1
+                        )
+                        counts["bytes_dropped_read_fetched"] = (
+                            counts.get("bytes_dropped_read_fetched", 0) + size
+                        )
+                    if isinstance(kept, _DropVerdict):
+                        name = kept.reason
+                        counts[f"writes_dropped_{name}"] = (
+                            counts.get(f"writes_dropped_{name}", 0) + 1
+                        )
+                        counts[f"bytes_dropped_{name}"] = (
+                            counts.get(f"bytes_dropped_{name}", 0) + size
+                        )
+                        dropped_keys.setdefault(name, []).append(write.key)
+        counts["bytes_dropped_unconsumed"] = unconsumed_bytes
+        for write in persisted:
+            self._queue.put(write)
+        if persisted:
+            self._ensure_writer()
+        self._count(counts)
+        self._release(dropped_bytes)
+        on_dropped = self._on_dropped
+        if on_dropped is not None:
+            for name, keys in dropped_keys.items():
+                try:
+                    on_dropped(name, keys)
+                except Exception:
+                    log.debug("Chunk store drop callback failed", exc_info=True)
+        return len(persisted)
+
+    def _persist_keeps(self, owner):
+        """The policy's verdict on a HOLD_PERSIST write at its window's end:
+        True (written) unless the predicate gives a reasoned drop."""
+        predicate = self._persist_drop_predicate
+        if predicate is None:
+            return True
+        try:
+            verdict = predicate(owner)
+        except Exception:
+            log.debug("Chunk store persist predicate failed", exc_info=True)
+            return True
+        return verdict if isinstance(verdict, _DropVerdict) else True
+
+    def _keeps(self, owner) -> bool:
+        """The policy's verdict on a HOLD_DROP write at its window's end."""
+        predicate = self._keep_predicate
+        if predicate is None:
+            return False
+        try:
+            verdict = predicate(owner)
+        except Exception:
+            log.debug("Chunk store keep predicate failed", exc_info=True)
+            return True
+        # A drop with its reason (DROP_SAVED_LEVEL) stays as it is.
+        return verdict if isinstance(verdict, _DropVerdict) else bool(verdict)
 
     def _update_rows(self, maptype, zoom, keys, sql_for_ids) -> int:
         """Run ``sql_for_ids(conn, ids)`` per band; returns rows changed."""
@@ -823,11 +1508,22 @@ class ChunkStore:
         """
         keys = [(int(c), int(r)) for c, r in keys]
         freed = [0]
+        released = 0
+        # Under the commit lock: a queued write of these keys either landed
+        # before (and is deleted below) or is skipped by its commit.
+        self._commit_lock.acquire()
         with self._pending_lock:
             for col, row in keys:
                 pending = self._pending.pop((str(maptype), int(zoom), col, row), None)
                 if pending is not None:
-                    self._pending_bytes -= len(pending.data or b"")
+                    size = len(pending.data or b"")
+                    self._pending_bytes -= size
+                    if pending.due is not None:
+                        self._delayed_bytes -= size
+                        pending.due = None
+                        pending.data = None
+                    if pending.hold is not None:
+                        released += size
 
         def remove(conn, ids):
             marks = ",".join("?" * len(ids))
@@ -841,7 +1537,11 @@ class ChunkStore:
                 )
             return conn.execute(f"DELETE FROM chunks WHERE id IN ({marks})", ids).rowcount
 
-        count = self._update_rows(maptype, zoom, keys, remove)
+        try:
+            count = self._update_rows(maptype, zoom, keys, remove)
+        finally:
+            self._commit_lock.release()
+        self._release(released)
         return (count, freed[0]) if return_bytes else count
 
     def delete(self, col: int, row: int, zoom: int, maptype: str) -> bool:
@@ -879,6 +1579,7 @@ class ChunkStore:
             try:
                 first = self._queue.get(timeout=1.0)
             except queue.Empty:
+                self._end_windows()
                 with self._pending_lock:
                     if self._closed:
                         return
@@ -903,16 +1604,172 @@ class ChunkStore:
                     break
                 batch.append(item)
             try:
-                self._commit(batch)
+                self._commit_batch(batch)
             except Exception:
                 log.exception("Chunk store batch commit failed")
             finally:
                 for _ in batch:
                     self._queue.task_done()
+            self._end_windows()
             if stop:
                 return
 
+    def _end_windows(self) -> None:
+        """The writer's turn at ``release_due``; a failure costs nothing."""
+        if not self._delayed:
+            return
+        try:
+            self.release_due()
+        except Exception:
+            log.exception("Chunk store held writes failed")
+
+    def _commit_batch(self, batch: list) -> None:
+        """Commit ``batch`` in its order: writes, and deletes of saved levels."""
+        writes: list[_Write] = []
+        consumed: dict[tuple[str, int], set] = {}
+        for item in batch:
+            if isinstance(item, _Consume):
+                if writes:
+                    with self._commit_lock:
+                        self._commit(writes)
+                    writes = []
+                consumed.setdefault(
+                    (item.maptype, item.zoom, item.kind), set()
+                ).update(item.keys)
+                continue
+            if consumed:
+                self._apply_consume(consumed)
+                consumed = {}
+            writes.append(item)
+        if writes:
+            with self._commit_lock:
+                self._commit(writes)
+        if consumed:
+            self._apply_consume(consumed)
+
+    def _apply_consume(self, groups: dict) -> None:
+        """Delete the stored rows of saved levels that are not kept.
+
+        Only bands whose file exists are opened: a delete must not create
+        one. "No imagery" rows stay. ``groups`` is keyed ``(maptype, zoom)``
+        or ``(maptype, zoom, kind)`` (see :meth:`consume`): each kind is
+        deleted and counted on its own.
+        """
+        by_kind: dict = {}
+        for group, keys in groups.items():
+            kind = group[2] if len(group) > 2 else None
+            by_kind.setdefault(kind, {}).setdefault(tuple(group[:2]), set()).update(keys)
+        for kind, kind_groups in by_kind.items():
+            self._delete_consumed(kind_groups, kind)
+
+    def _delete_consumed(self, groups: dict, kind=None) -> None:
+        """Delete the rows of ``groups`` (keyed ``(maptype, zoom)``); ``kind``
+        counts them a second time under ``<counter>_<kind>``."""
+        by_band: dict[str, list] = {}
+        for (maptype, zoom), keys in groups.items():
+            for col, row in keys:
+                by_band.setdefault(band_for(col, row, zoom), []).append(
+                    (maptype, zoom, col, row)
+                )
+        rows = size = 0
+        for band_name, positions in by_band.items():
+            band = self._band(band_name)
+            if not os.path.exists(band.path):
+                continue
+
+            def apply(conn, band=band, positions=positions):
+                ids = []
+                for maptype, zoom, col, row in positions:
+                    number = band.maptype_number(conn, maptype, create=False)
+                    if number is not None:
+                        ids.append(row_id(number, zoom, col, row))
+                if not ids:
+                    return (0, 0)
+                ids.sort()
+                found = freed = 0
+                conn.execute("BEGIN IMMEDIATE")
+                for start in range(0, len(ids), _IN_BATCH):
+                    part = ids[start : start + _IN_BATCH]
+                    where = (
+                        f"id IN ({','.join('?' * len(part))})"
+                        f" AND (status & {FLAG_KEEP}) = 0"
+                        f" AND (status & {_STATUS_KIND}) = {STATUS_DATA}"
+                    )
+                    count, nbytes = conn.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(length(data)), 0)"
+                        f" FROM chunks WHERE {where}",
+                        part,
+                    ).fetchone()
+                    if count:
+                        conn.execute(f"DELETE FROM chunks WHERE {where}", part)
+                        found += int(count)
+                        freed += int(nbytes or 0)
+                conn.execute("COMMIT")
+                return (found, freed)
+
+            # Counted only once the band's transaction has committed.
+            found, freed = band.run(apply, (0, 0)) or (0, 0)
+            rows += found
+            size += freed
+        counts = {
+            "rows_deleted_on_consume": rows,
+            "bytes_deleted_on_consume": size,
+        }
+        if kind:
+            counts[f"rows_deleted_on_consume_{kind}"] = rows
+            counts[f"bytes_deleted_on_consume_{kind}"] = size
+        self._count(counts)
+        self._release(size)
+
+    def _drain(self) -> None:
+        """Commit what is still queued, on this thread (the writer stopped)."""
+        batch = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                self._queue.task_done()
+                continue
+            batch.append(item)
+        if not batch:
+            return
+        try:
+            self._commit_batch(batch)
+        except Exception:
+            log.exception("Chunk store final commit failed")
+        finally:
+            for _ in batch:
+                self._queue.task_done()
+
     def _commit(self, batch: list[_Write]) -> None:
+        # A write consumed, deleted or replaced since it was queued does not
+        # land: it would undo the delete, or be overwritten at once. The
+        # caller holds the commit lock, so no delete slips in between.
+        with self._pending_lock:
+            stale = [
+                write for write in batch
+                if not write.touch_only and self._pending.get(write.key) is not write
+            ]
+            if stale:
+                batch = [
+                    write for write in batch
+                    if write.touch_only or self._pending.get(write.key) is write
+                ]
+        released = 0
+        for write in stale:
+            if write.forgotten and write.hold is not None:
+                released += len(write.data or b"")
+            write.data = None
+            if write.on_commit is not None:  # its data is superseded or deleted
+                try:
+                    write.on_commit()
+                except Exception:
+                    log.debug("Chunk store commit callback failed", exc_info=True)
+        self._release(released)
+        if not batch:
+            return
         by_band: dict[str, list[_Write]] = {}
         for write in batch:
             _maptype, zoom, col, row = write.key
@@ -949,12 +1806,16 @@ class ChunkStore:
                 if touches:
                     conn.executemany("UPDATE chunks SET fetched=? WHERE id=?", touches)
                 conn.execute("COMMIT")
-                return len(rows)
+                return len(rows), sum(len(r[2] or b"") for r in rows), len(touches)
 
-            written = band.run(apply, None)
-            if written is not None:
+            outcome = band.run(apply, None)
+            if outcome is not None:
+                written, data_bytes, touched = outcome
                 committed.extend(writes)
                 self.stats["rows_written"] += written
+                self.stats["data_bytes_written"] += data_bytes
+                self.stats["touches_written"] += touched
+                self.stats["commits"] += 1
         self.stats["batches"] += 1
         # Committed or not (a damaged band), the pending entries go: a write
         # that could not land is a cache miss later, never stale data.
@@ -973,8 +1834,14 @@ class ChunkStore:
                 except Exception:
                     log.debug("Chunk store commit callback failed", exc_info=True)
 
-    def flush(self, timeout: float = 30.0) -> bool:
-        """Wait until every queued write has been committed."""
+    def flush(self, timeout: float = 30.0, *, delayed: bool = False) -> bool:
+        """Wait until every queued write has been committed.
+
+        Held writes still in their window are not waited for, unless
+        ``delayed``: then their windows end now (``release_due``).
+        """
+        if delayed:
+            self.release_due(everything=True)
         if self._writer is None:
             return True
         deadline = time.monotonic() + max(0.0, timeout)
@@ -1079,7 +1946,7 @@ class ChunkStore:
                     (batch,),
                 ).fetchall()
                 if not rows:
-                    return 0, 0
+                    return 0, 0, 0
                 band._load_maptypes(conn)
                 gained = 0
                 victims = []
@@ -1103,13 +1970,17 @@ class ChunkStore:
                 conn.execute("COMMIT")
                 if victims:
                     conn.execute("PRAGMA incremental_vacuum")
-                return gained, len(victims) + len(kept)
+                return gained, len(victims) + len(kept), len(victims)
 
-            gained, count = band.run(evict, (0, 0))
+            gained, count, deleted = band.run(evict, (0, 0, 0))
             if not count:
                 bands.remove(band)
                 continue
             freed += gained
+            self.stats["evicted_rows"] += deleted
+            self.stats["evicted_bytes"] += gained
+        if freed:
+            self.stats["evictions"] += 1
         return freed
 
     def clear(self) -> None:
@@ -1118,6 +1989,9 @@ class ChunkStore:
         with self._pending_lock:
             self._pending.clear()
             self._pending_bytes = 0
+            # Held writes go too; the deque's entries are no longer pending.
+            self._delayed.clear()
+            self._delayed_bytes = 0
         for band in self._existing_bands():
 
             def wipe(conn):
@@ -1132,10 +2006,16 @@ class ChunkStore:
     def close(self) -> None:
         with self._pending_lock:
             self._closed = True
+        # Held writes end their window now: written, or dropped.
+        try:
+            self.release_due(everything=True)
+        except Exception:
+            log.exception("Chunk store held writes failed at close")
         writer = self._writer
         if writer is not None and writer.is_alive():
             self._queue.put(None)
             writer.join(timeout=30.0)
+        self._drain()
         with self._bands_lock:
             bands = list(self._bands.values())
         for band in bands:
@@ -1226,6 +2106,51 @@ def set_legacy_keep(predicate: Optional[Callable[[str], bool]]) -> None:
     _legacy_keep = predicate
 
 
+# The write policy of this process's stores (``ChunkStore.set_write_policy``);
+# empty: none, every write queued at once.
+_write_policy: dict = {}
+
+
+def configure_write_policy(
+    delay_s: float = 180.0,
+    max_pending_bytes: int = 256 * 1024 * 1024,
+    *,
+    keep_predicate: Optional[Callable[[object], bool]] = None,
+    on_released: Optional[Callable[[int], None]] = None,
+    counter: Optional[Callable[[str, int], None]] = None,
+    persist_drop_predicate: Optional[Callable[[object], object]] = None,
+    on_dropped: Optional[Callable[[str, list], None]] = None,
+) -> None:
+    """Hold downloaded images before they are written (see the module notes).
+
+    Set once at startup; applies to the stores open now and to those opened
+    later. ``delay_s`` 0 turns it off.
+    """
+    _write_policy.clear()
+    _write_policy.update(
+        delay_s=delay_s,
+        max_pending_bytes=max_pending_bytes,
+        keep_predicate=keep_predicate,
+        on_released=on_released,
+        counter=counter,
+        persist_drop_predicate=persist_drop_predicate,
+        on_dropped=on_dropped,
+    )
+    for store in open_stores():
+        store.set_write_policy(**_write_policy)
+
+
+def write_policy_delay() -> float:
+    """The configured hold, in seconds (0: none)."""
+    return float(_write_policy.get("delay_s") or 0.0)
+
+
+def open_stores() -> list:
+    """The stores this process has open."""
+    with _stores_lock:
+        return list(_stores.values())
+
+
 def _normalize(cache_dir: str) -> str:
     return os.path.normcase(os.path.abspath(str(cache_dir)))
 
@@ -1249,6 +2174,8 @@ def open_store(cache_dir: str, **kwargs) -> ChunkStore:
             options = dict(_store_kwargs)
             options.update(kwargs)
             store = ChunkStore(cache_dir, **options)
+            if _write_policy:
+                store.set_write_policy(**_write_policy)
             if not store.legacy_pending(max_age=0.0) and folder_has_legacy_chunks(cache_dir):
                 store.set_legacy_pending(True)
             _stores[key] = store
@@ -1274,8 +2201,10 @@ def close_all() -> None:
 
 
 def flush_all(timeout: float = 30.0) -> None:
+    """Commit everything the stores hold, held writes included (their
+    windows end now)."""
     for store in list(_stores.values()):
-        store.flush(timeout)
+        store.flush(timeout, delayed=True)
 
 
 def folder_has_legacy_chunks(cache_dir: str) -> bool:
@@ -1399,14 +2328,17 @@ def read_chunk_paths(
 def lookup_chunk_path(path: str) -> tuple[Optional[bytes], bool]:
     """``(bytes or None, provider has no imagery)`` for a chunk, by its old path.
 
-    One query answers both, so a miss costs no second look.
+    One query answers both, so a miss costs no second look, and none at all
+    moments after the texture's own lookup found the chunk not stored.
     """
     store, parsed = _store_and_key(path)
     if store is None:
         return _read_file(path), False
     col, row, zoom, maptype = parsed
     seen: set = set()
-    data = store.get_many(maptype, zoom, [(col, row)], no_imagery=seen).get((col, row))
+    data = store.get_many(
+        maptype, zoom, [(col, row)], no_imagery=seen, trust_missed=True
+    ).get((col, row))
     if data:
         return data, False
     if seen:

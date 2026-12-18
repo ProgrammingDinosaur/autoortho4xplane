@@ -241,6 +241,22 @@ def _start_native_drain(native):
     threading.Thread(target=loop, name="AO-native-reads", daemon=True).start()
 
 
+def _note_switch_read(direct, row, col, zoom, offset, length):
+    """A read native code handed back goes on live: the level it shows
+    X-Plane wants goes to the start focus now (getortho.
+    note_start_focus_read), not at the drain's next pass. Never raises."""
+    try:
+        texture = direct.texture
+        wanted_after = getattr(texture, "wanted_after_native_header", None)
+        if wanted_after is None:
+            return
+        wanted = wanted_after(offset, length)
+        if wanted is not None:
+            getortho.note_start_focus_read(row, col, zoom, int(texture.width), wanted)
+    except Exception as exc:
+        log.debug(f"Start focus note at the switch failed: {exc}")
+
+
 def _trace_native_levels():
     """Keep the levels native reads want per open, for the read trace."""
     global _native_trace_levels
@@ -255,11 +271,28 @@ def _feed_native_samples(texture, samples):
             texture.note_wanted_level(int(level))
 
 
+def _count_native_wanted(samples):
+    """Reads of native opens by the level they wanted, whole counts
+    (``dds_native_wanted_l<level>``; OrthoStreamXP gap plan, item 7: its
+    reads of the wanted level, 13,320 on ref1). Native code classifies
+    every read of a native open, so this includes the reads it handed to
+    Python (``dds_native_deferred_level`` and the other deferred counts)."""
+    by_level = {}
+    for level, count in samples or ():
+        if int(count) > 0:
+            by_level[int(level)] = by_level.get(int(level), 0) + int(count)
+    for level, n in by_level.items():
+        _bump_stat(f"dds_native_wanted_l{level}", n)
+
+
 def _drain_native_once(native, last):
     by_handle = {}
     for handle, level, count in native.drain():
         by_handle.setdefault(handle, []).append((level, count))
     if by_handle:
+        _count_native_wanted(
+            sample for samples in by_handle.values() for sample in samples
+        )
         with _native_registry_lock:
             textures = {h: _native_registry.get(h) for h in by_handle}
             levels = _native_trace_levels
@@ -276,7 +309,9 @@ def _drain_native_once(native, last):
                 _feed_native_samples(texture, samples)
     stats = native.stats()
     for name in ("reads", "bytes", "deferred", "deferred_rows", "deferred_io",
-                 "deferred_closed", "deferred_level", "past_end"):
+                 "deferred_closed", "deferred_level", "past_end",
+                 "recent_puts", "recent_served", "recent_checked", "recent_mismatches",
+                 "recent_evictions", "recent_peak"):
         delta = stats.get(name, 0) - last.get(name, 0)
         if delta > 0:
             _bump_stat(f"dds_native_{name}", delta)
@@ -290,8 +325,8 @@ class _NativeOpens:
     the ready table. Ten times a second :meth:`tick` follows the settings,
     puts what the cache stored since, and catches up on what was answered:
     the load-ahead's hint and the cache's last use for an open, the closing of
-    the cache file for a release. An open's first read comes to
-    ``AutoOrtho._bind_late``.
+    the cache file for a release. It also puts the cold rows (``native_open``).
+    An open's first read comes to ``AutoOrtho._bind_late``.
     """
 
     COUNTED = {
@@ -300,6 +335,12 @@ class _NativeOpens:
         "releases_queued": "native_releases_queued", "notes_dropped": "native_notes_dropped",
         "puts_refused": "native_ready_puts_refused", "misses_dds": "native_ready_misses_dds",
         "no_slot": "native_open_no_slot",
+        # Folder getattrs answered natively (_native_folder_getattr_on).
+        "folder_getattrs": "native_folder_getattr",
+        # The ready table's cold rows (ReadyTable.counts).
+        "cold_puts": "native_cold_puts", "cold_refused": "native_cold_refused",
+        "cold_upgrades": "native_cold_upgrades", "cold_downgrades": "native_cold_downgrades",
+        "cold_evicted": "native_cold_evicted",
     }
 
     def __init__(self, native):
@@ -340,8 +381,18 @@ class _NativeOpens:
                 if wanted != (mount in self._enabled):
                     self._enable(mount, ao, wanted)
             self._drain()
+            mounts = list(self._mounts.values())
         if settings is not None:
             self.table.take_stored()
+        self._put_cold(mounts, settings)
+
+    def _put_cold(self, mounts, settings):
+        """Cold rows: back for the entries the cache dropped since, and for
+        the textures the ``.ter`` files X-Plane opened since name."""
+        if settings is not None:
+            self.table.take_gone()
+        for ao in mounts:
+            ao._put_cold_rows(self.table, settings)
 
     def _enable(self, mount, ao, wanted):
         if wanted and not self.native.set_open_template(mount, ao._stat_template()):
@@ -352,6 +403,7 @@ class _NativeOpens:
 
     def count(self):
         stats = self.native.open_stats()
+        stats.update(self.table.counts())
         for name, counter in self.COUNTED.items():
             delta = stats[name] - self._counted.get(name, 0)
             if delta > 0:
@@ -359,6 +411,7 @@ class _NativeOpens:
         self._counted = stats
         try:
             getortho.set_stat(f"native_ready_rows:{os.getpid()}", stats["rows"])
+            getortho.set_stat(f"native_ready_rows_cold:{os.getpid()}", self.table.cold_count())
         except Exception:  # statistics only
             pass
 
@@ -455,6 +508,182 @@ MEMTRACE = False
 # thousands of these calls a second while it loads scenery, which filled the
 # rotated log in seconds and pushed out everything else, startup included.
 TRACE_READS = os.environ.get("AO_TRACE_READS") == "1"
+
+
+# ---------------------------------------------------------------------------
+# readlink on Windows (OrthoStreamXP gap plan, round 2, item 2).
+#
+# mfusepy lays out struct fuse_operations in libfuse 2's order: getattr,
+# readlink, getdir. WinFsp's fuse.h has getattr, getdir, readlink. So the
+# readlink a mount offers lands in WinFsp's getdir slot, and WinFsp sees none:
+# it turns its link support off and shows a link inside the root as an empty
+# file (a linked folder cannot be opened at all). Were a readlink to reach
+# WinFsp's own slot, it would also look up every folder of every opened path,
+# one Python getattr each. So on Windows the mount offers no readlink and
+# getattr follows links: a link inside the root shows as what it points to.
+# AO_FUSE_READLINK=1 offers readlink again and reports links as links.
+# ---------------------------------------------------------------------------
+
+
+def _readlink_offered(system=None, environ=None):
+    """Whether this process's mounts register readlink with mfusepy."""
+    system = system_type if system is None else system
+    environ = os.environ if environ is None else environ
+    if system != "windows":
+        return True
+    return str(environ.get("AO_FUSE_READLINK", "")).strip() == "1"
+
+
+_READLINK_OFFERED = _readlink_offered()
+
+
+# ---------------------------------------------------------------------------
+# Folder callbacks on Windows (OrthoStreamXP gap plan, round 2, segment A).
+#
+# On some volumes (here D:, where X-Plane and its Custom Scenery live, not C:)
+# a file system filter opens the folder of every file opened through the
+# mount point, on the opener's thread, before the file's own open reaches us:
+# a getattr, an opendir and a releasedir of /textures or /terrain per open.
+# Each is a Python callback that waits for the interpreter lock behind all
+# Python work in the process, and the getattr's stat lets go of the lock and
+# waits for it again. That is the stage of texture opens that grew with the
+# Python work in flight. Our opendir and releasedir do nothing (they log under
+# AO_TRACE_READS), so on Windows the mount does not offer them and WinFsp
+# opens folders on its own; and a folder's attributes are kept for
+# FOLDER_ATTRS_S, so these getattrs answer from memory without a stat.
+# AO_FUSE_FOLDER_CALLBACKS=1 offers both again and stats every folder.
+# ---------------------------------------------------------------------------
+
+FOLDER_ATTRS_S = 1.0
+FOLDER_ATTRS_MAX = 4096
+
+
+def _folder_callbacks_offered(system=None, environ=None, trace_reads=None):
+    """Whether this process's mounts register opendir and releasedir and
+    stat a folder at every getattr (the behaviour before segment A)."""
+    system = system_type if system is None else system
+    environ = os.environ if environ is None else environ
+    trace_reads = TRACE_READS if trace_reads is None else trace_reads
+    if system != "windows" or trace_reads:
+        return True
+    return str(environ.get("AO_FUSE_FOLDER_CALLBACKS", "")).strip() == "1"
+
+
+_FOLDER_CALLBACKS_OFFERED = _folder_callbacks_offered()
+
+
+def _folder_attrs_seconds(offered=None):
+    """How long a mount keeps a folder's attributes (0: not at all)."""
+    offered = _FOLDER_CALLBACKS_OFFERED if offered is None else offered
+    return 0.0 if offered else FOLDER_ATTRS_S
+
+
+# Native folder getattrs (round 2, segment A, lever 2). A folder getattr
+# answered in Python still waits for the interpreter lock once per open. So
+# where the folder callbacks are not offered, a folder Python answered as a
+# folder is also put in aofast's table of the mount, with the struct stat
+# mfusepy fills from that answer, and the mount's native getattr answers it
+# for NATIVE_FOLDER_S: a texture open then reaches no Python callback at all.
+# Paths Python never answered as folders are never answered there. Needs the
+# native open's getattr (aofast 1.4.0); without it the memory above answers.
+# AO_NATIVE_FOLDER_GETATTR=0 turns it off.
+NATIVE_FOLDER_S = 10.0
+
+
+def _native_folder_getattr_on(environ=None, offered=None):
+    """Whether mounts hand the folders Python answered to native getattr."""
+    environ = os.environ if environ is None else environ
+    offered = _FOLDER_CALLBACKS_OFFERED if offered is None else offered
+    if offered:
+        return False
+    return str(environ.get("AO_NATIVE_FOLDER_GETATTR", "")).strip() != "0"
+
+
+_NATIVE_FOLDER_GETATTR = _native_folder_getattr_on()
+
+
+def _bump_stats(counts):
+    """Add ``counts`` to STATS; never fails a callback."""
+    try:
+        getortho.bump_many(counts)
+    except Exception:
+        pass
+
+
+class _PythonCalls:
+    """FUSE callbacks that reached Python, by kind, in STATS as
+    ``fuse_py_<kind>`` (OrthoStreamXP gap plan, round 2, item 2).
+
+    Native code answers getattr and open of the textures in its ready table.
+    These count the rest, so a replay shows what a texture open still costs
+    in Python: ``fuse_py_getattr_folder`` against ``native_opens``, say.
+    Kinds: ``getattr_dds`` (textures), ``getattr_folder`` and
+    ``getattr_file`` (real paths in the root), ``getattr_missing`` (no such
+    path, the negative cache included), ``getattr_other`` (streamed files
+    not on disk yet, DSFs redirected to Global Scenery, the marker and the
+    poison pill); ``open_dds``, ``open_ter``, ``open_dsf``, ``open_other``.
+
+    Counting takes no lock: ``next()`` of an ``itertools.count`` is a single
+    step under the interpreter lock. The totals go to STATS at most once a
+    second, from the callbacks themselves, and when a mount shuts down.
+    """
+
+    KINDS = (
+        "getattr_dds", "getattr_folder", "getattr_file", "getattr_missing", "getattr_other",
+        "open_dds", "open_ter", "open_dsf", "open_other",
+    )
+    OPENS = {".dds": "open_dds", ".ter": "open_ter", ".dsf": "open_dsf"}
+    PUBLISH_S = 1.0
+
+    def __init__(self, publish=None, clock=None):
+        self._counters = {kind: itertools.count() for kind in self.KINDS}
+        self._reads = dict.fromkeys(self.KINDS, 0)  # next() calls of _totals
+        self._sent = dict.fromkeys(self.KINDS, 0)
+        self._lock = threading.Lock()  # one publish at a time
+        self._next_publish = 0.0
+        self._publish = publish or _bump_stats
+        self._clock = clock or time.monotonic
+
+    def count(self, kind):
+        next(self._counters[kind])
+        if self._clock() >= self._next_publish:
+            self.publish()
+
+    def count_open(self, suffix):
+        self.count(self.OPENS.get(suffix, "open_other"))
+
+    def _totals(self):
+        totals = {}
+        for kind, counter in self._counters.items():
+            # Every earlier next() was a call or one of these reads.
+            totals[kind] = next(counter) - self._reads[kind]
+            self._reads[kind] += 1
+        return totals
+
+    def totals(self):
+        with self._lock:
+            return self._totals()
+
+    def publish(self, force=False):
+        if not self._lock.acquire(blocking=force):
+            return  # another thread is publishing
+        try:
+            now = self._clock()
+            if not force and now < self._next_publish:
+                return
+            self._next_publish = now + self.PUBLISH_S
+            deltas = {}
+            for kind, total in self._totals().items():
+                if total > self._sent[kind]:
+                    deltas["fuse_py_" + kind] = total - self._sent[kind]
+                    self._sent[kind] = total
+            if deltas:
+                self._publish(deltas)
+        finally:
+            self._lock.release()
+
+
+_PY_CALLS = _PythonCalls()
 
 
 def locked(fn):
@@ -558,7 +787,44 @@ def fuse_option_profiles_by_os(nothreads: bool, mount_name: str) -> dict:
             VolumeName=mount_name,
             FileSystemName=mount_name,
         ))
+        options.update(_winfsp_ab_options())
 
+    return options
+
+
+# Internal switches for an A/B replay of WinFsp's own options, off unless set.
+# Without them WinFsp-FUSE uses its defaults: dispatcher threads = the CPU
+# count clamped to 4..16, and file info kept 1000 ms (OrthoStreamXP: 96
+# threads, 1000 ms). The file info timeout does not save a callback on an
+# open: WinFsp asks getattr twice for every one regardless.
+_WINFSP_AB_SWITCHES = (
+    ("AO_FUSE_THREAD_COUNT", "ThreadCount", 1, 1024),
+    ("AO_FUSE_FILE_INFO_TIMEOUT_MS", "FileInfoTimeout", -1, 2 ** 31 - 1),
+)
+
+
+def _winfsp_ab_options(environ=None, library=None):
+    """The WinFsp options the AO_FUSE_* switches ask for, when the FUSE
+    library is WinFsp's (Dokan's would refuse to mount with them)."""
+    environ = os.environ if environ is None else environ
+    if library is None:
+        library = getattr(_libfuse, "_name", "") or ""
+    if "winfsp" not in os.path.basename(str(library)).lower():
+        return {}
+    options = {}
+    for switch, option, lowest, highest in _WINFSP_AB_SWITCHES:
+        text = str(environ.get(switch, "")).strip()
+        if not text:
+            continue
+        try:
+            value = int(text)
+        except ValueError:
+            value = None
+        if value is None or not lowest <= value <= highest:
+            log.warning(f"FUSE: ignoring {switch}={text!r} (an integer {lowest}..{highest})")
+            continue
+        options[option] = value
+        log.info(f"FUSE: WinFsp {option}={value} ({switch})")
     return options
 
 
@@ -1135,6 +1401,17 @@ class AutoOrtho(Operations):
     _virtual_lock = threading.Lock()
     _stream_fallback = set()
     _stream_placeholders = set()
+    # getattr of a real path follows links where readlink is not offered.
+    _follow_links = not _READLINK_OFFERED
+    # Seconds a folder's attributes are kept (0: stat every time), and the
+    # kept ones: path -> (monotonic deadline, attrs). Set up by __init__.
+    _folder_attrs_s = 0.0
+    _folder_attrs = None
+    # Whether folders go to native getattr too (_native_folder_getattr_on),
+    # and a count that changes with every change through the mount: a folder
+    # stat taken before one is kept nowhere.
+    _native_folders = False
+    _folder_gen = 0
 
     def __init__(self, root, cache_dir='.cache', *args, **kwargs):
         log.info(f"ROOT: {root}")
@@ -1199,6 +1476,8 @@ class AutoOrtho(Operations):
         self._negative_getattr_cache = OrderedDict()  # LRU cache for avoiding getattr probes for files that don't exist
         self._negative_getattr_cache_max = 16384  # Max entries before LRU eviction
         self._negative_getattr_cache_lock = threading.Lock()
+        self._folder_attrs_s = _folder_attrs_seconds()
+        self._folder_attrs = {}
         self._ft_started = False
         self._ft_start_lock = threading.Lock()
 
@@ -1213,6 +1492,9 @@ class AutoOrtho(Operations):
         self._direct_fh = itertools.count(1 << 32)
         # First reads of opens native code answered (_bind_late), by handle.
         self._late_locks = _KeyLocks()
+        # .ter paths X-Plane opened, for the cold rows of the textures they
+        # name in the native open's ready table (_put_cold_rows).
+        self._cold_pending = native_open.cold_queue()
 
         self.use_ns = kwargs.get("use_ns", False)
 
@@ -1275,6 +1557,7 @@ class AutoOrtho(Operations):
 
     def shutdown(self):
         """Stop background DSF scheduling when this FUSE runtime exits."""
+        _PY_CALLS.publish(force=True)
         self._dsf_prefetch_scheduler.shutdown()
         if self._stream is not None:
             self._stream.shutdown()
@@ -1509,7 +1792,13 @@ class AutoOrtho(Operations):
     def getattr(self, path, fh=None):
         if TRACE_READS:
             log.debug(f"GETATTR {path}")
-        
+        if self._folder_attrs_s:
+            # The folder of a file being opened (see _folder_callbacks_offered).
+            kept = self._folder_attrs.get(path)
+            if kept is not None and kept[0] > time.monotonic():
+                _PY_CALLS.count("getattr_folder")
+                return kept[1]
+
         # Check for DSF time exclusion redirect
         # Instead of hiding DSF files (which breaks X-Plane's indexing),
         # we redirect to X-Plane's global scenery DSF files
@@ -1517,6 +1806,7 @@ class AutoOrtho(Operations):
             redirect_path = time_exclusion_manager.get_redirect_path(path)
             if redirect_path:
                 log.debug(f"GETATTR: Redirecting DSF to global scenery: {path} -> {redirect_path}")
+                _PY_CALLS.count("getattr_other")
                 return self._getattr_redirected_dsf(redirect_path)
         
         # Generate fresh timestamps for each call
@@ -1524,6 +1814,7 @@ class AutoOrtho(Operations):
         
         m = self.dds_re.match(path)
         if m:
+            _PY_CALLS.count("getattr_dds")
             # DDS files are virtual - use cached size calculation but fresh timestamps
             trace = getattr(self, "_read_trace", None)
             if trace is None:
@@ -1540,13 +1831,16 @@ class AutoOrtho(Operations):
             )
             return attrs
         elif path.endswith(".poison"):
+            _PY_CALLS.count("getattr_other")
             return self._getattr_poison(now)
         elif path.endswith("AOISWORKING"):
+            _PY_CALLS.count("getattr_other")
             return self._getattr_marker(now)
         else:
             if self._stream is not None:
                 attrs = self._getattr_stream(path)
                 if attrs is not None:
+                    _PY_CALLS.count("getattr_other")
                     return attrs
             # Real filesystem files - never cache, always get fresh stats
             return self._getattr_real_file(path)
@@ -1868,26 +2162,38 @@ class AutoOrtho(Operations):
         full_path = self._full_path(path)
         cache_key = os.path.normcase(full_path)
 
-        with self._negative_getattr_cache_lock:
-            if cache_key in self._negative_getattr_cache:
-                # Cache Hit:  We already know file does not exist.
-                self._negative_getattr_cache.move_to_end(cache_key)  # LRU
-                raise FuseOSError(errno.ENOENT)
+        # Looked up without the lock: the lookup of a str key and move_to_end
+        # are each a single step under the interpreter lock, and a path that
+        # exists (most calls) needs nothing more. Adding and evicting lock.
+        negative = self._negative_getattr_cache
+        if cache_key in negative:
+            # Cache Hit:  We already know file does not exist.
+            try:
+                negative.move_to_end(cache_key)  # LRU
+            except KeyError:
+                pass  # evicted meanwhile
+            _PY_CALLS.count("getattr_missing")
+            raise FuseOSError(errno.ENOENT)
 
         if TRACE_READS:
             log.debug(f"GETATTR FULLPATH {full_path}")
+        generation = self._folder_gen  # a change after this: keep nothing
         try:
-            st = os.lstat(full_path)
+            # Through links where readlink is not offered (Windows).
+            st = os.stat(full_path) if self._follow_links else os.lstat(full_path)
         except OSError as e:
             if TRACE_READS:
-                log.debug(f"GETATTR: lstat failed for {full_path}: {e}")
+                log.debug(f"GETATTR: stat failed for {full_path}: {e}")
             if getattr(e, "errno", None) in (errno.ENOENT, errno.ENOTDIR):
                 with self._negative_getattr_cache_lock:
                     # Cache Miss + Missing File: We just found out file does not exist
-                    while len(self._negative_getattr_cache) >= self._negative_getattr_cache_max:
-                        self._negative_getattr_cache.popitem(last=False)
-                    self._negative_getattr_cache[cache_key] = None
+                    while len(negative) >= self._negative_getattr_cache_max:
+                        negative.popitem(last=False)
+                    negative[cache_key] = None
+            _PY_CALLS.count("getattr_missing")
             raise FuseOSError(errno.ENOENT)
+        folder = (st.st_mode & 0o170000) == 0o040000
+        _PY_CALLS.count("getattr_folder" if folder else "getattr_file")
         if TRACE_READS:
             log.debug(f"GETATTR: Orig stat: {st}")
         attrs = {k: getattr(st, k) for k in (
@@ -1904,7 +2210,40 @@ class AutoOrtho(Operations):
         )}
         if TRACE_READS:
             log.debug(f"GETATTR: ATTRS: {attrs}")
+        if folder and generation == self._folder_gen:
+            if self._folder_attrs_s:
+                kept = self._folder_attrs
+                if len(kept) >= FOLDER_ATTRS_MAX:
+                    kept.clear()
+                kept[path] = (time.monotonic() + self._folder_attrs_s, attrs)
+            if self._native_folders:
+                self._put_native_folder(path, attrs)
+            if generation != self._folder_gen:
+                self._forget_folders()  # a change came between the check and here
         return attrs
+
+    def _put_native_folder(self, path, attrs):
+        """Let the mount's native getattr answer this folder with the
+        struct stat mfusepy fills from ``attrs``, for NATIVE_FOLDER_S."""
+        try:
+            module = self._fuse_module
+            st = module.c_stat()
+            module.set_st_attrs(st, attrs, use_ns=getattr(self, "use_ns", False))
+            self._native.folder_put(self._native_mount, path, bytes(st), NATIVE_FOLDER_S)
+        except Exception as exc:  # the memory above still answers
+            log.debug(f"Native folder getattr not kept for {path}: {exc}")
+
+    def _forget_folders(self):
+        """Drop the kept folder attributes once a change through the mount
+        is done (before it, a getattr meanwhile could keep the old ones)."""
+        self._folder_gen += 1
+        if self._folder_attrs:
+            self._folder_attrs.clear()
+        if self._native_folders:
+            try:
+                self._native.folder_clear(self._native_mount)
+            except Exception as exc:
+                log.debug(f"Native folders not cleared: {exc}")
 
     def _getattr_redirected_dsf(self, redirect_path):
         """Get attributes for a DSF file redirected to global scenery.
@@ -1920,7 +2259,8 @@ class AutoOrtho(Operations):
             dict: File attributes from the redirected DSF file
         """
         try:
-            st = os.lstat(redirect_path)
+            # As _getattr_real_file: through a link where readlink is not offered.
+            st = os.stat(redirect_path) if self._follow_links else os.lstat(redirect_path)
             log.debug(f"GETATTR: Redirected DSF stat: {st}")
             attrs = {k: getattr(st, k) for k in (
                 'st_atime',
@@ -1978,15 +2318,26 @@ class AutoOrtho(Operations):
         else:
             return pathname
 
+    if not _READLINK_OFFERED:
+        # Not offered on Windows (see _readlink_offered): mfusepy leaves
+        # methods marked so out of fuse_operations.
+        readlink.libfuse_ignore = True
+
     def mknod(self, path, mode, dev):
         return os.mknod(self._full_path(path), mode, dev)
 
     def rmdir(self, path):
         full_path = self._full_path(path)
-        return os.rmdir(full_path)
+        try:
+            return os.rmdir(full_path)
+        finally:
+            self._forget_folders()
 
     def mkdir(self, path, mode):
-        return os.mkdir(self._full_path(path), mode)
+        try:
+            return os.mkdir(self._full_path(path), mode)
+        finally:
+            self._forget_folders()
 
     @lru_cache(maxsize=128)
     def statfs(self, path):
@@ -2029,7 +2380,10 @@ class AutoOrtho(Operations):
         return os.symlink(target, self._full_path(name))
 
     def rename(self, old, new):
-        return os.rename(self._full_path(old), self._full_path(new))
+        try:
+            return os.rename(self._full_path(old), self._full_path(new))
+        finally:
+            self._forget_folders()
 
     def link(self, target, name):
         return os.link(self._full_path(name), self._full_path(target))
@@ -2049,6 +2403,14 @@ class AutoOrtho(Operations):
 
         # Handle DSF files with time exclusion redirect
         if self.dsf_re.match(path):
+            # The parent starts the download brokers for the loading
+            # screen's burst from the first one (AO_BROKER_PRESTART).
+            _bump_stat("fuse_dsf_opens")
+            # And the idle-gap warm guesses the place from the DSFs' centre.
+            try:
+                getortho.note_dsf_open(path)
+            except Exception:
+                pass
             _pid = _get_fuse_pid_for_log()
             pid_text = f" by pid={_pid}" if _pid is not None else ""
             # Check if DSF should be redirected to global scenery
@@ -2157,6 +2519,10 @@ class AutoOrtho(Operations):
 
         ter_match = self.ter_tile_re.match(path)
         if ter_match:
+            # X-Plane opens the .ter files of a DSF 20 to 45 s before it asks
+            # for their textures: the load-ahead must be running by then, not
+            # start with the first texture open and miss them.
+            self._ensure_runtime_services()
             try:
                 row, col, maptype, zoom = ter_match.groups()
                 getortho.note_terrain_opened(
@@ -2164,6 +2530,10 @@ class AutoOrtho(Operations):
                 )
             except Exception as exc:  # load-ahead is best effort
                 log.debug(f"Load-ahead could not note {path}: {exc}")
+            if native_open.COLD_ROWS and self._native_opens is not None:
+                # The texture it names gets a cold row on the drain's next
+                # tick, before X-Plane opens it.
+                self._cold_pending.append(path)
 
         if self._stream is not None and not os.path.exists(full_path):
             rel = self._stream_rel(path)
@@ -2218,8 +2588,10 @@ class AutoOrtho(Operations):
         """:meth:`_open_path`; with a read trace, ``.ter`` and ``.dsf`` opens
         are recorded too (tier ``ter`` or ``dsf``): when X-Plane loads an
         area, against the aircraft's position (prediction plan, P0)."""
+        suffix = path[-4:].lower()
+        _PY_CALLS.count_open(suffix)
         trace = self._read_trace
-        if trace is None or path[-4:].lower() not in self._SCENERY_TRACED:
+        if trace is None or suffix not in self._SCENERY_TRACED:
             return self._open_path(path, flags)
         started = time.monotonic()
         fh = self._open_path(path, flags)
@@ -2267,6 +2639,12 @@ class AutoOrtho(Operations):
         _start_native_drain(native)
 
     def _detach_native(self):
+        if self._native_folders:
+            self._native_folders = False
+            try:
+                self._native.folder_clear(self._native_mount)
+            except Exception:
+                pass  # the library empties them at detach too
         opens, self._native_opens = self._native_opens, None
         if opens is not None:
             opens.detach(self._native_mount)
@@ -2297,6 +2675,9 @@ class AutoOrtho(Operations):
             opens = _native_opens
         opens.attach(mount, self)
         self._native_opens = opens
+        if _NATIVE_FOLDER_GETATTR and getattr(native, "folders_supported", False):
+            self._native_folders = True
+            log.info(f"Native folder getattrs on for {self.root}")
 
     def _stat_template(self):
         """A texture's ``struct stat`` as mfusepy fills it."""
@@ -2352,11 +2733,87 @@ class AutoOrtho(Operations):
             resolved = self.tc._resolve_maptype(row, col, maptype, zoom)
             max_zoom = self.tc._get_target_zoom_level(zoom, row=row, col=col)
             key = getortho.dynamic_dds_cache._tile_key(f"{row}_{col}_{resolved}_{zoom}", max_zoom)
-            opens.table.note_asked(
-                native_open.Texture(path, row, col, resolved, zoom, max_zoom, key)
-            )
+            texture = native_open.Texture(path, row, col, resolved, zoom, max_zoom, key)
+            opens.table.note_asked(texture)
+            if opens.table.cold_rows:
+                # Nothing to serve it from: its next opens are answered in C
+                # all the same, and their first read opens it (a cold row).
+                size = self._cold_size(row, col, maptype, zoom, max_zoom)
+                if size:
+                    opens.table.note_cold(texture, size, settings)
         except Exception as exc:  # the next open comes to Python again
             log.debug(f"Ready table: {path}: {exc}")
+
+    def _cold_size(self, row, col, maptype, zoom, max_zoom):
+        """The size a cold row promises for this texture, or None when a tile
+        in memory has another: its first read would open that tile."""
+        size = getortho._expected_dds_size(*getortho._tile_dimensions(zoom, max_zoom))
+        tile = self._tile_in_memory(row, col, maptype, zoom)
+        if tile is not None:
+            try:
+                held = tile.dds.total_size
+            except Exception:
+                held = None
+            if held != size:
+                _bump_stat("native_cold_skipped")
+                return None
+        return size
+
+    def _put_cold_rows(self, table, settings, limit=native_open.COLD_PER_TICK):
+        """Cold rows for the textures the ``.ter`` files X-Plane opened since
+        name: their opens are answered in C before anything is cached, and
+        their first read opens them (_open_late). On the drain's thread;
+        returns how many were put."""
+        pending = getattr(self, "_cold_pending", None)
+        if pending is None:
+            return 0
+        if settings is None or not table.cold_rows:
+            pending.clear()  # dynamic zoom, or no native open now
+            return 0
+        cache = getortho.dynamic_dds_cache
+        put = 0
+        for _ in range(limit):
+            try:
+                ter = pending.popleft()
+            except IndexError:
+                break
+            try:
+                put += self._put_cold_row(table, settings, cache, ter)
+            except Exception as exc:  # its opens come to Python
+                log.debug(f"No cold row for the texture of {ter}: {exc}")
+        return put
+
+    def _put_cold_row(self, table, settings, cache, ter):
+        match = self.ter_tile_re.match(ter)
+        path = match and native_open.texture_of_terrain(ter, ter[match.start(1):match.end(4)])
+        if not path or table.has_row(path):
+            return False
+        dds = self.dds_re.match(path)
+        if dds is None:
+            return False  # a ZL name: not a texture of ours
+        row, col, maptype, zoom = dds.groups()
+        row, col, zoom = int(row), int(col), int(zoom)
+        maptype = self._resolve_dds_maptype(maptype)
+        if maptype != "BI":
+            getortho.register_discovered_maptype(maptype)
+        resolved = self.tc._resolve_maptype(row, col, maptype, zoom)
+        max_zoom = self.tc._get_target_zoom_level(zoom, row=row, col=col)
+        size = self._cold_size(row, col, maptype, zoom, max_zoom)
+        if not size:
+            return False
+        key = cache._tile_key(f"{row}_{col}_{resolved}_{zoom}", max_zoom)
+        texture = native_open.Texture(path, row, col, resolved, zoom, max_zoom, key)
+        # Cached already (a warm area): a served row, as an open in Python
+        # leaves, so the trace tells its native reads. The probe's two stat
+        # calls only for keys the cache's index holds.
+        entries = getattr(cache, "_entries", None)
+        found = self._probe_ready(cache, texture) if entries is None or key in entries else None
+        if found is not None and found[0] == size:
+            if table.note_served(texture, size, found[1], settings):
+                _bump_stat("native_ter_rows_served")
+                return True
+            return False
+        return table.note_cold(texture, size, settings)
 
     def _probe_ready(self, cache, texture):
         row, col, zoom = texture.row, texture.col, texture.zoom
@@ -2423,10 +2880,12 @@ class AutoOrtho(Operations):
             return handle
         native.disable(fh)
         opens = self._native_opens
-        if opens is not None:
-            opens.table.note_unservable(path)
         max_zoom = self.tc._get_target_zoom_level(zoom, row=row, col=col)
         size = getortho._expected_dds_size(*getortho._tile_dimensions(zoom, max_zoom))
+        # A cold row promised only the size: it stays while that holds.
+        cold = opens is not None and size == told and opens.table.is_cold(path)
+        if opens is not None and not cold:
+            opens.table.note_unservable(path)
         if size > told > 0:
             # X-Plane would not see the end of this file, where the coarse
             # levels are: a placeholder of the size it was told, until it
@@ -2436,12 +2895,28 @@ class AutoOrtho(Operations):
             handle.standin_size = told
             return handle
         tile = self.tc._open_tile(row, col, maptype, zoom)
+        try:
+            held = tile.dds.total_size
+        except Exception:
+            held = None
+        if held is not None and held != told:
+            # A tile in memory of another size: a placeholder of the size
+            # X-Plane was told, until it loads the texture again.
+            self.tc._close_tile(row, col, maptype, zoom)
+            if cold:
+                opens.table.note_unservable(path)
+            log.debug(f"{path}: the tile in memory is {held} bytes and X-Plane was told {told}")
+            _bump_stat("native_late_size_mismatch")
+            handle.standin_size = told
+            return handle
         handle.live = True
         try:
             self._set_dds_size_cached(row, col, maptype, zoom, tile.dds.total_size)
         except Exception:
             log.debug(f"Late open: no size for the tile at {path}")
         _bump_stat("native_late_live")
+        if cold:
+            _bump_stat("native_late_live_cold")
         return handle
 
     def _finish_native_release(self, note, ended):
@@ -2506,6 +2981,7 @@ class AutoOrtho(Operations):
                 levels = _native_trace_levels.pop(direct.native, set())
                 levels.update(int(level) for level, _count in samples or ())
                 direct.native_levels = sorted(levels) if levels else None
+        _count_native_wanted(samples)
         if samples and direct.texture is not None:
             _feed_native_samples(direct.texture, samples)
 
@@ -2522,10 +2998,20 @@ class AutoOrtho(Operations):
             return self._read(path, length, offset, fh)
         direct = self._direct.get(fh) if fh else None
         tier = "live"
-        if direct is not None and not direct.live:
+        if direct is not None and direct.standin_size:
+            # A stand-in of the size X-Plane was told: not the cache's bytes.
+            tier = "standin"
+        elif direct is not None and not direct.live:
             tier = "partial" if getattr(direct.texture, "finest_level", 0) else "direct"
         started = time.monotonic()
+        # A live read leaves what it served on this thread (read_outcome_pop):
+        # cleared first, so a read answered elsewhere carries no older one.
+        pop_outcome = getattr(getortho, "read_outcome_pop", None)
+        if pop_outcome is not None:
+            pop_outcome()
         data = self._read(path, length, offset, fh)
+        outcome = pop_outcome() if pop_outcome is not None else None
+        served, built, band = outcome if outcome else (None, None, None)
         if tier != "live" and direct.live:
             tier += "_to_live"  # the file could not answer: switched this open
         # The thread is the file system's, not X-Plane's: reads in flight on
@@ -2535,6 +3021,7 @@ class AutoOrtho(Operations):
             "read", path, offset=int(offset), length=int(length),
             ms=round((time.monotonic() - started) * 1000.0, 2),
             tier=tier, tid=threading.get_ident(), got=len(data), fh=fh or None,
+            served=served, built=None if built is None else int(built), band=band,
         )
         return data
 
@@ -2595,6 +3082,7 @@ class AutoOrtho(Operations):
                         # A partial entry: X-Plane read a finer level than
                         # it holds. Expected, not a fault.
                         log.debug(f"Direct read of {path} wants a finer level, serving it live: {exc}")
+                        _note_switch_read(direct, row, col, zoom, offset, length)
                     elif isinstance(exc, disk_texture.DiskTextureStale):
                         log.debug(f"Cache entry of {path} changed during the open, serving it live: {exc}")
                     else:
@@ -2801,6 +3289,12 @@ class AutoOrtho(Operations):
         if TRACE_READS:
             log.debug(f"OPENDIR: {path}")
         return 0
+
+    if not _FOLDER_CALLBACKS_OFFERED:
+        # WinFsp opens and closes folders on its own (see
+        # _folder_callbacks_offered); mfusepy leaves these out.
+        opendir.libfuse_ignore = True
+        releasedir.libfuse_ignore = True
 
     #@locked
     def release(self, path, fh):

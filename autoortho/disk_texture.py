@@ -394,6 +394,31 @@ class DiskTexture:
             except Exception as exc:
                 log.debug(f"Could not invalidate {self.tile_id}: {exc}")
 
+    def wanted_after_native_header(self, offset: int, length: int) -> Optional[int]:
+        """The level a read native code handed back shows X-Plane wants, or
+        None (the read only continues another, or native code does not
+        classify this open's reads).
+
+        Native code classifies the reads of its opens and reports their
+        levels once a second (the drain, autoortho_fuse). The read it hands
+        back for a level the file does not hold goes on in a live tile,
+        whose own classifier never saw this open's header chunk: X-Plane's
+        first level-0 read (at 65536, where the header chunk ended) looked
+        to it like any read, and the level reached the start focus up to a
+        second late. Classified here as if this open's header chunk (X-Plane
+        reads it first, through native code) had been seen.
+        """
+        if not self.classified_natively:
+            return None
+        cursor = read_pattern.ReadCursor(header_chunk_end=read_pattern.XPLANE_CHUNK)
+        try:
+            _header, wanted, _first = read_pattern.classify(
+                self._levels, cursor, int(offset), int(length)
+            )
+        except Exception:
+            return None
+        return wanted
+
     def note_wanted_level(self, level: int) -> None:
         """X-Plane wanted ``level`` of this texture (a sample native code
         gathered): feed the paging model as a read in Python would."""

@@ -344,6 +344,7 @@ class ConfigUI(QMainWindow):
         "prefetch_admission_burst_spinbox",
         "prefetch_radius_slider",
         "predictive_dds_enabled_check",
+        "build_ahead_levels_check",
         "predictive_interval_slider",
         "background_workers_slider",
         "predictive_use_fallbacks_check",
@@ -426,6 +427,7 @@ class ConfigUI(QMainWindow):
         "prefetch_admission_burst_spinbox",
         "prefetch_radius_slider",
         "predictive_dds_enabled_check",
+        "build_ahead_levels_check",
         "predictive_interval_slider",
         "background_workers_slider",
         "predictive_use_fallbacks_check",
@@ -516,6 +518,7 @@ class ConfigUI(QMainWindow):
         "cache.chunk_store",
         "streaming.native_direct_reads",
         "streaming.native_open",
+        "streaming.build_ahead_levels",
         "streaming.partial_direct_reads",
         "autoortho.provider_broker_autoscale",
         "cache.cache_mem_limit",
@@ -996,6 +999,10 @@ class ConfigUI(QMainWindow):
             "chunk_store_check": "Pack downloaded imagery into a few files",
             "native_direct_reads_check": "Read cached textures in native code",
             "native_open_check": "Also answer texture opens in native code",
+            "predictive_dds_enabled_check": "Build textures ahead of the aircraft",
+            "build_ahead_levels_check": (
+                "Also build the distant, less detailed levels"
+            ),
             "partial_direct_reads_check": (
                 "Serve distant textures from partly filled cache files"
             ),
@@ -2740,6 +2747,7 @@ class ConfigUI(QMainWindow):
                 "prefetch_admission_burst_spinbox": 64,
                 "prefetch_radius_slider": 30,
                 "predictive_dds_enabled_check": True,
+                "build_ahead_levels_check": True,
                 "predictive_interval_slider": 250,
                 "background_workers_slider": 2,
                 "predictive_use_fallbacks_check": True,
@@ -5708,25 +5716,25 @@ class ConfigUI(QMainWindow):
         # PREDICTIVE DDS SECTION (NEW)
         # ═══════════════════════════════════════════════════════════════════
         autoortho_layout.addSpacing(10)
-        predictive_dds_header = QLabel("Predictive DDS Generation")
+        predictive_dds_header = QLabel("Building Ahead")
         predictive_dds_header.setStyleSheet("font-weight: bold; margin-top: 10px;")
         autoortho_layout.addWidget(predictive_dds_header)
         
         # Enable checkbox
         predictive_enable_layout = QHBoxLayout()
-        self.predictive_dds_enabled_check = QCheckBox("Enable predictive DDS building")
+        self.predictive_dds_enabled_check = QCheckBox(
+            "Build textures ahead of the aircraft"
+        )
         self.predictive_dds_enabled_check.setChecked(
             getattr(self.cfg.autoortho, 'predictive_dds_enabled', True)
         )
         self.predictive_dds_enabled_check.setToolTip(
-            "Pre-build DDS textures in the background after tiles are prefetched.\n\n"
-            "When enabled:\n"
-            "  • Downloaded tiles are compressed to DDS in the background\n"
-            "  • X-Plane reads are served from cache (near-instant)\n"
-            "  • Dramatically reduces stutters when entering new areas\n\n"
-            "When disabled:\n"
-            "  • Tiles are only downloaded, not pre-compressed\n"
-            "  • DDS compression happens when X-Plane reads (can stutter)"
+            "Build the textures on the aircraft's path in the background, once\n"
+            "their imagery is downloaded, and keep them in the cache.\n\n"
+            "On: X-Plane finds them ready, which reduces stutters and blurry\n"
+            "ground over new areas.\n"
+            "Off: imagery is only downloaded ahead; each texture is built\n"
+            "when X-Plane reads it."
         )
         self.predictive_dds_enabled_check.stateChanged.connect(
             self._update_predictive_dds_controls
@@ -5734,6 +5742,26 @@ class ConfigUI(QMainWindow):
         predictive_enable_layout.addWidget(self.predictive_dds_enabled_check)
         predictive_enable_layout.addStretch()
         autoortho_layout.addLayout(predictive_enable_layout)
+
+        build_ahead_levels_row = QHBoxLayout()
+        build_ahead_levels_row.addSpacing(24)
+        self.build_ahead_levels_check = QCheckBox(
+            "Also build the distant, less detailed levels"
+        )
+        self.build_ahead_levels_check.setChecked(
+            self._config_flag(self.cfg.streaming, "build_ahead_levels", True)
+        )
+        self.build_ahead_levels_check.setObjectName("build_ahead_levels")
+        self.build_ahead_levels_check.setToolTip(
+            "X-Plane shows distant ground at lower detail first. With this on,\n"
+            "those lower-detail levels are built as soon as their imagery has\n"
+            "arrived, instead of at the moment X-Plane reads them.\n"
+            "Needs the option above. Applies when streaming starts.\n\n"
+            "Recommended: On."
+        )
+        build_ahead_levels_row.addWidget(self.build_ahead_levels_check)
+        build_ahead_levels_row.addStretch()
+        autoortho_layout.addLayout(build_ahead_levels_row)
         
         # Compiled DDS cache is persistent and disk-budget managed.
         # OS file cache naturally keeps hot files in RAM when memory is available
@@ -8838,6 +8866,8 @@ class ConfigUI(QMainWindow):
         self.predictive_interval_value.setEnabled(enabled)
         
         self.predictive_use_fallbacks_check.setEnabled(enabled)
+        if hasattr(self, "build_ahead_levels_check"):
+            self.build_ahead_levels_check.setEnabled(enabled)
 
     def _update_buffer_pool_label(self):
         """Update buffer pool label with current memory estimate based on zoom settings."""
@@ -11081,6 +11111,9 @@ class ConfigUI(QMainWindow):
             self.cfg.streaming.native_open = self.native_open_check.isChecked()
             self.cfg.streaming.partial_direct_reads = (
                 self.partial_direct_reads_check.isChecked()
+            )
+            self.cfg.streaming.build_ahead_levels = (
+                self.build_ahead_levels_check.isChecked()
             )
             self.cfg.autoortho.provider_broker_autoscale = (
                 self.provider_broker_autoscale_check.isChecked()

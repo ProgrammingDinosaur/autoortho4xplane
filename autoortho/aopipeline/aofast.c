@@ -4,7 +4,7 @@
  * See aofast.h and docs/developer/hybrid-read-path-plan.md (stage S2).
  *
  * Safety rules this file keeps:
- *  - Fixed arrays only; every offset is clipped to the slot's file size.
+ *  - Fixed tables and a bounded optional page pool. Clip offsets to file size.
  *  - No pointer into Python memory is kept after a call returns.
  *  - A slot is used only while a reader holds a reference and the slot is
  *    ACTIVE with the handle's generation; a stale or released handle is
@@ -140,8 +140,17 @@ AOFAST_API int32_t aofast_attach(aofast_read_fn python_read) {
     return -1;
 }
 
+static void folders_drop(int32_t mount);
+
 AOFAST_API void aofast_detach(int32_t mount) {
-    if (mount >= 0 && mount < AOFAST_MOUNTS) STORE(&g_python_read[mount], NULL);
+    if (mount >= 0 && mount < AOFAST_MOUNTS) {
+        folders_drop(mount);
+        STORE(&g_python_read[mount], NULL);
+        for (int i = 0; i < AOFAST_MOUNTS; i++)
+            if (LOAD(&g_python_read[i])) return;
+        aofast_recent_stats unused;
+        aofast_recent_poll(&unused, 1);
+    }
 }
 
 /* ------------------------------------------------------------------------
@@ -315,6 +324,250 @@ static void close_file(slot_t *s) {
 /* ------------------------------------------------------------------------
  * Slots
  * ---------------------------------------------------------------------- */
+
+/* A short-lived copy of newly saved, plain level 4 tails. The DDS file
+ * remains authoritative. Never retain a caller pointer or an open file.
+ * The lock covers copies and page ownership, never file I/O. Readers
+ * fall back immediately on contention. No entry can be pinned by a slot. */
+#define RECENT_SLOTS 256
+#define RECENT_MAX (32 * 1024 * 1024)
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
+typedef struct {
+    uint64_t dev, ino, size, written, changed;
+} recent_key;
+
+typedef struct {
+    recent_key key;
+    int64_t start, expires;
+    size_t charge;
+    char *data;
+} recent_entry;
+
+static recent_entry recent[RECENT_SLOTS];
+static int32_t recent_lock, recent_limit, recent_verify;
+static int64_t recent_ttl;
+static aofast_recent_stats recent_stats;
+
+static int64_t recent_now(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+static int recent_identity(intptr_t fd, recent_key *key) {
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION fi;
+    FILE_BASIC_INFO info;
+    if (!GetFileInformationByHandle((HANDLE)fd, &fi) ||
+        !GetFileInformationByHandleEx((HANDLE)fd, FileBasicInfo, &info, sizeof info)) return 0;
+    key->dev = fi.dwVolumeSerialNumber;
+    key->ino = ((uint64_t)fi.nFileIndexHigh << 32) | fi.nFileIndexLow;
+    key->size = ((uint64_t)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
+    key->written = info.LastWriteTime.QuadPart;
+    key->changed = info.ChangeTime.QuadPart;
+#else
+    struct stat st;
+    if (fstat((int)fd, &st) || !S_ISREG(st.st_mode)) return 0;
+    key->dev = st.st_dev;
+    key->ino = st.st_ino;
+    key->size = st.st_size;
+#ifdef __APPLE__
+    key->written = (uint64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
+    key->changed = (uint64_t)st.st_ctimespec.tv_sec * 1000000000 + st.st_ctimespec.tv_nsec;
+#else
+    key->written = (uint64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+    key->changed = (uint64_t)st.st_ctim.tv_sec * 1000000000 + st.st_ctim.tv_nsec;
+#endif
+#endif
+    return key->ino && key->written && key->changed;
+}
+
+static void recent_drop(recent_entry *e) {
+    if (!e->data) return;
+#ifdef _WIN32
+    VirtualFree(e->data, 0, MEM_RELEASE);
+#else
+    munmap(e->data, e->charge);
+#endif
+    recent_stats.resident -= e->charge;
+    e->data = NULL;
+}
+
+static void recent_sweep(int64_t now) {
+    for (int i = 0; i < RECENT_SLOTS; i++) {
+        recent_entry *e = recent + i;
+        if (e->data && e->expires <= now) recent_drop(e);
+    }
+}
+
+static int recent_pressure(void) {
+#ifdef _WIN32
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof status;
+    return !GlobalMemoryStatusEx(&status) || status.dwMemoryLoad >= 95 ||
+           status.ullAvailPhys < 512ULL * 1024 * 1024;
+#else
+    return 0;
+#endif
+}
+
+AOFAST_API void aofast_recent_setup(int32_t limit, int32_t verify, int32_t ttl_ms) {
+    while (XCHG(&recent_lock, 1)) yield_cpu();
+    recent_sweep(INT64_MAX);
+    memset(&recent_stats, 0, sizeof recent_stats);
+    recent_ttl = ttl_ms > 0 && ttl_ms <= 10000 ? ttl_ms : 10000;
+    STORE(&recent_verify, !!verify);
+    STORE(&recent_limit, limit > 0 && limit <= RECENT_MAX ? limit : 0);
+    STORE(&recent_lock, 0);
+}
+
+AOFAST_API void aofast_recent_poll(aofast_recent_stats *out, int32_t clear) {
+    if (!out) return;
+    int drop = clear || recent_pressure();
+    while (XCHG(&recent_lock, 1)) yield_cpu();
+    recent_sweep(drop ? INT64_MAX : recent_now());
+    *out = recent_stats;
+    STORE(&recent_lock, 0);
+}
+
+/* Called before any in-place patch which could change the stored tail.
+ * If identification fails, invalidate all copies. */
+AOFAST_API void aofast_recent_forget(intptr_t fd) {
+    if (!LOAD(&recent_limit)) return;
+    recent_key key;
+    int known = recent_identity(fd, &key);
+    while (XCHG(&recent_lock, 1)) yield_cpu();
+    for (int i = 0; i < RECENT_SLOTS; i++) {
+        recent_entry *e = recent + i;
+        if (!known || (e->key.dev == key.dev && e->key.ino == key.ino)) recent_drop(e);
+    }
+    STORE(&recent_lock, 0);
+}
+
+AOFAST_API int32_t aofast_recent_put(intptr_t fd, int64_t start, int32_t count,
+                                    const aofast_piece *pieces) {
+    if (!LOAD(&recent_limit) || !pieces || count < 1 || count > AOFAST_MAX_LEVELS ||
+        start < 128 || recent_pressure()) return 0;
+    recent_key key;
+    if (!recent_identity(fd, &key) || key.size <= (uint64_t)start ||
+        key.size - start > 256 * 1024) return 0;
+    size_t bytes = (size_t)(key.size - start), total = 0;
+    for (int i = 0; i < count; i++) {
+        if (!pieces[i].data || !pieces[i].size || pieces[i].size > bytes - total) return 0;
+        total += pieces[i].size;
+    }
+    if (total != bytes) return 0;
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    long page = si.dwPageSize;
+#else
+    long page = sysconf(_SC_PAGESIZE);
+#endif
+    int64_t now = recent_now();
+    if (page <= 0 || !now) return 0;
+    size_t charge = (bytes + page - 1) / page * page;
+    while (XCHG(&recent_lock, 1)) yield_cpu();
+    int32_t limit = LOAD(&recent_limit);
+    int ok = 0;
+    if ((int64_t)charge > limit) goto done;
+    recent_entry *dest = NULL;
+    do {
+        recent_entry *oldest = NULL;
+        for (int i = 0; i < RECENT_SLOTS; i++) {
+            recent_entry *e = recent + i;
+            if (e->data && (e->expires <= now ||
+                (e->key.dev == key.dev && e->key.ino == key.ino))) recent_drop(e);
+            if (!e->data) {
+                dest = e;
+            } else if (!oldest || e->expires < oldest->expires) {
+                oldest = e;
+            }
+        }
+        if (dest && recent_stats.resident + (int64_t)charge <= limit) break;
+        if (!oldest) goto done;
+        recent_drop(oldest);
+        recent_stats.evictions++;
+        dest = oldest;
+    } while (recent_stats.resident + (int64_t)charge > limit);
+#ifdef _WIN32
+    dest->data = VirtualAlloc(NULL, charge, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!dest->data) goto done;
+#else
+    dest->data = mmap(NULL, charge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (dest->data == MAP_FAILED) {
+        dest->data = NULL;
+        goto done;
+    }
+#endif
+    dest->charge = charge;
+    dest->key = key;
+    dest->expires = now + recent_ttl;
+    dest->start = start;
+    size_t pos = 0;
+    for (int i = 0; i < count; i++) {
+        memcpy(dest->data + pos, pieces[i].data, pieces[i].size);
+        pos += pieces[i].size;
+    }
+    recent_stats.resident += charge;
+    if (recent_stats.resident > recent_stats.peak) recent_stats.peak = recent_stats.resident;
+    recent_stats.puts++;
+    ok = 1;
+done:
+    STORE(&recent_lock, 0);
+    return ok;
+}
+
+static int read_tail(slot_t *s, char *buf, int64_t length, int64_t offset) {
+    if (s->finest_level != 4 || !LOAD(&recent_limit))
+        return read_exact(s, buf, length, offset);
+    int verify = LOAD(&recent_verify);
+    /* Verification always serves the authoritative file, even on a mismatch. */
+    if (verify && !read_exact(s, buf, length, offset)) return 0;
+#ifdef _WIN32
+    intptr_t fd = (intptr_t)s->file;
+#else
+    intptr_t fd = s->fd;
+#endif
+    recent_key key;
+    int64_t now = recent_now();
+    if (now && recent_identity(fd, &key) && key.size == (uint64_t)s->size &&
+        !XCHG(&recent_lock, 1)) {
+        for (int i = 0; i < RECENT_SLOTS; i++) {
+            recent_entry *e = recent + i;
+            if (!e->data || e->start != s->starts[4] || e->expires <= now ||
+                e->key.dev != key.dev || e->key.ino != key.ino) continue;
+            if (e->key.size != key.size || e->key.written != key.written ||
+                e->key.changed != key.changed || offset < e->start ||
+                length > s->size - offset) {
+                recent_drop(e);
+                break;
+            }
+            const char *src = e->data + (offset - e->start);
+            if (verify) {
+                recent_stats.checked += length;
+                if (memcmp(buf, src, (size_t)length)) {
+                    recent_stats.mismatches++;
+                    recent_drop(e);
+                }
+            } else {
+                memcpy(buf, src, (size_t)length);
+                recent_stats.served += length;
+            }
+            STORE(&recent_lock, 0);
+            return 1;
+        }
+        STORE(&recent_lock, 0);
+    }
+    return verify || read_exact(s, buf, length, offset);
+}
 
 static int layout_ok(int64_t size, const int64_t *starts, int32_t n, int64_t row_start,
                      int64_t row_bytes, int32_t rows) {
@@ -748,7 +1001,7 @@ AOFAST_API int aofast_read_mount(int32_t mount, const char *path, char *buf, siz
         }
         int64_t file_start = offset > boundary ? offset : boundary;
         if (ok && file_start < end) {
-            ok = read_exact(s, buf + (file_start - offset), end - file_start, file_start);
+            ok = read_tail(s, buf + (file_start - offset), end - file_start, file_start);
         }
     } else {
         if (!rows_checked(s, offset, end)) {
@@ -811,6 +1064,11 @@ static SRWLOCK g_notes_lock = SRWLOCK_INIT;
   #define ROWS_WRITE_END() ReleaseSRWLockExclusive(&g_rows_lock)
   #define NOTES_LOCK() AcquireSRWLockExclusive(&g_notes_lock)
   #define NOTES_UNLOCK() ReleaseSRWLockExclusive(&g_notes_lock)
+static SRWLOCK g_folders_lock = SRWLOCK_INIT;
+  #define FOLDERS_READ() AcquireSRWLockShared(&g_folders_lock)
+  #define FOLDERS_READ_END() ReleaseSRWLockShared(&g_folders_lock)
+  #define FOLDERS_WRITE() AcquireSRWLockExclusive(&g_folders_lock)
+  #define FOLDERS_WRITE_END() ReleaseSRWLockExclusive(&g_folders_lock)
 static int64_t thread_id(void) { return (int64_t)GetCurrentThreadId(); }
 
 AOFAST_API int64_t aofast_now_ns(void) {
@@ -834,6 +1092,11 @@ static pthread_mutex_t g_notes_lock = PTHREAD_MUTEX_INITIALIZER;
   #define ROWS_WRITE_END() pthread_rwlock_unlock(&g_rows_lock)
   #define NOTES_LOCK() pthread_mutex_lock(&g_notes_lock)
   #define NOTES_UNLOCK() pthread_mutex_unlock(&g_notes_lock)
+static pthread_rwlock_t g_folders_lock = PTHREAD_RWLOCK_INITIALIZER;
+  #define FOLDERS_READ() pthread_rwlock_rdlock(&g_folders_lock)
+  #define FOLDERS_READ_END() pthread_rwlock_unlock(&g_folders_lock)
+  #define FOLDERS_WRITE() pthread_rwlock_wrlock(&g_folders_lock)
+  #define FOLDERS_WRITE_END() pthread_rwlock_unlock(&g_folders_lock)
 static int64_t thread_id(void) { return (int64_t)(uintptr_t)pthread_self(); }
 
 AOFAST_API int64_t aofast_now_ns(void) {
@@ -1018,6 +1281,134 @@ AOFAST_API void aofast_ready_clear(void) {
     ROWS_WRITE_END();
 }
 
+/* -- folders (OrthoStreamXP gap plan, round 2, segment A) ----------------- */
+
+#define FOLDER_SLOTS (AOFAST_FOLDERS * 2)  /* a power of two, at most half full */
+#define FOLDER_MASK (FOLDER_SLOTS - 1)
+
+typedef struct {
+    int64_t deadline_ns;  /* answered here until then (aofast_now_ns) */
+    uint32_t hash;
+    int32_t st_size;      /* 0: an empty slot */
+    char path[AOFAST_PATH_MAX];
+    unsigned char st[AOFAST_STAT_MAX];
+} folder_t;
+
+/* One table per mount, from its first put on; changed under the write lock.
+ * The counts are read without the lock to skip a mount that keeps none. */
+static folder_t *g_folders[AOFAST_MOUNTS];
+static int32_t g_folder_count[AOFAST_MOUNTS];  /* atomic */
+static int64_t g_folder_answers, g_folders_kept;
+
+/* The slot of a path, or -1. Under either lock. A table is at most half
+ * full, so the search ends. */
+static int32_t folder_position(const folder_t *slots, const char *path, size_t length,
+                               uint32_t hash) {
+    for (uint32_t i = hash & FOLDER_MASK;; i = (i + 1) & FOLDER_MASK) {
+        const folder_t *f = &slots[i];
+        if (f->st_size == 0) return -1;
+        if (f->hash == hash && memcmp(f->path, path, length + 1) == 0) return (int32_t)i;
+    }
+}
+
+/* Under the write lock. */
+static void folders_empty(int32_t mount) {
+    if (g_folders[mount] != NULL) memset(g_folders[mount], 0, FOLDER_SLOTS * sizeof(folder_t));
+    SUB(&g_folders_kept, LOAD(&g_folder_count[mount]));
+    STORE(&g_folder_count[mount], 0);
+}
+
+static void folders_drop(int32_t mount) {
+    if (mount < 0 || mount >= AOFAST_MOUNTS) return;
+    FOLDERS_WRITE();
+    folders_empty(mount);
+    FOLDERS_WRITE_END();
+}
+
+AOFAST_API int32_t aofast_folder_put(int32_t mount, const char *path, const void *st,
+                                     int32_t st_size, int64_t keep_ns) {
+    size_t length = 0;
+    if (mount < 0 || mount >= AOFAST_MOUNTS || path == NULL || st == NULL) return 0;
+    if (st_size <= 0 || st_size > AOFAST_STAT_MAX || keep_ns <= 0) return 0;
+    uint32_t hash = hash_path(path, &length);
+    if (length == 0) return 0;
+    int64_t deadline = aofast_now_ns() + keep_ns;
+    int32_t ok = 0;
+    FOLDERS_WRITE();
+    folder_t *slots = g_folders[mount];
+    if (slots == NULL) {
+        slots = (folder_t *)calloc(FOLDER_SLOTS, sizeof(folder_t));
+        g_folders[mount] = slots;
+    }
+    if (slots != NULL) {
+        int32_t at = folder_position(slots, path, length, hash);
+        if (at < 0 && LOAD(&g_folder_count[mount]) >= AOFAST_FOLDERS) {
+            folders_empty(mount);  /* full: start over, as Python's memory does */
+        }
+        if (at < 0) {
+            uint32_t i = hash & FOLDER_MASK;
+            while (slots[i].st_size != 0) i = (i + 1) & FOLDER_MASK;
+            at = (int32_t)i;
+            slots[at].hash = hash;
+            memcpy(slots[at].path, path, length + 1);
+            ADD(&g_folder_count[mount], 1);
+            ADD(&g_folders_kept, 1);
+        }
+        folder_t *f = &slots[at];
+        memcpy(f->st, st, (size_t)st_size);
+        f->st_size = st_size;
+        f->deadline_ns = deadline;
+        ok = 1;
+    }
+    FOLDERS_WRITE_END();
+    return ok;
+}
+
+/* Copy a kept folder's struct stat to `st` (`cap` bytes of room): the bytes
+ * copied, or 0. */
+static int32_t folder_copy(int32_t mount, const char *path, void *st, int32_t cap) {
+    size_t length;
+    if (LOAD(&g_folder_count[mount]) == 0) return 0;
+    uint32_t hash = hash_path(path, &length);
+    if (length == 0) return 0;
+    int64_t now = aofast_now_ns();
+    int32_t copied = 0;
+    FOLDERS_READ();
+    const folder_t *slots = g_folders[mount];
+    if (slots != NULL) {
+        int32_t at = folder_position(slots, path, length, hash);
+        if (at >= 0 && slots[at].deadline_ns > now && slots[at].st_size <= cap) {
+            memcpy(st, slots[at].st, (size_t)slots[at].st_size);
+            copied = slots[at].st_size;
+        }
+    }
+    FOLDERS_READ_END();
+    return copied;
+}
+
+AOFAST_API int32_t aofast_folder_find(int32_t mount, const char *path, void *st,
+                                      int32_t st_size) {
+    if (mount < 0 || mount >= AOFAST_MOUNTS || path == NULL || st == NULL || st_size <= 0) {
+        return 0;
+    }
+    return folder_copy(mount, path, st, st_size);
+}
+
+AOFAST_API void aofast_folder_clear(int32_t mount) { folders_drop(mount); }
+
+AOFAST_API void aofast_folder_stats(int64_t *answered, int64_t *folders) {
+    if (answered != NULL) *answered = LOAD(&g_folder_answers);
+    if (folders != NULL) *folders = LOAD(&g_folders_kept);
+}
+
+/* A getattr of a folder Python put here: 1 when `st` holds the answer. The
+ * buffer FUSE gives is the struct stat Python's copy was made from. */
+static int answer_folder(int32_t mount, const char *path, void *st) {
+    if (folder_copy(mount, path, st, AOFAST_STAT_MAX) == 0) return 0;
+    ADD(&g_folder_answers, 1);
+    return 1;
+}
+
 /* -- the notes ------------------------------------------------------------ */
 
 /* Places hints may not take, so that a release finds room. */
@@ -1075,6 +1466,7 @@ AOFAST_API int32_t aofast_open_attach(int32_t mount, int32_t flags_offset,
     open_mount_t *m = &g_open[mount];
     STORE(&m->enabled, 0);
     m->st_size = 0;
+    folders_drop(mount);  /* a new mount starts with none */
     STORE(&m->getattr_fn, getattr_fn);
     STORE(&m->fgetattr_fn, fgetattr_fn);
     STORE(&m->open_fn, open_fn);
@@ -1148,10 +1540,13 @@ AOFAST_API int64_t aofast_slot_size(uint64_t handle) {
     return size;
 }
 
-/* Answer from the open's own size, or else from the table. 0: ask Python. */
+/* Answer from the open's own size, or else from the table, or else from the
+ * folders Python put here (whether or not textures are answered here now).
+ * 0: ask Python. */
 static int answer_getattr(int32_t mount, const char *path, void *st, void *fi) {
     open_mount_t *m = &g_open[mount];
-    if (st == NULL || path == NULL || !LOAD(&m->enabled)) return 0;
+    if (st == NULL || path == NULL) return 0;
+    if (!LOAD(&m->enabled)) return answer_folder(mount, path, st);
     int trace = LOAD(&g_open_trace);
     int64_t started = trace ? aofast_now_ns() : 0;
     int64_t size = -1, row_size = -1;
@@ -1164,7 +1559,7 @@ static int answer_getattr(int32_t mount, const char *path, void *st, void *fi) {
     if ((size < 0 || trace) && aofast_ready_find(path, &row_size, &id) && size < 0) {
         size = row_size;
     }
-    if (size < 0) return 0;
+    if (size < 0) return answer_folder(mount, path, st);
     unsigned char *out = (unsigned char *)st;
     memcpy(out, m->st, (size_t)m->st_size);
     memcpy(out + m->size_offset, &size, sizeof size);

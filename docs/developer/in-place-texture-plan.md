@@ -1,6 +1,10 @@
 # In-place texture plan: one file per texture, built where it is served
 
-Date: 2026-11-26. **Status: proposal. Nothing here is implemented.**
+Date: 2026-11-26. **Status: proposal. Nothing here is implemented.** T1 and T2 are in
+3.6.0 (decided 2026-12-09): the only way under OrthoStreamXP's writes on ref1 (20.1 GB
+against our 52.1 GB; roadmap, "3.6.0: ahead of OrthoStreamXP"). T1's design also settles
+how to go under 20 GB: the images of a level saved as a texture not kept as well, or the
+texture file compressed on disk.
 Gates W, R and M were read on the reference flight of 2026-12-04 (one
 route, so provisional): W open, R closed, M open, W and M on the cold
 flight only (the third warm replay, 2026-12-05). Read again on the slow

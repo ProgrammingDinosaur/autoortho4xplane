@@ -633,3 +633,260 @@ def test_switched_off_nothing_is_installed(mounted):
         assert "_bind_late" not in h.python
 
     mounted(body, on=False)
+
+
+# ------------------------------------------------------------ folders (aofast 1.4.0)
+#
+# A filter on some Windows volumes opens the folder of every file opened
+# through the mount point (round 2, segment A). A folder Python answered as a
+# folder is kept in the mount's native table with the struct stat mfusepy
+# filled, and the mount's getattr answers it without Python.
+
+FOLDER_MOUNT = AoFast.MOUNTS - 1  # no harness attaches this many mounts
+
+
+@pytest.fixture
+def folders(native):
+    if not native.folders_supported:
+        reason = "aopipeline library without native folder getattrs (aofast 1.4.0)"
+        if os.environ.get("AO_REQUIRE_NATIVE") == "1":
+            pytest.fail(f"{reason}, and AO_REQUIRE_NATIVE=1 requires it", pytrace=False)
+        pytest.skip(reason)
+    native.folder_clear(FOLDER_MOUNT)
+    yield native
+    native.folder_clear(FOLDER_MOUNT)
+
+
+def test_folder_put_find_clear(folders):
+    st = bytes(range(200))
+    assert folders.folder_find(FOLDER_MOUNT, "/textures") is None
+    kept = folders.folder_stats()["folders"]
+    assert folders.folder_put(FOLDER_MOUNT, "/textures", st, 10.0)
+    assert folders.folder_find(FOLDER_MOUNT, "/textures") == st
+    assert folders.folder_find(FOLDER_MOUNT - 1, "/textures") is None  # its own mount only
+    assert folders.folder_find(FOLDER_MOUNT, "/Textures") is None  # the path as put
+    assert folders.folder_put(FOLDER_MOUNT, "/textures", b"\x01" * 200, 10.0)  # the same entry
+    assert folders.folder_find(FOLDER_MOUNT, "/textures") == b"\x01" * 200
+    assert folders.folder_stats()["folders"] == kept + 1
+    folders.folder_clear(FOLDER_MOUNT)
+    assert folders.folder_find(FOLDER_MOUNT, "/textures") is None
+    assert folders.folder_stats()["folders"] == kept
+
+
+def test_folder_expires(folders):
+    import time
+    assert folders.folder_put(FOLDER_MOUNT, "/terrain", b"x" * 64, 0.05)
+    assert folders.folder_find(FOLDER_MOUNT, "/terrain") == b"x" * 64
+    time.sleep(0.1)
+    assert folders.folder_find(FOLDER_MOUNT, "/terrain") is None
+    assert folders.folder_put(FOLDER_MOUNT, "/terrain", b"y" * 64, 10.0)  # put again: back
+    assert folders.folder_find(FOLDER_MOUNT, "/terrain") == b"y" * 64
+
+
+def test_folder_put_refuses_what_it_cannot_keep(folders):
+    st = b"s" * 64
+    assert not folders.folder_put(FOLDER_MOUNT, "/a", b"s" * (AoFast.STAT_MAX + 1), 10.0)
+    assert not folders.folder_put(FOLDER_MOUNT, "/a", b"", 10.0)
+    assert not folders.folder_put(FOLDER_MOUNT, "/a", st, 0.0)
+    assert not folders.folder_put(FOLDER_MOUNT, "", st, 10.0)
+    assert not folders.folder_put(FOLDER_MOUNT, "/" + "a" * 127, st, 10.0)
+    assert folders.folder_put(FOLDER_MOUNT, "/" + "a" * 126, st, 10.0)
+    assert not folders.folder_put(AoFast.MOUNTS, "/a", st, 10.0)
+    assert not folders.folder_put(-1, "/a", st, 10.0)
+    assert folders.folder_find(FOLDER_MOUNT, "/a") is None
+    # No room for the answer: nothing copied.
+    assert folders.folder_put(FOLDER_MOUNT, "/b", st, 10.0)
+    assert folders.folder_find(FOLDER_MOUNT, "/b", size=63) is None
+    assert folders.folder_find(FOLDER_MOUNT, "/b", size=64) == st
+
+
+def test_a_full_folder_table_starts_over(folders):
+    for i in range(AoFast.FOLDERS):
+        assert folders.folder_put(FOLDER_MOUNT, f"/f{i}", b"%d" % i, 10.0)
+    for i in range(AoFast.FOLDERS):
+        assert folders.folder_find(FOLDER_MOUNT, f"/f{i}") == b"%d" % i, i
+    assert folders.folder_put(FOLDER_MOUNT, "/f0", b"again", 10.0)  # kept: no room needed
+    assert folders.folder_find(FOLDER_MOUNT, f"/f{AoFast.FOLDERS - 1}") is not None
+    assert folders.folder_put(FOLDER_MOUNT, "/one-more", b"new", 10.0)
+    assert folders.folder_find(FOLDER_MOUNT, "/one-more") == b"new"
+    assert folders.folder_find(FOLDER_MOUNT, "/f0") is None
+    assert folders.folder_find(FOLDER_MOUNT, "/f1") is None
+
+
+def test_folders_from_many_threads(folders):
+    errors = []
+
+    def work(k):
+        try:
+            for i in range(2000):
+                path = f"/t{k}/{i % 50}"
+                st = b"%d-%d" % (k, i % 50)
+                assert folders.folder_put(FOLDER_MOUNT, path, st, 10.0)
+                found = folders.folder_find(FOLDER_MOUNT, path)
+                assert found in (None, st)  # None only after a start-over
+                if i % 500 == 499:
+                    folders.folder_clear(FOLDER_MOUNT)
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(k,)) for k in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+
+
+def _native_folders_on(monkeypatch, module, on=True):
+    monkeypatch.setattr(module, "_NATIVE_FOLDER_GETATTR", on)
+    calls = module._PythonCalls(publish=lambda counts: None)
+    monkeypatch.setattr(module, "_PY_CALLS", calls)
+    return calls
+
+
+def _getattr_rc(h, path):
+    """What the mount's getattr returns for ``path`` (0 or -errno)."""
+    st = h.fuse.c_stat()
+    if hasattr(h.ops, "fgetattr"):
+        return h.ops.getattr(path.encode(), ctypes.pointer(st))
+    return h.ops.getattr(path.encode(), ctypes.pointer(st), None)
+
+
+def _textures_folder(h, name="textures"):
+    import pathlib
+    folder = pathlib.Path(h.ao.root) / name
+    folder.mkdir(exist_ok=True)
+    return "/" + name
+
+
+def test_a_folder_python_answered_is_answered_natively(mounted, folders, monkeypatch):
+    import stat
+    module = pytest.importorskip("autoortho.autoortho_fuse")
+    calls = _native_folders_on(monkeypatch, module)
+
+    def body(h):
+        path = _textures_folder(h)
+        assert h.ao._native_folders
+        before = h.native.folder_stats()["folder_getattrs"]
+        first = h.stat(path)
+        assert h.python == ["getattr"]  # Python answered it once ...
+        assert stat.S_ISDIR(first.st_mode)
+        for _ in range(3):
+            assert bytes(h.stat(path)) == bytes(first)  # ... then native code
+        fi = h.fuse.fuse_file_info()  # a folder handle: fh 0
+        assert bytes(h.stat(path, fi=fi)) == bytes(first)
+        assert h.python == ["getattr"]
+        assert h.native.folder_stats()["folder_getattrs"] - before == 4
+        assert calls.totals()["getattr_folder"] == 1
+        bumped = {}
+        monkeypatch.setattr(module, "_bump_stat",
+                            lambda name, n=1: bumped.__setitem__(name, bumped.get(name, 0) + n))
+        h.module._native_opens._counted["folder_getattrs"] = before
+        h.module._native_opens.count()
+        assert bumped["native_folder_getattr"] == 4
+
+    mounted(body)
+
+
+def test_only_folders_python_answered_are_answered_natively(mounted, folders, monkeypatch):
+    module = pytest.importorskip("autoortho.autoortho_fuse")
+    _native_folders_on(monkeypatch, module)
+
+    def body(h):
+        import pathlib
+        (pathlib.Path(h.ao.root) / "plain.txt").write_bytes(b"x")
+        _textures_folder(h, "terrain")
+        for _ in range(2):
+            h.stat("/plain.txt")
+            assert _getattr_rc(h, "/missing") < 0  # from Python, both times
+        assert h.python == ["getattr"] * 4
+        assert h.native.folder_find(h.ao._native_mount, "/plain.txt") is None
+        assert h.native.folder_find(h.ao._native_mount, "/terrain") is None  # not asked yet
+
+    mounted(body)
+
+
+@pytest.mark.parametrize("change", ["mkdir", "rmdir", "rename"])
+def test_changes_through_the_mount_drop_native_folders(mounted, folders, monkeypatch, change):
+    module = pytest.importorskip("autoortho.autoortho_fuse")
+    _native_folders_on(monkeypatch, module)
+
+    def body(h):
+        import pathlib
+        path = _textures_folder(h)
+        (pathlib.Path(h.ao.root) / "old").mkdir()
+        h.stat(path)
+        h.stat(path)
+        assert h.python == ["getattr"]
+        if change == "mkdir":
+            h.ao.mkdir("/new", 0o755)
+        elif change == "rmdir":
+            h.ao.rmdir("/old")
+        else:
+            h.ao.rename("/old", "/older")
+        assert h.native.folder_find(h.ao._native_mount, path) is None
+        h.stat(path)
+        assert h.python == ["getattr", "getattr"]  # Python again, then native
+        h.stat(path)
+        assert h.python == ["getattr", "getattr"]
+
+    mounted(body)
+
+
+def test_a_change_during_the_stat_keeps_nothing(mounted, folders, monkeypatch):
+    module = pytest.importorskip("autoortho.autoortho_fuse")
+    _native_folders_on(monkeypatch, module)
+
+    def body(h):
+        path = _textures_folder(h)
+        real_stat, real_lstat = os.stat, os.lstat
+
+        def changing(real):
+            def call(p, *args, **kwargs):
+                h.ao._forget_folders()  # as a mkdir through the mount meanwhile
+                return real(p, *args, **kwargs)
+            return call
+
+        monkeypatch.setattr(module.os, "stat", changing(real_stat))
+        monkeypatch.setattr(module.os, "lstat", changing(real_lstat))
+        h.stat(path)
+        monkeypatch.setattr(module.os, "stat", real_stat)
+        monkeypatch.setattr(module.os, "lstat", real_lstat)
+        assert h.native.folder_find(h.ao._native_mount, path) is None
+        assert not h.ao._folder_attrs
+        h.stat(path)
+        h.stat(path)
+        assert h.python == ["getattr", "getattr"]
+
+    mounted(body)
+
+
+def test_switched_off_folders_stay_in_python(mounted, folders, monkeypatch):
+    module = pytest.importorskip("autoortho.autoortho_fuse")
+    _native_folders_on(monkeypatch, module, on=False)
+
+    def body(h):
+        path = _textures_folder(h)
+        assert not h.ao._native_folders
+        for _ in range(3):
+            h.stat(path)
+        assert h.python == ["getattr"] * 3
+        assert h.native.folder_find(h.ao._native_mount, path) is None
+
+    mounted(body)
+
+
+def test_an_unmount_drops_native_folders(mounted, folders, monkeypatch):
+    module = pytest.importorskip("autoortho.autoortho_fuse")
+    _native_folders_on(monkeypatch, module)
+    seen = {}
+
+    def body(h):
+        path = _textures_folder(h)
+        h.stat(path)
+        seen["mount"] = h.ao._native_mount
+        assert h.native.folder_find(seen["mount"], path) is not None
+
+    ao = mounted(body)
+    assert not ao._native_folders
+    assert folders.folder_find(seen["mount"], "/textures") is None

@@ -97,6 +97,7 @@ try:
         BrokerAutoscaler as HTTP2BrokerAutoscaler,
         BrokerError as HTTP2BrokerError,
         BrokerStartupError as HTTP2BrokerStartupError,
+        LoadingWatch as HTTP2LoadingWatch,
     )
 except ImportError:
     try:
@@ -106,11 +107,13 @@ except ImportError:
             BrokerAutoscaler as HTTP2BrokerAutoscaler,
             BrokerError as HTTP2BrokerError,
             BrokerStartupError as HTTP2BrokerStartupError,
+            LoadingWatch as HTTP2LoadingWatch,
         )
     except ImportError:
         HTTP2Broker = None
         HTTP2BrokerGroup = None
         HTTP2BrokerAutoscaler = None
+        HTTP2LoadingWatch = None
         HTTP2BrokerError = Exception
         HTTP2BrokerStartupError = Exception
 
@@ -389,6 +392,38 @@ def _split_broker_kwargs(kwargs, parts):
         part["profile_environment"] = dict(kwargs.get("profile_environment") or {})
         out.append(part)
     return out
+
+
+def _broker_loading_watch(environ=None):
+    """When X-Plane shows its loading screen, for the broker autoscaler:
+    every broker up to the maximum starts from its first DSF open, before
+    the burst of near reads (``AO_BROKER_PRESTART``, on). Only before the
+    first valid position of this run, or for a burst of DSF opens with no
+    valid position (http2_broker.LoadingWatch); never in flight.
+    ``AO_BROKER_PRESTART_HOLD_S`` (180): how long a load lasts at most
+    after it began. None when off."""
+    environ = os.environ if environ is None else environ
+    value = str(environ.get("AO_BROKER_PRESTART", "1")).strip().lower()
+    if value in ("0", "false", "no", "off") or HTTP2LoadingWatch is None:
+        return None
+    try:
+        hold = float(environ.get("AO_BROKER_PRESTART_HOLD_S", "180"))
+    except ValueError:
+        hold = 180.0
+    hold = max(0.0, min(3600.0, hold))
+
+    def dsf_opens():
+        # The mounts' counter (autoortho_fuse, at each DSF open).
+        return aostats.get_stat("fuse_dsf_opens")
+
+    def position_valid():
+        try:
+            from autoortho.datareftrack import dt
+        except ImportError:
+            from datareftrack import dt
+        return bool(dt.data_valid and dt.connected)
+
+    return HTTP2LoadingWatch(dsf_opens, position_valid, hold_seconds=hold)
 
 
 class AOMount:
@@ -983,6 +1018,24 @@ class AOMount:
                     "Download limit: %.0f Mbit/s",
                     active_limits.bandwidth_mbps,
                 )
+            if os.environ.get("AO_DOWNLOADER", "").strip().lower() == "in_process":
+                # Bench A/B (curl_downloader.py): each mount worker downloads
+                # on its own libcurl thread with these settings; no broker.
+                try:
+                    from autoortho import curl_downloader
+                except ImportError:
+                    import curl_downloader
+                handle = curl_downloader.ParentHandle(broker_kwargs)
+                self._download_broker = handle
+                self._download_broker_env = handle.client_environment()
+                os.environ.update(self._download_broker_env)
+                log.info(
+                    "Downloads run in the mount workers (AO_DOWNLOADER=in_process): "
+                    "no broker process (concurrency=%d, connections=%d)",
+                    max_concurrency,
+                    max_connections,
+                )
+                return
             processes = self._broker_process_count()
             broker = None
             autoscale = bool(aoconfig.resolve_provider_setting(
@@ -1012,7 +1065,11 @@ class AOMount:
                     group._publish_routing()
                     broker = group
                     broker_mode = f"1 to {processes} processes"
-                    self._broker_autoscaler = HTTP2BrokerAutoscaler(group)
+                    self._broker_autoscaler = HTTP2BrokerAutoscaler(
+                        group,
+                        loading=_broker_loading_watch(),
+                        metric=aostats.inc_stat,
+                    )
                     self._broker_autoscaler.start()
                 except HTTP2BrokerStartupError as group_exc:
                     log.warning("Could not start the broker group: %s", group_exc)
@@ -1647,7 +1704,9 @@ class AOMount:
                 cache_dir,
                 low_zoom_base.protector(
                     streaming_options.flag("low_zoom_base"),
-                    streaming_options.number("low_zoom_base_max_zoom"),
+                    low_zoom_base.base_max_zoom(
+                        streaming_options.number("low_zoom_base_max_zoom")
+                    ),
                 ),
             )
         except Exception as exc:
