@@ -718,7 +718,7 @@ def _remove_quietly(path):
         pass
 
 
-def _jpeg_decodes(data):
+def _jpeg_decodes(data, *, size=None):
     """True if ``data`` decodes as an image (cheap check on suspects only)."""
     if not data:
         return False
@@ -728,8 +728,10 @@ def _jpeg_decodes(data):
         return False
     if not img:
         return False
-    img.close()
-    return True
+    try:
+        return size is None or img.size == size
+    finally:
+        img.close()
 
 
 def _dds_mm0_reader(tile, dds_bytes):
@@ -1819,6 +1821,18 @@ _exact_row_executor_lock = threading.Lock()
 _exact_row_capacity = threading.BoundedSemaphore(2)
 
 _shutdown_requested = threading.Event()
+
+
+def _get_exact_row_executor():
+    global _exact_row_executor
+    with _exact_row_executor_lock:
+        if is_shutdown_requested():
+            raise RuntimeError("Exact row builds stopped")
+        if _exact_row_executor is None:
+            _exact_row_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="ExactDDSRow",
+            )
+        return _exact_row_executor
 
 
 def begin_shutdown(reason="shutdown"):
@@ -4444,7 +4458,7 @@ class _AsyncDownload(object):
     """Bookkeeping for one chunk download owned by :class:`_BrokerDownloadStage`."""
 
     __slots__ = ("obj", "args", "kwargs", "idx", "request", "request_id",
-                 "started_at", "base_future")
+                 "started_at", "primary_future")
 
     def __init__(self, obj, args, kwargs, idx, request):
         self.obj = obj
@@ -4454,7 +4468,7 @@ class _AsyncDownload(object):
         self.request = request
         self.request_id = None
         self.started_at = 0.0
-        self.base_future = None
+        self.primary_future = None
 
 
 class _DeferredDispatch(object):
@@ -4822,8 +4836,9 @@ class _BrokerDownloadStage(object):
         self._background_outstanding = 0
         self._fast_bi_responses = deque(maxlen=16)
         self._bi_timeouts = deque(maxlen=4)
-        self._base_rescue = None
+        self._rescue = None
         self._next_base_rescue = 0.0
+        self._live_rescues = deque(maxlen=2)
         # X-Plane's middle- and far-band reads in flight, and the slots they
         # may take ahead of the near reads (AO_DL_FAR_SHARE, off).
         self._share_outstanding = 0
@@ -5482,34 +5497,44 @@ class _BrokerDownloadStage(object):
         with self._lock:
             self._active[request_id] = state
         future.add_done_callback(self._on_future_done)
-        if (getattr(state.obj, "zoom", None) in (13, 14)
+        zoom = getattr(state.obj, "zoom", None)
+        live = (zoom == 16 and not getattr(state.obj, "prefetch", False)
+                and not _initial_load())
+        if ((live or zoom in (13, 14))
                 and getattr(state.obj, "maptype", None) == "BI"
                 and getattr(state.obj, "attempt", 0) == 1 and not offset
                 and MultiBrokerClient is not None and isinstance(broker, MultiBrokerClient)
                 and (state.kwargs.get("max_attempts") or MAX_TOTAL_ATTEMPTS) > 1):
             # Keep only the ID on the timer. A completed request must not
             # retain its JPEG or its tile until the timer runs.
-            state.base_future = future
-            self._schedule(2.0, self._try_base_rescue, request_id, broker)
+            state.primary_future = future
+            self._schedule(0.65 if live else 2.0, self._try_rescue, request_id, broker, live)
 
-    def _try_base_rescue(self, primary_id, broker):
-        """An isolated stuck base image can leave a whole quadrant flat.
-        Give it one more chance on a free broker without cutting off the
-        primary. Both use the same tile URL, version and worker limits.
+    def _try_rescue(self, primary_id, broker, live=False):
+        """Race a stalled BI image on an idle pool, keeping the original.
+
+        One alternate at a time. Two consecutive live reads can block on
+        different images of the same level. A single nearby prefetch timeout
+        must not disable both, but a cluster of timeouts stops speculation.
         """
         now = time.monotonic()
         with self._lock:
             state = self._active.get(primary_id)
             fast = self._fast_bi_responses
             if (state is None or self._stopping.is_set() or state.obj.cancelled
-                    or self._base_rescue or now < self._next_base_rescue
-                    or len(fast) < fast.maxlen or now - fast[0] > 12
-                    or (self._bi_timeouts and now - self._bi_timeouts[-1] < 15)):
+                    or self._rescue or len(fast) < fast.maxlen or now - fast[0] > 12):
                 return
-            # Dispatcher admission and time spent in the broker queue
-            # are not time spent waiting for the provider.
-            started = getattr(state.base_future, "started_at", None)
-            if started is None or now - started < 1.5:
+            failures = self._bi_timeouts
+            if live:
+                recent = self._live_rescues
+                if ((len(recent) == recent.maxlen and now - recent[0] < 15)
+                        or (len(failures) == failures.maxlen and now - failures[0] < 15)):
+                    return
+            elif now < self._next_base_rescue or (failures and now - failures[-1] < 15):
+                return
+            # Count time at the provider only, excluding the broker queue.
+            started = getattr(state.primary_future, "started_at", None)
+            if started is None or now - started < (0.5 if live else 1.5):
                 return
             request = state.request
         alternate_id = uuid.uuid4().hex
@@ -5525,43 +5550,47 @@ class _BrokerDownloadStage(object):
             return
         with self._lock:
             active = self._active.get(primary_id) is state and not self._stopping.is_set()
-            self._next_base_rescue = now + 15
+            if live:
+                self._live_rescues.append(now)
+            else:
+                self._next_base_rescue = now + 15
             if active:
-                self._base_rescue = (primary_id, alternate_id, broker)
+                self._rescue = (primary_id, alternate_id, broker)
         if not active:
             broker.cancel(alternate_id)
             return
-        alternate.add_done_callback(self._on_base_rescue_done)
-        bump("base_rescue_requested")
+        alternate.add_done_callback(lambda done: self._on_rescue_done(done, live))
+        bump("live_rescue_requested" if live else "base_rescue_requested")
 
-    def _on_base_rescue_done(self, future):
+    def _on_rescue_done(self, future, live):
         # Never replace the primary with an error, a policy answer, a
         # no-imagery tile or an incomplete JPEG.
         response = None if future.exception() else future.result()
         data = response.content if response is not None else None
         good = (response is not None and response.status_code == 200
                 and data and _is_jpeg(data[:3]) and data.endswith(b"\xff\xd9")
-                and not _provider_has_no_imagery(response))
+                and not _provider_has_no_imagery(response)
+                and (not live or _jpeg_decodes(data, size=(256, 256))))
         with self._lock:
-            rescue = self._base_rescue
+            rescue = self._rescue
             if not rescue or rescue[1] != future.request_id:
                 return
-            self._base_rescue = None
+            self._rescue = None
             primary_id, _, broker = rescue
             state = self._active.pop(primary_id, None) if good else None
         if state is not None:
             self._completions.put((state, future))
             broker.cancel(primary_id)
-            bump("base_rescue_succeeded")
+            bump("live_rescue_succeeded" if live else "base_rescue_succeeded")
 
     def _on_future_done(self, future):
         # Exactly one dispatcher takes the state, including cancellation.
         with self._lock:
             state = self._active.pop(future.request_id, None)
-            rescue = self._base_rescue
+            rescue = self._rescue
             cancel = rescue and rescue[0] == future.request_id
             if cancel:
-                self._base_rescue = None
+                self._rescue = None
         if state is not None:
             self._completions.put((state, future))
         if cancel:
@@ -5732,7 +5761,7 @@ class _BrokerDownloadStage(object):
                         self._sched_cv.wait(0.25)
                         continue
                     when = self._sched_heap[0][0]
-                    if self._stopping.is_set() and self._sched_heap[0][2] == self._try_base_rescue:
+                    if self._stopping.is_set() and self._sched_heap[0][2] == self._try_rescue:
                         heapq.heappop(self._sched_heap)
                         continue
                     remaining = when - time.monotonic()
@@ -14974,6 +15003,81 @@ MAX_TOTAL_ATTEMPTS = 15
 MAX_BROKER_TIMEOUT_ATTEMPTS = 3
 
 
+@dataclass(frozen=True)
+class _TimeoutRow:
+    """Coordinates only. A probe can outlive the texture and all its grids."""
+    id: str
+    col: int
+    row: int
+    maptype: str
+    tilename_zoom: int
+    index: int
+    first_col: int
+    width: int
+
+    def schedule(self, directory, zoom, y, x, jpeg=None):
+        if not _exact_row_capacity.acquire(blocking=False):
+            return False
+        try:
+            future = _get_exact_row_executor().submit(self._repair, directory, zoom, y, x, jpeg)
+        except Exception:
+            _exact_row_capacity.release()
+            log.debug("Cannot queue timeout repair for %s", self.id, exc_info=True)
+            return False
+        future.add_done_callback(lambda done: _exact_row_capacity.release())
+        return True
+
+    def _repair(self, directory, zoom, y, x, jpeg):
+        """Build just one row from local images. Never change a served buffer."""
+        try:
+            cache = dynamic_dds_cache
+            if cache is None or is_shutdown_requested() or not is_prefetch_runtime_allowed():
+                return
+            native = _get_native_dds()
+            if native is None:
+                return
+            paths = [os.path.join(directory, f"{col}_{y}_{zoom}_{self.maptype}.jpg")
+                     for col in range(self.first_col, self.first_col + self.width)]
+            column = x - self.first_col
+            cached = _batch_read_cache_files(
+                paths[:column] + paths[column + 1:] if jpeg else paths
+            )
+            if jpeg:
+                cached[paths[column]] = jpeg
+            images = [cached.get(path) for path in paths]
+            # The native builder may paint missing colour on a decode error.
+            # Never certify such an image as original provider detail.
+            if not all(data and _is_jpeg(data[:3]) and data.endswith(b"\xff\xd9")
+                       and _jpeg_decodes(data, size=(256, 256)) for data in images):
+                bump("timeout_row_sources_unavailable")
+                return
+            with _native_build_context(threads=_native_cpu_budget(), priority=PRIORITY_PREFETCH):
+                result = native.build_partial_mipmap(
+                    jpeg_datas=images, chunks_width=self.width, chunks_height=1,
+                    format=CFG.pydds.format.upper(),
+                    missing_color=tuple(CFG.autoortho.missing_color[:3]),
+                )
+            if not result.success or not result.data or is_shutdown_requested():
+                return
+            blocksize = len(result.data) // (self.width * 64 * 64)
+            if painted_missing_chunks(result.data, self.width, 1, blocksize,
+                                      tuple(CFG.autoortho.missing_color[:3]), range(self.width)):
+                bump("timeout_row_missing_color")
+                return
+            manifest = RowBuildManifest.create(
+                tile_id=self.id, target_zoom=zoom, mipmap=0, row_index=self.index,
+                build_generation=1, compressed_data=result.data,
+                sources=bytes([int(MipmapSource.TARGET_PROVIDER)]) * self.width,
+            )
+            if cache is dynamic_dds_cache and cache.append_partial_row(
+                self.id, zoom, self, self.index, result.data, self.width,
+                manifest=manifest, fill_missing_only=True,
+            ):
+                bump("timeout_row_repaired")
+        except Exception:
+            log.exception("Cannot repair timeout row %s of %s", self.index, self.id)
+
+
 class UnansweredChunks:
     """Images the provider did not answer a moment ago, for the session.
 
@@ -14998,6 +15102,8 @@ class UnansweredChunks:
         self._clock = clock
         self._until = {}
         self._probes = {}
+        self._rows = {}
+        self._deferred_rows = deque(maxlen=self.MAX_PROBES)
         self._active_probe = None
         self._lock = threading.Lock()
 
@@ -15018,6 +15124,7 @@ class UnansweredChunks:
                     self._until.pop(next(iter(self._until)))
             until = now + self.hold_s
             self._until[key] = until
+            self._rows.pop(key, None)
             # Store coordinates only. A failed prefetch must not pin a tile.
             if len(self._probes) < self.MAX_PROBES and isinstance(chunk, Chunk):
                 self._probes[key] = (
@@ -15025,17 +15132,41 @@ class UnansweredChunks:
                     chunk.maptype, chunk.zoom, chunk.cache_dir, 0,
                 )
 
+    def remember_row(self, tile, manifest):
+        """Track only actual holes shown to a reader while a probe is pending."""
+        if (not self._until or dynamic_dds_cache is None
+                or tile.maptype != "BI" or tile.chunks_per_row != tile.chunks_per_col
+                or not _get_bool_config(CFG.autoortho, "persist_partial_dds_cache",
+                                        _persist_partial_dds)):
+            return
+        width = tile.chunks_per_row
+        first, y = tile._max_zoom_chunk_coords(manifest.row_index * width)
+        for column, source in enumerate(manifest.sources):
+            if source == int(MipmapSource.TARGET_PROVIDER):
+                continue
+            key = f"{first + column}_{y}_{tile.max_zoom}_{tile.maptype}"
+            with self._lock:
+                if key in self._probes or key == self._key(self._active_probe):
+                    self._rows[key] = _TimeoutRow(
+                        tile.id, tile.col, tile.row, tile.maptype, tile.tilename_zoom,
+                        manifest.row_index, first, width,
+                    )
+
     def probe_one(self, getter):
-        """One background request at a time, with one delayed retry on timeout.
+        """One background request at a time, with bounded delayed retries.
 
         Live reads never wait for a probe. Only a JPEG from the current
         attempt releases the hold early. Normal on-demand recovery works
         even if prefetch is disabled or this request is refused.
         """
-        if (not self._probes or self._active_probe is not None
-                or is_shutdown_requested() or not is_prefetch_runtime_allowed()):
+        if (not (self._probes or self._deferred_rows) or is_shutdown_requested()
+                or not is_prefetch_runtime_allowed()):
             return
         with self._lock:
+            if self._deferred_rows:
+                until, repair, args = self._deferred_rows[0]
+                if self._clock() >= until or repair.schedule(*args):
+                    self._deferred_rows.popleft()
             if self._active_probe is not None:
                 return
             now = self._clock()
@@ -15043,6 +15174,7 @@ class UnansweredChunks:
                 due, until, col, row, maptype, zoom, directory, retry = entry
                 if now >= until or self._until.get(key) != until:
                     del self._probes[key]
+                    self._rows.pop(key, None)
                     continue
                 if now < due:
                     continue
@@ -15062,19 +15194,37 @@ class UnansweredChunks:
                 if self._active_probe is not chunk:
                     return
                 self._active_probe = None
-                if chunk.cancelled or self._until.get(key) != until:
+                if self._until.get(key) != until:
+                    if key not in self._until:
+                        self._rows.pop(key, None)
+                    return
+                repair = self._rows.pop(key, None)
+                if chunk.cancelled:
                     return
                 if not chunk.data:
-                    # Never extend the hold, retry a permanent response or
-                    # keep a tile alive. The next pass rechecks shutdown.
-                    due = self._clock() + self.RETRY_DELAY_S
-                    if (not retry and chunk.broker_timeout_count == 1
+                    # Allow a final delayed probe only for a served row.
+                    # Never extend the hold or retry a permanent response.
+                    due = self._clock() + self.RETRY_DELAY_S * (retry + 1)
+                    transient = (chunk.broker_timeout_count == 1
+                                 or (repair and getattr(chunk, "_probe_gateway_timeout", False)))
+                    if (retry < (2 if repair else 1) and transient
                             and chunk.failure_reason != "no_imagery"
                             and due < until and len(self._probes) < self.MAX_PROBES):
-                        self._probes[key] = (due, until, col, row, maptype, zoom, directory, 1)
+                        self._probes[key] = (due, until, col, row, maptype, zoom,
+                                             directory, retry + 1)
+                        if repair:
+                            self._rows[key] = repair
                     return
                 del self._until[key]
             bump("chunk_timeout_recovered")
+            if repair:
+                args = (directory, zoom, row, col)
+                if not repair.schedule(*args, chunk.data):
+                    # Use the saved JPEG on a later cleaner pass. Do not
+                    # retain the probe or reserve another build slot.
+                    with self._lock:
+                        self._deferred_rows.append((until, repair, args))
+                    bump("timeout_row_deferred")
 
         probe.add_settled_callback(finished)
         try:
@@ -15105,6 +15255,8 @@ class UnansweredChunks:
         with self._lock:
             self._until.clear()
             self._probes.clear()
+            self._rows.clear()
+            self._deferred_rows.clear()
             self._active_probe = None
 
 
@@ -16771,6 +16923,8 @@ class Chunk(object):
         requeue_delay = 0.0
 
         # Check if transient failure has exceeded max retries
+        if status_code == 504 and getattr(self, "_probe_route", 0):
+            self._probe_gateway_timeout = True
         if status_code in TRANSIENT_FAILURE_CODES:
             self.retry_count += 1
             max_retries = MAX_TRANSIENT_RETRIES.get(status_code, 5)
@@ -17853,16 +18007,8 @@ class Tile(object):
             if not _exact_row_capacity.acquire(blocking=False):
                 return False
             self._exact_row_states[row_index] = "build_queued"
-        global _exact_row_executor
-        with _exact_row_executor_lock:
-            if _exact_row_executor is None:
-                _exact_row_executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=2,
-                    thread_name_prefix="ExactDDSRow",
-                )
-            executor = _exact_row_executor
         try:
-            future = executor.submit(
+            future = _get_exact_row_executor().submit(
                 self._run_exact_prefetch_row,
                 row_index,
             )
@@ -18186,6 +18332,7 @@ class Tile(object):
         row_index = manifest.row_index
         if manifest.is_exact or self._closed:
             return
+        unanswered_chunks.remember_row(self, manifest)
         with self._exact_row_lock:
             if row_index in self._future_healing_rows:
                 return

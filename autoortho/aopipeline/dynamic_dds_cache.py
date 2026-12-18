@@ -1919,7 +1919,8 @@ class DynamicDDSCache:
                            *, manifest: Optional[RowBuildManifest] = None,
                            degraded: bool = False,
                            revision: Optional[int] = None,
-                           provenance: Optional[bytes] = None) -> bool:
+                           provenance: Optional[bytes] = None,
+                           fill_missing_only: bool = False) -> bool:
         """Append one exact mipmap-zero row and atomically expose its manifest.
 
         ``total`` is the number of chunk rows in mipmap 0.  A row becomes
@@ -1953,6 +1954,23 @@ class DynamicDDSCache:
             os.makedirs(os.path.dirname(ddm_path), exist_ok=True)
             with self._tile_file_lock(ddm_path):
                 meta = self._read_ddm(ddm_path)
+                if fill_missing_only:
+                    # A delayed probe has no live tile lease. Under the same
+                    # lock as the write, require the original layout and a
+                    # still empty row. Never recreate an evicted entry.
+                    partial = (meta or {}).get("partial_mipmaps", {}).get("0")
+                    mm0 = (meta or {}).get("mm0_manifest", {})
+                    if (not partial or partial.get("total") != total
+                            or row_index in partial.get("covered", ())
+                            or str(row_index) in mm0.get("rows", {})
+                            or mm0.get("target_zoom") != max_zoom
+                            or meta.get("map") != tile.maptype
+                            or meta.get("tile_col") != tile.col or meta.get("tile_row") != tile.row
+                            or meta.get("zl") != tile.tilename_zoom
+                            or self._row_in_place_offset(
+                                meta, max_zoom, dds_path, row_index, len(row_data), total,
+                            ) is None):
+                        return False
                 if meta is None:
                     meta = self._new_partial_ddm(tile, max_zoom)
                 elif meta.get("v") != DDM_VERSION or 0 in meta.get(

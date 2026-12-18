@@ -418,7 +418,8 @@ def test_timeout_retry_uses_another_active_pool_and_preserves_owner():
     "exact", "primary_first", "timeout", "truncated", "no_tile", "busy", "shutdown",
     "capacity", "cooldown", "cancelled", "many_timeouts", "slow_link", "queued",
 ])
-def test_one_base_rescue_keeps_the_primary_until_a_good_result(answer):
+@pytest.mark.parametrize("live", [False, True])
+def test_rescue_keeps_the_primary_until_a_good_result(answer, live, tmp_path):
     import queue
     from collections import deque
 
@@ -449,29 +450,32 @@ def test_one_base_rescue_keeps_the_primary_until_a_good_result(answer):
     a, b = Pool(), Pool()
     broker = g.MultiBrokerClient([a, b])
     stage = g._BrokerDownloadStage.__new__(g._BrokerDownloadStage)
-    stage._base_rescue = None
-    stage._next_base_rescue = now + 5 if answer == "cooldown" else 0
+    stage._rescue = None
+    stage._next_base_rescue = now + 5 if answer == "cooldown" or live else 0
+    # The second live rescue must remain available despite a nearby timeout.
+    stage._live_rescues = deque([now] * (2 if answer == "cooldown" else 1), maxlen=2)
     stage._stopping = threading.Event()
     if answer == "shutdown":
         stage._stopping.set()
     stage._fast_bi_responses = deque([now] * (1 if answer == "slow_link" else 16), maxlen=16)
-    stage._bi_timeouts = deque([now] if answer == "many_timeouts" else [])
+    count = 4 if answer == "many_timeouts" else int(live)
+    stage._bi_timeouts = deque([now] * count, maxlen=4)
     stage._lock = threading.Lock()
     stage._completions = queue.SimpleQueue()
     request = types.SimpleNamespace(url="https://example.test/base", headers={})
-    started = None if answer == "queued" else now - 2
+    started = None if answer == "queued" else now - (0.6 if live else 2)
     state = types.SimpleNamespace(obj=types.SimpleNamespace(cancelled=answer == "cancelled"),
-                                  request=request, base_future=types.SimpleNamespace(started_at=started))
+                                  request=request, primary_future=types.SimpleNamespace(started_at=started))
     stage._active = {"primary": state}
     primary = broker.submit_async(request.url, request_id="primary")
     primary.add_done_callback(stage._on_future_done)
     owner = broker._owner("primary")
     other = b if owner is a else a
-    stage._try_base_rescue("primary", broker)
+    stage._try_rescue("primary", broker, live)
     expected = primary
     if answer in ("exact", "primary_first", "timeout", "truncated", "no_tile"):
         alternate, = other.pending.values()
-        stage._try_base_rescue("primary", broker)
+        stage._try_rescue("primary", broker, live)
         assert len(other.pending) == 1
         if answer == "primary_first":
             primary.set_result("primary")
@@ -481,6 +485,10 @@ def test_one_base_rescue_keeps_the_primary_until_a_good_result(answer):
         else:
             headers = {"X-VE-Tile-Info": "no-tile"} if answer == "no_tile" else {}
             data = b"\xff\xd8\xffpayload" + (b"" if answer == "truncated" else b"\xff\xd9")
+            if live:
+                data = jpeg(tmp_path / "live.jpg", (90, 80, 70))
+                if answer == "truncated":
+                    data = data[:-2]
             alternate.set_result(types.SimpleNamespace(status_code=200, content=data, headers=headers))
         if answer == "exact":
             assert owner.cancelled == ["primary"]
@@ -491,4 +499,89 @@ def test_one_base_rescue_keeps_the_primary_until_a_good_result(answer):
         primary.set_result("primary")
     assert stage._completions.get_nowait() == (state, expected)
     assert stage._completions.empty()
-    assert not stage._active and not stage._base_rescue and not broker._owners
+    assert not stage._active and not stage._rescue and not broker._owners
+
+    if live and answer == "exact":
+        assert len(stage._live_rescues) == 2
+
+
+@pytest.mark.parametrize("result", ["timeout", "504", "permanent", "busy", "exhausted"])
+def test_served_row_probe_after_release(retry, tmp_path, monkeypatch, result):
+    registry, clock = retry
+    monkeypatch.setattr(g, "dynamic_dds_cache", object())
+    monkeypatch.setattr(g.CFG.autoortho, "persist_partial_dds_cache", True, raising=False)
+    tile = g.Tile(0, 0, "BI", 16, cache_dir=str(tmp_path), max_zoom=17)
+    chunk = tile._get_chunk_grid(17).ensure_rows(3, 3)[2]
+    failure(chunk)
+    sources = [g.MipmapSource.TARGET_PROVIDER] * tile.chunks_per_row
+    sources[2] = g.MipmapSource.LOWER_MIPMAP_MEMORY
+    registry.remember_row(tile, types.SimpleNamespace(row_index=3, sources=sources))
+    tile.close()
+    attempts, jobs = [], []
+
+    def schedule(row, *args):
+        jobs.append((row, args))
+        return result != "busy" or len(jobs) > 1
+
+    monkeypatch.setattr(g._TimeoutRow, "schedule", schedule)
+
+    def submit(probe, **kwargs):
+        attempts.append(probe._probe_route)
+        req = probe.begin_network_attempt()
+        if len(attempts) == 3 and result != "exhausted":
+            probe.set_cached_data(b"original")
+        elif len(attempts) == 2 and result in ("504", "permanent"):
+            status = 504 if result == "504" else 404
+            probe.finish_network_attempt(req, types.SimpleNamespace(
+                status_code=status, headers={}, content=b""))
+        else:
+            probe.finish_network_attempt(req, error=g.BrokerTimeoutError("timeout"))
+        probe.mark_settled()
+        return g.PrefetchSubmitStatus.ACCEPTED
+
+    getter = types.SimpleNamespace(submit_prefetch=submit)
+    for clock.now in (15, 59, 60, 149):
+        registry.probe_one(getter)
+    assert attempts == [1, 2] and not jobs
+    for clock.now in (150, 151, 299):
+        registry.probe_one(getter)
+    assert not registry._rows and not registry._probes and not registry._deferred_rows
+    if result in ("permanent", "exhausted"):
+        assert len(attempts) == (2 if result == "permanent" else 3)
+        assert not jobs and registry.holds(chunk)
+        clock.now = 300
+        assert not registry.holds(chunk)
+    else:
+        assert attempts == [1, 2, 3] and not registry.holds(chunk)
+        row, args = jobs[0]
+        assert row.index == 3 and row.first_col == 0 and row.width == 32
+        assert args == (str(tmp_path), 17, 3, 2, b"original")
+        assert jobs[1:] == ([(row, args[:-1])] if result == "busy" else [])
+
+
+@pytest.mark.parametrize("source", ["good", "absent", "corrupt", "painted"])
+def test_recovered_row_requires_all_original_images(retry, tmp_path, monkeypatch, source):
+    data = jpeg(tmp_path / "tile.jpg", (50, 120, 80))
+    writes = []
+    monkeypatch.setattr(g, "dynamic_dds_cache", types.SimpleNamespace(
+        append_partial_row=lambda *a, **kw: writes.append((a, kw)) or True))
+    native = types.SimpleNamespace(build_partial_mipmap=lambda **kw: types.SimpleNamespace(
+        success=True, data=b"x" * 65536))
+    monkeypatch.setattr(g, "_get_native_dds", lambda: native)
+    monkeypatch.setattr(g, "painted_missing_chunks", lambda *a: [0] if source == "painted" else [])
+
+    def local(paths):
+        assert len(paths) == 1 and paths[0].endswith("1_0_17_BI.jpg")
+        if source == "absent":
+            return {}
+        return {paths[0]: data if source != "corrupt" else data[:5]}
+
+    monkeypatch.setattr(g, "_batch_read_cache_files", local)
+    row = g._TimeoutRow("0_0_BI_16", 0, 0, "BI", 16, 0, 0, 2)
+    row._repair(str(tmp_path), 17, 0, 0, data)
+    if source != "good":
+        assert not writes
+    else:
+        (args, kwargs), = writes
+        assert kwargs["fill_missing_only"] and kwargs["manifest"].is_exact
+        assert kwargs["manifest"].validate_data(args[4])

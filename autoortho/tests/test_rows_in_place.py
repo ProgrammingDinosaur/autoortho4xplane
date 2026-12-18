@@ -643,3 +643,27 @@ def test_row_write_signatures_lead_back_to_the_last_other_change(cache):
     for n in range(cache._ROW_WRITE_SIGS_PER_FILE + 10):
         cache._note_row_write(path, ((100, 10 + n), (100, 11 + n)))
     assert len(cache._row_write_sigs[path]) == cache._ROW_WRITE_SIGS_PER_FILE
+
+
+def test_late_probe_only_fills_an_existing_empty_row(cache, tile):
+    original = b"a" * _row_bytes(tile)
+    repaired = b"b" * len(original)
+
+    def fill(index):
+        return cache.append_partial_row(
+            tile.id, tile.max_zoom, tile, index, repaired, ROWS,
+            manifest=_manifest(tile, index, repaired), fill_missing_only=True,
+        )
+
+    assert not fill(0)
+    assert not os.path.exists(_paths(cache, tile)[1])
+    _store_levels(cache, tile)
+    assert _append(cache, tile, 1, original)
+    assert fill(2)
+    after = _meta(cache, tile)
+    assert not fill(1) and not fill(2)
+    assert _meta(cache, tile) == after
+    assert _file_row(cache, tile, 1) == original
+    assert _file_row(cache, tile, 2) == repaired
+    assert after["partial_mipmaps"]["0"]["covered"] == [1, 2]
+    assert 0 not in after["populated_mipmaps"]
