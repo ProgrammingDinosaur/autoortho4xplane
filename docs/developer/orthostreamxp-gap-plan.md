@@ -34,11 +34,13 @@ R11 at 32 MiB is accepted for 3.6.0 release preparation. The three
 cold ref1 flights exposed stalls, incomplete rows and retained RAM.
 On 2026-12-18 R12b completed controlled checks, smoke and paired
 short replays. R12c limited download priority updates to the live
-tile and completed smoke and three loading pairs. Full-flight
-validation and release defaults remain open. The comparison is
-ref1 only.**
-See [R12c cache-to-live investigation](#r12c-cache-to-live-investigation-on-2026-12-18)
-for the latest results. Previous checks include
+tile and completed smoke, three loading pairs and cold ref1.
+Median RAM and process reads now lead the saved 2.2.1 results.
+Five long reads and eight missing full-detail rows need follow-up.
+Release defaults remain open. The comparison is ref1 only.**
+See [R12c cold ref1](#r12c-cold-ref1-on-2026-12-18) for the latest results.
+Previous checks include
+[R12c cache-to-live investigation](#r12c-cache-to-live-investigation-on-2026-12-18),
 [R12b short validation](#r12b-short-validation-on-2026-12-18),
 [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17),
 [read attribution](#r10f-read-attribution-on-2026-12-17),
@@ -3535,6 +3537,109 @@ Local evidence in `p20` includes `r12b-loading-breakdown.csv`,
 `promote20.py`, `metrics-c.csv`, `compare-c.txt`, `verify_r12c.txt`,
 `variants-c.py`, `level2-lead.csv`, `head-opportunities.txt`,
 `nativec.log`, `stallc.log` and `basec.log`.
+
+### R12c cold ref1 on 2026-12-18
+
+**Completed with quality issues to review.** R12c (`aba4f6fd`) closed
+both the median memory and process read gaps against the saved 2.2.1
+flight. Five reads still exceeded one second. Four textures were
+involved. Nine textures served temporary substitutes. A repeated stall
+moved to another open. Keep the 32 MiB profile for diagnosis and check
+recovery before release.
+
+The single cold run lasted 124.2 minutes, 10:27–12:31 local. It used
+the validated smoke profile, internal switches and Windows library
+from the [short comparisons](#r12c-cache-to-live-investigation-on-2026-12-18).
+The harness recorded zero read and scenery errors, clean shutdown and
+0.24 other cores. All 75,277 scheduled reads matched path, time, offset,
+requested length and returned length against each of the three flights
+on 2026-12-17. All returned 25,865,326,472 bytes. Request matching does
+not establish identical pixel data.
+
+**Historical context.** R12c ran a day later. The other three columns
+are the [back-to-back runs](#three-cold-ref1-flights-on-2026-12-17).
+Different response times and outages limit causal attribution. Check
+all versions together before publishing charts. Wait means the sum
+of read durations, which can overlap. It does not measure wall-clock
+simulator loading time.
+
+| Measurement | 3.5.0 | R11 | R12c | OrthoStreamXP 2.2.1 |
+|---|---:|---:|---:|---:|
+| CPU / kernel, s | 1,741 / 572 | 1,394 / 365 | 1,457 / 378 | 1,829 / 113 |
+| Working set median / peak, GiB | 4.173 / 5.131 | 2.587 / 3.175 | 2.057 / 2.485 | 2.168 / 3.531 |
+| Last five minutes, median GiB | 4.302 | 2.612 | 2.124 | 1.437 |
+| Process reads / writes, GiB | 46.387 / 51.316 | 18.694 / 19.173 | 18.058 / 18.806 | 18.370 / 20.135 |
+| Downloads, decimal GB | 10.277 | 9.304 | 9.272 | 9.558 |
+| Summed read wait, s | 1,136.82 | 237.66 | 100.89 | 1,666.01 |
+| Loading / flight wait, s | 196.49 / 940.33 | 10.11 / 227.55 | 11.37 / 89.52 | 146.29 / 1,519.72 |
+| Loading p99, ms | 155.63 | 18.67 | 22.64 | 347.82 |
+| All read p50 / p95 / p99, ms | 6.54 / 49.13 / 82.84 | 0.13 / 2.56 / 15.76 | 0.13 / 2.68 / 15.61 | 0.33 / 16.50 / 443.74 |
+| Reads over 100 ms / 1 s | 486 / 0 | 109 / 31 | 70 / 5 | 2,714 / 193 |
+| In-flight reads over 1 s | 0 | 31 | 5 | 147 |
+| Slowest read, s | 0.841 | 6.037 | 6.018 | 6.288 |
+| Unread open p95, ms | 4.443 | 0.463 | 0.526 | 0.671 |
+| Maximum harness lag, s | 1.732 | 14.845 | 11.260 | 6.290 |
+| Median busiest process / tree threads | 111 / 251 | 142 / 186 | 147 / 201 | 139 / 139 |
+| Faults, millions / observed hard faults | 206.81 / 8 | 127.99 / 5 | 129.10 / 7 | 36.52 / 71 |
+
+**RAM, I/O and scheduling.** Closed tile buffers ended at 413 MiB
+against 1,002 MiB on R11. Two incomplete tiles released 85.3 MiB
+of buffer capacity. Fewer images exhausted their retries, so the
+release mechanism explains only part of the difference. The recent
+DDS pool peaked at 31.91 MiB and supplied 698.78 MiB. There were ten
+8192-wide and eighteen 4096-wide staged builds. The memory brake
+did not activate. The independent process census recorded 99.88%
+of thread observations waiting. None of the seven sampled hard
+faults coincided with a read over one second. Kernel CPU, median
+threads, total faults, late memory and maximum replay lag still
+exceeded the saved 2.2.1 values.
+
+#### What happened to the previous failures
+
+- Open 99272 on `28128_14400_BI16` returned real imagery at 5, 9 and
+  24 MiB in 2.119, 2.189 and 20.717 ms at the client, 25.025 ms in
+  total against about 15.3 s on R11. None of R11's 41 exhausted
+  coordinates logged a broker timeout this time. All 25 previous
+  level 0 gaps had exact saved rows. This flight did not repeat the
+  same network failure on those coordinates.
+- At 2,851.28 s, open 90946 on `28176_14448_BI16` waited 5.102 s
+  twice, at offsets 33,980,416 and 35,651,584. Both reads returned
+  real imagery. The next scheduled read at 44,040,192 lagged by
+  11.260 s. A later open served two substitutes. BI17 image
+  (28927, 56376) exhausted three attempts and timed out on both probes.
+  Check the wait at the requested level separately from the missing
+  full-detail row. These timings alone do not identify a shared cause.
+- The other three long reads took 1.391, 4.037 and 6.018 s and served
+  substitutes. All five long reads contributed 21.65 s of total wait.
+  The loading phase had no long read and peaked at 211.58 ms.
+- Sixteen distinct images exhausted retries. There were 29 probe
+  attempts, 12 reported recoveries and three stretched levels reopened.
+  Four spare broker requests recovered one coarse image. The worker
+  reported 43 stand-in reads on nine textures (37 near, six middle),
+  down from 134 on 29 textures. Only three of the nine had a later
+  traced real read at a previously substituted offset and length.
+  The requested-level classifier counted one miss at level 3 in 77
+  classified reads. The scorecard had 62,173 native reads without
+  worker events and six unmatched opens. Coverage differs from 2.2.1.
+- All 7,260 metadata files were free of degradation flags. All 9,128
+  saved level 0 rows passed source and hash checks. The 9,112 shared
+  with previously complete level 0 textures on the earlier R11 flight
+  matched its hashes. Relative to those complete textures, eight rows
+  were absent. Each maps to an exhausted BI17 coordinate. The missing
+  rows are 24 on `28176_14448`, 3, 11 and 31 on `28112_14384`, and
+  1, 2, 3 and 26 on `27904_14048`. Two other textures lacked a
+  previously saved level 1 (`27936_13840` and `28064_14400`).
+  Compare recovery on reopen with a clean control before claiming
+  complete restoration.
+- As in earlier source runs, the crash collector could not start
+  without `native-build.json`. A worker exit with status zero was
+  logged as an error at requested shutdown. The harness recorded a
+  clean stop. Packaged crash collection remains untested here.
+
+Local evidence in `p20` includes `flight20.py`, `flight20.log`,
+`ref1-status.txt`, `runs/F1-ref1-R12c/scorecard.json`, the process
+census, `compare20.py`, `ref1-metrics.csv`, `stalls.csv`,
+`quality20.py`, `quality-detail.csv` and `flight-integrity.txt`.
 
 ## Feasibility
 
