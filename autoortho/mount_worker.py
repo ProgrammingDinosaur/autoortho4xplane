@@ -448,6 +448,23 @@ def _serve_shared(mounts, nothreads, runtime):
         raise RuntimeError(f"FUSE mount {mountpoint} failed: {exc}") from exc
 
 
+def _start_pressure_trace():
+    directory = os.environ.get("AO_PHOTOGRAMMETRY_TRACE")
+    if not directory:
+        return None
+    try:
+        if __package__:
+            from . import getortho
+            from .photogrammetry.capture import Recorder
+        else:
+            import getortho
+            from photogrammetry.capture import Recorder
+        return Recorder(getortho, directory).start()
+    except Exception:
+        log.exception("Could not start imagery pressure diagnostics")
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
@@ -512,6 +529,7 @@ def main():
         ", ".join(sorted(map(str, additional_args.keys()))),
     )
 
+    pressure_trace = _start_pressure_trace()
     try:
         try:
             update_process_memory_stat()
@@ -539,6 +557,8 @@ def main():
         raise
     finally:
         _worker_stopping.set()
+        if pressure_trace is not None:
+            pressure_trace.stop()
         # Persist flight timings before subsystem cleanup. The parent may signal
         # this process as soon as the mount disappears.
         try:

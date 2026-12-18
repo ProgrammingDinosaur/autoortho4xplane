@@ -1503,6 +1503,9 @@ _peak_native_thread_count = 0
 _active_native_builds_lock = threading.Lock()
 _native_build_condition = threading.Condition(_active_native_builds_lock)
 _native_build_waiters = deque()
+# Optional bench observer. Only latch short events under their existing
+# owner locks. The observer thread does all sampling and file I/O.
+_imagery_observer = None
 
 
 _live_cpu_threads = 0   # set live from limits.cpu_threads
@@ -1833,6 +1836,19 @@ def _get_exact_row_executor():
                 max_workers=2, thread_name_prefix="ExactDDSRow",
             )
         return _exact_row_executor
+
+
+def _submit_exact_row(fn, *args):
+    future = _get_exact_row_executor().submit(fn, *args)
+    observer = _imagery_observer
+    if observer is not None:
+        # The row is already submitted. A diagnostic failure must never
+        # release its capacity early or interfere with its normal callbacks.
+        try:
+            observer.watch_row(future)
+        except Exception:
+            log.exception("Could not observe exact row")
+    return future
 
 
 def begin_shutdown(reason="shutdown"):
@@ -2313,6 +2329,9 @@ class _native_build_context:
                 _active_native_thread_count += self._threads
                 if _active_native_thread_count > _peak_native_thread_count:
                     _peak_native_thread_count = _active_native_thread_count
+                observer = _imagery_observer
+                if observer is not None and _active_native_thread_count > observer.native_peak:
+                    observer.native_peak = _active_native_thread_count
             finally:
                 _native_build_waiters.remove(ticket)
                 _native_build_condition.notify_all()
@@ -5537,6 +5556,9 @@ class _BrokerDownloadStage(object):
             if started is None or now - started < (0.5 if live else 1.5):
                 return
             request = state.request
+            observer = _imagery_observer
+            if observer is not None:
+                observer.alternate_eligible += 1
         alternate_id = uuid.uuid4().hex
         try:
             alternate = broker.submit_alternate(
@@ -5556,6 +5578,8 @@ class _BrokerDownloadStage(object):
                 self._next_base_rescue = now + 15
             if active:
                 self._rescue = (primary_id, alternate_id, broker)
+                if observer is not None:
+                    observer.alternate_started = True
         if not active:
             broker.cancel(alternate_id)
             return
@@ -15019,7 +15043,7 @@ class _TimeoutRow:
         if not _exact_row_capacity.acquire(blocking=False):
             return False
         try:
-            future = _get_exact_row_executor().submit(self._repair, directory, zoom, y, x, jpeg)
+            future = _submit_exact_row(self._repair, directory, zoom, y, x, jpeg)
         except Exception:
             _exact_row_capacity.release()
             log.debug("Cannot queue timeout repair for %s", self.id, exc_info=True)
@@ -15187,6 +15211,9 @@ class UnansweredChunks:
                 probe.fetch_purpose = "healing"
                 probe._probe_route = retry + 1
                 self._active_probe = probe
+                observer = _imagery_observer
+                if observer is not None:
+                    observer.probe_started = True
                 del self._probes[key]
                 break
             else:
@@ -18011,10 +18038,7 @@ class Tile(object):
                 return False
             self._exact_row_states[row_index] = "build_queued"
         try:
-            future = _get_exact_row_executor().submit(
-                self._run_exact_prefetch_row,
-                row_index,
-            )
+            future = _submit_exact_row(self._run_exact_prefetch_row, row_index)
             future.add_done_callback(
                 lambda completed, row=row_index: (
                     self._cancel_queued_exact_row(row)

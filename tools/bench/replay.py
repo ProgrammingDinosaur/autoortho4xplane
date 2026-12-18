@@ -456,7 +456,9 @@ def app_environment(pid: int | None) -> dict | None:
     if not pid:
         return None
     try:
-        environ = psutil.Process(pid).environ()
+        # On Linux the /proc snapshot can predate switches set after
+        # startup. For our own process the live environment is available.
+        environ = os.environ.copy() if pid == os.getpid() else psutil.Process(pid).environ()
     except (psutil.Error, OSError):
         return None
     return {name: ("(set)" if _secret_name(name) else value)
@@ -1101,6 +1103,10 @@ def main(argv=None) -> int:
         # Not evidence when set: compare.py refuses such runs.
         "failed": "; ".join(failures) or None,
     }
+    if os.environ.get("AO_PHOTOGRAMMETRY_TRACE") or (app_env or {}).get("AO_PHOTOGRAMMETRY_TRACE"):
+        # Match worker observations to actual starts in the operation file.
+        # The wall-clock label above is written after the replay finishes.
+        result["pressure_clock"] = {"start": replayer.started, "root_pid": root_pid}
     os.makedirs(args.out, exist_ok=True)
     out = os.path.join(
         args.out, f"{result['scenario']}-{args.label}-{time.strftime('%Y%m%d-%H%M%S')}.json"
