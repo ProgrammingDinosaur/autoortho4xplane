@@ -1255,6 +1255,11 @@ def test_a_warm_image_a_read_raises_becomes_live_work(healthy_broker):
             assert stage.dispatch(obj, (), {}, 0) is True
         assert stage._deferred.live_size() == 0
         assert stage._deferred.background_size() == 2
+        # A stale object with this ID cannot re-key its successor.
+        stale = _warm_chunk(40)
+        stale.chunk_id = image.chunk_id
+        assert stage.promote(stale, 13) is False
+        assert stage._deferred.head(True).obj is other
         # ChunkGetter.promote sets the priority, then asks the stage.
         image.priority = 13
         assert stage.promote(image, 13) is True

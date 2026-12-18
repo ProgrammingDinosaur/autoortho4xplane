@@ -4656,7 +4656,7 @@ class _DeferredAdmissionQueue(object):
                 removed += heap.drain(predicate)
             return removed
 
-    def reprioritize(self, key, priority):
+    def reprioritize(self, key, priority, *, owner=None):
         """Re-key the chunk queued under ``key`` at ``priority``, in the heap
         of its class now. True when it is here."""
         priority = int(priority)
@@ -4666,6 +4666,10 @@ class _DeferredAdmissionQueue(object):
                 if pending is not None:
                     break
             else:
+                return False
+            # A retry may have handed this ID to a new owner between the
+            # live queue lookup and the stage update.
+            if owner is not None and pending.obj is not owner:
                 return False
             target = self._class_heap(pending.obj)
             if target is heap:
@@ -5847,7 +5851,7 @@ class _BrokerDownloadStage(object):
     def promote(self, chunk, priority) -> bool:
         """Raise one chunk in the deferred queue, or its request at the broker."""
         key = getattr(chunk, "chunk_id", None) or id(chunk)
-        moved = bool(self._deferred.reprioritize(key, int(priority)))
+        moved = bool(self._deferred.reprioritize(key, int(priority), owner=chunk))
         request_id = getattr(chunk, "_broker_request_id", None)
         if request_id:
             broker = _get_http2_client()
@@ -6401,6 +6405,44 @@ class ChunkGetter(Getter):
             chunk.fetch_purpose = None
         return True
 
+    def _rekey_live(self, chunk_id, priority):
+        item = self.prefetch_queue.remove(chunk_id)
+        if item is not None:
+            self.live_queue.put_nowait(
+                item, item_key=chunk_id, item_priority=priority,
+            )
+        else:
+            self.live_queue.reprioritize(chunk_id, priority)
+
+    def promote_live_chunks(self, chunks):
+        """Update only downloads belonging to the tile becoming live.
+
+        A shared download can be owned by another tile. Resolve registered
+        waiters by identity so a stale tile cannot promote a replacement
+        with the same coordinates. Never call the broker under the ID lock.
+        """
+        seen = set()
+        for chunk in chunks:
+            key = chunk.chunk_id
+            with self._queued_lock:
+                owner = self._queued_chunk_objs.get(key)
+                if owner is None:
+                    continue
+                if owner is not chunk:
+                    waiters = self._queued_chunk_waiters.get(key, ())
+                    if not any(item is chunk for item in waiters):
+                        continue
+                    owner.priority = min(owner.priority, chunk.priority)
+                    owner.prefetch = False
+                priority = int(owner.priority)
+                if (owner, priority) in seen:
+                    continue
+                seen.add((owner, priority))
+                self._rekey_live(key, priority)
+            stage = self._async_stage
+            if stage is not None:
+                stage.promote(owner, priority)
+
     def reprioritize_queue(self) -> None:
         """Re-key queued work and move promoted prefetch into the live lane."""
         with self._queued_lock:
@@ -6410,15 +6452,7 @@ class ChunkGetter(Getter):
             if getattr(obj, "prefetch", False):
                 self.prefetch_queue.reprioritize(chunk_id, priority)
             else:
-                item = self.prefetch_queue.remove(chunk_id)
-                if item is not None:
-                    self.live_queue.put_nowait(
-                        item,
-                        item_key=chunk_id,
-                        item_priority=priority,
-                    )
-                else:
-                    self.live_queue.reprioritize(chunk_id, priority)
+                self._rekey_live(chunk_id, priority)
         stage = self._async_stage
         if stage is not None:
             stage.reprioritize_deferred()
@@ -6905,6 +6939,10 @@ class LazyChunkGetter:
 
     def submit(self, *args, **kwargs):
         return self._get().submit(*args, **kwargs)
+
+    def promote_live_chunks(self, chunks):
+        if self._instance is not None:
+            return self._instance.promote_live_chunks(chunks)
 
     def reprioritize_queue(self):
         if self._instance is not None:
@@ -20409,7 +20447,7 @@ class Tile(object):
         # priority delayed exactly the imagery that avoids missing color.
         with self._lock:
             grids = tuple(self.chunks.values())
-        reprioritize = False
+        promoted = []
         raised_to = PRIORITY_LIVE
         if self._read_band is not None and streaming_options.flag("band_priorities"):
             # Raised to the reader's band, never lowered: a far read must not
@@ -20426,10 +20464,10 @@ class Tile(object):
                         current = float(PRIORITY_PREFETCH)
                     chunk.priority = min(current, raised_to)
                     chunk.prefetch = False
-                    reprioritize = True
+                    promoted.append(chunk)
 
-        if reprioritize and chunk_getter is not None:
-            chunk_getter.reprioritize_queue()
+        if promoted and chunk_getter is not None:
+            chunk_getter.promote_live_chunks(promoted)
         
         # Signal transition to any waiting prefetch thread
         if self._live_transition_event is not None:

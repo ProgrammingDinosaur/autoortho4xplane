@@ -591,6 +591,80 @@ def test_dsf_prefetch_reports_runtime_pressure_as_deferred(monkeypatch):
     }
 
 
+def _live_tile(*grids):
+    tile = getortho.Tile.__new__(getortho.Tile)
+    tile.id = "live"
+    tile._is_live = False
+    tile._lock = threading.RLock()
+    tile._read_band = None
+    tile._live_transition_event = threading.Event()
+    tile.chunks = dict(enumerate(grids))
+    return tile
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_live_transition_updates_only_own_downloads_and_coalesced_owner(
+    monkeypatch, active,
+):
+    monkeypatch.setattr(getortho, "_prefetch_allowed_for", lambda obj: True)
+    monkeypatch.setattr(getortho, "prefetch_coordinator", None)
+    getter = getortho.ChunkGetter(0)
+    monkeypatch.setattr(getortho, "chunk_getter", getter)
+    owner, waiter, nearby, unrelated = [
+        FakeChunk(k, prefetch=True, priority=100)
+        for k in ("shared", "shared", "nearby", "other")
+    ]
+    for chunk in (owner, waiter, nearby, unrelated):
+        assert getter.submit(chunk)
+    if active:
+        assert getter.prefetch_queue.remove(owner.chunk_id)
+        owner.in_queue, owner.in_flight = False, True
+        owner._broker_request_id = "in-progress"
+
+    sent = []
+
+    def promote(obj, priority):
+        assert not getter._queued_lock.locked()
+        sent.append((obj, priority))
+
+    monkeypatch.setattr(getter, "_async_stage", SimpleNamespace(promote=promote))
+    tile = _live_tile([waiter], [nearby, waiter])
+    tile.mark_live()
+    tile.mark_live()
+    assert tile._live_transition_event.is_set()
+    assert sent == [(owner, 0), (nearby, 0)]
+    assert not owner.prefetch and not waiter.prefetch and not nearby.prefetch
+    assert unrelated.prefetch and unrelated.priority == 100
+    assert getter.queue_depths() == {"live": 1 if active else 2, "prefetch": 1}
+    if active:
+        assert owner._broker_request_id == "in-progress"
+        owner.data = b"original"
+        owner.ready.set()
+        getter._settle_chunk(owner, True)
+        assert waiter.ready.is_set() and waiter.data == owner.data
+
+
+def test_live_transition_skips_reused_id_and_preserves_higher_priority(monkeypatch):
+    monkeypatch.setattr(getortho, "_prefetch_allowed_for", lambda obj: True)
+    monkeypatch.setattr(getortho, "prefetch_coordinator", None)
+    getter = getortho.ChunkGetter(0)
+    monkeypatch.setattr(getortho, "chunk_getter", getter)
+    stale = FakeChunk("reused", prefetch=True, priority=100)
+    stale.in_queue = True
+    new = FakeChunk("reused", prefetch=True, priority=100)
+    urgent = FakeChunk("urgent", priority=-1)
+    assert getter.submit(new)
+    assert getter.submit(urgent)
+    sent = []
+    monkeypatch.setattr(getter, "_async_stage", SimpleNamespace(
+        promote=lambda c, p: sent.append((c, p)),
+    ))
+    _live_tile([stale, urgent]).mark_live()
+    assert sent == [(urgent, -1)]
+    assert getter.prefetch_queue.get_nowait()[0] is new
+    assert new.prefetch and new.priority == 100
+
+
 def test_mark_live_checks_coordinator_even_when_tile_is_already_live(
     monkeypatch,
 ):
