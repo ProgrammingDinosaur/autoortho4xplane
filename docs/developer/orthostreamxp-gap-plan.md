@@ -31,9 +31,13 @@ and all three R10 targets lead the saved 2.2.1 flight. Read volume
 fell to 17.753 GiB. Six short diagnostics and a native builder test
 point to retained builder memory and timing-dependent staging.
 R11 at 32 MiB is accepted for 3.6.0 release preparation. The three
-cold ref1 flights finished. Reopen timeout and memory work before
-release. Defaults remain open. The comparison is ref1 only.**
-See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17),
+cold ref1 flights exposed stalls, incomplete rows and retained RAM.
+On 2026-12-18 R12b completed controlled checks, smoke and paired
+short replays. Full-flight validation and release defaults remain
+open. The comparison is ref1 only.**
+See [R12b short validation](#r12b-short-validation-on-2026-12-18)
+for the latest results. Previous checks include
+[R10f cold ref1](#r10f-cold-ref1-on-2026-12-17),
 [read attribution](#r10f-read-attribution-on-2026-12-17),
 [R11 short checks](#r11-short-checks-on-2026-12-17),
 [R11 cold ref1](#r11-cold-ref1-on-2026-12-17) and
@@ -3196,6 +3200,170 @@ independent process samples continued. The current scorer processed
 the 3.5.0 trace offline because its old scorer lacked `--ops`.
 The PR rebuild after testing changed only PE timestamps and checksum
 in the Windows DLL. Its executable code matched the tested DLL.
+
+### R12b short validation on 2026-12-18
+
+**Decision.** Keep R12b (`0c7ac22e`) as the candidate for cold ref1.
+Controlled tests verified timeout recovery, buffer release and staging
+I/O. The short replays did not reproduce a sustained outage. Loading
+wait and p99 still need watching. Keep the release decision open until
+a full flight measures timeout behavior, saved detail, RAM and process
+reads.
+The comparison here is against R11, with the same 32 MiB recent DDS
+limit, [internal switches](3.6.0-technical-debt.md#reproduction-record)
+and Windows library (SHA-256 prefix `982d2e50`). There is no new
+OrthoStreamXP result or change to the release defaults.
+
+#### What changed and why
+
+- **Flight timeouts.** At open 99272, offsets 5, 9 and 24 MiB needed
+  BI17 images (28808, 56261), (28804, 56265) and (28814, 56280).
+  Three 15 s attempts plus 1 s and 2 s backoffs can take 48 s against
+  about 34 s of advance notice. Live reads then wait on successive rows.
+  R12 (`08ef075e`) gives the first two eligible BI prefetch attempts
+  3 s to connect and 4 s to read. The final attempt keeps 5 s and 10 s,
+  for a nominal total of 32 s including backoff. Eligibility requires
+  flight, at least 30 s predicted lead and 16 recent fast replies
+  (under 1 s each within 12 s). Four timeouts in 15 s disable it.
+  Live requests at dispatch retain the usual budget. A prefetch can
+  become live after dispatch. Retries rotate the preferred active
+  broker, subject to load, while keeping the provider URL.
+- **Recovery.** After exhaustion, keep the five-minute expiry and
+  the limit of 64 coordinates with one probe active. Try after 15 s.
+  If that probe times out, allow a second one 45 s later. Keep bytes
+  stable for a live open and repair on reopen. A downloaded replacement
+  cannot make the simulator reload a texture already in GPU memory.
+- **Closed tiles.** With idle buffer release enabled, an incomplete
+  tile can drop its DDS buffer only if its real rows have
+  matching persisted metadata and hashes, its coarser levels are
+  backed by a pinned file and its gaps have timeout records. Active
+  use, work in progress or a new generation prevent the drop. On
+  reopen, validate the saved rows and fetch the missing coordinates.
+- **Staged files.** Build and check the manifest against the same
+  source bytes. Recheck file identity, size and modification time.
+  Keep image classification, integrity checks and atomic publication.
+- **Broker retirement.** A 300 ms drain timer fired at 296.56 ms on
+  Windows. `1d65feb5` rechecks the monotonic deadline before retirement.
+  The shortest of 30 repeats was 301.02 ms.
+- **Coarse imagery.** Smoke passed on R12, then loading run L1 had
+  a 38.907 s wait near trace second 16.66 on `29136_14368_BI16`,
+  offset 44,564,480. Three 15 s attempts returned zero bytes for
+  BI13 (1797, 3642). One requested level was substituted and three
+  reads were flat. The same URL later returned a JPEG in 74 ms.
+  The cause of the stall remains unknown. R12b can send the first
+  BI13 or BI14 request to a second idle broker at 2 s if it has been
+  on the wire at least 1.5 s and recent responses were fast with no
+  recent timeout. It uses the same URL, allows one extra request at a
+  time per stage and waits 15 s before allowing another. The original
+  stays eligible if the extra request fails or returns unusable imagery.
+
+#### Controlled checks
+
+| Test | Evidence |
+|---|---|
+| Three concurrent zero-byte stalls on the original coordinates, loopback | R11 waited 15.019 s in total, R12 0.055 s. Both served three temporary substitutes and matched clean bytes on reopen. A valid 9 s reply in a separate mixed test took three attempts on R12 vs one on R11. |
+| R12b coarse image stall, loopback | The second broker recovered the image after 2.07 s. The 65,536-byte read used real data. |
+| Native recovery on R12b | All 41 historical coordinates passed each of three recovery cases with synthetic images. All 123 matched clean bytes after success on the first probe, second probe or expiry. |
+| Scratch copies of the 14 incomplete textures | Releasing their DDS buffers freed 597.33 MiB of buffer capacity. Exactly 25 requests restored all 32 rows per texture. Another reopen needed none. The working-set change still needs full-flight measurement. |
+| Staging 9 large and 19 small BC1 files | Process reads fell from 1,173.34 to 586.67 MiB with matching manifests and hashes. The full-flight saving depends on which files get staged. |
+
+**Automated tests.** The focused R12b tests passed on Windows
+(566) and Linux (313) with native libraries. The full Windows run
+covered 198 files, with 3,710 passed, 45 skipped, 74 failed and
+18 errors. All 92 failure and error names matched the R11 run.
+Three were absent from the static known list. The two collection
+errors are a missing `config_ui` in `test_aoconfig.py` and an
+`autoortho` import collision in `test_qt_ui.py`. The omitted-level
+rebuild test in `test_file_levels_live.py` failed intermittently.
+All 78 tests in that file passed on each of three separate reruns.
+The crash collector also logged process IDs caught by the runner's
+error filter. These lines are separate from pytest failure names.
+
+#### Short cold replays
+
+Accepted 15 ordinary runs with matching schedules and returned lengths
+within each pair. The interrupted F2 is excluded. Compare within each
+pair because server speed changed between rounds. Wait is the sum of
+read durations. The two high-rate RAM probes below are separate.
+
+| Trace and first build | Reads per run | Wait R11 / R12b, s | Read p99 R11 / R12b, ms |
+|---|---:|---:|---:|
+| Smoke, R12b only | 7,671 | — / 6.453 | — / 12.79 |
+| Loading B1, R11 | 9,098 | 14.573 / 19.630 | 25.43 / 43.95 |
+| Loading B2, R12b | 9,098 | 21.067 / 17.482 | 42.32 / 45.24 |
+| Loading B3, R12b | 9,098 | 10.206 / 10.973 | 19.96 / 18.80 |
+| Open 99272 segment C1, R11 | 729 | 44.406 / 16.325 | 402.20 / 127.49 |
+| Open 99272 segment C2, R12b | 729 | 13.401 / 14.825 | 92.97 / 119.70 |
+| Earlier affected segment F1, R12b | 3,246 | 20.098 / 45.796 | 78.67 / 215.61 |
+| Earlier affected segment F3, R11 | 3,246 | 19.291 / 19.054 | 70.26 / 73.25 |
+
+**Loading.** Means of the three runs on each side follow. The p99
+row averages per-run percentiles. R12b trailed on wait and p99 in
+two of three pairs. B3 reproduced neither the large B1 delay nor the
+higher p99. No loading run used the faster prefetch attempts or the
+extra broker. This gives no evidence of a loading speedup.
+
+| Loading metric | R11 | R12b |
+|---|---:|---:|
+| Summed wait, s | 15.282 | 16.028 |
+| Read p99, ms | 29.24 | 36.00 |
+| CPU, s | 95.50 | 95.37 |
+| Median / peak working set, MiB | 1,097 / 2,028 | 1,094 / 1,932 |
+| Process reads / writes, MiB | 741.93 / 1,309.67 | 749.43 / 1,307.22 |
+| Downloaded, decimal MB | 552.08 | 552.05 |
+
+Trace seconds 115–135 account for most of the wait difference. R11
+and R12b respectively spent 12.18 / 17.15 s there in B1, 18.60 /
+14.95 s in B2 and 8.41 / 9.09 s in B3. Mean HTTP time was 90.81 /
+96.63, 97.53 / 87.79 and 71.22 / 71.37 ms. Mean queue time was 172 /
+224, 247 / 153 and 89 / 83 ms. These observations cannot isolate
+the effect of the code from the network and scheduling.
+
+**Flight.** The three target offsets took under 10 ms on both sides.
+The large C1 and F1 differences disappeared on reversing order. Time
+in `image.compose` on R11 / R12b was 28.8 / 7.8 s for C1, 6.7 / 7.9 s
+for C2 (209 calls each), 9.5 / 25.9 s for F1 and 9.9 / 9.8 s for F3
+(246 calls each). F1 also had unequal background CPU use, 0.22 / 0.84
+cores. Neither the version nor order alone explains these swings.
+R12b used the shorter timeout on 124 attempts in F1 and 164 in F3.
+None timed out. The separate failure tests exercise the retry paths.
+
+**RAM.** C2 sampled tree peaks were 630 / 927 MiB despite medians
+of 469 / 470 MiB and final values of 607 / 606 MiB. In two separate
+runs the Windows worker peak working sets were 909.99 / 910.39 MiB.
+Sampling at about 9 ms intervals during seconds 8–27 and 60–84 found
+41 of 42 and 42 of 43 worker samples above 500 MiB in the native
+mipmap build. Both builds briefly hold 256 MiB of decoded chunks
+alongside the 256 MiB output tile. Ordinary polling can miss this
+peak. Keep this separate from closed buffers and idle builders.
+Long-flight retention remains unmeasured on R12b.
+
+**Quality.** R12b completed 42,915 reads in eight ordinary runs.
+There were no read or scenery errors, reported substitutions or
+reads over one second. The slowest took 696.57 ms. Only 5,026 reads
+had a worker label of real imagery. The worker trace cannot certify
+every native response. All 1,920 saved level 0 rows passed source
+and hash checks. All saved levels matched R11 on both flight segments.
+Of 20,544 compared rows and levels per loading pair, 3 differed in
+B1, 4 in B2 and none in B3. All seven differences were at level 2.
+The logs show levels 1 and 2 stored together on one path and separately
+on the other. Six textures had both variants in R11. For the seventh,
+`28928_14496_z17`, the R12b variant (`06cc730267` prefix) also existed
+in R10e and 3.5.0. Visual equivalence remains unverified.
+
+**Next check.** On cold ref1 check all 75,277 reads, the 41 historical
+coordinates, stalls on successive rows, timeouts, substitutes and
+missing level 0 coverage. Compare median RAM and process reads with
+the latest 2.2.1 measurements of 2.168 GiB and 18.370 GiB. Inspect
+closed buffers, staging count, recovery traffic and the loading burst.
+Keep the prior CPU, latency, download and write gains without lowering
+detail. Short checks alone cannot establish the standings.
+
+Local evidence in `p20` includes `shortb.py`, `valid-b.jsonl`,
+`metrics-b.csv`, `verify_r12b.txt`, `variants20.txt`, `detail20.py`,
+`timing-detail.csv`, `peak-detail.csv`, `peakcheck.py`,
+the M1 allocation traces, and logs for `stall-final`, `slow`, `base`,
+`nativeb`, `restore`, `stage` and `timer-final`.
 
 ## Feasibility
 
