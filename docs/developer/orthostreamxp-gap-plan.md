@@ -36,9 +36,11 @@ On 2026-12-18 R12b completed controlled checks, smoke and paired
 short replays. R12c limited download priority updates to the live
 tile and completed smoke, three loading pairs and cold ref1.
 Median RAM and process reads now lead the saved 2.2.1 results.
-Five long reads and eight missing full-detail rows need follow-up.
-Release defaults remain open. The comparison is ref1 only.**
-See [R12c cold ref1](#r12c-cold-ref1-on-2026-12-18) for the latest results.
+R12d reproduced two long reads and the eight missing full-detail
+rows. The controlled tests recovered the exact bytes. R12d has
+short checks only. Release defaults remain open. The comparison is ref1 only.**
+See [R12d short validation](#r12d-short-validation-on-2026-12-18) and
+[R12c cold ref1](#r12c-cold-ref1-on-2026-12-18) for the latest results.
 Previous checks include
 [R12c cache-to-live investigation](#r12c-cache-to-live-investigation-on-2026-12-18),
 [R12b short validation](#r12b-short-validation-on-2026-12-18),
@@ -3640,6 +3642,141 @@ Local evidence in `p20` includes `flight20.py`, `flight20.log`,
 `ref1-status.txt`, `runs/F1-ref1-R12c/scorecard.json`, the process
 census, `compare20.py`, `ref1-metrics.csv`, `stalls.csv`,
 `quality20.py`, `quality-detail.csv` and `flight-integrity.txt`.
+
+### R12d short validation on 2026-12-18
+
+R12d (`03bccefd`) keeps the R12c memory settings and the same native
+library. These checks cover the affected reads. R12c remains the most
+recent full flight.
+
+#### Two waits on open 90946
+
+At offsets 33,980,416 and 35,651,584, two separate first-attempt BI16
+requests returned HTTP 200 after 5,094 and 5,091 ms. Each finished
+within 10 ms of its read returning real imagery. The 29,144 and 29,262
+byte responses were live downloads. The exhausted BI17 prefetch on
+the same texture explains the later substitutes at 24 and 25 MiB.
+The profile identifies the zoom and texture of the two live requests
+but omits their individual image coordinates.
+
+R12d lets a first live BI16 request in flight try the same URL and
+headers on an idle second broker after 650 ms, with at least 500 ms
+at the provider. The first request keeps its full time budget. Only
+a complete, decodable 256 by 256 JPEG can win the second attempt.
+The broker must have seen 16 fast BI responses in 12 seconds. Four
+timeouts within 15 seconds suppress the extra work. There is one
+alternate slot shared with base recovery and at most two live
+alternates in 15 seconds. The spare request may cost network bytes
+even when it loses. Application download counters can miss those bytes.
+
+In a local HTTP test, two representative images covering the recorded
+offsets each delayed their first response by 5.09 seconds. Two real
+curl broker pools served the reads. R12c waited 5.097 and 5.100 s.
+R12d waited 0.675 and 0.663 s. Both versions matched all eight read
+hashes from the clean control. A truncated spare response or a stall
+in both pools still led to two waits of about 5.1 seconds with exact
+bytes. The alternate cannot guarantee a sub-second result.
+
+#### Eight absent full-detail rows
+
+The three partial textures had 88 exact rows. Each missing row needed
+one of its 32 source images. Six probes recovered their JPEGs after
+the last affected read. A probe cleared the hold and cached its image,
+but nothing rebuilt the row after the tile was released. The other
+two images remained absent. BI17 (28927, 56376) timed out twice in
+recovery. BI17 (28100, 55810) timed out and then returned HTTP 504.
+
+R12d remembers coordinates for a served gap while recovery is pending.
+Only these rows qualify for a third probe after a further 90 seconds
+on a timeout or 504. The five-minute hold is unchanged. A successful
+probe uses the existing two-slot row builder and locally available
+images. If both slots are busy the next cleaner pass can use the
+saved JPEG. Missing or invalid neighbours prevent publication.
+Under the file lock the writer requires an existing compatible partial
+entry and a still absent row. No request can replace bytes already
+served in an open. A later read can still use ordinary on-demand
+recovery if the provider stays down or in-place writes are unavailable.
+
+The controlled test used copies of the three R12c files, 254 original
+JPEGs from R12c and the other two from the 3.5.0 replay cache. It
+reproduced the recorded failures, with a successful final response
+for the two exhausted images. Both versions released 128 MiB of tile
+buffers before recovery. R12c left eight holes. R12d restored all eight
+with hashes and reopened reads matching the complete R11 textures.
+All 88 prior rows, headers and coarser levels stayed byte-identical.
+The eight writes added 8 MiB of texture data plus metadata. The 248
+neighbouring JPEGs held 5,405,832 bytes before storage overhead.
+
+On the two R12c level 1 gaps, `27936_13840` had no request for that
+level and the 3.6.0 comparison also saved only levels 2 and above.
+On `28064_14400`, the last two reads touching level 1 served substitutes
+after a BI16 timeout. Level 1 still relies on a later open for repair.
+The native reopen tests covered all 16 R12c exhausted coordinates and
+the 41 from the earlier release comparison. Across 171 checks, the
+first probe, second probe or first request after expiry restored the
+same bytes as the clean controls.
+
+#### Tests and paired cold segments
+
+Windows ran 198 files separately with 3,737 passed and 45 skipped.
+The 73 failures and 18 errors match R12c by test name. The two legacy
+collection errors outside the usual list were `test_aoconfig.py` and
+`test_qt_ui.py`. The crash collector log entries include varying PIDs.
+All 601 focused Linux tests passed with the rebuilt native library.
+Smoke passed 7,671 reads with 4.696 s summed wait, 8.49 ms p99,
+277.03 ms maximum and no substitutions. The recent-read cache stayed
+within its 32 MiB cap.
+
+The same balanced profile ran back to back with cold caches. The
+windows below use seconds from the recorded ref1 trace. D4 reversed
+the second pair and D5 added frequent memory sampling on both sides.
+Wait is the sum of client read times. The RAM columns show the
+process tree sampled once per second. Each cell lists R12c / R12d.
+
+| Window and first build | Reads each | Wait, s | Longest, ms | Median RAM, MiB | Peak RAM, MiB |
+|---|---:|---:|---:|---:|---:|
+| D1, 2785–2930, R12c | 1,052 | 35.51 / 19.91 | 6,013 / 256 | 642 / 538 | 797 / 750 |
+| D2, 3115–3265, R12d | 976 | 21.16 / 19.43 | 289 / 263 | 534 / 536 | 732 / 935 |
+| D3, 4375–4520, R12c | 2,899 | 33.59 / 24.11 | 757 / 304 | 523 / 522 | 902 / 899 |
+| D4, repeat D2, R12c | 976 | 19.69 / 17.51 | 296 / 257 | 538 / 532 | 858 / 934 |
+| D5, repeat D2, R12d | 976 | 19.41 / 19.52 | 260 / 259 | 533 / 536 | 799 / 738 |
+
+All schedules and returned lengths matched. Across 6,879 reads per
+build including repeats, R12c / R12d accumulated 129.36 / 100.48 s
+of waits. Pooled p99 was 239.75 / 105.09 ms and maximum replay lag
+7.40 / 1.64 s. CPU time was 164.35 / 161.84 s, downloads
+1,654.36 / 1,656.18 MB, process reads 115.74 / 115.95 MiB and
+writes 2,557.94 / 2,565.38 MiB. The median of the five run medians
+was 534.23 / 535.94 MiB. Repeats give the middle segment extra
+weight. These totals cannot predict full-flight savings.
+
+No read or scenery errors occurred. Five substituted reads and the
+one read over a second were confined to R12c on `28208_14432` in
+D1. Only R12d saved level 1 there. All 10,695 shared level and
+row hashes matched, including full coverage on the original three
+textures. R12d verified 1,184 full-detail rows in the pairs and
+304 in smoke. Source builds again lacked `native-build.json` for
+the crash collector and logged the requested status-zero exit as
+an error. All runs ended cleanly.
+
+The original delayed offsets in D1 took 32.7 and 58.3 ms on R12c
+and 52.5 and 62.4 ms on R12d. All four reads were real. Neither
+new recovery path activated on the live service. Provider conditions
+varied, so the controlled failures are the evidence for the fix.
+
+The D2 and D4 peaks fell back within the ten-second reporting
+interval. D5 sampled the worker about every 30 ms. Both workers
+peaked during a 250 ms native build of `28096_14416`, at 66.74
+and 66.70 s, respectively. R12c reached 849 MiB and R12d 864 MiB.
+Five of 5,108 and seven of 5,131 worker samples exceeded 700 MiB.
+The process tree ended D5 at 632 / 633 MiB. The one-second sampler
+can miss this burst. A longer run is needed to check peak and late
+RAM, lag, traffic and the number of substitutions at flight scale.
+
+Local evidence in `p20` includes `slowd.py`, `slowfaultd.py`,
+`real8.py`, `natived.py`, `native16d.py`, `candidate-d.log`,
+`metrics-d.csv`, `summary-d.txt`, `integrity-d.txt` and the two
+D5 worker sampling files. Full ref1 has not run on R12d.
 
 ## Feasibility
 
