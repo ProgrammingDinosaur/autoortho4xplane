@@ -45,7 +45,8 @@ targets with no read over one second. Disk reads exceeded the saved
 2.2.1 run by 103.53 MiB. R11 with 32 MiB closed the read gap on
 cold ref1. Six diagnostics and an isolated builder test support
 back-to-back flight tests. R11 is accepted for release preparation.
-The comparison is limited to ref1. See the
+The three ref1 runs later exposed repeated waits and quality misses.
+Keep release preparation on hold for review. See the
 [3.6.0 technical debt register](3.6.0-technical-debt.md).
 
 This file holds the order and the state of the work, nothing else. Each
@@ -599,19 +600,18 @@ instrumented pairs. Keep the 32 MiB candidate for confirmation.
 
 ## Next action
 
-*2026-12-17.* R11 at 32 MiB is accepted for 3.6.0 release preparation.
-Use **ref1 only** for the performance comparison. Skip heli1 on both
-products this cycle. Historical plans below describe earlier decisions.
+*2026-12-17.* [Draft PR 544](https://github.com/ProgrammingDinosaur/autoortho4xplane/pull/544)
+is open. The [three cold ref1 flights](orthostreamxp-gap-plan.md#three-cold-ref1-flights-on-2026-12-17)
+completed. R11 reduced summed waits 79% vs 3.5.0, but had 31 reads over
+one second vs zero. Its median RAM and process reads exceeded 2.2.1.
+**Use ref1 only** for this release comparison. Skip heli1 on both sides.
 
-1. **Publish the branch and open a draft pull request into `develop`.**
-   Rebuild the native libraries on the feature branch with
-   `build_aopipeline.yml` and review the checks before merging.
-2. **Compare back-to-back cold ref1 flights.** Check the latest
-   OrthoStreamXP version first. Record effective settings for both
-   applications. Verify the read signatures, errors, loading latency,
-   CPU, downloads, process I/O, peak and end memory and image quality.
-   Keep native and worker coverage separate. Check staged builds and
-   builder retention on approach. Record hard faults where supported.
+1. **Reproduce repeated stalls under multiple image timeouts.** Start with
+   the three waits on open 99272. Verify retry, reopen and exact-level
+   recovery without introducing new substitutions.
+2. **Measure memory held by incomplete tiles.** Closed tile buffers
+   ended 669 MiB above the earlier R11 run. Track builder capacity
+   separately. Recheck staged file reads and native coverage.
 3. **Confirm shipped behavior.** Reconcile the measured R11 profile
    with fresh and upgraded defaults. Repeat smoke after code changes
    and confirm the final configuration on ref1 before making claims.

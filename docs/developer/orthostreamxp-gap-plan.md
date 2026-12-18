@@ -30,8 +30,9 @@ The 32 MiB setting completed cold ref1. All original performance targets
 and all three R10 targets lead the saved 2.2.1 flight. Read volume
 fell to 17.753 GiB. Six short diagnostics and a native builder test
 point to retained builder memory and timing-dependent staging.
-R11 at 32 MiB is accepted for 3.6.0 release preparation. Confirmation
-and defaults remain open. The release comparison is ref1 only.**
+R11 at 32 MiB is accepted for 3.6.0 release preparation. The three
+cold ref1 flights finished. Reopen timeout and memory work before
+release. Defaults remain open. The comparison is ref1 only.**
 See [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17),
 [read attribution](#r10f-read-attribution-on-2026-12-17),
 [R11 short checks](#r11-short-checks-on-2026-12-17),
@@ -52,8 +53,9 @@ that matter are below.
 
 ## Release scope on 2026-12-17
 
-Open the draft pull request before final validation. Run back-to-back
-cold ref1 comparisons. Skip heli1 for this release on both applications.
+[Draft PR 544](https://github.com/ProgrammingDinosaur/autoortho4xplane/pull/544)
+preceded the [three-way comparison](#three-cold-ref1-flights-on-2026-12-17).
+Skip heli1 for this release on both applications.
 Earlier mentions of heli1 below are historical. The
 [technical debt register](3.6.0-technical-debt.md) records the tested
 settings, trade-offs, unresolved risks and how to resume each investigation.
@@ -3116,6 +3118,84 @@ and the [process counter layout](https://ntdoc.m417z.com/system_process_informat
 Local evidence in `p18` includes `diagnostic.jsonl`, `census-review.txt`,
 `worker-ram.txt`, `builder-probe.txt`, `texture-timing.txt` and the
 matching scripts. No product changes.
+
+### Three cold ref1 flights on 2026-12-17
+
+**Reopen timeout and memory work before release.** All three back-to-back
+runs finished with zero read or scenery errors. Each matched 75,277 reads
+and 25,865,326,472 returned bytes by scheduled time, path, offset and
+length. Response contents are a separate check. The order was 3.5.0
+(source `3216d2a9` plus released Windows DLLs), R11 (`0aa024c0`,
+rebuilt Windows DLL and 32 MiB test profile), then OrthoStreamXP 2.2.1
+Ultra. Same harness, fresh caches and live network. Other CPU load was
+0.24, 0.27 and 0.33 cores. Both AutoOrtho smokes passed 7,671 reads.
+
+| Measurement | 3.5.0 | 3.6.0 R11 | 2.2.1 |
+|---|---:|---:|---:|
+| CPU / kernel, s | 1,741 / 572 | 1,394 / 365 | 1,829 / 113 |
+| Working set median / peak, GiB | 4.173 / 5.131 | 2.587 / 3.175 | 2.168 / 3.531 |
+| Process reads / writes, GiB | 46.387 / 51.316 | 18.694 / 19.173 | 18.370 / 20.135 |
+| Downloads, decimal GB | 10.277 | 9.304 | 9.558 |
+| Loading / flight wait, s | 196.49 / 940.33 | 10.11 / 227.55 | 146.29 / 1,519.72 |
+| Read p99 / max, ms | 82.84 / 841 | 15.76 / 6,037 | 443.74 / 6,288 |
+| Reads over 100 ms / 1 s | 486 / 0 | 109 / 31 | 2,714 / 193 |
+| Unread open p95, ms | 4.443 | 0.463 | 0.671 |
+| Maximum harness lag, s | 1.732 | 14.845 | 6.290 |
+| Median busiest process / tree threads | 111 / 251 | 142 / 186 | 139 / 139 |
+| Faults, millions / observed hard faults | 206.81 / 8 | 127.99 / 5 | 36.52 / 71 |
+
+**Slow reads and image recovery.** Of 31 R11 reads over one second,
+30 served stand-ins. All 31 involved textures with substitutions. Those
+31 reads contributed 156.06 s of 237.66 s total. The worker recorded 134
+stand-in reads on 29 textures, 97 near and 37 middle. The separate
+wanted-level counter reported five substitutions in 95 classified reads.
+The scorecard had 62,060 reads without worker events and seven unmatched
+opens. Older 3.5.0 traces lack equivalent served-kind labels.
+
+There were 41 distinct images that exhausted three attempts. They map
+to 28 of the 29 affected textures. The first timeout was around 18:31
+local, well before reported brief browser use around 18:45. There was a
+stall around 18:46 on `28512_14496_BI16`. The log reports zero-byte
+transport timeouts before, during and after that period. Provider and
+client effects cannot be separated by this run. Five sampled hard faults
+on R11 all occurred before the first long read. Process state samples
+were roughly 0.51 s apart. The fault totals agreed within 0.1% of the
+replay counters. The R11 thread census was 99.88% waiting by observations.
+
+The 41 probes recorded 12 early recoveries and six stretched levels
+reopened. These counts have different units. Of 7,260 saved metadata
+files none had degradation flags. However, 14 textures lacked complete
+level 0 where the earlier R11 flight had it. All 25 missing manifest
+rows matched the 25 exhausted ZL17 images exactly. Map image column
+and row to the containing 32-by-32 grid, then use image row modulo 32.
+The worker refused to cache 25 degraded rows. Only three of the 29
+textures had a traced later real read at an identical substitute offset
+and length. A later real read at another offset cannot prove repair.
+Missing coverage must stay distinct from damaged saved bytes.
+
+**Next reproducer.** On `28128_14400_BI16`, open 99272 at 3,175.85 s,
+three waits of 6.017, 6.018 and 3.252 s pushed a following request
+14.845 s late. Replay the original offsets and concurrent image failures.
+Measure repeated waits across distinct rows and reopens, restore exact
+bytes on recovery, and preserve served rows and persistence safeguards.
+Do not shorten waits by accepting more substitutions.
+
+**RAM and disk.** End-of-flight closed tile buffers reached 1,002 MiB vs
+333 MiB in the earlier R11 run. Kept built buffers stayed near 255 MiB.
+Check whether incomplete tiles excluded from `_drop_disk_backed` retain
+large buffers after a failure. The earlier extra-builder explanation
+alone cannot explain this run. Nine 8192 files were staged vs three
+previously. Recent DDS data supplied 681.53 MiB. Profile paths and
+traffic under the same failure pattern before changing the pool.
+
+Local evidence in `p19` includes `accepted.jsonl`, `ref1-metrics.csv`,
+`stalls.csv`, `quality-detail.csv`, `compare19.py`, `quality19.py`,
+the census, both scorecards and draft charts in `release/`.
+The bench's optional live monitor failed to start. Raw events and
+independent process samples continued. The current scorer processed
+the 3.5.0 trace offline because its old scorer lacked `--ops`.
+The PR rebuild after testing changed only PE timestamps and checksum
+in the Windows DLL. Its executable code matched the tested DLL.
 
 ## Feasibility
 
