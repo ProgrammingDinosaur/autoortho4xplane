@@ -21,7 +21,8 @@ STATE = struct.Struct("<Q16sI")
 VIEW = struct.Struct("<4s16sQII4d6f2d4f8IQQ")
 GRANT = struct.Struct("<4s16sQIQIIII")
 PROBE = struct.Struct("<4s16sQI4d")
-HEIGHTS = struct.Struct("<4s16sQIII9f")
+GRID = 15
+HEIGHTS = struct.Struct("<4s16sQI225s225f")
 
 
 @dataclass(slots=True, frozen=True)

@@ -25,6 +25,9 @@ static void *context;
 static double lat, lon;
 static float agl, yaw, seconds, speed;
 static int paused, replay, water, terrain_miss;
+static int dem_set;
+static double base_lat, base_lon, span_lat, span_lon;
+static float dem[225];
 static int loads, objects, instances, positions, peak, errors, credits, refused, probes, drops;
 static DWORD main_thread;
 static void check(void) {
@@ -37,7 +40,12 @@ XPLM_API void fake_init(const char *directory) {
     loads = objects = instances = positions = peak = errors = credits = refused = probes = drops = 0;
     seconds = 0;
     callback = NULL;
-    water = terrain_miss = 0;
+    water = terrain_miss = dem_set = 0;
+}
+XPLM_API void fake_dem(double a, double b, double height, double width, float *values) {
+    base_lat = a; base_lon = b; span_lat = height; span_lon = width;
+    memcpy(dem, values, sizeof(dem));
+    dem_set = 1;
 }
 XPLM_API void fake_view(double a, double b, float altitude, float heading, float gs, int flags) {
     lat = a; lon = b; agl = altitude; yaw = heading; speed = gs;
@@ -137,6 +145,12 @@ XPLMProbeResult XPLMProbeTerrainXYZ(XPLMProbeRef p, float x, float y, float z, X
     check(); if (terrain_miss) return xplm_ProbeMissed;
     probes++;
     info->locationX = x; info->locationY = 15; info->locationZ = z;
+    if (dem_set) {
+        int row = (int)round(7 + 14*(base_lat-(lat-z/111195))/span_lat);
+        int col = (int)round(7 + 14*((lon+x/84000)-base_lon)/span_lon);
+        if (row >= 0 && row < 15 && col >= 0 && col < 15)
+            info->locationY = dem[15*row+col];
+    }
     info->is_wet = !!water;
     return xplm_ProbeHitTerrain;
 }

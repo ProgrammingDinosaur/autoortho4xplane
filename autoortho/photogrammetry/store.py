@@ -5,6 +5,7 @@ from a previous session are collected only after a complete plugin snapshot.
 No source packet or reusable provider download database is written to disk.
 """
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -306,6 +307,20 @@ class Store:
             self.reserved -= amount
             if self.reserved < 0:
                 raise AssertionError("Unbalanced reservation")
+
+    @contextmanager
+    def building_index(self):
+        """Account for staged airport offsets in the same output budget."""
+        def disk():
+            return sum(_size(p.stat().st_size) for p in self.index.iterdir())
+        before = disk()
+        self.reserve(32 * MiB)
+        try:
+            yield self.index
+        finally:
+            with self._lock:
+                self.used += disk()-before
+                self.release_space(32 * MiB)
 
     def write(self, cell, key, level, result, context, details, check=lambda: None):
         """Single staging reservation, immutable publication and a pin for the inbox."""

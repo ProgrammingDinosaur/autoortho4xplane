@@ -22,6 +22,9 @@ msgpack = "^1.2.1"
 pyzmq = "^27.1.0"
 PySide6 = "^6.11.1"
 numpy = "^2.5.2"
+# The optional Windows photogrammetry worker owns JPEG, BC1 and airport masks.
+pillow = { version = "13.0.0", platform = "win32" }
+shapely = { version = "2.2.0", platform = "win32" }
 locust = "^2.46.3"
 zstandard = "^0.25.0"
 

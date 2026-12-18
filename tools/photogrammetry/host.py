@@ -40,6 +40,13 @@ class Host:
     def finish(self, result=1):
         self.stub.fake_finish(result)
 
+    def terrain(self, cell, samples):
+        from autoortho.photogrammetry.geo import STEP, cell_width
+        self.stub.fake_dem.argtypes = [ct.c_double]*4+[ct.POINTER(ct.c_float)]
+        assert len(samples) == 225
+        self.stub.fake_dem(cell.lat, cell.lon, STEP, cell_width(cell.row),
+                           (ct.c_float*225)(*samples))
+
     def step(self, dt=1/60):
         start = time.perf_counter()
         self.stub.fake_step(dt)

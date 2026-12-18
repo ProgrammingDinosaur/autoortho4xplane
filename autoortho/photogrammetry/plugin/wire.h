@@ -8,6 +8,8 @@
 
 #define MAX_ROWS 4096
 #define MAX_ACTIVE 2000
+#define GRID 15
+#define SAMPLES (GRID * GRID)
 #define HOLD 0
 #define SHOW 1
 #define CLEAR 2
@@ -70,13 +72,14 @@ typedef struct {
     char magic[4];
     unsigned char token[16];
     uint64_t id;
-    uint32_t epoch, valid, wet;
-    float heights[9];
+    uint32_t epoch;
+    uint8_t flags[SAMPLES]; /* 0 miss, 1 dry, 2 water */
+    float heights[SAMPLES];
 } Heights;
 #pragma pack(pop)
 
 _Static_assert(sizeof(Header) == 44 && sizeof(Row) == 60 && sizeof(View) == 172, "check packing");
-_Static_assert(sizeof(Grant) == 56 && sizeof(Query) == 64 && sizeof(Heights) == 76, "check datagrams");
+_Static_assert(sizeof(Grant) == 56 && sizeof(Query) == 64 && sizeof(Heights) == 1157, "check datagrams");
 
 typedef struct {
     Header head;

@@ -86,7 +86,7 @@ def test_instance_lifetime(tmp_path):
         probe = wire.PROBE.pack(b"APQ1", p.token, 1, p.last.epoch, 40.7484, -73.9857, .002, .002)
         p.sock.sendto(probe, p.target)
         p.until(lambda: p.height)
-        assert p.height[4:] == (511, 0, *([15.] * 9))
+        assert p.height[4:] == (b"\1"*225, *([15.] * 225))
         p.publish([row(1, 1)], corrupt=True)
         p.wait(.6)
         assert not h.stats["loads"]

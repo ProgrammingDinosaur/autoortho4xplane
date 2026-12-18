@@ -57,6 +57,7 @@ static XPLMProbeRef probe;
 static Query query;
 static Heights response;
 static int probing, probe_index;
+static LARGE_INTEGER frequency;
 static XPLMCameraPosition_t camera;
 static void (*auto_shift)(XPLMInstanceRef);
 static XPLMDataRef lat_ref, lon_ref, elevation_ref, agl_ref, speed_ref, track_ref;
@@ -420,15 +421,16 @@ static int ground(double lat, double lon, float *height, int *wet) {
 
 static void step_probe(void) {
     int i = probe_index++, wet;
-    double lat = query.lat + (1-i/3)*query.dlat;
-    double lon = query.lon + (i%3-1)*query.dlon;
+    double lat = query.lat + (1 - 2.0*(i/GRID)/(GRID-1))*query.dlat;
+    double lon = query.lon + (2.0*(i%GRID)/(GRID-1) - 1)*query.dlon;
     if (lon > 180) lon -= 360;
     if (lon < -180) lon += 360;
-    if (ground(lat, lon, &response.heights[i], &wet)) {
-        response.valid |= 1u<<i;
-        if (wet) response.wet |= 1u<<i;
+    float height;
+    if (ground(lat, lon, &height, &wet)) {
+        response.heights[i] = height;
+        response.flags[i] = wet ? 2 : 1;
     }
-    if (probe_index == 9) {
+    if (probe_index == SAMPLES) {
         send_packet(&response, sizeof(response));
         probing = 0;
     }
@@ -547,7 +549,16 @@ static float tick(float elapsed, float since_loop, int counter, void *context) {
     if (before != valid_camera) next_view = 0;
     receive(now);
     refresh_catalog();
-    if (probing && valid_camera && now >= cooldown && now-last_reply < 2000) step_probe();
+    if (probing && valid_camera && now >= cooldown && now-last_reply < 2000) {
+        /* At most eight samples or 90 microseconds per frame, whichever comes first. */
+        LARGE_INTEGER start, current;
+        QueryPerformanceCounter(&start);
+        for (int i=0; probing && i<8; ++i) {
+            step_probe();
+            QueryPerformanceCounter(&current);
+            if ((current.QuadPart-start.QuadPart)*1000000 >= frequency.QuadPart*90) break;
+        }
+    }
     if (!valid_camera) allow = 0;
     for (int i=0; i<MAX_LOADS; ++i) {
         Load *l = &loads[i];
@@ -581,6 +592,7 @@ PLUGIN_API int XPluginStart(char *name, char *signature, char *description) {
     XPLMEnableFeature("XPLM_USE_NATIVE_PATHS", 1);
     char root[4096];
     XPLMGetSystemPath(root);
+    QueryPerformanceFrequency(&frequency);
     WSADATA info;
     if (WSAStartup(MAKEWORD(2,2), &info)) return 0;
     if (!bind_socket() || !io_start(root)) {
