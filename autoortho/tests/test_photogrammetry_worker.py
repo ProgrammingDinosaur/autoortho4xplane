@@ -27,10 +27,7 @@ def rig(tmp_path):
 
 
 def settle(rig):
-    rig.wait(lambda: rig.host.stats["instances"] == 3 and
-             rig.control.latest.get("active") == 3 and rig.control.latest.get("loading") == 0
-             and rig.control.latest.get("completed", 0) >= 6, 15)
-    rig.delay(.75)
+    rig.wait(lambda: rig.detailed(3), 15)
 
 
 def test_pressure_pause_and_live_hide(rig):
@@ -65,10 +62,12 @@ def test_pressure_pause_and_live_hide(rig):
 
 def test_confirmed_hide_then_simulator_exit_keeps_release_ack(rig):
     settle(rig)
+    placements = rig.host.stats["loads"]
     rig.settings.update(show_models=False)
     rig.wait(lambda: rig.host.stats["instances"] == 0 and
              rig.control.latest.get("pinned") == 0 and rig.control.latest.get("active") == 0)
-    assert rig.control.latest.get("placements", 0) >= 6
+    assert rig.control.latest["placements"] == placements
+    assert rig.host.stats["drops"] == placements
     # The simulator has stopped sending frames before the parent stops.
     rig.control.stop()
     assert not rig.control.thread.is_alive()

@@ -1,15 +1,17 @@
 """Standalone SDK fixture plus real parent, shared broker, worker and disk publication."""
 import argparse
 from dataclasses import asdict
+import json
 import os
 from pathlib import Path
 import socket
+import struct
 import tempfile
 import time
 from types import SimpleNamespace as NS
 
 from autoortho.http2_broker import HTTP2Broker
-from autoortho.photogrammetry import supervisor
+from autoortho.photogrammetry import protocol, supervisor
 from autoortho.photogrammetry.admission import VETOES, Sample
 from autoortho.photogrammetry.coordination import address, packet
 from autoortho.photogrammetry.options import Options
@@ -99,6 +101,28 @@ class Rig:
         until = time.monotonic()+seconds
         self.wait(lambda: time.monotonic() >= until, seconds+1)
 
+    def detailed(self, count):
+        """Require a confirmed L18 instance per cell, even if a coarse offer was superseded."""
+        s, stats = self.control.latest, self.host.stats
+        if (stats["instances"] != count or stats["pending"] or s.get("active") != count or
+                s.get("loading") or s.get("completed", 0) < count*2 or
+                s.get("placements", 0) != stats["loads"]):
+            return False
+        base = self.host.base
+        try:
+            token = protocol.ENDPOINT.unpack((base / "endpoint.bin").read_bytes())[1]
+            state = protocol.State.read(base / "state.bin", token)
+            if state.pending or state.failed or len(state.active) != count:
+                return False
+            for key, asset in state.active.items():
+                manifest = base / "tiles" / ("pg-" + asset.hex()) / "manifest.json"
+                row = json.loads(manifest.read_bytes())["row"]
+                if row["key"] != key or row["level"] != 18:
+                    return False
+        except (OSError, struct.error, ValueError):
+            return False
+        return True
+
     def close(self):
         self.control.quit.set()
         try:
@@ -120,10 +144,8 @@ def run(live=False, database=None):
           HTTP2Broker(in_process=True, max_bytes_per_second=12_500_000) as broker):
         rig = Rig(root, broker, count, live, database)
         try:
-            rig.wait(lambda: (rig.host.stats["instances"] == count and
-                              rig.control.latest.get("completed", 0) >= count*2 and
-                              rig.control.latest.get("loading", 0) == 0 and
-                              rig.seen[-1][1] > 512), 65 if live else 18, verbose=True)
+            rig.wait(lambda: rig.detailed(count), 65 if live else 18, verbose=True)
+            assert not rig.host.stats["errors"] and not rig.control.latest["load_failures"]
             print(rig.seen, rig.control.latest, flush=True)
         finally:
             rig.close()
