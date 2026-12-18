@@ -1,0 +1,134 @@
+"""Standalone SDK fixture plus real parent, shared broker, worker and disk publication."""
+from dataclasses import asdict
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import time
+from types import SimpleNamespace as NS
+
+from autoortho.http2_broker import HTTP2Broker
+from autoortho.photogrammetry import supervisor
+from autoortho.photogrammetry.admission import VETOES, Sample
+from autoortho.photogrammetry.coordination import address, packet
+from autoortho.photogrammetry.options import Options
+from tools.photogrammetry.host import Host
+
+
+def airport(root, real=None):
+    packs = root / "Custom Scenery/scenery_packs.ini"
+    packs.parent.mkdir()
+    apt = root / "Global Scenery/Global Airports/Earth nav data/apt.dat"
+    apt.parent.mkdir(parents=True)
+    if real:
+        packs.write_text(f"SCENERY_PACK {Path(real).as_posix()}/Global Scenery/Global Airports/\n")
+    else:
+        packs.write_text("SCENERY_PACK *GLOBAL_AIRPORTS*\n")
+        apt.write_bytes(b"I\n1200 Version\n1 0 0 0 TEST Test\n102 H1 41.9 -74.0 0 24 22 1 0 0 0.25 0\n99\n")
+    (root / "X-Plane.exe").touch()
+    (root / "Resources/plugins").mkdir(parents=True)
+
+
+class Rig:
+    def __init__(self, root, broker, count=4, live=False, database=None):
+        self.root = Path(root)
+        airport(self.root, database)
+        self.host = Host(root)
+        if live and database:
+            from autoortho.photogrammetry.geo import Cell
+            from .dem import probe_heights
+            cell = Cell.at(40.7484, -73.9857)
+            self.host.terrain(cell, probe_heights(database, cell))
+        self.old_env = dict(os.environ)
+        os.environ["AO_PHOTO_TEST_CELLS"] = str(count)
+        os.environ["AO_PHOTO_TEST_SOURCE"] = "live" if live else "fixture"
+        os.environ["AO_PHOTO_PLUGIN"] = os.environ["AO_TEST_PHOTO_PLUGIN"]
+        self.settings = asdict(Options(enabled=True))
+        cfg = NS(photogrammetry=self.settings, paths=NS(xplane_path=str(root)))
+        limits = NS(ram_gb=5, vram_gb=8, cpu_threads=6)
+        self.mount = NS(cfg=cfg, mount_workers=[NS(pid=os.getpid())], _active_mountpoints=[],
+                        _download_broker=broker, _resource_limits=lambda: limits)
+        self.control = supervisor.Supervisor(self.mount)
+        self.dest, self.key = address(self.control.target)
+        self.sensor = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.next_emit = self.seq = 0
+        self.values = dict.fromkeys(VETOES, 0)
+        self.frozen = False
+        self.seen = []
+        self.control.start()
+
+    def frame(self):
+        now = time.monotonic()
+        if now >= self.next_emit and not self.frozen:
+            self.seq += 1
+            sample = Sample(self.seq, 1, now, now, self.values)
+            self.sensor.sendto(packet(self.key, "sample", pid=os.getpid(), sample=asdict(sample)), self.dest)
+            self.next_emit = now+.19
+        self.host.step()
+        if self.host.stats["pending"]:
+            obj = self.root / self.host.path
+            dds = obj.with_name("texture.dds")
+            assert obj.exists() and dds.exists(), obj
+            with obj.open("rb") as f:
+                assert f.read(25).startswith(b"I\n800\nOBJ")
+            with dds.open("rb") as f:
+                header = f.read(128)
+            assert header[84:88] == b"DXT1"
+            self.seen.append((obj.name, int.from_bytes(header[12:16], "little"), obj.stat().st_size))
+            self.host.finish()
+
+    def wait(self, check, timeout=10, verbose=False):
+        start = time.monotonic()
+        last = 0
+        while time.monotonic()-start < timeout:
+            self.frame()
+            now = time.monotonic()
+            if verbose and now-last > 1.:
+                s = self.control.latest
+                print(round(now-start, 2), self.host.stats["instances"],
+                      s.get("message"), s.get("requests"), s.get("source_bytes"),
+                      s.get("completed"), self.control.restarts, flush=True)
+                last = now
+            if check():
+                return
+            time.sleep(.014)
+        raise AssertionError((supervisor.status(), self.host.stats, self.seen))
+
+    def delay(self, seconds):
+        until = time.monotonic()+seconds
+        self.wait(lambda: time.monotonic() >= until, seconds+1)
+
+    def close(self):
+        self.control.quit.set()
+        try:
+            self.wait(lambda: not self.control.thread.is_alive(), 6)
+            self.control.stop()
+        finally:
+            self.host.close()
+            self.sensor.close()
+            for k in ("AO_PHOTO_TEST_CELLS", "AO_PHOTO_TEST_SOURCE", "AO_PHOTO_PLUGIN"):
+                if k in self.old_env:
+                    os.environ[k] = self.old_env[k]
+                else:
+                    os.environ.pop(k, None)
+
+
+def run(live=False, database=None):
+    count = 1 if live else 4
+    with (tempfile.TemporaryDirectory(prefix="ao-photo-host-") as root,
+          HTTP2Broker(in_process=True, max_bytes_per_second=12_500_000) as broker):
+        rig = Rig(root, broker, count, live, database)
+        try:
+            rig.wait(lambda: (rig.host.stats["instances"] == count and
+                              rig.control.latest.get("completed", 0) >= count*2 and
+                              rig.control.latest.get("loading", 0) == 0 and
+                              rig.seen[-1][1] > 512), 65 if live else 18, verbose=True)
+            print(rig.seen, rig.control.latest, flush=True)
+        finally:
+            rig.close()
+        assert not list((Path(root) / "Output/AutoOrthoPhoto/tiles").iterdir())
+
+
+if __name__ == "__main__":
+    run("--live" in sys.argv, os.environ.get("AO_PHOTO_TEST_DATABASE"))

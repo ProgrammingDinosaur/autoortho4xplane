@@ -7,6 +7,14 @@ import multiprocessing
 if getattr(sys, 'frozen', False):
     multiprocessing.freeze_support()
 
+# A mesh worker never imports Qt, aoconfig, the mount or its native library.
+if os.environ.get("AO_RUN_MODE") == "photogrammetry" and __name__ == "__main__":
+    if getattr(sys, "frozen", False):
+        from photogrammetry.worker import main as _photo_main
+    else:
+        from autoortho.photogrammetry.worker import main as _photo_main
+    sys.exit(_photo_main())
+
 # The self-updater's helper process (see autoortho/updater/helper.py). It
 # runs before config, logging, Qt and the native libraries are loaded, so it
 # starts fast and holds no locks on the install it replaces.

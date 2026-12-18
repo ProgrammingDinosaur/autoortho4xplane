@@ -2355,6 +2355,20 @@ class _ByteRateLimiter:
                 await self._sleep(-self._tokens / self.rate)
                 self._refill()
 
+    def try_spare_bytes(self, requested: int) -> int:
+        """On the broker event loop only. Never queue behind an imagery read.
+
+        Retain at least 80% of the burst for imagery. A lost or expired
+        allowance is deliberately never refunded into a new rate epoch.
+        """
+        if self._lock.locked() or requested <= 0:
+            return 0
+        self._refill()
+        n = int(max(0, min(requested, self.rate * .05,
+                           self._tokens - .8 * self.capacity)))
+        self._tokens -= n
+        return n
+
 
 class _BrokerCore:
     """Owns the httpx client, priority queue and coalescing/cancellation state."""
@@ -2782,6 +2796,14 @@ class _BrokerCore:
             for entry in self._entries.values()
         )
 
+    def spare_mesh_bytes(self, requested: int) -> int:
+        # This is a local credit only. No mesh URL or transfer ever enters
+        # the imagery queue, retry logic, origin windows or alternate routes.
+        if (self._entries or self._active_requests or self._queue.qsize() or
+                self._backlog or not 0 < requested <= 256 * 1024):
+            return 0
+        return self._rate.try_spare_bytes(requested) if self._rate else requested
+
     def stats(self) -> Dict[str, Any]:
         """Server-side counters, returned to clients via the STATS message."""
         entries = tuple(self._entries.values())
@@ -3208,6 +3230,15 @@ class _RouterServer:
             await self._handle_request(identity, msg)
         elif mtype == "STATS":
             await self._handle_stats(identity, msg)
+        elif mtype == "MESH_CREDIT":
+            requested = msg.get("bytes")
+            credit = self._core.spare_mesh_bytes(requested) if type(requested) is int else 0
+            payload = _encode({"credit": credit})
+            await self._send(identity, {
+                "type": "RESPONSE", "id": msg.get("id"), "status_code": 200,
+                "headers": {"content-type": "application/msgpack"},
+                "content_length": len(payload),
+            }, payload)
         elif mtype == "CANCEL":
             await self._core.cancel(msg.get("id"))
         elif mtype == "CONFIG":
@@ -4242,6 +4273,25 @@ class HTTP2Broker:
         dispatcher.send_control(message)
         return True
 
+    def mesh_credit(self, requested: int, *, timeout: float = .075) -> int:
+        """Bounded control request from the parent. Workers use separate clients."""
+        dispatcher = self._dispatcher
+        if not self._started or self._stopped or dispatcher is None or requested <= 0:
+            return 0
+        envelope = {
+            "type": "MESH_CREDIT", "token": self._token, "id": uuid.uuid4().hex,
+            "bytes": min(requested, 256 * 1024),
+        }
+        future = dispatcher.submit(
+            envelope, priority=DEFAULT_LIVE_PRIORITY_THRESHOLD + 1,
+            deadline=time.monotonic()+timeout, network_timeout=timeout,
+        )
+        try:
+            n = _decode(future.result(timeout=timeout).content)["credit"]
+            return n if type(n) is int and 0 <= n <= requested else 0
+        except Exception:
+            return 0
+
     def server_stats(self, *, timeout: float = 5.0) -> Dict[str, Any]:
         """Ask the broker server for its counters (blocking round trip).
 
@@ -4630,6 +4680,28 @@ class BrokerGroup:
             rate = float(max_bytes_per_second)
             kwargs["max_bytes_per_second"] = rate / parts if rate > 0 else 0.0
         return [broker.configure(**kwargs) for broker in self._brokers]
+
+    def mesh_credit(self, requested: int, *, timeout: float = .075) -> int:
+        """Check every route, including generation changes during the exchange."""
+        if self._stopped or self._draining or self._scale_lock.locked():
+            return 0
+        generation = self._generation
+        brokers = tuple(self._brokers)
+        deadline = time.monotonic() + timeout
+        share = requested // max(1, len(brokers))
+        total = 0
+        for broker in brokers:
+            left = deadline - time.monotonic()
+            if left <= 0 or self._scale_lock.locked():
+                return 0
+            n = broker.mesh_credit(share, timeout=left)
+            if not 0 < n <= share:
+                return 0
+            total += n
+        if (generation != self._generation or self._stopped or self._draining
+                or self._scale_lock.locked() or tuple(self._brokers) != brokers):
+            return 0
+        return total
 
     def server_stats(self, *, timeout: float = 5.0) -> Dict[str, Any]:
         """The brokers' counters added up; per-origin rows summed by origin."""

@@ -440,6 +440,7 @@ class AOMount:
         self._performance_profiler_env = {}
         self._download_broker = None
         self._download_broker_env = {}
+        self._photo_supervisor = None
 
         # Start shared stats manager and reporter/log servers
         self.start_stats_manager()
@@ -554,6 +555,9 @@ class AOMount:
         loglevel = getattr(self.cfg.general, 'file_log_level', 'INFO').upper()
         worker_env = dict(self._performance_profiler_env)
         worker_env.update(self._download_broker_env)
+        photo = getattr(self, "_photo_supervisor", None)
+        if photo is not None:
+            worker_env["AO_PHOTO_PRESSURE"] = photo.target
         worker_env["AO_MOUNT_WORKER_COUNT"] = str(getattr(
             self, "_worker_cpu_share_count",
             max(1, len(getattr(self.cfg, "scenery_mounts", []))),
@@ -1537,6 +1541,9 @@ class AOMount:
         """
         changed = self.cfg.recompute_automatic()
         active = self._resource_limits()
+        photo = getattr(self, "_photo_supervisor", None)
+        if photo is not None:
+            photo.limits = active
         levers = dict(changed)
         if active is not None:
             levers["limits.cpu_threads"] = active.cpu_threads or 0
@@ -1668,6 +1675,39 @@ class AOMount:
                     ret,
                 )
 
+    def _prepare_photogrammetry(self):
+        section = getattr(self.cfg, "photogrammetry", None)
+        if system_type != "windows" or str(getattr(section, "enabled", False)).lower() not in (
+            "true", "1", "on", "yes"
+        ):
+            return
+        try:
+            if __package__:
+                from .photogrammetry.supervisor import prepare
+            else:
+                from photogrammetry.supervisor import prepare
+            self._photo_supervisor = prepare(self)
+        except Exception:
+            log.exception("Photogrammetry is unavailable. Continuing with satellite imagery.")
+
+    def _start_photogrammetry(self):
+        photo = getattr(self, "_photo_supervisor", None)
+        if photo is not None:
+            try:
+                photo.start()
+            except Exception:
+                log.exception("Could not start photogrammetry. Satellite imagery continues.")
+                self._stop_photogrammetry()
+
+    def _stop_photogrammetry(self):
+        photo = getattr(self, "_photo_supervisor", None)
+        self._photo_supervisor = None
+        if photo is not None:
+            try:
+                photo.stop()
+            except Exception:
+                log.exception("Error stopping photogrammetry")
+
     def mount_single(self, root, mountpoint, threading_enabled=True, blocking=True):
         if self.mount_workers or self._active_mountpoints:
             raise MountError("Previous mount workers have not stopped")
@@ -1678,7 +1718,13 @@ class AOMount:
         self.mount_workers = []
         self.mac_os_procs = []
         self._worker_cpu_share_count = 1
-        handle = self._launch_scenery_worker(root, mountpoint, threading_enabled)
+        self._prepare_photogrammetry()
+        try:
+            handle = self._launch_scenery_worker(root, mountpoint, threading_enabled)
+        except Exception:
+            self._stop_photogrammetry()
+            raise
+        self._start_photogrammetry()
         if not blocking:
             return handle
 
@@ -1787,6 +1833,7 @@ class AOMount:
         self._worker_cpu_share_count = (
             1 if shared else max(1, len(self.cfg.scenery_mounts))
         )
+        self._prepare_photogrammetry()
         try:
             if shared:
                 self._launch_shared_worker(
@@ -1816,9 +1863,11 @@ class AOMount:
                 self.unmount_sceneries(force=True)
                 return False
             self.start_governor()
+            self._start_photogrammetry()
             return True
 
         self.start_governor()
+        self._start_photogrammetry()
 
         healthy = True
         try:
@@ -1844,6 +1893,7 @@ class AOMount:
     def unmount_sceneries(self, force=False):
         log.info("Unmounting ...")
         self.mounts_running = False
+        self._stop_photogrammetry()
         self.stop_governor()
         try:
             self._live_settings().clear()

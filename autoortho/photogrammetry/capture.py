@@ -1,4 +1,4 @@
-"""Opt-in mount-worker diagnostics for the photogrammetry bench.
+"""Opt-in mount-worker imagery pressure reports and bench diagnostics.
 
 Keep the dependency on the imagery implementation here. Never instantiate a
 lazy getter, drive the flight tracker, poll a broker or reset a stats peak.
@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import socket
 import threading
 import time
 import uuid
@@ -162,11 +163,12 @@ class ImagerySampler:
 
 
 class Recorder:
-    """A bounded trace per worker lifetime. Diagnostics cannot block unmount."""
+    """One off-path sampler for both runtime and the optional bounded trace."""
 
-    def __init__(self, imagery, directory):
+    def __init__(self, imagery, directory, target=None):
         self._imagery = imagery
-        self._path = Path(directory) / f"pressure-{uuid.uuid4().hex}.jsonl"
+        self._path = Path(directory) / f"pressure-{uuid.uuid4().hex}.jsonl" if directory else None
+        self._target = target
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="ImageryPressure", daemon=True)
 
@@ -179,26 +181,56 @@ class Recorder:
         self._thread.join(timeout=0.5)
 
     def _run(self):
+        out = sock = None
         sampler = ImagerySampler(self._imagery)
         try:
-            workers = int(os.environ.get("AO_MOUNT_WORKER_COUNT", "1"))
-            with self._path.open("x", encoding="utf-8", newline="\n") as out:
-                header = dict(version=1, workers=workers, parent=os.getppid(), pid=os.getpid())
-                out.write(json.dumps(header) + "\n")
-                self._imagery._imagery_observer = sampler
-                for _ in range(MAX_SAMPLES):
-                    sample = sampler.sample()
-                    out.write(json.dumps(asdict(sample), separators=(",", ":")) + "\n")
+            if self._target:
+                from .coordination import address, packet
+                dest, key = address(self._target)
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setblocking(False)
+            if self._path:
+                try:
+                    workers = int(os.environ.get("AO_MOUNT_WORKER_COUNT", "1"))
+                    out = self._path.open("x", encoding="utf-8", newline="\n")
+                    header = dict(version=1, workers=workers, parent=os.getppid(), pid=os.getpid())
+                    out.write(json.dumps(header) + "\n")
+                except OSError:
+                    log.exception("Cannot open imagery pressure trace")
+            self._imagery._imagery_observer = sampler
+            while out or sock:
+                sample = sampler.sample()
+                data = asdict(sample)
+                if out:
+                    out.write(json.dumps(data, separators=(",", ":")) + "\n")
                     if sample.sequence % 4 == 0:
-                        # The Windows replay harness terminates standalone
-                        # workers after its two-second observation tail.
                         out.flush()
-                    if self._stop.wait(max(0.0, sample.at + INTERVAL_S - time.monotonic())):
-                        break
-                else:
-                    log.warning("Imagery pressure trace reached its sample limit")
+                    if sample.sequence >= MAX_SAMPLES:
+                        out.write(json.dumps({"end": time.monotonic()}) + "\n")
+                        out.close()
+                        out = None
+                if sock:
+                    # An unopened getter has no direct transfers. A failed
+                    # broker connection or a real synchronous stage vetoes
+                    # all new network grants, including mid-flight fallback.
+                    g = self._imagery
+                    if g._http2_client_failed or not g._broker_env_configured():
+                        data["values"]["stage_unknown"] = 1
+                    elif g.chunk_getter._instance is None:
+                        data["values"]["stage_unknown"] = 0
+                    try:
+                        sock.sendto(packet(key, "sample", pid=os.getpid(), sample=data), dest)
+                    except OSError:
+                        pass  # A gap expires permits in the parent.
+                if self._stop.wait(max(0.0, sample.at + INTERVAL_S - time.monotonic())):
+                    break
+            if out:
                 out.write(json.dumps({"end": time.monotonic()}) + "\n")
         except Exception:
             log.exception("Stopped imagery pressure diagnostics")
         finally:
             self._imagery._imagery_observer = None
+            if sock:
+                sock.close()
+            if out:
+                out.close()

@@ -450,7 +450,8 @@ def _serve_shared(mounts, nothreads, runtime):
 
 def _start_pressure_trace():
     directory = os.environ.get("AO_PHOTOGRAMMETRY_TRACE")
-    if not directory:
+    target = os.environ.get("AO_PHOTO_PRESSURE")
+    if not directory and not target:
         return None
     try:
         if __package__:
@@ -459,7 +460,7 @@ def _start_pressure_trace():
         else:
             import getortho
             from photogrammetry.capture import Recorder
-        return Recorder(getortho, directory).start()
+        return Recorder(getortho, directory, target).start()
     except Exception:
         log.exception("Could not start imagery pressure diagnostics")
         return None
