@@ -87,6 +87,11 @@ def test_instance_lifetime(tmp_path):
         p.sock.sendto(probe, p.target)
         p.until(lambda: p.height)
         assert p.height[4:] == (b"\1"*225, *([15.] * 225))
+        p.until(lambda: p.last.frames > 0)
+        assert p.last.frame_p95_ms == p.last.frame_p99_ms == 17
+        assert p.last.frames*1e6/p.last.elapsed_us == pytest.approx(60, abs=.01)
+        assert p.last.loop_p95_us <= p.last.loop_p99_us
+        assert not p.last.covered
         p.publish([row(1, 1)], corrupt=True)
         p.wait(.6)
         assert not h.stats["loads"]

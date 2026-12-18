@@ -53,6 +53,9 @@ typedef struct {
     float aircraft_agl, speed, track, aircraft_alt;
     uint32_t width, height, active, pending, failures, used_mb, over_50, over_100;
     uint64_t applied, snapshot;
+    uint64_t elapsed_us;
+    uint32_t frames, covered, frame_p95_ms, frame_p99_ms, frame_max_ms;
+    uint32_t loop_p95_us, loop_p99_us, placements, last_load_ms, pending_ms;
 } View;
 typedef struct {
     char magic[4];
@@ -79,7 +82,7 @@ typedef struct {
 } Heights;
 #pragma pack(pop)
 
-_Static_assert(sizeof(Header) == 44 && sizeof(Row) == 60 && sizeof(View) == 172, "check packing");
+_Static_assert(sizeof(Header) == 44 && sizeof(Row) == 60 && sizeof(View) == 220, "check packing");
 _Static_assert(sizeof(Grant) == 56 && sizeof(Query) == 64 && sizeof(Heights) == 1157, "check datagrams");
 
 typedef struct {

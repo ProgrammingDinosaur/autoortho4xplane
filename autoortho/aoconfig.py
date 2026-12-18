@@ -752,7 +752,7 @@ max_cells = 400
 vram_budget_mb = 512
 # Session files in X-Plane Output, separate from the imagery cache.
 storage_gb = 8
-# Extra mesh download ceiling in Mbit/s. Zero uses the shared limit.
+# Mesh ceiling in Mbit/s. Zero uses spare bandwidth up to 16 Mbit/s.
 max_mbps = 0
 
 [time_exclusion]

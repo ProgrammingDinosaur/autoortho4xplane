@@ -50,6 +50,23 @@ static unsigned cursor;
 static double cam_lat, cam_lon, cam_alt, previous_lat, previous_lon;
 static float frame_ms;
 static uint32_t slow_frames, very_slow;
+/* Fixed histograms, independent of the camera sample interval. Never write
+   logs, allocate samples or sort frame times on the simulator thread. */
+static struct {
+    uint64_t elapsed_us;
+    ULONGLONG submitted;
+    uint32_t frames, covered, frame_max_ms, placements, last_load_ms;
+    uint32_t interval_ms[256], tick_us[256];
+} metrics;
+
+static uint32_t percentile(const uint32_t *bins, unsigned pct) {
+    uint64_t target = ((uint64_t)metrics.frames*pct + 99)/100;
+    for (unsigned i=0; i<256; ++i) {
+        if (bins[i] >= target) return i;
+        target -= bins[i];
+    }
+    return 255;
+}
 static SOCKET sock = INVALID_SOCKET;
 static struct sockaddr_in peer;
 static Snapshot state;
@@ -232,6 +249,8 @@ static void settle(Load *l) {
         s->row = *desired;
         s->instance = inst;
         bytes += weight(desired);
+        metrics.placements++;
+        metrics.last_load_ms = (uint32_t)(GetTickCount64()-metrics.submitted);
         Fault *f = fault_for(r);
         if (f) f->attempts = 0;
     }
@@ -253,6 +272,7 @@ static void submit(const Row *r) {
         l->ready = 0;
         l->obj = NULL;
         pending++;
+        metrics.submitted = GetTickCount64();
         bytes += weight(r);
         changed = 1;
         allow = 0;
@@ -493,6 +513,17 @@ static void send_view(ULONGLONG now) {
     v.used_mb = (uint32_t)((bytes+1048575)>>20);
     v.applied = applied;
     v.snapshot = revision;
+    v.frames = metrics.frames;
+    v.covered = metrics.covered;
+    v.elapsed_us = metrics.elapsed_us;
+    v.frame_p95_ms = percentile(metrics.interval_ms, 95);
+    v.frame_p99_ms = percentile(metrics.interval_ms, 99);
+    v.frame_max_ms = metrics.frame_max_ms;
+    v.loop_p95_us = percentile(metrics.tick_us, 95)*5;
+    v.loop_p99_us = percentile(metrics.tick_us, 99)*5;
+    v.placements = metrics.placements;
+    v.last_load_ms = metrics.last_load_ms;
+    v.pending_ms = pending && now > metrics.submitted ? (uint32_t)(now-metrics.submitted) : 0;
     send_packet(&v, sizeof(v));
     frame_ms = 0;
     sent = now;
@@ -529,6 +560,8 @@ static void camera_state(void) {
 
 static float tick(float elapsed, float since_loop, int counter, void *context) {
     (void)since_loop; (void)counter; (void)context;
+    LARGE_INTEGER began;
+    QueryPerformanceCounter(&began);
     ULONGLONG now = GetTickCount64();
     if (now >= next_endpoint) {
         Endpoint next;
@@ -542,14 +575,16 @@ static float tick(float elapsed, float since_loop, int counter, void *context) {
         }
     }
     if (!endpoint.port && !count && !pending) return .5f;
-    if (elapsed > .05f) {
+    int before = valid_camera;
+    camera_state();
+    int measure = before && valid_camera && endpoint.port &&
+                  isfinite(elapsed) && elapsed > 0 && elapsed < 3600;
+    if (measure && elapsed > .05f) {
         slow_frames++;
         if (elapsed > .10f) very_slow++;
         cooldown = now + 500;
     }
-    if (isfinite(elapsed) && elapsed*1000 > frame_ms) frame_ms = elapsed*1000;
-    int before = valid_camera;
-    camera_state();
+    if (measure && elapsed*1000 > frame_ms) frame_ms = elapsed*1000;
     if (before != valid_camera) next_view = 0;
     receive(now);
     refresh_catalog();
@@ -573,6 +608,19 @@ static float tick(float elapsed, float since_loop, int counter, void *context) {
     if (valid_camera) admit(now);
     if (changed && endpoint.port) report();
     if (endpoint.port && now >= next_view) send_view(now);
+    if (measure) {
+        LARGE_INTEGER end;
+        QueryPerformanceCounter(&end);
+        uint64_t delta = (uint64_t)(end.QuadPart-began.QuadPart);
+        uint64_t bin = (delta*200000 + frequency.QuadPart-1)/frequency.QuadPart;
+        uint32_t ms = (uint32_t)ceil(elapsed*1000.);
+        metrics.frames++;
+        metrics.covered += count > 0;
+        metrics.elapsed_us += (uint64_t)(elapsed*1000000.+.5);
+        if (ms > metrics.frame_max_ms) metrics.frame_max_ms = ms;
+        metrics.interval_ms[ms < 255 ? ms : 255]++;
+        metrics.tick_us[bin < 255 ? bin : 255]++;
+    }
     return -1;
 }
 
@@ -603,6 +651,7 @@ PLUGIN_API int XPluginStart(char *name, char *signature, char *description) {
     count = active_google = failures = pending = 0;
     revision = bytes = sequence = last_echo = 0;
     slow_frames = very_slow = 0;
+    memset(&metrics, 0, sizeof(metrics));
     frame_ms = 0;
     ready = valid_camera = paused = replay = 0;
     cooldown = last_reply = 0;

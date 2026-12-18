@@ -1269,6 +1269,10 @@ class AOMount:
             getattr(self.cfg.autoortho, "dynamic_zoom_steps", []),
         )
         target = {"mode": mode, "zoom": zoom, "airport": airport, "steps": str(steps)}
+        if getattr(self, "_photo_supervisor", None) is not None:
+            # Never overwrite the learned imagery-only starting point with
+            # samples from a mixed flight, even after a mid-flight hide.
+            target["photogrammetry"] = True
         provider = connection_module.provider_for(
             getattr(self.cfg.autoortho, "maptype_override", "")
         )

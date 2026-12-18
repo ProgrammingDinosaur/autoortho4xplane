@@ -180,8 +180,16 @@ class PhotoSettings(QWidget):
             message = info.get("message", "Start streaming again to enable photogrammetry.")
         self.summary.setText(message)
         if info.get("protocol") and running and self._plugin == "ready":
+            link = "Connected" if info.get("linked") else "Waiting for X-Plane"
+            performance = ""
+            if info.get("frames"):
+                performance = (
+                    f"\n{info['fps']:.1f} FPS  ·  p95 {info['frame_p95_ms']} ms  ·  "
+                    f"Last placement {info['load_ms']} ms"
+                )
             self.details.setText(
-                f"{info['source']}  ·  {info['active']} visible  ·  {info['loading']} loading  ·  "
+                f"{link}  ·  Plugin protocol {info['protocol']}  ·  {info['source']}\n"
+                f"{info['active']} visible  ·  {info['loading']} loading  ·  "
                 f"{info['load_failures']} load failures\n"
                 f"{info['source_bytes']/1_000_000:.1f} MB received  ·  "
                 f"{info['disk_mb']:.1f} MiB stored  ·  {info['protected_mb']:.1f} MiB in use\n"
@@ -189,7 +197,7 @@ class PhotoSettings(QWidget):
                 f"Estimated graphics {info['graphics_mb']} / {info['graphics_limit_mb']} MiB  ·  "
                 f"{info['frame_over_50']} frames over 50 ms\n"
                 f"{info.get('completed', 0)} models ready  ·  {info.get('reused', 0)} reused  ·  "
-                f"{info.get('skipped', 0)} skipped  ·  {info.get('errors', 0)} errors"
+                f"{info.get('skipped', 0)} skipped  ·  {info.get('errors', 0)} errors{performance}"
             )
         else:
             self.details.setText("Working files stay under Output/AutoOrthoPhoto. "

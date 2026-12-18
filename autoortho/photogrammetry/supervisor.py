@@ -33,18 +33,38 @@ def publish(**record):
     _latest = record
 
 
+def _launcher(pid, expected):
+    """Resolve an authenticated sender once, including Windows venv redirects."""
+    if type(pid) is not int or not 0 < pid <= 0xffffffff:
+        raise ValueError("Invalid worker identity")
+    if pid in expected:
+        return pid, None
+    if os.name == "nt" and not getattr(sys, "frozen", False):
+        try:
+            proc = psutil.Process(pid)
+            parent = proc.ppid()
+            if parent in expected and proc.name().lower() in ("python.exe", "pythonw.exe"):
+                return parent, proc
+        except psutil.Error:
+            pass
+    raise ValueError("Unknown worker process")
+
+
 class Capacity:
     """Slow process-level checks. Reservations cover the next converter peak."""
     def __init__(self):
         self.rss = self.system_free = self.worker_rss = self.last = 0
         self.cpu = self.used_cores = 0.
         self.previous = {}
-        self.graphics = 0
+        self.graphics = self.total_graphics = 0
+        self.imagery_mb = self.unknown_graphics = 0
         self.threads = 1
         self.ram_limit = 0
 
-    def measure(self, now, handles, broker, child, limits):
-        pids = {os.getpid(), child.pid, *(m.pid for m in handles)}
+    def measure(self, now, handles, broker, child, limits, worker_pid=None, senders=()):
+        worker_pid = worker_pid or child.pid
+        required = {worker_pid, child.pid, *(m.pid for m in handles), *senders}
+        pids = {os.getpid(), *required}
         if broker is not None:
             pids.update(getattr(broker, "pids", ()) or ())
             if getattr(broker, "pid", None):
@@ -60,12 +80,12 @@ class Capacity:
                     cpu = proc.cpu_times()
                 current[pid] = cpu.system + cpu.user
                 total += mem
-                if pid == child.pid:
+                if pid == worker_pid:
                     worker = mem
                 elif pid in self.previous:
                     spent += max(0., current[pid] - self.previous[pid])
             except psutil.Error:
-                if pid in {child.pid, *(m.pid for m in handles)}:
+                if pid in required:
                     self.last = 0
                     return
         self.used_cores = spent / max(.25, now-self.last)
@@ -78,8 +98,27 @@ class Capacity:
         # The configured total covers imagery first. Reserve no more than
         # one eighth for meshes, including simultaneous old and new objects.
         vram = getattr(limits, "vram_gb", 0) or 0
+        self.total_graphics = int(vram*1024)
         self.graphics = min(8192, int(vram*128)) if vram else 512
         self.last = now
+
+    def graphics_available(self, now, pids, gauges):
+        # These are existing held-texture estimates published by the mount
+        # cleanup threads. Do not rescan a live texture table or poll stats.
+        held = unknown = 0
+        for pid in pids:
+            gauge = gauges.get(pid)
+            if gauge is None or not 0 <= now-gauge[0] <= 12.:
+                unknown += 1
+            if gauge is not None:
+                held += gauge[1]
+        self.imagery_mb = (held + MiB-1)//MiB
+        self.unknown_graphics = unknown
+        cap = min(256, self.graphics) if unknown else self.graphics
+        if self.total_graphics:
+            left = max(0, int(.95*self.total_graphics)-self.imagery_mb)
+            cap = min(cap, left//16*16)
+        return cap
 
     def guard(self, now, reasons, converting=False):
         required = (128 if converting else 384)*MiB
@@ -102,10 +141,13 @@ class Supervisor:
         self.key = secrets.token_bytes(16)
         self.boot = b""
         self.child = self.peer = None
+        self.redirected = None
+        self.senders = {}
         self.thread = None
         self.quit = threading.Event()
         self.observer = None
         self.slots = {}
+        self.graphics_gauges = {}
         self.capacity = Capacity()
         self.limits = None
         self.start_time = self.last = self.last_measure = self.last_credit = 0.
@@ -121,6 +163,10 @@ class Supervisor:
     @property
     def target(self):
         return f"{self.sock.getsockname()[1]}/{self.key.hex()}"
+
+    @property
+    def worker_pid(self):
+        return self.redirected.pid if self.redirected else self.child.pid
 
     def start(self):
         handles = tuple(self.mount.mount_workers)
@@ -141,6 +187,7 @@ class Supervisor:
 
     def _spawn(self):
         self.boot = secrets.token_bytes(16)
+        self.redirected = None
         self.sent = self.last_seq = self.request = 0
         self.fault = ""
         self.latest = {}
@@ -193,12 +240,28 @@ class Supervisor:
                             # work. Every other pressure veto still applies.
                             sample.values["startup"] = 0
                         if sample.recorded <= time.monotonic():
-                            self.observer.observe(self.slots[msg["pid"]], sample)
+                            pid = msg["pid"]
+                            if pid not in self.senders:
+                                parent, _ = _launcher(pid, self.slots)
+                                if parent in self.senders.values():
+                                    continue
+                                self.senders[pid] = parent
+                            owner = self.senders[pid]
+                            self.observer.observe(self.slots[owner], sample)
+                            gauge = msg.get("graphics")
+                            if (isinstance(gauge, list) and len(gauge) == 2 and
+                                    type(gauge[1]) is int and gauge[1] >= 0 and
+                                    0 <= gauge[0] <= time.monotonic()):
+                                self.graphics_gauges[owner] = gauge
                 else:
                     msg = unpack(data, self.boot)
-                    if (msg["kind"] != "status" or msg["pid"] != self.child.pid
+                    if (msg["kind"] != "status"
                             or msg["seq"] <= self.last_seq or self.peer not in (None, addr)
                             or not 0 <= time.monotonic()-msg["at"] < 1):
+                        continue
+                    if self.peer is None:
+                        _, self.redirected = _launcher(msg["pid"], (self.child.pid,))
+                    if msg["pid"] != self.worker_pid:
                         continue
                     self.peer, self.last_seq = addr, msg["seq"]
                     self.last = time.monotonic()
@@ -236,10 +299,12 @@ class Supervisor:
         opts = Options.read(self.mount.cfg.photogrammetry).effective()
         broker = getattr(self.mount, "_download_broker", None)
         if now-self.last_measure >= 1:
-            self.capacity.measure(now, tuple(self.mount.mount_workers), broker, self.child, self.limits)
+            self.capacity.measure(now, tuple(self.mount.mount_workers), broker, self.child,
+                                  self.limits, self.worker_pid, self.senders)
             self.last_measure = now
         blocks = self.observer.blockers(time.monotonic())
         self.capacity.guard(now, blocks, self.latest.get("stage") == "converting")
+        graphics = self.capacity.graphics_available(now, self.slots, self.graphics_gauges)
         if not hasattr(broker, "mesh_credit"):
             blocks["network"].add("shared broker unavailable")
         if not opts.enabled or not opts.show_models or stopping:
@@ -256,14 +321,16 @@ class Supervisor:
             self.sent += 1
             message = packet(self.boot, "control", seq=self.sent, at=now, blocks=reasons,
                              grant=grant, options=asdict(opts), stop=stopping,
-                             graphics=min(opts.vram_budget_mb, self.capacity.graphics))
+                             graphics=min(opts.vram_budget_mb, graphics))
             try:
                 self.sock.sendto(message, self.peer)
             except OSError:
                 pass
         if now-self.last_report > STATUS_GAP and self.latest:
             self.last_report = now
-            record = dict(self.latest, pid=self.child.pid, processes=len(self.slots),
+            record = dict(self.latest, pid=self.worker_pid, processes=len(self.slots),
+                          imagery_graphics_mb=self.capacity.imagery_mb,
+                          unknown_graphics=self.capacity.unknown_graphics,
                           worker_mb=round(self.capacity.worker_rss/MiB, 1),
                           imagery_blocks=reasons, granted_bytes=self.issued,
                           restarts=self.restarts)
@@ -274,6 +341,16 @@ class Supervisor:
                 self.last_status, self.last_log = message, now
 
     def _terminate(self):
+        if self.redirected:
+            try:
+                # A killed Windows venv launcher can leave the actual
+                # converter holding its workspace lease until its timeout.
+                if self.redirected.is_running():
+                    self.redirected.terminate()
+                    self.redirected.wait(timeout=1.)
+            except psutil.Error:
+                pass
+            self.redirected = None
         if self.child and self.child.poll() is None:
             try:
                 self.child.terminate()
@@ -322,6 +399,8 @@ class Supervisor:
                     self._control(now, bool(stop_by))
                     next_control = now+.10
                 select.select([self.sock], [], [], max(.001, next_control-time.monotonic()))
+            if self.latest.get("protocol"):
+                log.info("Photogrammetry final %s", json.dumps(self.latest, separators=(",", ":")))
             publish(message="Photogrammetry stopped")
         except Exception:
             log.exception("Photogrammetry supervisor failed. Satellite imagery continues.")

@@ -50,6 +50,7 @@ class Session:
         self.last_metrics = {}
         self.stopping = self.cleared = False
         self.failure_ids = set()
+        self.withdrawn = set()
         self.last_failure_count = 0
         self.test_keys = set()
         self.rank_after = 0.
@@ -84,6 +85,7 @@ class Session:
             self.state = None
             self.terrain.clear()
             self.failure_ids.clear()
+            self.withdrawn.clear()
             self.generation = v.epoch
             self.last_failure_count = v.failures
             self.need_publish = True
@@ -118,6 +120,7 @@ class Session:
         if self.state and (state.applied < self.state.applied or state.revision <= self.state.revision):
             return
         self.store.reconcile(state)
+        self.withdrawn.intersection_update(state.active.values())
         self.demand.adopt(state, self.store.records)
         for key, asset in state.active.items():
             rec = self.store.records.get(asset)
@@ -237,7 +240,7 @@ class Session:
         else:
             chosen = self.demand.rows(self.graphics, self.state.active, self.store.records)
             rows = tuple(chosen.values())
-            mode = wire.SHOW if rows else wire.HOLD
+            mode = wire.SHOW if rows else (wire.CLEAR if self.withdrawn else wire.HOLD)
         if rows != self.offered or mode != self.mode:
             seq = self.store.last_offer + 1
             body = wire.catalog(self.token, seq, self.generation, mode, rows)
@@ -296,6 +299,24 @@ class Session:
             return
         if outcome.error:
             self.problem = outcome.why
+            if outcome.error in ("Protected", "ProtectionChanged"):
+                # Never offer an old unmasked model again on a new scenery
+                # generation. Keep its pin until the simulator confirms release.
+                old = self.demand.ready.pop(key, None)
+                self.demand.validated.discard(key)
+                if old:
+                    self.withdrawn.add(old.asset)
+                    self.need_publish = True
+                for level in (16, 18):
+                    asset = self.cache.pop((key, level), None)
+                    rec = self.store.records.get(asset)
+                    if rec:
+                        rec.valid = False
+                        self.store.retired.add(asset)
+                self.skipped += 1
+                self.demand.failure(key, 16, "Deferred" if outcome.error == "ProtectionChanged"
+                                    else "Protected")
+                return
             self.demand.failure(key, job.level, outcome.error)
             if outcome.error == "Denied":
                 self.denied = outcome.why
@@ -493,6 +514,13 @@ class Session:
             protected_mb=round(sum(self.store.records[a].size for a in pins if a in self.store.records)/MiB, 2),
             trimmed=self.store.trimmed, graphics_mb=v.used_mb if v else 0, graphics_limit_mb=self.graphics,
             frame_over_50=v.over_50 if v else 0, frame_over_100=v.over_100 if v else 0,
+            frames=v.frames if v else 0, frames_with_models=v.covered if v else 0,
+            fps=round(v.frames*1e6/v.elapsed_us, 2) if v and v.elapsed_us else 0.,
+            frame_p95_ms=v.frame_p95_ms if v else 0, frame_p99_ms=v.frame_p99_ms if v else 0,
+            frame_max_ms=v.frame_max_ms if v else 0,
+            loop_p95_us=v.loop_p95_us if v else 0, loop_p99_us=v.loop_p99_us if v else 0,
+            placements=v.placements if v else 0, load_ms=v.last_load_ms if v else 0,
+            pending_ms=v.pending_ms if v else 0,
             job_age_s=round(now-self.job.created, 2) if self.job else 0.,
         )
 

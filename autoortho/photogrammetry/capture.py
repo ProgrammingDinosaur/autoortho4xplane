@@ -26,6 +26,7 @@ class ImagerySampler:
     def __init__(self, imagery):
         self.g = imagery
         self.native_peak = 0
+        self.graphics = None
         self.alternate_eligible = 0
         self.alternate_started = False
         self.probe_started = False
@@ -224,7 +225,7 @@ class Recorder:
                         dormant = (g.chunk_getter._instance is None and not g._dsf_open_count
                                    and not g.start_warm_state.armed)
                         sock.sendto(packet(key, "sample", pid=os.getpid(), sample=data,
-                                           dormant=dormant), dest)
+                                           dormant=dormant, graphics=sampler.graphics), dest)
                     except OSError:
                         pass  # A gap expires permits in the parent.
                 if self._stop.wait(max(0.0, sample.at + INTERVAL_S - time.monotonic())):

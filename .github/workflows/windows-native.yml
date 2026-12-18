@@ -12,6 +12,8 @@ on:
       - 'autoortho/process_supervisor.py'
       - 'autoortho/photogrammetry/**'
       - 'tools/photogrammetry/**'
+      - 'autoortho/tests/test_photogrammetry*.py'
+      - 'autoortho/ui/widgets/photogrammetry.py'
       - 'autoortho/__main__.py'
       - 'autoortho.spec'
       - 'autoortho/tests/test_windows_crash*'
@@ -82,14 +84,22 @@ jobs:
         with:
           name: photogrammetry-test-host
           path: build/photogrammetry/fake
-      - name: Verify plugin lifetime and storage
+      - name: Verify the Windows plugin and offline worker
         run: |
           Copy-Item autoortho/aopipeline/lib/windows/AutoOrthoPhoto.xpl build/photogrammetry/
           $env:AO_TEST_PHOTO_PLUGIN = (Resolve-Path build/photogrammetry/AutoOrthoPhoto.xpl).Path
-          python -m pip install pytest psutil
-          python -m pytest -q autoortho/tests/test_photogrammetry_plugin.py
+          # These headless tests have no Qt fixtures and make no external requests.
+          Get-Content requirements.txt | Where-Object { $_ -match '^(curl-cffi|h2|httpx|msgpack|numpy|pillow|psutil|pytest|pyzmq|shapely)==' } |
+            Set-Content build/photogrammetry/test-requirements.txt
+          python -m pip install -r build/photogrammetry/test-requirements.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pytest -q autoortho/tests/test_photogrammetry_storage.py
+          python -c "import numpy, PIL, shapely, httpx, h2, zmq, msgpack"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:AO_TEST_PHOTO_STRESS = '1' }
+          foreach ($suite in 'admission','replay','planner','network','geometry','storage','plugin','worker') {
+            python -m pytest --noconftest -q "autoortho/tests/test_photogrammetry_$suite.py"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

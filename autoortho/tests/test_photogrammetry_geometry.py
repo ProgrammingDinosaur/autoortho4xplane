@@ -6,7 +6,7 @@ import struct
 import numpy as np
 import pytest
 
-pytest.importorskip("PIL")
+pytest.importorskip("PIL", minversion="13")
 shapely = pytest.importorskip("shapely", minversion="2")
 from PIL import Image
 

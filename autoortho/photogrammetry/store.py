@@ -82,6 +82,13 @@ class Record:
     obj_hash: str
     dds_hash: str
     valid: bool = True
+    protection: tuple = ()
+
+
+def _protection(inputs):
+    if not isinstance(inputs, dict):
+        raise ValueError("Invalid mesh inputs")
+    return inputs.get("airport"), inputs.get("water")
 
 
 def _check_folder(folder, incomplete=False):
@@ -115,7 +122,8 @@ def _read(folder, key):
     if ((folder / FILES[0]).stat().st_size != row.geometry or
             (folder / FILES[1]).stat().st_size != row.texture):
         raise ValueError("Truncated asset")
-    return Record(row, info["context"], size, info["obj"], info["dds"])
+    return Record(row, info["context"], size, info["obj"], info["dds"],
+                  protection=_protection(info["inputs"]))
 
 
 class Store:
@@ -344,6 +352,7 @@ class Store:
 
     def write(self, cell, key, level, result, context, details, check=lambda: None):
         """Single staging reservation, immutable publication and a pin for the inbox."""
+        protection = _protection(details)
         fields = dict(key=key, lat=cell.lat, lon=cell.lon, altitude=result.altitude, level=level,
                       texture=len(result.dds), geometry=len(result.obj), triangles=result.triangles)
         info = {"version": VERSION, "row": fields, "context": context, "inputs": details,
@@ -394,7 +403,8 @@ class Store:
                 if self.used + self.reserved > self.limit:
                     raise Full("Storage ceiling changed")
                 staging.rename(dest)
-                self.records[asset] = Record(row, context, size, info["obj"], info["dds"])
+                self.records[asset] = Record(row, context, size, info["obj"], info["dds"],
+                                             protection=protection)
                 self.used += size
                 self.queued.add(asset)
             return row

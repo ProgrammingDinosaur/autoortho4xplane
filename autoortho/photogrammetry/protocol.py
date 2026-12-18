@@ -18,7 +18,7 @@ ENDPOINT = struct.Struct("<4s16sHI")
 HEADER = struct.Struct("<4s16sQIIII")
 ROW = struct.Struct("<Q16sddfIIII")
 STATE = struct.Struct("<Q16sI")
-VIEW = struct.Struct("<4s16sQII4d6f2d4f8IQQ")
+VIEW = struct.Struct("<4s16sQII4d6f2d4f8IQQQ10I")
 GRANT = struct.Struct("<4s16sQIQIIII")
 PROBE = struct.Struct("<4s16sQI4d")
 GRID = 15
@@ -87,6 +87,17 @@ class View:
     over_100: int
     applied: int
     snapshot: int
+    elapsed_us: int = 0
+    frames: int = 0
+    covered: int = 0
+    frame_p95_ms: int = 0
+    frame_p99_ms: int = 0
+    frame_max_ms: int = 0
+    loop_p95_us: int = 0
+    loop_p99_us: int = 0
+    placements: int = 0
+    last_load_ms: int = 0
+    pending_ms: int = 0
 
     @property
     def moving(self):
@@ -104,7 +115,8 @@ class View:
         view = cls(*values)
         if (not view.seq or not view.epoch or not valid_position(view.lat, view.lon, view.altitude)
                 or not 1 <= view.fov <= 179 or not 0 <= view.frame_ms < 1e6
-                or view.pending > 4 or view.active > MAX_ROWS):
+                or view.pending > 4 or view.active > MAX_ROWS or view.covered > view.frames
+                or view.frame_p95_ms > view.frame_p99_ms or view.loop_p95_us > view.loop_p99_us):
             raise ValueError("Bad camera fields")
         return view
 

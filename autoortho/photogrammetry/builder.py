@@ -21,6 +21,14 @@ from .store import Full
 log = logging.getLogger(__name__)
 
 
+class Protected(Unavailable):
+    """A current display revision must be withdrawn for safety."""
+
+
+class ProtectionChanged(Protected):
+    """The old mesh cannot be shown while new clipping is calculated."""
+
+
 @dataclass(slots=True)
 class Job:
     epoch: int
@@ -105,14 +113,21 @@ class Builder:
 
     def _build(self, job, outcome):
         cell = job.pick.cell
-        db = self._airports(job.epoch)
-        self.stage = "checking terrain"
-        self._check("cpu", "disk")
-        mask = db.mask(cell)
+        try:
+            db = self._airports(job.epoch)
+            self.stage = "checking terrain"
+            self._check("cpu", "disk")
+            mask = db.mask(cell)
+        except (Unavailable, ValueError, OSError, shapely.errors.GEOSException) as exc:
+            raise Protected("Cannot establish airport protection") from exc
         if mask is not None:
-            half_x, half_z = (edge*.51 for edge in cell.size)
-            if shapely.covers(mask, shapely.box(-half_x, -half_z, half_x, half_z)):
-                raise Unavailable("Protected airport")
+            # Include the source overlap accepted by the transform check.
+            half_x, half_z = (edge*.6 for edge in cell.size)
+            area = shapely.box(-half_x, -half_z, half_x, half_z)
+            if shapely.covers(mask, area):
+                raise Protected("Protected airport")
+            if shapely.disjoint(mask, area):
+                mask = None
         terrain = job.terrain
         context = {
             "provider": "fixture" if self.synthetic else "Google Earth",
@@ -124,6 +139,8 @@ class Builder:
         revision = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
         if job.cached:
             rec = self.store.records.get(job.cached)
+            if rec and rec.protection != (context["airport"], context["water"]):
+                raise ProtectionChanged("Airport or shoreline protection changed")
             if rec and rec.context == revision and self.store.verify(job.cached):
                 outcome.row = self.store.protect(job.cached)
                 if outcome.row:

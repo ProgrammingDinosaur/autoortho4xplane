@@ -270,14 +270,20 @@ class Source:
         self.entries = self.decoded = 0
         self.refreshed = -float("inf")
         self.invalid = OrderedDict()
+        self.quarantine = OrderedDict()
         self.suspended = False
 
     def _read_packet(self, resource, parse):
         if self.suspended:
             raise Denied("Unsupported Google mesh format")
+        prior = self.quarantine.get(resource)
+        if prior and prior[1] > self.clock() and prior[2] >= 2:
+            raise Unavailable("Google response parked after two failed validations")
         data = self.get(resource)
         try:
-            return parse(data)
+            result = parse(data)
+            self.quarantine.pop(resource, None)
+            return result
         except (struct.error, ValueError, TypeError, OverflowError) as exc:
             now = self.clock()
             while self.invalid and next(iter(self.invalid.values())) < now-300:
@@ -285,6 +291,11 @@ class Source:
             key = hashlib.sha256(data).digest()
             self.invalid[key] = now
             self.invalid.move_to_end(key)
+            attempts = 1 + int(bool(prior and prior[0] == key and prior[1] > now))
+            self.quarantine[resource] = key, now+300, attempts
+            self.quarantine.move_to_end(resource)
+            while len(self.quarantine) > 256:
+                self.quarantine.popitem(last=False)
             if len(self.invalid) >= 10:
                 self.suspended = True
                 raise Denied("Repeated invalid Google responses") from exc

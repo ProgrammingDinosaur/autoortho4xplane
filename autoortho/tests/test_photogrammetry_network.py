@@ -232,15 +232,62 @@ def test_incompatible_revision_parks_after_ten_distinct_invalid_payloads():
         return data[0]
 
     source = r.Source(read)
-    for i in range(14):
+    for i in range(2):
         with pytest.raises(ValueError):
             source._read_packet("PlanetoidMetadata", r.root_epoch)
+    for i in range(12):
+        with pytest.raises(r.Unavailable):
+            source._read_packet("PlanetoidMetadata", r.root_epoch)
+    assert len(calls) == 2
     assert len(source.invalid) == 1
     for i in range(1, 10):
         data[0] = bytes([0, i])
         with pytest.raises(r.Denied if i == 9 else ValueError):
-            source._read_packet("PlanetoidMetadata", r.root_epoch)
+            source._read_packet("NodeData/pb=!1s" + str(i), r.root_epoch)
     source.reset()
     with pytest.raises(r.Denied):
         source._read_packet("PlanetoidMetadata", r.root_epoch)
-    assert len(calls) == 23
+    assert len(calls) == 11
+
+
+def test_active_mount_graphics_are_counted_once_and_fresh():
+    from autoortho.photogrammetry.options import MiB
+    from autoortho.photogrammetry.supervisor import Capacity
+    meter = Capacity()
+    meter.total_graphics, meter.graphics = 8192, 1024
+    gauges = {12: (19., 3100*MiB), 34: (18., 4500*MiB), 45: (19., 6000*MiB)}
+    assert meter.graphics_available(20., {12, 34}, gauges) == 176
+    assert meter.imagery_mb == 7600 and meter.unknown_graphics == 0
+    assert meter.graphics_available(20., {12, 34, 45}, gauges) == 0
+    assert meter.graphics_available(20., {12, 67}, gauges) == 256
+    assert meter.graphics_available(40., {12}, gauges) == 256
+    assert meter.graphics_available(20., {12}, gauges) == 1024
+    assert meter.graphics_available(40., {12, 34}, gauges) == 176
+
+
+def test_capacity_unknown_and_reservations_block_new_work():
+    from autoortho.photogrammetry.options import MiB
+    from autoortho.photogrammetry.supervisor import Capacity
+    cap = Capacity()
+    def reasons(at, active=False):
+        blocks = {k: set() for k in ("network", "cpu", "disk")}
+        cap.guard(at, blocks, active)
+        return blocks
+
+    assert all("monitor unavailable" in r for r in reasons(100).values())
+    cap.last, cap.system_free, cap.ram_limit = 99, 8192*MiB, 2048*MiB
+    cap.rss = 1800*MiB
+    assert all("memory reserve" in r for r in reasons(100).values())
+    assert not any(reasons(100, True).values())
+    cap.cpu = 99
+    assert reasons(100, True)["cpu"] == {"CPU reserve"}
+    cap.worker_rss = 875*MiB
+    assert all("memory reserve" in r for r in reasons(100, True).values())
+
+
+def test_process_gauges_must_come_from_the_expected_launcher():
+    from autoortho.photogrammetry.supervisor import _launcher
+    assert _launcher(os.getpid(), {os.getpid()}) == (os.getpid(), None)
+    for invalid in (-1, False, 0, "bad", 1 << 50, os.getpid()):
+        with pytest.raises(ValueError):
+            _launcher(invalid, ())

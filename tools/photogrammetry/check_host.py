@@ -1,9 +1,9 @@
 """Standalone SDK fixture plus real parent, shared broker, worker and disk publication."""
+import argparse
 from dataclasses import asdict
 import os
 from pathlib import Path
 import socket
-import sys
 import tempfile
 import time
 from types import SimpleNamespace as NS
@@ -131,4 +131,14 @@ def run(live=False, database=None):
 
 
 if __name__ == "__main__":
-    run("--live" in sys.argv, os.environ.get("AO_PHOTO_TEST_DATABASE"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="One live Google cell")
+    parser.add_argument("--packaged", type=Path, help="Path to the test build of autoortho.exe")
+    args = parser.parse_args()
+    if args.packaged:
+        app = args.packaged.resolve(strict=True)
+        plugin = app.parent / "ao_files/photogrammetry/AutoOrthoPhoto.xpl"
+        assert plugin.read_bytes() == Path(os.environ["AO_TEST_PHOTO_PLUGIN"]).read_bytes()
+        assert not list(app.parent.rglob("XPLM_64.dll"))
+        supervisor.sys = NS(frozen=True, executable=str(app))
+    run(args.live, os.environ.get("AO_PHOTO_TEST_DATABASE"))

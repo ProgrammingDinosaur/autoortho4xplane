@@ -9351,7 +9351,11 @@ def _publish_graphics_memory():
     pid = os.getpid()
     try:
         fmt = str(getattr(CFG.pydds, "format", "BC1"))
-        set_stat(f"graphics_memory_bytes:{pid}", held_textures.bytes(fmt))
+        graphics = held_textures.bytes(fmt)
+        observer = _imagery_observer
+        if observer is not None:
+            observer.graphics = (time.monotonic(), graphics)
+        set_stat(f"graphics_memory_bytes:{pid}", graphics)
         set_stat(f"building_now:{pid}", int(_live_tile_admission.held))
         queue = terrain_load_ahead
         if queue is not None:

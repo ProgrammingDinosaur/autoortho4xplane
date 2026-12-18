@@ -105,3 +105,23 @@ def test_workers_with_disjoint_lifetimes_have_no_common_coverage(tmp_path):
             print(json.dumps(row), file=f)
     with pytest.raises(ValueError, match="common"):
         audit(tmp_path)
+
+
+def test_flight_report_isolates_worker_lifetimes_and_ignores_unrelated_data(tmp_path):
+    from tools.photogrammetry.flight_report import segments, summarize
+    p = tmp_path / "test.log"
+    p.write_text(
+        'unrelated flight path must never enter a report\n'
+        'INFO Photogrammetry worker 1 started for 2 imagery processes\n'
+        'INFO Photogrammetry {"message":"Starting"}\n'
+        'INFO Photogrammetry {"protocol":1,"active":4,"frames":20,"fps":56,"worker_mb":120}\n'
+        'INFO Photogrammetry {bad}\n'
+        'INFO Photogrammetry final {"protocol":1,"active":0,"frames":30,"fps":48,"requests":9}\n'
+        'INFO Photogrammetry worker 2 started for 2 imagery processes\n'
+        'INFO Photogrammetry {"protocol":1,"active":1,"frames":5,"fps":62,"requests":2}\n',
+        encoding="utf-8")
+    a, b = [summarize(*part) for part in segments([p])]
+    assert a["peak_sampled_active"] == 4 and a["peak_sampled_worker_mib"] == 120
+    assert a["invalid_records"] == 1 and a["timing"]["fps"] == 48
+    assert b["requests"] == 2 and b["timing"]["frames"] == 5
+    assert "unrelated" not in str(a)+str(b)

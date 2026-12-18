@@ -83,7 +83,7 @@ def test_lost_camera_and_idle_writes(rig):
     folder = rig.host.base
     stats = rig.host.stats
     files = {p: p.stat().st_mtime_ns for p in folder.rglob("*") if p.is_file()}
-    proc = psutil.Process(rig.control.child.pid)
+    proc = psutil.Process(rig.control.worker_pid)
     started = time.monotonic()
     initial = proc.cpu_times()
     # Keep mount gauges current, withhold only the simulator's samples.
@@ -107,3 +107,20 @@ def test_lost_camera_and_idle_writes(rig):
     assert rig.host.stats["loads"] == stats["loads"]
     assert rig.host.stats["drops"] == stats["drops"]
     assert usage < .01
+
+
+def test_scenery_reload_rechecks_airports_and_releases_unsafe_models(rig):
+    settle(rig)
+    assert rig.host.stats["instances"] == 3
+    apt = rig.root / "Global Scenery/Global Airports/Earth nav data/apt.dat"
+    original = apt.read_bytes()
+    apt.write_bytes(b"I\n1200 Airport\n1 0 0 0 TEST Airport\n130 Boundary\n"
+                    b"111 40.71 -74.03\n111 40.71 -73.94\n111 40.79 -73.94\n113 40.79 -74.03\n99\n")
+    rig.host.plugin.XPluginReceiveMessage(0, 104, None)
+    rig.wait(lambda: rig.host.stats["instances"] == 0 and rig.control.latest.get("skipped", 0) >= 3, 12)
+    assert rig.host.stats["errors"] == 0
+    assert rig.control.latest["source_bytes"] == 0
+    apt.write_bytes(original)
+    rig.host.plugin.XPluginReceiveMessage(0, 104, None)
+    rig.wait(lambda: rig.host.stats["instances"] == 3, 12)
+    assert not rig.host.stats["errors"]
