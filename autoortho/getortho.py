@@ -4444,7 +4444,7 @@ class _AsyncDownload(object):
     """Bookkeeping for one chunk download owned by :class:`_BrokerDownloadStage`."""
 
     __slots__ = ("obj", "args", "kwargs", "idx", "request", "request_id",
-                 "started_at")
+                 "started_at", "base_future")
 
     def __init__(self, obj, args, kwargs, idx, request):
         self.obj = obj
@@ -4454,6 +4454,7 @@ class _AsyncDownload(object):
         self.request = request
         self.request_id = None
         self.started_at = 0.0
+        self.base_future = None
 
 
 class _DeferredDispatch(object):
@@ -4817,6 +4818,8 @@ class _BrokerDownloadStage(object):
         self._background_outstanding = 0
         self._fast_bi_responses = deque(maxlen=16)
         self._bi_timeouts = deque(maxlen=4)
+        self._base_rescue = None
+        self._next_base_rescue = 0.0
         # X-Plane's middle- and far-band reads in flight, and the slots they
         # may take ahead of the near reads (AO_DL_FAR_SHARE, off).
         self._share_outstanding = 0
@@ -5475,14 +5478,90 @@ class _BrokerDownloadStage(object):
         with self._lock:
             self._active[request_id] = state
         future.add_done_callback(self._on_future_done)
+        if (getattr(state.obj, "zoom", None) in (13, 14)
+                and getattr(state.obj, "maptype", None) == "BI"
+                and getattr(state.obj, "attempt", 0) == 1 and not offset
+                and MultiBrokerClient is not None and isinstance(broker, MultiBrokerClient)
+                and (state.kwargs.get("max_attempts") or MAX_TOTAL_ATTEMPTS) > 1):
+            # Keep only the ID on the timer. A completed request must not
+            # retain its JPEG or its tile until the timer runs.
+            state.base_future = future
+            self._schedule(2.0, self._try_base_rescue, request_id, broker)
+
+    def _try_base_rescue(self, primary_id, broker):
+        """An isolated stuck base image can leave a whole quadrant flat.
+        Give it one more chance on a free broker without cutting off the
+        primary. Both use the same tile URL, version and worker limits.
+        """
+        now = time.monotonic()
+        with self._lock:
+            state = self._active.get(primary_id)
+            fast = self._fast_bi_responses
+            if (state is None or self._stopping.is_set() or state.obj.cancelled
+                    or self._base_rescue or now < self._next_base_rescue
+                    or len(fast) < fast.maxlen or now - fast[0] > 12
+                    or (self._bi_timeouts and now - self._bi_timeouts[-1] < 15)):
+                return
+            # Dispatcher admission and time spent in the broker queue
+            # are not time spent waiting for the provider.
+            started = getattr(state.base_future, "started_at", None)
+            if started is None or now - started < 1.5:
+                return
+            request = state.request
+        alternate_id = uuid.uuid4().hex
+        try:
+            alternate = broker.submit_alternate(
+                primary_id, request.url, headers=request.headers,
+                priority=PRIORITY_NETWORK_HEALING, timeout=_broker_timeout((2, 3)),
+                request_id=alternate_id,
+            )
+        except BrokerError:
+            return
+        if alternate is None:
+            return
+        with self._lock:
+            active = self._active.get(primary_id) is state and not self._stopping.is_set()
+            self._next_base_rescue = now + 15
+            if active:
+                self._base_rescue = (primary_id, alternate_id, broker)
+        if not active:
+            broker.cancel(alternate_id)
+            return
+        alternate.add_done_callback(self._on_base_rescue_done)
+        bump("base_rescue_requested")
+
+    def _on_base_rescue_done(self, future):
+        # Never replace the primary with an error, a policy answer, a
+        # no-imagery tile or an incomplete JPEG.
+        response = None if future.exception() else future.result()
+        data = response.content if response is not None else None
+        good = (response is not None and response.status_code == 200
+                and data and _is_jpeg(data[:3]) and data.endswith(b"\xff\xd9")
+                and not _provider_has_no_imagery(response))
+        with self._lock:
+            rescue = self._base_rescue
+            if not rescue or rescue[1] != future.request_id:
+                return
+            self._base_rescue = None
+            primary_id, _, broker = rescue
+            state = self._active.pop(primary_id, None) if good else None
+        if state is not None:
+            self._completions.put((state, future))
+            broker.cancel(primary_id)
+            bump("base_rescue_succeeded")
 
     def _on_future_done(self, future):
-        # Runs on the broker dispatcher thread: never do chunk work here.
+        # Exactly one dispatcher takes the state, including cancellation.
         with self._lock:
             state = self._active.pop(future.request_id, None)
-        if state is None:
-            return
-        self._completions.put((state, future))
+            rescue = self._base_rescue
+            cancel = rescue and rescue[0] == future.request_id
+            if cancel:
+                self._base_rescue = None
+        if state is not None:
+            self._completions.put((state, future))
+        if cancel:
+            rescue[2].cancel(rescue[1])
 
     # -- completion --------------------------------------------------------
 
@@ -5649,6 +5728,9 @@ class _BrokerDownloadStage(object):
                         self._sched_cv.wait(0.25)
                         continue
                     when = self._sched_heap[0][0]
+                    if self._stopping.is_set() and self._sched_heap[0][2] == self._try_base_rescue:
+                        heapq.heappop(self._sched_heap)
+                        continue
                     remaining = when - time.monotonic()
                     if remaining <= 0:
                         _, _, fn, args = heapq.heappop(self._sched_heap)

@@ -412,3 +412,83 @@ def test_timeout_retry_uses_another_active_pool_and_preserves_owner():
     alternate.alive = False
     assert broker._client_for(url, 1) is home
     assert broker._client_for(url) is home
+
+
+@pytest.mark.parametrize("answer", [
+    "exact", "primary_first", "timeout", "truncated", "no_tile", "busy", "shutdown",
+    "capacity", "cooldown", "cancelled", "many_timeouts", "slow_link", "queued",
+])
+def test_one_base_rescue_keeps_the_primary_until_a_good_result(answer):
+    import queue
+    from collections import deque
+
+    class Pool:
+        alive = True
+
+        def __init__(self):
+            self.pending = {}
+            self.cancelled = []
+
+        def pending_count(self):
+            return len(self.pending) + int(answer == "busy")
+
+        def submit_async(self, url, headers=None, *, request_id, **kwargs):
+            if answer == "capacity" and request_id != "primary":
+                raise g.BrokerCapacityError("full")
+            future = Future()
+            future.request_id = request_id
+            self.pending[request_id] = future
+            future.add_done_callback(lambda f: self.pending.pop(f.request_id))
+            return future
+
+        def cancel(self, request_id):
+            self.cancelled.append(request_id)
+            self.pending[request_id].set_exception(g.BrokerCancelledError("cancelled"))
+
+    now = g.time.monotonic()
+    a, b = Pool(), Pool()
+    broker = g.MultiBrokerClient([a, b])
+    stage = g._BrokerDownloadStage.__new__(g._BrokerDownloadStage)
+    stage._base_rescue = None
+    stage._next_base_rescue = now + 5 if answer == "cooldown" else 0
+    stage._stopping = threading.Event()
+    if answer == "shutdown":
+        stage._stopping.set()
+    stage._fast_bi_responses = deque([now] * (1 if answer == "slow_link" else 16), maxlen=16)
+    stage._bi_timeouts = deque([now] if answer == "many_timeouts" else [])
+    stage._lock = threading.Lock()
+    stage._completions = queue.SimpleQueue()
+    request = types.SimpleNamespace(url="https://example.test/base", headers={})
+    started = None if answer == "queued" else now - 2
+    state = types.SimpleNamespace(obj=types.SimpleNamespace(cancelled=answer == "cancelled"),
+                                  request=request, base_future=types.SimpleNamespace(started_at=started))
+    stage._active = {"primary": state}
+    primary = broker.submit_async(request.url, request_id="primary")
+    primary.add_done_callback(stage._on_future_done)
+    owner = broker._owner("primary")
+    other = b if owner is a else a
+    stage._try_base_rescue("primary", broker)
+    expected = primary
+    if answer in ("exact", "primary_first", "timeout", "truncated", "no_tile"):
+        alternate, = other.pending.values()
+        stage._try_base_rescue("primary", broker)
+        assert len(other.pending) == 1
+        if answer == "primary_first":
+            primary.set_result("primary")
+            assert other.cancelled == [alternate.request_id]
+        elif answer == "timeout":
+            alternate.set_exception(g.BrokerTimeoutError("timeout"))
+        else:
+            headers = {"X-VE-Tile-Info": "no-tile"} if answer == "no_tile" else {}
+            data = b"\xff\xd8\xffpayload" + (b"" if answer == "truncated" else b"\xff\xd9")
+            alternate.set_result(types.SimpleNamespace(status_code=200, content=data, headers=headers))
+        if answer == "exact":
+            assert owner.cancelled == ["primary"]
+            expected = alternate
+    else:
+        assert not other.pending
+    if not primary.done():
+        primary.set_result("primary")
+    assert stage._completions.get_nowait() == (state, expected)
+    assert stage._completions.empty()
+    assert not stage._active and not stage._base_rescue and not broker._owners

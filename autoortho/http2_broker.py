@@ -5247,6 +5247,18 @@ class MultiBrokerClient:
         future.add_done_callback(forget)
         return future
 
+    def submit_alternate(self, primary_id, url, headers=None, **kwargs):
+        """Try an independent pool for an outstanding request, without queuing
+        behind another burst. The selected broker still enforces its limits.
+        """
+        owner = self._owner(primary_id)
+        if owner is None:
+            return None
+        for client in self._active:
+            if client is not owner and self._usable(client) and client.pending_count() == 0:
+                return self._remember(client.submit_async(url, headers, **kwargs), client)
+        return None
+
     def submit_async(self, url: str, headers=None, *, retry_offset=0, **kwargs):
         client = self._client_for(url, retry_offset)
         return self._remember(client.submit_async(url, headers, **kwargs), client)
