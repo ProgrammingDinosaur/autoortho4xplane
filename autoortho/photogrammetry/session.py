@@ -48,7 +48,7 @@ class Session:
         self.denied = self.problem = self.guard = ""
         self.parked = self.errors = self.skipped = self.reused = self.probe_misses = 0
         self.last_metrics = {}
-        self.stopping = self.cleared = False
+        self.stopping = False
         self.failure_ids = set()
         self.withdrawn = set()
         self.last_failure_count = 0
@@ -61,6 +61,13 @@ class Session:
     def _announce(self):
         wire.atomic(self.store.root / "endpoint.bin",
                     wire.ENDPOINT.pack(b"APE1", self.token, self.sock.getsockname()[1], os.getpid()))
+
+    @property
+    def cleared(self):
+        # A prior hide can have released everything before the user closes
+        # X-Plane. A later stop command does not invalidate that exact ACK.
+        return bool(self.state and self.mode == wire.CLEAR and self.state.applied == self.seq
+                    and self.state.epoch == self.generation and not self.state.pinned)
 
     def _cancel(self):
         if self.job:
@@ -91,7 +98,6 @@ class Session:
             self.need_publish = True
             self.mode = -1
             self.offered = ()
-            self.cleared = False
             self.began_busy = 0.
             self.governor = Governor()
             self.rank_after = 0.
@@ -144,7 +150,6 @@ class Session:
                     self.failure_ids.add(asset)
         self.state = state
         self.rank_after = 0.
-        self.cleared = (self.mode == wire.CLEAR and state.applied == self.seq and not state.pinned)
 
     def _heights(self, data, addr):
         if not self.probe or addr != self.peer:
@@ -398,7 +403,6 @@ class Session:
         if (self.options != options or self.graphics != control["graphics"] or
                 self.stopping != control["stop"]):
             self.need_publish = True
-            self.cleared = False
             self.demand.no_room.clear()
             self.rank_after = 0.
         self.options = options

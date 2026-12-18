@@ -63,6 +63,18 @@ def test_pressure_pause_and_live_hide(rig):
     assert rig.host.stats["errors"] == 0
 
 
+def test_confirmed_hide_then_simulator_exit_keeps_release_ack(rig):
+    settle(rig)
+    rig.settings.update(show_models=False)
+    rig.wait(lambda: rig.host.stats["instances"] == 0 and
+             rig.control.latest.get("pinned") == 0 and rig.control.latest.get("active") == 0)
+    assert rig.control.latest.get("placements", 0) >= 6
+    # The simulator has stopped sending frames before the parent stops.
+    rig.control.stop()
+    assert not rig.control.thread.is_alive()
+    assert not list((rig.host.base / "tiles").iterdir())
+
+
 def test_crashed_mesh_child_preserves_active_scenery(rig):
     settle(rig)
     stats = rig.host.stats
