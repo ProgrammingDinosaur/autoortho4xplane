@@ -1,0 +1,177 @@
+"""Shared byte budgets, on-path pressure, bounded decoding and provider faults."""
+import asyncio
+import os
+from types import SimpleNamespace as NS
+import threading
+
+import httpx
+import pytest
+
+from autoortho import http2_broker as broker
+from autoortho.photogrammetry import rocktree as r
+from autoortho.photogrammetry.coordination import Gate, MAX_CREDIT, packet, unpack
+
+
+class Stream(httpx.SyncByteStream):
+    def __init__(self, amounts):
+        self.amounts = amounts
+        self.received = 0
+        self.closed = False
+
+    def __iter__(self):
+        for n in self.amounts:
+            self.received += n
+            yield b"a"*n
+
+    def close(self):
+        self.closed = True
+
+
+def client(code, stream=None, headers=None, check=lambda n: None):
+    def handler(request):
+        assert request.url.host == "kh.google.com"
+        assert "key" not in request.url.params
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(code, headers=headers, stream=stream or Stream([20]))
+    return r.Transport(check, lambda n: None, httpx.MockTransport(handler))
+
+
+@pytest.mark.parametrize("code", [301, 302, 401, 403, 429, 451])
+def test_denial_is_terminal_and_does_not_follow_redirect(code):
+    stream = Stream([1024])
+    tx = client(code, stream, headers={"Location": "https://localhost/"})
+    for _ in range(2):
+        with pytest.raises(r.Denied):
+            tx("PlanetoidMetadata")
+    assert tx.requests == 1 and stream.closed and not stream.received
+    tx.close()
+
+
+@pytest.mark.parametrize(("status", "error"), [(404, r.Unavailable), (503, r.Retry)])
+def test_provider_faults_have_one_retry_owner(status, error):
+    tx = client(status)
+    with pytest.raises(error):
+        tx("PlanetoidMetadata")
+    assert tx.requests == 1 and not tx.denied
+    tx.close()
+
+
+def test_cancel_before_next_chunk():
+    stream = Stream([16384]*10)
+    calls = []
+
+    def check(n):
+        calls.append(n)
+        if len(calls) == 3:
+            raise r.Deferred("Imagery promotion")
+    tx = client(200, stream, check=check)
+    with pytest.raises(r.Deferred):
+        tx("PlanetoidMetadata")
+    assert stream.closed and tx.bytes == stream.received == 16384
+    assert calls == [0, 16384, 16384]
+    tx.close()
+
+
+@pytest.mark.parametrize("headers", [{"content-encoding": "gzip"},
+                                      {"content-length": str(r.MAX_BODY+1)}])
+def test_reject_headers_before_body(headers):
+    stream = Stream([128])
+    tx = client(200, stream, headers)
+    with pytest.raises(ValueError):
+        tx("PlanetoidMetadata")
+    assert not stream.received
+    tx.close()
+
+
+def test_limit_body_even_without_declared_size():
+    stream = Stream([16384]*1024)
+    tx = client(200, stream)
+    with pytest.raises(ValueError):
+        tx("PlanetoidMetadata")
+    assert tx.bytes == stream.received == r.MAX_BODY+16384
+    assert stream.closed
+    with pytest.raises(ValueError):
+        tx("NodeData/pb=../../")
+    tx.close()
+
+
+def test_idle_credit_keeps_the_imagery_burst_and_never_sleeps():
+    async def scenario():
+        stamp = [0.]
+        gate = broker._ByteRateLimiter(2_000_000, clock=lambda: stamp[0])
+        assert gate.try_spare_bytes(MAX_CREDIT) == 100_000
+        assert gate.try_spare_bytes(MAX_CREDIT) == 0
+        async with gate._lock:
+            stamp[0] = 1.
+            assert gate.try_spare_bytes(1000) == 0
+        await gate.consume(400_000)
+        assert gate._tokens == 100_000
+        gate.set_rate(100_000)
+        assert gate.try_spare_bytes(500_000) <= 5000
+    asyncio.run(scenario())
+
+
+def test_idle_rule_includes_live_background_and_deferred_work():
+    core = NS(_entries={}, _queue=NS(qsize=lambda: 0), _active_requests=0, _backlog={}, _rate=None)
+    spare = broker._BrokerCore.spare_mesh_bytes
+    assert spare(core, 32000) == 32000
+    for key in ("_entries", "_active_requests", "_backlog"):
+        setattr(core, key, 1)
+        assert spare(core, 32000) == 0
+        setattr(core, key, 0)
+    core._queue.qsize = lambda: 1
+    assert spare(core, 32000) == 0
+
+
+def test_generation_change_draining_and_no_imagery_reconfiguration():
+    class Peer:
+        changing = False
+        def mesh_credit(self, n, timeout):
+            if self.changing:
+                group._generation += 1
+            return n
+
+    agents = [Peer(), Peer()]
+    group = broker.BrokerGroup(agents)
+    assert group.mesh_credit(64000) == 64000
+    agents[1].changing = True
+    assert group.mesh_credit(64000) == 0
+    group._draining.append(agents[1])
+    assert group.mesh_credit(64000) == 0
+    assert not group._last_config
+
+
+def test_real_broker_debits_only_residual_bytes():
+    with broker.HTTP2Broker(in_process=True, max_bytes_per_second=1_000_000) as server:
+        assert 0 < server.mesh_credit(256000, timeout=1.) <= 50000
+        assert server.server_stats()["entries"] == 0
+        assert server.configure(max_bytes_per_second=400_000)
+        server.server_stats()
+        assert server.mesh_credit(256000, timeout=1.) <= 20000
+
+
+def test_old_late_and_duplicate_credits_and_control_loss():
+    t = [1.]
+    gate = Gate(clock=lambda: t[0])
+    gate.allow(True)
+    assert gate.apply(1, 1., {}, 33000)
+    assert not gate.apply(1, 1., {}, 33000)
+    gate.check(threading.Event(), "network", amount=16384, max_wait=0)
+    assert gate.apply(2, 1., {"network": ["alternate_eligible"]}, 1000)
+    assert not gate.credit and gate.clear("cpu")
+    assert gate.apply(3, 1., {}, 65000)
+    t[0] += .5
+    assert not gate.clear("cpu") and not gate.apply(4, 1., {}, 200)
+    with pytest.raises(r.Deferred):
+        gate.check(threading.Event(), "network", amount=10, max_wait=0)
+    assert gate.apply(5, 1.5, {}, 0) and not gate.credit
+
+
+def test_separate_worker_tokens_and_bounded_datagrams():
+    key = os.urandom(16)
+    data = packet(key, "status", state=1)
+    assert unpack(data, key) == dict(kind="status", state=1)
+    with pytest.raises(ValueError):
+        unpack(data, os.urandom(16))
+    with pytest.raises(ValueError):
+        packet(key, "invalid", data="x"*8192)

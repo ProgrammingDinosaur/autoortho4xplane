@@ -186,6 +186,12 @@ class Supervisor:
                     msg = unpack(data, self.key)
                     if msg["kind"] == "sample":
                         sample = Sample(**msg["sample"])
+                        if (msg.get("dormant") is True and self.latest.get("camera")
+                                and time.monotonic()-self.last < 1):
+                            # The plugin has a live camera and this mount
+                            # has never opened scenery or started any warm
+                            # work. Every other pressure veto still applies.
+                            sample.values["startup"] = 0
                         if sample.recorded <= time.monotonic():
                             self.observer.observe(self.slots[msg["pid"]], sample)
                 else:

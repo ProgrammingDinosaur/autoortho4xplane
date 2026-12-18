@@ -22,6 +22,7 @@ typedef struct {
     char magic[4];
     unsigned char token[16];
     uint16_t port;
+    uint32_t pid;
 } Endpoint;
 typedef struct {
     char magic[4];

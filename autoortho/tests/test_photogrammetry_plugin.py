@@ -33,7 +33,7 @@ class Peer:
         self.token = os.urandom(16)
         self.seq = 0
         wire.atomic(self.host.base / "endpoint.bin",
-                    wire.ENDPOINT.pack(b"APE1", self.token, self.sock.getsockname()[1]))
+                    wire.ENDPOINT.pack(b"APE1", self.token, self.sock.getsockname()[1], os.getpid()))
 
     def tick(self):
         self.host.step()

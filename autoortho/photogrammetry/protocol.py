@@ -14,7 +14,7 @@ MAX_BYTES = 512 << 10
 HOLD, SHOW, CLEAR = range(3)
 ACTIVE, PENDING, FAILED = (1, 2, 3)
 # Fixed-size datagrams. No filenames, user configuration or JSON on the flight loop.
-ENDPOINT = struct.Struct("<4s16sH")
+ENDPOINT = struct.Struct("<4s16sHI")
 HEADER = struct.Struct("<4s16sQIIII")
 ROW = struct.Struct("<Q16sddfIIII")
 STATE = struct.Struct("<Q16sI")

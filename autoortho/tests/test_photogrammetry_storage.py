@@ -160,7 +160,8 @@ def test_install_update_lock_and_uninstall(tmp_path, monkeypatch):
     dest.mkdir()
     subprocess.run(["powershell.exe", "-NoProfile", "-Command",
                     "New-Item -ItemType Junction -Path $env:AOP_LINK -Target $env:AOP_DEST"],
-                   env=dict(os.environ, AOP_LINK=str(plugins / install.NAME), AOP_DEST=str(dest)),
+                   env=dict(os.environ, AOP_LINK=str(plugins / install.NAME), AOP_DEST=str(dest),
+                            PSModuleAnalysisCachePath=str(tmp_path / "ps-modules")),
                    check=True, capture_output=True)
     try:
         with pytest.raises(install.SetupError):

@@ -72,6 +72,9 @@ XPLM_API void fake_finish(int result) {
     cb(result ? (XPLMObjectRef)(uintptr_t)loads : NULL, context);
 }
 void XPLMGetSystemPath(char value[512]) { check(); strcpy(value, root); }
+void XPLMGetVersions(int *sim, int *sdk, XPLMHostApplicationID *app) {
+    check(); *sim = 12400; *sdk = 420; *app = xplm_Host_XPlane;
+}
 void XPLMEnableFeature(const char *name, int value) { check(); }
 void *XPLMFindSymbol(const char *name) { check(); return NULL; }
 void XPLMReadCameraPosition(XPLMCameraPosition_t *value) {

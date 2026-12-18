@@ -55,7 +55,7 @@ class Session:
 
     def _announce(self):
         wire.atomic(self.store.root / "endpoint.bin",
-                    wire.ENDPOINT.pack(b"APE1", self.token, self.sock.getsockname()[1]))
+                    wire.ENDPOINT.pack(b"APE1", self.token, self.sock.getsockname()[1], os.getpid()))
 
     def _cancel(self):
         if self.job:
@@ -435,7 +435,8 @@ class Session:
         pins = self.store.pins()
         return dict(
             protocol=wire.VERSION, message=message, stage=stage, source="fixture" if self.synthetic else "Google Earth",
-            linked=bool(v and now-self.last_view <= 2), active=v.active if v else 0,
+            linked=bool(v and now-self.last_view <= 2), camera=bool(v and v.moving and now-self.last_view <= 2),
+            active=v.active if v else 0,
             loading=v.pending if v else 0, load_failures=v.failures if v else 0, tiles=len(self.offered),
             wanted=len(self.demand.picks), completed=self.demand.successes, reused=self.reused,
             errors=self.errors, deferred=self.parked, skipped=self.skipped, denied=bool(self.denied),
@@ -459,6 +460,10 @@ class Session:
                 for asset in self.await_publish.values():
                     self.store.release(asset)
                 self.store.trim(all_unused=True, maximum=2000)
+            try:
+                (self.store.root / "endpoint.bin").unlink(missing_ok=True)
+            except OSError:
+                pass
             self.store.close()
         # The OS releases the exclusive lease at process exit if a native
         # decoder or a network call has not yet returned. Never wait in AO.

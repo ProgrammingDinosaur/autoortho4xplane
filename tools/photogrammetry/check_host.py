@@ -18,7 +18,7 @@ from tools.photogrammetry.host import Host
 
 def airport(root, real=None):
     packs = root / "Custom Scenery/scenery_packs.ini"
-    packs.parent.mkdir()
+    packs.parent.mkdir(parents=True)
     apt = root / "Global Scenery/Global Airports/Earth nav data/apt.dat"
     apt.parent.mkdir(parents=True)
     if real:

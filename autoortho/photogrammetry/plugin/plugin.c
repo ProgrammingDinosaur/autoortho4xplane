@@ -127,6 +127,10 @@ static void position(XPLMInstanceRef instance, const Row *r) {
     XPLMDrawInfo_t draw = {0};
     draw.structSize = sizeof(draw);
     draw.x = (float)x; draw.y = (float)y; draw.z = (float)z;
+    /* The local -Z axis can differ from true north away from the origin. */
+    double nx, ny, nz;
+    XPLMWorldToLocal(r->lat + .0001, r->lon, r->altitude, &nx, &ny, &nz);
+    draw.heading = (float)(atan2(nx-x, z-nz)*57.29577951308232);
     XPLMInstanceSetPosition(instance, &draw, NULL);
 }
 
@@ -381,7 +385,7 @@ static void receive(ULONGLONG now) {
                    !memcmp(q->token, endpoint.token, 16) && q->epoch == epoch &&
                    q->id && q->id >= response.id && valid_camera &&
                    fabs(q->lat) < 90 && fabs(q->lon) <= 180 &&
-                   q->dlat > 0 && q->dlat <= .01 && q->dlon > 0 && q->dlon <= 1 &&
+                   q->dlat > 0 && q->dlat <= .01 && q->dlon > 0 && q->dlon <= 45 &&
                    metres(q->lat, q->lon) <= 1.5*far_m + 1000) {
             if (q->id == response.id) {
                 if (!probing) send_packet(&response, sizeof(response));
@@ -537,7 +541,7 @@ static float tick(float elapsed, float since_loop, int counter, void *context) {
             next_view = 0;
         }
     }
-    if (!endpoint.port) return .5f;
+    if (!endpoint.port && !count && !pending) return .5f;
     if (elapsed > .05f) {
         slow_frames++;
         if (elapsed > .10f) very_slow++;
@@ -567,8 +571,8 @@ static float tick(float elapsed, float since_loop, int counter, void *context) {
     }
     update_instances(valid_camera, now);
     if (valid_camera) admit(now);
-    if (changed) report();
-    if (now >= next_view) send_view(now);
+    if (changed && endpoint.port) report();
+    if (endpoint.port && now >= next_view) send_view(now);
     return -1;
 }
 
@@ -589,6 +593,19 @@ PLUGIN_API int XPluginStart(char *name, char *signature, char *description) {
     strcpy(name, "AutoOrtho Photogrammetry");
     strcpy(signature, identity);
     strcpy(description, "Camera-driven scenery for AutoOrtho4XPlane (protocol 1).");
+    int sim_version, sdk_version;
+    XPLMHostApplicationID host;
+    XPLMGetVersions(&sim_version, &sdk_version, &host);
+    if (host != xplm_Host_XPlane || sim_version < 12000 || sdk_version < 400) return 0;
+    memset(&endpoint, 0, sizeof(endpoint));
+    memset(loads, 0, sizeof(loads));
+    memset(slot_map, 0, sizeof(slot_map));
+    count = active_google = failures = pending = 0;
+    revision = bytes = sequence = last_echo = 0;
+    slow_frames = very_slow = 0;
+    frame_ms = 0;
+    ready = valid_camera = paused = replay = 0;
+    cooldown = last_reply = 0;
     XPLMEnableFeature("XPLM_USE_NATIVE_PATHS", 1);
     char root[4096];
     XPLMGetSystemPath(root);

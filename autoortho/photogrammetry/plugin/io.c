@@ -95,6 +95,15 @@ static int load_catalog(Catalog *c, const Endpoint *ep, uint64_t seq) {
     return 1;
 }
 
+static int worker_alive(const Endpoint *ep) {
+    if (!ep->pid || !ep->port || memcmp(ep->magic, "APE1", 4)) return 0;
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, ep->pid);
+    if (!p) return 0;
+    int alive = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+    CloseHandle(p);
+    return alive;
+}
+
 static DWORD WINAPI run(void *unused) {
     (void)unused;
     ULONGLONG next_check = 0;
@@ -103,8 +112,9 @@ static DWORD WINAPI run(void *unused) {
         if (GetTickCount64() >= next_check) {
             Endpoint ep = {0};
             next_check = GetTickCount64() + 1000;
-            if (read_file(L"endpoint.bin", &ep, sizeof(ep)) == sizeof(ep) &&
-                !memcmp(ep.magic, "APE1", 4) && ep.port && memcmp(&ep, &endpoint, sizeof(ep))) {
+            if (read_file(L"endpoint.bin", &ep, sizeof(ep)) != sizeof(ep) || !worker_alive(&ep))
+                memset(&ep, 0, sizeof(ep));
+            if (memcmp(&ep, &endpoint, sizeof(ep))) {
                 AcquireSRWLockExclusive(&lock);
                 endpoint = ep;
                 pending = NULL;
@@ -144,6 +154,11 @@ static DWORD WINAPI run(void *unused) {
 }
 
 int io_start(const char *root) {
+    /* A host can restart a plugin in a still-loaded module. No old
+       catalog, pending snapshot or endpoint belongs to the new root. */
+    active = pending = NULL;
+    wanted = dirty = 0;
+    memset(&endpoint, 0, sizeof(endpoint));
     int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, root, -1, directory, 4000);
     if (size <= 1) return 0;
     wcscat(directory, L"Output/AutoOrthoPhoto/");
@@ -167,7 +182,7 @@ int io_endpoint(Endpoint *ep) {
     if (!TryAcquireSRWLockShared(&lock)) return 0;
     *ep = endpoint;
     ReleaseSRWLockShared(&lock);
-    return ep->port != 0;
+    return 1;
 }
 
 void io_request(uint64_t seq) {
