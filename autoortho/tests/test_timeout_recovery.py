@@ -35,8 +35,8 @@ def failure(chunk):
     chunk.mark_settled()
 
 
-def jpeg(path, colour):
-    im = AoImage.new("RGBA", (256, 256), colour)
+def jpeg(path, colour, size=(256, 256)):
+    im = AoImage.new("RGBA", size, colour)
     try:
         im.write_jpg(str(path), quality=95)
         return path.read_bytes()
@@ -415,7 +415,8 @@ def test_timeout_retry_uses_another_active_pool_and_preserves_owner():
 
 
 @pytest.mark.parametrize("answer", [
-    "exact", "primary_first", "timeout", "truncated", "no_tile", "busy", "shutdown",
+    "exact", "primary_first", "timeout", "truncated", "malformed", "wrong_size",
+    "no_tile", "busy", "shutdown",
     "capacity", "cooldown", "cancelled", "many_timeouts", "slow_link", "queued",
 ])
 @pytest.mark.parametrize("live", [False, True])
@@ -473,7 +474,9 @@ def test_rescue_keeps_the_primary_until_a_good_result(answer, live, tmp_path):
     other = b if owner is a else a
     stage._try_rescue("primary", broker, live)
     expected = primary
-    if answer in ("exact", "primary_first", "timeout", "truncated", "no_tile"):
+    if answer in (
+        "exact", "primary_first", "timeout", "truncated", "malformed", "wrong_size", "no_tile",
+    ):
         alternate, = other.pending.values()
         stage._try_rescue("primary", broker, live)
         assert len(other.pending) == 1
@@ -484,15 +487,21 @@ def test_rescue_keeps_the_primary_until_a_good_result(answer, live, tmp_path):
             alternate.set_exception(g.BrokerTimeoutError("timeout"))
         else:
             headers = {"X-VE-Tile-Info": "no-tile"} if answer == "no_tile" else {}
-            data = b"\xff\xd8\xffpayload" + (b"" if answer == "truncated" else b"\xff\xd9")
-            if live:
-                data = jpeg(tmp_path / "live.jpg", (90, 80, 70))
+            if answer == "malformed":
+                # The signature and end marker alone do not prove decodability.
+                data = b"\xff\xd8\xffpayload\xff\xd9"
+            else:
+                size = (128, 128) if answer == "wrong_size" else (256, 256)
+                data = jpeg(tmp_path / "alternate.jpg", (90, 80, 70), size)
                 if answer == "truncated":
                     data = data[:-2]
             alternate.set_result(types.SimpleNamespace(status_code=200, content=data, headers=headers))
         if answer == "exact":
             assert owner.cancelled == ["primary"]
             expected = alternate
+        elif answer != "primary_first":
+            assert not owner.cancelled and not primary.done()
+            assert stage._completions.empty()
     else:
         assert not other.pending
     if not primary.done():
@@ -565,8 +574,16 @@ def test_recovered_row_requires_all_original_images(retry, tmp_path, monkeypatch
     writes = []
     monkeypatch.setattr(g, "dynamic_dds_cache", types.SimpleNamespace(
         append_partial_row=lambda *a, **kw: writes.append((a, kw)) or True))
-    native = types.SimpleNamespace(build_partial_mipmap=lambda **kw: types.SimpleNamespace(
-        success=True, data=b"x" * 65536))
+    # A live change can lower the grant below the OpenMP startup default.
+    monkeypatch.setenv("AO_CPU_THREAD_LIMIT", "4")
+    monkeypatch.setattr(g, "_live_cpu_threads", 1)
+    thread_limits = []
+
+    def build(**kwargs):
+        thread_limits.append(kwargs.get("max_threads"))
+        return types.SimpleNamespace(success=True, data=b"x" * 65536)
+
+    native = types.SimpleNamespace(build_partial_mipmap=build)
     monkeypatch.setattr(g, "_get_native_dds", lambda: native)
     monkeypatch.setattr(g, "painted_missing_chunks", lambda *a: [0] if source == "painted" else [])
 
@@ -579,6 +596,11 @@ def test_recovered_row_requires_all_original_images(retry, tmp_path, monkeypatch
     monkeypatch.setattr(g, "_batch_read_cache_files", local)
     row = g._TimeoutRow("0_0_BI_16", 0, 0, "BI", 16, 0, 0, 2)
     row._repair(str(tmp_path), 17, 0, 0, data)
+    if source in ("good", "painted"):
+        assert thread_limits == [1]
+    else:
+        assert not thread_limits
+    assert g._native_thread_load() == (0, 0)
     if source != "good":
         assert not writes
     else:

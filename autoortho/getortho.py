@@ -5563,14 +5563,14 @@ class _BrokerDownloadStage(object):
         bump("live_rescue_requested" if live else "base_rescue_requested")
 
     def _on_rescue_done(self, future, live):
-        # Never replace the primary with an error, a policy answer, a
-        # no-imagery tile or an incomplete JPEG.
+        # Cancelling the primary is irreversible. Both coarse and live
+        # replacements must decode at the provider's full tile size.
         response = None if future.exception() else future.result()
         data = response.content if response is not None else None
         good = (response is not None and response.status_code == 200
                 and data and _is_jpeg(data[:3]) and data.endswith(b"\xff\xd9")
                 and not _provider_has_no_imagery(response)
-                and (not live or _jpeg_decodes(data, size=(256, 256))))
+                and _jpeg_decodes(data, size=(256, 256)))
         with self._lock:
             rescue = self._rescue
             if not rescue or rescue[1] != future.request_id:
@@ -15051,9 +15051,12 @@ class _TimeoutRow:
                        and _jpeg_decodes(data, size=(256, 256)) for data in images):
                 bump("timeout_row_sources_unavailable")
                 return
-            with _native_build_context(threads=_native_cpu_budget(), priority=PRIORITY_PREFETCH):
+            with _native_build_context(
+                threads=_native_cpu_budget(), priority=PRIORITY_PREFETCH
+            ) as threads:
                 result = native.build_partial_mipmap(
                     jpeg_datas=images, chunks_width=self.width, chunks_height=1,
+                    max_threads=threads,
                     format=CFG.pydds.format.upper(),
                     missing_color=tuple(CFG.autoortho.missing_color[:3]),
                 )
@@ -18111,11 +18114,12 @@ class Tile(object):
         generation = self._mm0_rows.next_generation()
         with self._source_lease(jpeg_datas), _native_build_context(
             threads=_native_cpu_budget(), priority=PRIORITY_PREFETCH
-        ):
+        ) as threads:
             result = native_dds.build_partial_mipmap(
                 jpeg_datas=list(jpeg_datas),
                 chunks_width=self.chunks_per_row,
                 chunks_height=1,
+                max_threads=threads,
                 format=CFG.pydds.format.upper(),
                 missing_color=tuple(CFG.autoortho.missing_color[:3]),
             )
