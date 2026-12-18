@@ -17,11 +17,11 @@ import numpy as np
 import shapely
 from shapely.geometry import LineString, Point, Polygon
 
-from .geo import DEG, distance, wrap
+from .geo import axes, distance, wrap
 from .rocktree import Unavailable
 
 HEADER = re.compile(rb"(?:^|\n)(?:1|16|17)[ \t]+[^\n]+")
-ANCHOR = re.compile(rb"\n(?:100|101|102|111|112|14|19|18|1300)[ \t]+[^\n]+")
+ANCHOR = re.compile(rb"\n(?:100|101|102|11[1-6]|14|19|18|1300)[ \t]+[^\n]+")
 MAX_APT = 32 << 20
 
 
@@ -43,7 +43,8 @@ def active_paths(xplane, mounts=()):
             default_seen = True
         else:
             pack = xp / name
-        if (not name or os.path.normcase(os.path.abspath(pack)) in excluded
+        normalized = os.path.normcase(os.path.abspath(pack))
+        if (not name or any(normalized == m or normalized.startswith(m + os.sep) for m in excluded)
                 or pack.name.lower().startswith(("z_ao_", "y_ao_"))):
             continue
         path = pack / "Earth nav data" / "apt.dat"
@@ -108,32 +109,52 @@ def offsets(path, cooperate):
 
 
 ROW = struct.Struct("<QIdd64s")
+INDEX = struct.Struct("<4s32s")
 
 
 def _read_index(path, folder, cooperate, budget):
     stat = path.stat()
     digest = hashlib.sha256(os.fsencode(str(path)) + struct.pack("<QQ", stat.st_size, stat.st_mtime_ns)).hexdigest()
     dest = folder / (digest + ".idx")
-    if not dest.exists():
+    data = None
+    if dest.is_file() and INDEX.size <= dest.stat().st_size <= 32 << 20:
+        raw = dest.read_bytes()
+        magic, checksum = INDEX.unpack_from(raw)
+        body = memoryview(raw)[INDEX.size:]
+        if (magic == b"APT1" and len(body) % ROW.size == 0
+                and hashlib.sha256(body).digest() == checksum):
+            data = body
+    if data is None:
+        budget[0] -= 4096 + INDEX.size
+        if budget[0] < 0:
+            raise ValueError("Airport index exceeds its disk reservation")
         folder.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(dir=folder, prefix="apt-")
         try:
             with os.fdopen(fd, "wb") as f:
+                hasher = hashlib.sha256()
+                f.write(bytes(INDEX.size))
                 for row in offsets(path, cooperate):
                     budget[0] -= ROW.size
                     if budget[0] < 0:
                         raise ValueError("Airport index exceeds its disk reservation")
-                    f.write(ROW.pack(*row))
+                    packed = ROW.pack(*row)
+                    hasher.update(packed)
+                    f.write(packed)
+                f.seek(0)
+                f.write(INDEX.pack(b"APT1", hasher.digest()))
+            after = path.stat()
+            if (after.st_size, after.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
+                raise Unavailable("Airport data changed during indexing")
             os.replace(name, dest)
         finally:
             Path(name).unlink(missing_ok=True)
-    if dest.stat().st_size > 32 << 20:
-        raise ValueError("Airport index too large")
-    data = dest.read_bytes()
-    if len(data) % ROW.size:
-        raise ValueError("Truncated airport index")
+        data = memoryview(dest.read_bytes())[INDEX.size:]
+        if len(data) % ROW.size or hashlib.sha256(data).digest() != hasher.digest():
+            raise ValueError("Cannot verify airport index")
     for start, length, lat, lon, code in ROW.iter_unpack(data):
-        if start + length > stat.st_size or not 0 < length <= MAX_APT:
+        if (start + length > stat.st_size or not 0 < length <= MAX_APT
+                or not -90 <= lat <= 90 or not -180 <= lon <= 180):
             raise ValueError("Bad airport offset")
         yield start, length, lat, lon, code.rstrip(b"\0")
 
@@ -142,6 +163,9 @@ class Airports:
     def __init__(self, paths, index_dir, cooperate=lambda: None):
         self.grid = defaultdict(list)
         self.stamps = {}
+        # Each scenery revision has an independent bounded cache. An instance
+        # method decorated at class level would retain old databases as keys.
+        self._shapes = lru_cache(maxsize=128)(self._load_shapes)
         seen = set()
         budget = [30 << 20]
         for path in paths:
@@ -151,21 +175,24 @@ class Airports:
                 if code in seen:
                     continue
                 seen.add(code)
-                self.grid[math.floor(lat), math.floor(lon)].append((lat, lon, path, start, size))
+                self.grid[math.floor(lat), math.floor(wrap(lon))].append((lat, lon, path, start, size))
         if not seen:
             raise Unavailable("No usable airport records")
         self.count = len(seen)
 
-    @lru_cache(maxsize=512)
-    def _shapes(self, path, start, size, lat, lon):
+    @staticmethod
+    def _load_shapes(path, start, size, lat, lon):
         with path.open("rb") as f:
             f.seek(start)
             data = f.read(size)
+        if len(data) != size:
+            raise ValueError("Incomplete airport record")
         return parse(data, lat, lon)
 
     def mask(self, cell):
         lat, lon = cell.lat, cell.lon
         cos_lat = math.cos(math.radians(lat))
+        x_scale, y_scale = axes(lat)
         result = []
         radius = min(180, math.ceil(.3 / max(.001, cos_lat)))
         for y in range(math.floor(lat)-1, math.floor(lat)+2):
@@ -180,7 +207,7 @@ class Airports:
                         shapes = self._shapes(path, start, length, a, b)
                     except (IndexError, ValueError, shapely.errors.GEOSException) as exc:
                         raise Unavailable("Cannot protect nearby airport") from exc
-                    east, south = wrap(b - lon) * DEG * cos_lat, (lat - a) * DEG
+                    east, south = wrap(b - lon) * x_scale, (lat - a) * y_scale
                     for geom in shapes:
                         x0, y0, x1, y1 = geom.bounds
                         if x0+east > 1300 or x1+east < -1300 or y0+south > 650 or y1+south < -650:
@@ -210,11 +237,17 @@ def _curve(points):
 
 def parse(data, lat, lon):
     """Protect boundaries, strips and heliports. Use paving as a fallback."""
-    width = math.cos(math.radians(lat)) * DEG
+    width, height = axes(lat)
 
     def xy(row, index):
         a, b = _coordinates(row, index)
-        return np.array([wrap(b - lon) * width, (lat - a) * DEG])
+        return np.array([wrap(b - lon) * width, (lat - a) * height])
+
+    def metres(raw, minimum=0.):
+        value = float(raw)
+        if not minimum <= value <= 10000.:
+            raise ValueError("Invalid airport dimension")
+        return value
 
     pads, airports, strips = [], [], []
     has_boundary = re.search(rb"\n130[ \t\r\n]", data) is not None
@@ -254,6 +287,8 @@ def parse(data, lat, lon):
             handle = xy(row, 3) if tag in (b"112", b"114", b"116") else None
             nodes.append((p, handle))
             if tag in (b"113", b"114"):
+                if len(nodes) < 3 and not any(b is not None for _, b in nodes):
+                    raise ValueError("Degenerate airport polygon")
                 if target is pads:
                     rings.append([v for a, b in nodes for v in
                                   ((a,) if b is None else (a, b, 2*a-b))])
@@ -262,8 +297,18 @@ def parse(data, lat, lon):
                 nodes.clear()
         elif tag in (b"100", b"101"):
             i, j = (9, 18) if tag == b"100" else (4, 7)
-            strips.append(LineString([xy(row, i), xy(row, j)]).buffer(float(row[1])/2 + 90))
+            a, b = xy(row, i), xy(row, j)
+            length = math.hypot(*(b - a))
+            if length < 1:
+                raise ValueError("Invalid runway endpoints")
+            if tag == b"100":
+                # The blast pads extend beyond the two runway ends. The
+                # displaced thresholds are inside that span.
+                axis = (b - a) / length
+                a -= metres(row[i+3]) * axis
+                b += metres(row[j+3]) * axis
+            strips.append(LineString([a, b]).buffer(metres(row[1], .01)/2 + 90))
         elif tag == b"102":
-            strips.append(Point(xy(row, 2)).buffer(max(float(row[5]), float(row[6])) + 35))
+            strips.append(Point(xy(row, 2)).buffer(max(metres(row[5]), metres(row[6])) + 35))
     finish()
     return strips + (airports or pads or [Point(0, 0).buffer(250)])

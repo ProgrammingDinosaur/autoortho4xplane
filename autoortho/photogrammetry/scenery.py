@@ -95,26 +95,33 @@ def _offset(cell, pieces, vertices, delta, wet):
             return np.zeros_like(delta), 0., 0.
         raise Unavailable("No ground observations near active terrain")
     samples = np.full(25, np.nan)
+    sites = []
     indices = np.flatnonzero(eligible)
     grouped = bins[indices]
     order = np.argsort(grouped)
     keys, starts, counts = np.unique(grouped[order], return_index=True, return_counts=True)
     for k, pos, count in zip(keys, starts, counts):
         if count >= 3:
-            values = delta[indices[order[pos:pos+count]]]
-            samples[k] = np.median(values)
+            site = indices[order[pos:pos+count]]
+            sites.append(site)
+            samples[k] = np.median(delta[site])
     ok = np.isfinite(samples)
     if ok.sum() < 3:
         raise Unavailable("Insufficient ground coverage")
     raw = float(np.quantile(np.abs(samples[ok]), .95))
     grid = np.clip(np.nan_to_num(samples.reshape(5, 5)), -3., 3.)
-    grid[:, (0, -1)] = 0.
-    grid[(0, -1), :] = 0.
-    # Measure remaining error at supported grid sites after the correction.
-    residual = float(np.quantile(np.abs(samples[ok] - grid.ravel()[ok]), .95))
+    # Fade only in the final terrain-probe interval. Forcing entire outer
+    # bins to zero threw away observations up to a quarter cell inland.
+    edge = np.minimum.reduce((u, v, 4-u, 4-v))
+    blend = np.clip(edge * 14 / 4, 0., 1.)
+    adjustment = _interpolate(grid, u, v) * blend
+    # Compare the same observations before and after fitting, including
+    # the edge taper and interpolation actually used by the exported mesh.
+    fitted = [np.median(delta[site]-adjustment[site]) for site in sites]
+    residual = float(np.quantile(np.abs(fitted), .95))
     if residual > 4.5:
         raise Unavailable("Uncertain terrain fit")
-    return -_interpolate(grid, u, v), residual, raw
+    return -adjustment, residual, raw
 
 
 def fit(cell, pieces, terrain, protected=None, synthetic=False):
@@ -256,6 +263,13 @@ def convert(cell, pieces, terrain, texture_size, protected=None, synthetic=False
             or sum(len(p.faces) for p in pieces) > MAX_TRIANGLES):
         raise ValueError("Cell outside conversion limits")
     check()
+    for part in pieces:
+        if (part.xyz.ndim != 2 or part.xyz.shape[1] != 3 or not len(part.xyz)
+                or part.uv.shape != (len(part.xyz), 2) or not np.isfinite(part.uv).all()
+                or part.faces.ndim != 2 or part.faces.shape[1] != 3 or not len(part.faces)
+                or part.faces.dtype.kind not in "iu" or part.faces.min() < 0
+                or part.faces.max() >= len(part.xyz)):
+            raise ValueError("Invalid mesh arrays")
     parts, alt, error, removed, raw = fit(cell, pieces, terrain, protected, synthetic)
     check()
     texture, uv = atlas(parts, texture_size)

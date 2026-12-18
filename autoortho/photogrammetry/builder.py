@@ -113,7 +113,7 @@ class Builder:
         terrain = job.terrain
         context = {
             "provider": "fixture" if self.synthetic else "Google Earth",
-            "grid": cell.key, "version": 1, "level": job.level,
+            "grid": cell.key, "version": 2, "level": job.level,
             "terrain": [round(h, 2) for h in terrain.heights],
             "water": hex(terrain.water),
             "airport": hashlib.sha256(mask.wkb if mask is not None else b"").hexdigest(),

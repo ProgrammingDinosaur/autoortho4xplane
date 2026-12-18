@@ -21,6 +21,15 @@ def cell_width(row):
     return STEP * (1 << (14 - edge.bit_length()))
 
 
+def axes(lat):
+    """Metres per degree of longitude and latitude on the WGS84 ellipsoid."""
+    phi = math.radians(lat)
+    ecc = 6.6943799901413165e-3
+    w = 1-ecc*math.sin(phi)**2
+    n = 6378137*math.pi/180/math.sqrt(w)
+    return n*math.cos(phi), n*(1-ecc)/w
+
+
 @dataclass(frozen=True, slots=True)
 class Cell:
     row: int
@@ -47,7 +56,8 @@ class Cell:
 
     @property
     def size(self):
-        return DEG * cell_width(self.row) * math.cos(math.radians(self.lat)), DEG * STEP
+        east, north = axes(self.lat)
+        return east * cell_width(self.row), north * STEP
 
     def path(self):
         lat, lon = self.lat, self.lon
@@ -71,7 +81,8 @@ class Cell:
         return path
 
     def offset(self, east, south):
-        return self.lat - south / DEG, wrap(self.lon + east / (DEG * math.cos(math.radians(self.lat))))
+        x, z = axes(self.lat)
+        return self.lat - south / z, wrap(self.lon + east / x)
 
 
 def distance(lat, lon, a, b):
