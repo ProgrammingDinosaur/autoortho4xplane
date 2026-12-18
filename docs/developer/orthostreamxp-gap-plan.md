@@ -33,10 +33,13 @@ point to retained builder memory and timing-dependent staging.
 R11 at 32 MiB is accepted for 3.6.0 release preparation. The three
 cold ref1 flights exposed stalls, incomplete rows and retained RAM.
 On 2026-12-18 R12b completed controlled checks, smoke and paired
-short replays. Full-flight validation and release defaults remain
-open. The comparison is ref1 only.**
-See [R12b short validation](#r12b-short-validation-on-2026-12-18)
+short replays. R12c limited download priority updates to the live
+tile and completed smoke and three loading pairs. Full-flight
+validation and release defaults remain open. The comparison is
+ref1 only.**
+See [R12c cache-to-live investigation](#r12c-cache-to-live-investigation-on-2026-12-18)
 for the latest results. Previous checks include
+[R12b short validation](#r12b-short-validation-on-2026-12-18),
 [R10f cold ref1](#r10f-cold-ref1-on-2026-12-17),
 [read attribution](#r10f-read-attribution-on-2026-12-17),
 [R11 short checks](#r11-short-checks-on-2026-12-17),
@@ -3364,6 +3367,174 @@ Local evidence in `p20` includes `shortb.py`, `valid-b.jsonl`,
 `timing-detail.csv`, `peak-detail.csv`, `peakcheck.py`,
 the M1 allocation traces, and logs for `stall-final`, `slow`, `base`,
 `nativeb`, `restore`, `stage` and `timer-final`.
+
+### R12c cache-to-live investigation on 2026-12-18
+
+**Decision.** Keep R12c (`aba4f6fd`) for the next ref1 review. The
+change limits which downloads receive priority updates. It leaves the
+requested level, wait policy, retry limits, memory budget and release
+defaults unchanged. No full R12c flight has run.
+
+#### Locating the wait
+
+The B1–B3 replays put 89% of R12b's net extra wait in trace seconds
+115–135. A read marked `partial_to_live` asked for detail its cache file
+could not supply. Its duration covers opening the live tile, promoting
+downloads, obtaining imagery and returning bytes. These reads accounted
+for 0.534 s of the 0.747 s mean difference. The 40 MiB offset alone
+accounted for 0.377 s. Neither the extra broker nor accelerated flight
+attempts fired during loading.
+
+On a tile's first live read, `Tile.mark_live` raised the priorities
+of its queued and active images. The old `reprioritize_queue` then
+walked every queued owner, re-keyed the deferred work and sent priority
+updates for all active broker requests. Both R11 and R12b had this
+behavior. Its cost varies with queue depth, active requests and
+concurrent reads. The evidence identifies work on the critical path.
+It cannot establish that R12b introduced the earlier timing gap.
+
+The new `promote_live_chunks` updates just the images outstanding for
+this tile. It resolves registered waiters to the download owner, moves
+prefetch work to the live queue and updates the individual deferred or
+in-flight request. A stale object with the same coordinates cannot
+re-key its successor. Broker calls run outside the ownership lock.
+Other callers that explicitly refresh the whole queue still do so.
+
+A controlled test with 2,000 images (240 active, 1,560 deferred, 200
+queued) moved the same 32 deferred and 28 queued images on both builds.
+R12b sent 240 broker updates for four active images of interest. R12c
+sent four. Unrelated work retained its priorities.
+
+#### Instrumented pair
+
+T1 and T2 did not yield a valid pair. The bench refused the R11 control
+before one replay and after the other for excessive background load.
+Exclude both attempts from performance comparisons. T3 ran R12b then
+R12c with the same worker probes. Times below are sums over reads in
+the worker. Nested operations overlap and cannot be added together.
+
+| T3 measurement | R12b | R12c |
+|---|---:|---:|
+| Reads switching from a partial file | 54 | 53 |
+| Time inside those worker reads, ms | 4,418 | 3,790 |
+| Opening tiles, ms | 43 | 29 |
+| Updating download priorities, ms | 1,482 | 61 |
+| Priority work for the 22 switches at 40 MiB, ms | 442 | 6.8 |
+| Background checks for releasing backed tiles, ms | 60 | 61 |
+| Harness wait over all reads, s | 17.214 | 17.330 |
+| Harness p99 / maximum, ms | 27.93 / 537.30 | 40.49 / 260.17 |
+
+Tile opening, admission and the FUSE lock did not account for the long
+promotion calls. Download reprioritization explains 1,482 of 1,487 ms
+in R12b's `mark_live`. The trace does not split interpreter contention
+from time inside individual broker operations. R12c reduced total
+priority work by 96% in T3. Overall wait and p99 still increased in
+this pair, so separate the measured mechanism from the ordinary runs.
+
+#### Ordinary short comparisons
+
+R12c smoke passed 7,671 reads with 6.006 s summed wait, 11.13 ms p99
+and 298.97 ms maximum. Each loading run then replayed the same 9,098
+requests with identical schedules and returned lengths. T4 ran R12c
+first, T5 R12b first. No instrumentation was installed in these pairs.
+
+| Measurement | T4 R12b / R12c | T5 R12b / R12c |
+|---|---:|---:|
+| All reads, summed wait in s | 18.685 / 13.683 | 18.878 / 13.537 |
+| All partial-to-live reads, summed wait in s | 5.128 / 3.140 | 5.617 / 3.563 |
+| Switches at 40 MiB, summed wait in s | 1.707 / 0.831 | 1.822 / 0.967 |
+| Read p99, ms | 39.47 / 30.29 | 41.00 / 30.50 |
+| Reads over 100 ms | 44 / 15 | 33 / 19 |
+| Slowest read, ms | 307.14 / 317.72 | 518.05 / 235.64 |
+| CPU, s | 100.97 / 104.71 | 104.45 / 105.61 |
+| Median working set, MiB | 1,099 / 1,091 | 1,094 / 1,095 |
+| Sampled peak working set, MiB | 2,295 / 2,140 | 2,126 / 1,889 |
+| Process reads, MiB | 719.79 / 747.44 | 739.25 / 744.42 |
+| Process writes, MiB | 1,309.05 / 1,309.12 | 1,310.34 / 1,304.43 |
+| Downloads, decimal MB | 552.13 / 551.95 | 552.00 / 552.08 |
+| Mean HTTP time, ms | 103.0 / 93.4 | 101.1 / 91.5 |
+| Mean queue time, ms | 223.5 / 163.4 | 190.9 / 153.6 |
+| Other cores, bench monitor | 0.32 / 0.89 | 0.39 / 0.42 |
+
+Compare the same reads that switched on both sides. T4's 47 common
+switches took 4.679 / 3.140 s. T5's 48 took 5.367 / 3.562 s. The
+54 vs 53 switch counts in T3 also include 52 common reads that took
+4.451 / 3.890 s in the harness. This checks whether changing which
+reads needed live service alone explains the difference.
+
+Across T4 and T5 the mean summed wait fell 27.5%, mean p99 fell
+24.5% and reads over 100 ms fell from 77 to 34. Average HTTP time
+also fell about 9%, limiting attribution. Summed read waits can
+overlap. They do not measure the user's wall-clock loading time.
+Mean CPU rose 2.45 s and process reads rose 16.41 MiB. The extra
+process reads were in the mount worker. More returned bytes lacked a worker event
+and the native recent-data hit volume was similar. Exact file-level
+attribution remains open. Check both costs on ref1 before release.
+
+#### Quality and failure checks
+
+R12c completed 34,965 reads across smoke and three loading runs,
+including the instrumented one. No read or scenery errors, reported
+substitutions or reads over one second occurred. Of these reads, 2,072
+had worker labels of real imagery. Worker labels do not cover the
+entire native path. All 1,216 saved full-detail rows passed source
+and SHA-256 checks. Each loading pair had 20,544 comparable rows and
+levels with identical coverage. T3 and T5 matched everywhere. T4
+differed only at level 2 of `115696_58080_z18`. The two hashes occur
+in earlier builds. Logs show the known variation between storing levels
+1 and 2 together and storing them separately. No rendered flight was
+checked.
+
+All 123 injected native recovery cases passed again. Under three
+concurrent forced timeouts, three temporary substitutes remained
+stable within their open. The next open returned the exact clean
+bytes. The stalled coarse image was recovered via the second broker.
+All 373 focused tests passed on Windows and all 373 passed on Linux
+with the native library rebuilt. The full Windows suite ran 198 files,
+with 3,714 passed, 45 skipped, 73 failed and 18 errors. Every failure
+and error name also occurred on R12b. The intermittent omitted-level
+rebuild test passed. The two legacy import errors remain outside the
+static known list. The collector log lines with process IDs are not
+test names.
+
+#### Can level 2 be prepared earlier?
+
+Both T3 runs had the same 22 transitions at offset 41,943,040. Three
+were ready. Seven had background work under way and twelve had not
+started in the focused plan. The idle pass had already created an
+8-by-8 image grid for each of the 22 textures at least 50 s earlier.
+A grid alone cannot prove its JPEGs are still resident. The first
+requested data row needs eight source images and occupies 256 KiB
+in BC1. Holding one row per early grid would cost 42.5 MiB for 170
+grids, excluding scratch space and input images.
+
+The scheduled open preceded the target read by at least 159 ms for
+each of the 22 transitions. Simulate one build per unique warmed partial texture
+on a native open after the first fine read. Sample native notes every
+100 ms in ten phases, discard opens already released unread and assume
+all inputs are available, a 25 ms build and one second of retention.
+These are opportunity estimates. A real worker can have longer queues,
+missing images or memory pressure.
+
+| Row capacity | BC1 payload | Speculative builds | Of 19 unready target reads potentially covered |
+|---:|---:|---:|---:|
+| 4 | 1 MiB | 49–50 | 4–7 |
+| 8 | 2 MiB | 86–87 | 10–12 |
+| 16 | 4 MiB | 123–125 | 16–17 |
+| 24 | 6 MiB | 133 | 19 |
+
+**Defer earlier preparation.** Even the optimistic 24-row case builds
+133 rows for 19 target reads. Some rows could serve other requests.
+The extra work could divert build capacity from other tiles. If the remaining first-row wait warrants another trial,
+use only ready exact source images, a bounded allocation within the
+existing memory budget and cancellation under pressure. Measure extra
+CPU, process reads, retained memory and source coverage before adoption.
+
+Local evidence in `p20` includes `r12b-loading-breakdown.csv`,
+`switch20/sitecustomize.py`, `candidate20.log`, `valid-c.jsonl`,
+`promote20.py`, `metrics-c.csv`, `compare-c.txt`, `verify_r12c.txt`,
+`variants-c.py`, `level2-lead.csv`, `head-opportunities.txt`,
+`nativec.log`, `stallc.log` and `basec.log`.
 
 ## Feasibility
 

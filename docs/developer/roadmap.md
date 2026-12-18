@@ -48,7 +48,9 @@ back-to-back flight tests. R11 is accepted for release preparation.
 The three ref1 runs later exposed repeated waits and quality misses.
 Updated 2026-12-18. R12b passed controlled recovery and staging checks.
 Smoke, three loading pairs and two pairs per affected segment finished.
-Full-flight retention, quality and performance remain open. See the
+R12c reduced the time spent changing download priorities and completed
+smoke and three short loading pairs. Full-flight retention, quality
+and performance remain open. See the
 [3.6.0 technical debt register](3.6.0-technical-debt.md).
 
 This file holds the order and the state of the work, nothing else. Each
@@ -64,7 +66,7 @@ changes state, change it here and in its plan's status line.
 | [hybrid-read-path-plan.md](hybrid-read-path-plan.md) | What a ready texture costs to serve | closed 2026-11-25 |
 | [ready-share-plan.md](ready-share-plan.md) | Is what was built still there next time | flown 2026-12-01: K1, K3, K5 and the budget pass; R14 found 2026-12-02 and K6 decided: the native open is built (step 1c) and flown 2026-12-07, which closes K2; step 1b done 2026-12-02. K4 reopened 2026-12-04 on ref1's warm replays (R17: the open refused partial entries that held the level read), fixed, and closed 2026-12-05 in step 2a. R18 (dark distant textures: `smooth` gave a new texture's base level no wait) found and fixed 2026-12-05 on branch `fix/r18-coarse-missing-color`: confirmed on a replay, merged and flown 2026-12-07. R19 (the memory cleanup stopped all of Python) found on that flight, fixed the same day, replayed 2026-12-08; Python's own full collections are left |
 | [prediction-plan.md](prediction-plan.md) | What is built ahead, and when | proposal; P0's tools built 2026-12-02; ref1 flown 2026-12-04: ready in flight 10 % cold, 100 % warm (2026-12-05); Gate 0 final 2026-12-06: it passes on flight A, ref1 and the slow flight heli1 (patched prefetcher 97.6 to 99.97 % cold at this PC's line), so P2 and P4 are skipped; P1 and PF built 2026-12-06 (the code's rule in the simulator: 97.8 to 100 %) and replayed cold on ref1 and heli1 (exit met, decided 2026-12-06), flown 2026-12-07 with the same numbers. Next: P3 (step 6): design decided and stage 6a built 2026-12-09 ("P3 design"), replayed cold the same day (levels 1 to 3 ready, level 4 not; four fixes followed), also against OrthoStreamXP; next replay later in the week |
-| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R11 completed the three-way comparison. R12b passed short checks. Cold ref1 is pending review |
+| [orthostreamxp-gap-plan.md](orthostreamxp-gap-plan.md) | How 3.6.0 gets ahead of OrthoStreamXP on every row | R11 completed the three-way comparison. R12c completed short checks after a queue change. Cold ref1 is pending review |
 | [in-place-texture-plan.md](in-place-texture-plan.md) | How a texture is stored and served | proposal, not started; T1 and T2 (steps 4 and 5) in 3.6.0, for the writes against OrthoStreamXP (decided 2026-12-09); gates read on ref1 and on heli1 (2026-12-06): R closed on both, M open on both (cold flights only), W open on ref1 and closed on heli1; on the replays with the new prefetcher W is closed on both (0.87 and 0.66 GB an hour) |
 
 ## The sequence
@@ -609,6 +611,15 @@ errors, reported substitutions or reads over a second in 42,915 reads.
 The ordinary runs did not exhaust retries. Loading wait and p99 were
 higher on average. A brief native build peak occurred on both versions.
 
+*R12c, 2026-12-18.* [Tracing the switch from cached to live reads](orthostreamxp-gap-plan.md#r12c-cache-to-live-investigation-on-2026-12-18)
+found a queue-wide priority update on the read path. R12c limits the
+update to the tile's outstanding downloads. The instrumented pair
+reduced that work from 1,482 to 61 ms. Overall p99 rose in that pair.
+Both ordinary pairs improved wait and p99 with faster HTTP responses.
+Mean CPU rose 2.45 s and process reads rose 16.41 MiB. The 1,216
+saved full-detail rows and 123 controlled recovery cases passed.
+Leave speculative first-row preparation out of the trial.
+
 ## Next action
 
 *2026-12-18.* [Draft PR 544](https://github.com/ProgrammingDinosaur/autoortho4xplane/pull/544)
@@ -617,15 +628,15 @@ showed 79% less summed wait on R11 than 3.5.0, but 31 reads over a
 second vs zero. R11 trailed 2.2.1 on median RAM and process reads.
 **Use ref1 only** for this release comparison. Skip heli1 on both sides.
 
-1. **Review the [R12b results](orthostreamxp-gap-plan.md#r12b-short-validation-on-2026-12-18)
+1. **Review the [R12c results](orthostreamxp-gap-plan.md#r12c-cache-to-live-investigation-on-2026-12-18)
    before the next long run.** The fixes and tests are local. Keep the
    32 MiB profile for a like-for-like trial. The controlled savings
    cannot be applied directly to a flight.
 2. **Run cold ref1 when approved.** Check repeated stalls and missing
    rows, especially around open 99272. Measure retained buffers at
    landing, median and peak RAM, staged reads and extra requests.
-   Recheck the 115–135 s loading burst, native coverage, threads and
-   page faults. Reopen development for sustained growth, pressure,
+   Recheck loading CPU and I/O, the 115–135 s burst, native coverage,
+   threads and page faults. Reopen development for sustained growth, pressure,
    repeatable stalls or loss of detail.
 3. **Confirm shipped behavior.** Review the test switches against
    fresh and upgraded defaults. Repeat smoke after changes. Confirm
