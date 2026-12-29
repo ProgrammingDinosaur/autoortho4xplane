@@ -181,7 +181,8 @@ def demand():
 
 def put(d, key, sharp=True):
     cell = Cell.of(key)
-    model = replace(row(key), level=18) if cell.level == 16 else row(key, sharp)
+    # Whole areas make no claim about their quarters here. See the tests of the gaps.
+    model = replace(row(key), level=18, quarters=0) if cell.level == 16 else row(key, sharp)
     d.ready[key] = model
     d.validated.add(key)
     d.fitted.add(CELL.ident)
@@ -402,10 +403,9 @@ def test_split_preserves_what_the_parent_actually_drew(demand, empty):
     # One last building outside the airport must survive the exchange.
     parent = CELL.ident
     pick = demand.picks[parent]
-    result = builder.Outcome(Job(1, pick, 18, 1024, FLAT), demand.ready[parent])
-    if empty is not None:  # A reused model may have no record of its footprint.
-        result.occupied = 0b0011 if empty else 0b0111
-    demand.complete(result)
+    # A model without a note counts as full.
+    model = replace(demand.ready[parent], quarters={None: 0b1111, False: 0b0111, True: 0b0011}[empty])
+    demand.complete(builder.Outcome(Job(1, pick, 18, 1024, FLAT), model))
     a, b, c, d = below(parent)
     put(demand, a)
     put(demand, b)
@@ -447,6 +447,33 @@ def test_occupied_quarters_follow_the_final_cut():
     airport = shapely.box(-1000., -1000., 1000., 0.)
     model = scenery.convert(CELL, boxes(CELL, 18), FLAT, 512, protected=airport, synthetic=True)
     assert model.occupied == 0b0011
+
+
+@pytest.mark.parametrize("source", ["built", "workspace", "reused"])
+def test_a_model_from_the_disk_still_gets_its_sharper_quarters(demand, tmp_path, source):
+    """Rio's coast stayed at level 18 for two minutes on a second visit, with the finished quarters on the disk."""
+    import shapely
+    from autoortho.photogrammetry import store
+    from autoortho.photogrammetry.protocol import State
+
+    shore = shapely.box(-1000., -1000., 1000., 0.)
+    model = scenery.convert(CELL, boxes(CELL, 18), FLAT, 512, protected=shore, synthetic=True)
+    parent = CELL.ident
+    with store.Store(tmp_path, 8 << 20, free_space=0) as workspace:
+        workspace.reconcile(State(0, 1, 1, {}, {}, {}))
+        saved = workspace.write(CELL, parent, 18, model, "shore", {"grid": [0]*9})
+        if source == "workspace":
+            saved = store._read(workspace.folder(saved.asset), saved.asset).row
+        elif source == "reused":
+            saved = workspace.write(CELL, parent, 18, model, "shore", {"grid": [0]*9})
+    assert saved.quarters == 0b0011
+    demand.complete(builder.Outcome(Job(1, demand.picks[parent], 18, 1024, FLAT), saved, reused=source != "built"))
+    a, b, c, d = below(parent)
+    put(demand, a)
+    put(demand, b)
+    demand.failure(c, 18, "Nothing", 1.)
+    demand.failure(d, 18, "Nothing", 1.)
+    assert shown(demand, {parent}) == {a, b}
 
 
 def test_parent_leaves_with_the_last_quarter_and_never_earlier(demand):

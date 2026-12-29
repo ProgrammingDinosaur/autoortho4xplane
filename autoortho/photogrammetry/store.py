@@ -537,6 +537,8 @@ class Store:
                       texture=len(result.dds)+len(lit), geometry=len(result.obj), triangles=result.triangles)
         if getattr(result, "town_faces", 0):
             fields["town_faces"] = result.town_faces
+        if getattr(result, "occupied", 15) != 15:
+            fields["quarters"] = result.occupied
         info = {"version": VERSION, "row": fields, "context": context, "inputs": details,
                 "obj": _digest(result.obj), "dds": _digest(result.dds)}
         if lit:

@@ -151,7 +151,6 @@ class Demand:
         self.coming = 0., 0.  # Metres in which land is about to get close models or quarters.
         self.dull = set()     # Quarters without a sharper source.
         self.void = set()     # Quarters with nothing to show.
-        self.occupied = {}    # Quarter masks of converted parents.
         self.bare = set()     # Areas whose coarse model is nothing but terrain.
         self.crowded = set()  # Areas whose quarters did not fit.
         self.fitted = set()   # Areas whose close model gave its ground fit.
@@ -218,7 +217,6 @@ class Demand:
         self.ample = True
         self.age.clear()
         self.empty.clear()
-        self.occupied.clear()
         self.parts, self.wanted = {}, {}
         self.held.clear()
         self.split = detail.Plan()
@@ -465,7 +463,7 @@ class Demand:
         for key in self.void:
             area = above(key)[0]
             row = self.ready.get(area)
-            if row and self.occupied.get(row.asset, 0) & (1 << (key >> 32 & 3)):
+            if row and row.level >= 18 and row.quarters & (1 << (key >> 32 & 3)):
                 yield area
 
     def _split(self, view, options, picks):
@@ -1358,7 +1356,6 @@ class Demand:
                 lost, _ = self.coarse_samples.popitem(last=False)
                 self.wall_views.pop(lost, None)
         elif row.level >= 18:
-            self.occupied[row.asset] = outcome.occupied
             self.regroup = self.regroup or self.splitting
             if row.key >> 32 == 0:
                 self.fitted.add(row.key)
@@ -1519,9 +1516,6 @@ class Demand:
         while True:
             result, short = self._rows(graphics, active, records, keep)
             if not short:
-                if len(self.occupied) > len(result):
-                    there = {row.asset for row in result.values()}
-                    self.occupied = {k: v for k, v in self.occupied.items() if k in there}
                 return result
             # Keep a complete area instead of a subset of its children.
             for area in short:

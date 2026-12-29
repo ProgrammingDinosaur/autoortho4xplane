@@ -29,7 +29,7 @@ from .zone import GROW, ZONED
 
 
 log = logging.getLogger(__name__)
-CONVERSION_VERSION = 13  # Keep the bases of waterfront walls and remove cut hillside scraps.
+CONVERSION_VERSION = 14  # Saved models know which of their quarters have geometry.
 COARSE_RESERVATION = 6*MiB
 MAX_SIDES = 24  # Coarse models under way next to one detailed job.
 PASSED_S = 4.  # For so long, models that are complete may go before an older one.
@@ -213,7 +213,6 @@ class Outcome:
     checked_level: int = 0
     recovered: bool = False
     sight: object = None
-    occupied: int = 15  # Assume full coverage when reusing an older model.
     identity: object = None
     receipt: object = None
     cache_entry: object = None
@@ -1185,7 +1184,6 @@ class Builder:
         del parts
         outcome.convert_s = time.monotonic()-start
         outcome.sight = result.sight
-        outcome.occupied = result.occupied
         outcome.fit_error_m = result.residual
         outcome.raw_error_m = result.raw_residual
         outcome.removed = result.removed

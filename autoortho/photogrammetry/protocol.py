@@ -50,6 +50,7 @@ class Row:
     geometry: int  # Bytes on the graphics card, see drawn(). The text file is twice as large.
     triangles: int
     town_faces: int = field(default=0, compare=False)  # Scheduling hint in the manifest only.
+    quarters: int = field(default=15, compare=False)  # Those with geometry, one bit each. In the manifest only.
     MOST: ClassVar = 4 << 20, 48 << 20, 240_000  # Texture and geometry in bytes, triangles
 
     @property
