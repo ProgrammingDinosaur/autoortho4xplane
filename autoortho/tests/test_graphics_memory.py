@@ -115,6 +115,7 @@ def test_a_pc_without_a_reading_is_asked_once(monkeypatch):
     monkeypatch.setattr(graphics_memory, "_last", (-float("inf"), None))
     monkeypatch.setattr(graphics_memory, "_Windows", source)
     monkeypatch.setattr(graphics_memory, "_Linux", source)
+    monkeypatch.setattr(graphics_memory, "_Mac", source)
     assert [graphics_memory.read(now) for now in (10., 20., 30.)] == [None]*3 and len(calls) == 1
 
 
