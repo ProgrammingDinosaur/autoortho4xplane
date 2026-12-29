@@ -327,7 +327,9 @@ def test_mixed_object_reaches_the_compiled_plugin(tmp_path, monkeypatch, level, 
                 break
             time.sleep(.01)
         expected = int(level == 19)
-        assert status["active_refined"] == expected and status["first_level18_s"] > 0, status
+        # As text. pytest shortens a dictionary, and this one tells what it waits for.
+        assert status["active_refined"] == expected and status["first_level18_s"] > 0, repr(
+            (s.governor.state, s.governor.level, s.guard, s.gate.needed(), status))
         assert not status["errors"] and not status["load_failures"]
         assert host.stats["instances"] == 1 and not host.stats["errors"]
         if reduced:

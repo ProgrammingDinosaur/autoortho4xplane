@@ -413,6 +413,32 @@ def test_streaming_start_registers_the_layer_below_the_airports(xp):
     assert len(list((xp/"Output"/pack.BACKUPS).iterdir())) == 1
 
 
+def test_paris_bare_blocks_keep_only_local_objects_and_facades(xp, monkeypatch):
+    paris = (48, 2)
+    grids = [grid({**block(Cell.at(48.86, 2.30), 1, 1), **block(MMMX)})]
+    path = folder(xp)/dsf.relative(paris)
+    other = folder(xp)/dsf.relative((19, -100))
+    with monkeypatch.context() as patch:
+        patch.setattr(layer.landmarks, "reservations", lambda root, raw: {})
+        layer.arm(xp, True, grids=grids, hide_roads=True)
+        original = other.read_bytes()
+        whole = boxes(path)
+        assert whole == boxes(path, "fac") == boxes(path, "for") == boxes(path, "net")
+
+    # Same map and options. The changed reservations must invalidate the old layer.
+    layer.arm(xp, True, grids=grids, hide_roads=True)
+    assert other.read_bytes() == original
+    assert boxes(path, "for") == boxes(path, "net") == whole
+    (w, s, e, n), = whole
+    assert set(boxes(path)) == set(boxes(path, "fac")) == {
+        (w, s, e, 48.85887),
+        (w, 48.85887, 2.29893, 48.85952),
+        (w, 48.85952, 2.29760, 48.86033),
+        (2.30068, 48.85887, e, 48.86033),
+        (w, 48.86033, e, n),
+    }
+
+
 def test_roads_follow_the_same_coverage_and_only_change_on_restart(xp, monkeypatch):
     # Two separated strips crossing a tile edge. Never bridge the unmapped gap.
     corner = Cell.at(18.9999, -98.0001)

@@ -313,7 +313,9 @@ static float protect_view(float elapsed, float since_loop, int counter, void *co
         XPLMWorldToLocal(XPLMGetDatad(lat_ref),XPLMGetDatad(lon_ref),
                          XPLMGetDatad(elevation_ref),&x,&y,&z);
         use=isfinite(x+y+z) &&
-            front_view(&view,c.x,c.y,c.z,c.heading,c.pitch,c.roll,fov,c.zoom,width,height,30.) &&
+            /* 15 degrees cover the 12 a camera can turn in the longest
+               frame that still counts as steady (60 a second, .2 s). */
+            front_view(&view,c.x,c.y,c.z,c.heading,c.pitch,c.roll,fov,c.zoom,width,height,15.) &&
             front_view(&light,c.x,c.y,c.z,c.heading,c.pitch,c.roll,fov,c.zoom,width,height,8.) &&
             front_sun(&sun,&light,XPLMGetDataf(optics[SUN_YAW]),XPLMGetDataf(optics[SUN_UP]));
     }

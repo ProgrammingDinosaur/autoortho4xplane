@@ -12,6 +12,11 @@ from autoortho.photogrammetry.geo import Cell, axes
 HEAD = b"I\r\n1000 Version\r\nSCENERY\r\n\r\nSCENERY_PACK *GLOBAL_AIRPORTS*\r\n"
 LONDON = 51, -1
 PARIS = 48, 2
+RIO = -23, -44
+ANCHOR = -22.951658942, -43.211765660
+TOP = "AutoOrtho Photo Landmark Exclusions"
+ENTRY = f"SCENERY_PACK Custom Scenery/{TOP}/\r\n".encode()
+STOCK = b"SCENERY_PACK Custom Scenery/X-Plane Landmarks - Rio De Janeiro/\r\n"
 BRIDGE = 51.505496586, -.075345712
 EIFFEL = 48.858267529, 2.294475280
 
@@ -86,7 +91,10 @@ def test_inventory_includes_every_stock_pack_and_valid_outline():
         assert len(bytes.fromhex(digest)) == 32
         for a, b, resource, action, parts in entries:
             assert south <= a < south+1 and west <= b < west+1
-            assert action in {"cut", "keep", "eiffel"}
+            if (south, west) == RIO:
+                assert action == "hide"
+            else:
+                assert action in {"cut", "keep", "eiffel"}
             assert resource.startswith(("objects/", "lib/")) and ".." not in resource
             objects.add(resource)
             counts[grid.lookup(Cell.at(a, b), grid.as_of)] += 1
@@ -244,6 +252,18 @@ def test_no_double_removal_when_the_running_layer_predates_the_pack(tmp_path, mo
     assert context(tmp_path, BRIDGE)[2] is not None
 
 
+def test_paris_blocks_and_lower_tower_keep_separate_exclusion_kinds(tmp_path, monkeypatch):
+    from autoortho.tests.test_photogrammetry_layer import boxes, folder, inside
+    layer, _, _, maps = layer_setup(tmp_path, PARIS, monkeypatch, lower=True)
+    layer.arm(tmp_path, True, grids=maps(EIFFEL))
+    path = folder(tmp_path)/building_dsf.relative(PARIS)
+    assert not inside(EIFFEL, boxes(path))
+    assert inside(EIFFEL, boxes(path, "fac"))
+    for kind in ("obj", "fac"):
+        assert not inside((48.8598, 2.2995), boxes(path, kind))
+        assert inside((48.8575, 2.2995), boxes(path, kind))
+
+
 def test_lower_hangar_keeps_each_corner_only_for_facades(tmp_path, monkeypatch):
     from autoortho.tests.test_photogrammetry_layer import boxes, folder, inside
     vegas = 36, -116
@@ -257,3 +277,211 @@ def test_lower_hangar_keeps_each_corner_only_for_facades(tmp_path, monkeypatch):
         assert inside(at, boxes(path, "obj"))
     assert inside((36.1100, -115.1740), rects)
     assert context(tmp_path, pt)[2] is not None
+
+
+def test_rio_excludes_the_shared_anchor_only_while_streaming(tmp_path, monkeypatch):
+    from autoortho.tests.test_photogrammetry_layer import boxes, inside, props
+
+    layer, ini, source, maps = layer_setup(tmp_path, RIO, monkeypatch)
+    install_pack(tmp_path, PARIS, monkeypatch)
+    # Stock packs above Global Airports, plus a comment and an unrelated disabled line.
+    original = (b"\xef\xbb\xbf"+ini.read_bytes().replace(HEAD, HEAD.split(b"SCENERY_PACK")[0])
+                .replace(STOCK, b"# my order\r\n"+STOCK)
+                + b"SCENERY_PACK *GLOBAL_AIRPORTS*\r\nSCENERY_PACK_DISABLED Custom Scenery/Other/\r\n")
+    ini.write_bytes(original)
+    top = ini.parent/TOP
+    path = top/building_dsf.relative(RIO)
+    grids = maps(ANCHOR)
+    _, before, cut = context(tmp_path, ANCHOR)
+    assert cut is not None
+    paris = context(tmp_path, EIFFEL)[2]
+    assert layer.arm(tmp_path, True, grids=grids).active
+    order = ini.read_bytes()
+    assert order.count(ENTRY) == 1 and ENTRY+STOCK in order
+    assert list(top.rglob("*.dsf")) == [path]
+    assert [k for k, _ in props(path) if k.startswith("sim/exclude_")] == ["sim/exclude_obj"]
+    (w, s, e, n), = boxes(path)
+    x, z = axes(ANCHOR[0])
+    assert (e-w)*x == pytest.approx(60, abs=.01) and (n-s)*z == pytest.approx(60, abs=.01)
+    assert inside(ANCHOR, boxes(path))
+    assert source.read_bytes() == b"fixture"
+    _, after, mask = context(tmp_path, ANCHOR)
+    assert mask is None and before != after
+    assert paris.equals(context(tmp_path, EIFFEL)[2])
+    stamp = path.stat().st_mtime_ns, ini.stat().st_mtime_ns
+    assert layer.withdraw(tmp_path) and (top/layer.OFF).is_dir()
+    assert context(tmp_path, ANCHOR)[1] == before
+    assert not layer.arm(tmp_path, True, active=False, grids=grids).active
+    assert not path.exists()
+    layer.arm(tmp_path, True, grids=grids)
+    assert stamp == (path.stat().st_mtime_ns, ini.stat().st_mtime_ns)
+    assert ini.read_bytes() == order
+    assert layer.arm(tmp_path, False) is None
+    assert ini.read_bytes() == original and not top.exists()
+    assert context(tmp_path, ANCHOR)[1] == before
+
+
+@pytest.mark.parametrize("reason", ["disabled", "missing", "changed", "unmapped", "roads"])
+def test_rio_removes_stale_exclusions(tmp_path, monkeypatch, reason):
+    layer, ini, source, maps = layer_setup(tmp_path, RIO, monkeypatch)
+    grids = maps(ANCHOR)
+    layer.arm(tmp_path, True, grids=grids)
+    assert ENTRY in ini.read_bytes()
+    if reason == "disabled":
+        ini.write_bytes(ini.read_bytes().replace(STOCK, STOCK.replace(b"PACK ", b"PACK_DISABLED ")))
+    elif reason == "missing":
+        source.unlink()
+    elif reason == "changed":
+        source.write_bytes(b"unknown placements")
+    elif reason == "unmapped":
+        grids = maps(EIFFEL)
+    roads = reason == "roads"
+    assert layer.arm(tmp_path, True, grids=grids, auto_buildings=not roads, hide_roads=roads).active
+    assert ENTRY not in ini.read_bytes() and not (ini.parent/TOP).exists()
+    assert (context(tmp_path, ANCHOR)[2] is not None) == (reason in ("roads", "unmapped"))
+
+
+def test_rio_running_and_foreign_folder_keep_the_original_cut(tmp_path, monkeypatch):
+    from autoortho.photogrammetry import install
+
+    layer, ini, _, maps = layer_setup(tmp_path, RIO, monkeypatch)
+    original = ini.read_bytes()
+    top = ini.parent/TOP
+    grids = maps(ANCHOR)
+    monkeypatch.setattr(install, "_running", lambda: True)
+    with pytest.raises(install.SetupError, match="before X-Plane"):
+        layer.arm(tmp_path, True, grids=grids)
+    assert not top.exists() and ini.read_bytes() == original
+    assert context(tmp_path, ANCHOR)[2] is not None
+    monkeypatch.setattr(install, "_running", lambda: False)
+    top.mkdir()
+    foreign = top/"mine"
+    foreign.write_bytes(b"untouched")
+    assert layer.arm(tmp_path, True, grids=grids).active
+    assert ENTRY not in ini.read_bytes() and list(top.iterdir()) == [foreign]
+    assert context(tmp_path, ANCHOR)[2] is not None
+    layer.arm(tmp_path, False)
+    assert ini.read_bytes() == original and foreign.read_bytes() == b"untouched"
+    # An identically named pack and order line alone do not prove ownership.
+    (top/layer.NAV).mkdir()
+    ini.write_bytes(original+ENTRY)
+    layer.arm(tmp_path, True, grids=grids)
+    layer.arm(tmp_path, False)
+    assert ini.read_bytes() == original+ENTRY and (top/layer.NAV).is_dir()
+
+
+def test_rio_recovers_and_uninstalls_even_with_only_the_upper_folder(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    from autoortho.autoortho import AOMount
+    from autoortho.photogrammetry import building_pack, install
+    from autoortho.tests.test_photogrammetry_platforms import _image
+
+    layer, ini, _, maps = layer_setup(tmp_path, RIO, monkeypatch)
+    original = ini.read_bytes()
+    (tmp_path/"Resources/plugins").mkdir(parents=True)
+    exe = tmp_path/install.EXECUTABLE
+    exe.parent.mkdir(exist_ok=True, parents=True)
+    exe.touch()
+    source = tmp_path/"local.xpl"
+    source.write_bytes(_image(sys.platform))
+    monkeypatch.setenv("AO_PHOTO_PLUGIN", str(source))
+    install.change(tmp_path)
+    layer.arm(tmp_path, True, grids=maps(ANCHOR))
+    top = ini.parent/TOP
+    (ini.parent/building_pack.NAME).rename(tmp_path/"Output"/"saved")
+    ini.write_bytes(ini.read_bytes().replace(b"SCENERY_PACK "+building_pack.ENTRY.encode()+b"\r\n", b""))
+    assert (top/layer.NAV).is_dir()
+    mount = NS(cfg=NS(paths=NS(xplane_path=str(tmp_path))))
+    AOMount._prepare_photogrammetry(mount, recover=True)
+    assert (top/layer.OFF).is_dir()
+    install.change(tmp_path, remove=True)
+    assert not top.exists() and ini.read_bytes() == original
+    assert install.status(tmp_path) == "missing"
+
+
+def test_rio_respects_order_and_a_running_simulator(tmp_path, monkeypatch):
+    from autoortho.photogrammetry import install
+
+    layer, ini, _, maps = layer_setup(tmp_path, RIO, monkeypatch, lower=True)
+    grids = maps(ANCHOR)
+    layer.arm(tmp_path, True, grids=grids)
+    before = ini.read_bytes()
+    assert ENTRY+STOCK in before and context(tmp_path, ANCHOR)[2] is None
+    monkeypatch.setattr(install, "_running", lambda: True)
+    assert not layer.withdraw(tmp_path)
+    assert layer.arm(tmp_path, False).active and ini.read_bytes() == before
+    assert (ini.parent/TOP/layer.NAV).is_dir()
+    monkeypatch.setattr(install, "_running", lambda: False)
+    ini.write_bytes(before.replace(ENTRY+STOCK, STOCK+ENTRY))
+    assert context(tmp_path, ANCHOR)[2] is not None
+    layer.arm(tmp_path, True, grids=grids)
+    assert ini.read_bytes() == before
+    disabled = before.replace(ENTRY, ENTRY.replace(b"PACK ", b"PACK_DISABLED "))
+    ini.write_bytes(disabled)
+    layer.arm(tmp_path, True, grids=grids)
+    assert ini.read_bytes() == disabled and (ini.parent/TOP/layer.OFF).is_dir()
+    assert context(tmp_path, ANCHOR)[2] is not None
+
+
+@pytest.mark.parametrize("edit", ["extra", "tile", "marker"])
+def test_rio_edited_layer_stays_intact_and_cannot_suppress_the_cut(tmp_path, monkeypatch, edit):
+    layer, ini, _, maps = layer_setup(tmp_path, RIO, monkeypatch)
+    grids = maps(ANCHOR)
+    layer.arm(tmp_path, True, grids=grids)
+    top = ini.parent/TOP
+    before = ini.read_bytes()
+    item = {"extra": top/"mine", "tile": top/building_dsf.relative(RIO), "marker": top/layer.MARKER}[edit]
+    data = b"x"*item.stat().st_size if edit == "tile" else b"personal"
+    item.write_bytes(data)
+    assert context(tmp_path, ANCHOR)[2] is not None
+    layer.arm(tmp_path, True, grids=grids)
+    assert ini.read_bytes() == before.replace(ENTRY, ENTRY.replace(b"PACK ", b"PACK_DISABLED "))
+    assert item.read_bytes() == data and context(tmp_path, ANCHOR)[2] is not None
+    layer.arm(tmp_path, False)
+    assert item.read_bytes() == data
+
+
+def test_rio_locked_folder_disables_only_its_own_line(tmp_path, monkeypatch):
+    from autoortho.tests.test_photogrammetry_layer import folder
+
+    layer, ini, _, maps = layer_setup(tmp_path, RIO, monkeypatch)
+    layer.arm(tmp_path, True, grids=maps(ANCHOR))
+    order = ini.read_bytes()
+    switch = layer._switch
+
+    def locked(path, nav, active):
+        if path.name == TOP:
+            raise PermissionError("in use")
+        return switch(path, nav, active)
+
+    monkeypatch.setattr(layer, "_switch", locked)
+    assert layer.withdraw(tmp_path)
+    assert (folder(tmp_path)/layer.OFF).is_dir()
+    assert ini.read_bytes() == order.replace(ENTRY, ENTRY.replace(b"PACK ", b"PACK_DISABLED "))
+    assert context(tmp_path, ANCHOR)[2] is not None
+
+
+def test_rio_failed_install_and_failed_refresh_keep_the_cut(tmp_path, monkeypatch):
+    from autoortho.photogrammetry import install
+
+    layer, ini, _, maps = layer_setup(tmp_path, RIO, monkeypatch)
+    grids = maps(ANCHOR)
+    overlay = layer.overlay
+
+    def fail(*args):
+        if args[-1] == ("obj",):
+            raise OSError("disk full")
+        return overlay(*args)
+
+    monkeypatch.setattr(layer, "overlay", fail)
+    assert layer.arm(tmp_path, True, grids=grids).active
+    assert ENTRY not in ini.read_bytes() and context(tmp_path, ANCHOR)[2] is not None
+    monkeypatch.setattr(layer, "overlay", overlay)
+    layer.arm(tmp_path, True, grids=grids)
+    assert context(tmp_path, ANCHOR)[2] is None
+    with pytest.raises(install.SetupError, match="coverage"):
+        layer.arm(tmp_path, True, grids=[])
+    assert (ini.parent/TOP/layer.OFF).is_dir()
+    assert context(tmp_path, ANCHOR)[2] is not None

@@ -8,10 +8,20 @@ the projected structures, simplified on a 2 m grid. No meshes or textures.
 Library hangars and the two Vegas replicas use estimated rectangles.
 
 Keep retains a detail without a separate cut. Cut also clears the model's
-footprint in the streamed mesh. The two Eiffel placements share one choice.
+footprint in the streamed mesh. Hide excludes the stock object from above,
+using any rings for a fallback cut. The two Eiffel placements share one choice.
 """
 
 EIFFEL = "cut"  # The pilot chose X-Plane's tower. "photo" keeps the scan, "both" shows them together.
+
+# West, south, east, north. Inset from the edges of the flat blocks east
+# of the Eiffel Tower. Keep lower scenery here without cutting the mesh.
+BARE_BLOCKS = {
+    (48, 2): (
+        (2.29760, 48.85952, 2.30068, 48.86033),
+        (2.29893, 48.85887, 2.30068, 48.85952),
+    ),
+}
 
 TILES = {
     (-34, 151): ("Sydney",
@@ -28,9 +38,9 @@ TILES = {
     )),
     (-23, -44): ("Rio De Janeiro",
         "e766cdf5ad078a97077108aeb85a9f06f245a3bf0dace7703e3a080b4457679c", (
-        (-22.951658942, -43.211765660, "objects/Corcovado.obj", "keep", ()),
-        (-22.951658942, -43.211765660, "objects/Corcovado_Trees.obj", "keep", ()),
-        (-22.951658942, -43.211765660, "objects/Christ_The_Redeemer.obj", "cut",
+        (-22.951658942, -43.211765660, "objects/Corcovado.obj", "hide", ()),
+        (-22.951658942, -43.211765660, "objects/Corcovado_Trees.obj", "hide", ()),
+        (-22.951658942, -43.211765660, "objects/Christ_The_Redeemer.obj", "hide",
             (((-99, -15, -114, 7, -114, 23, -104, 32, -88, 37, -80, 25, -62, 35, -46, 30, -38, 16, -26, 18, -14,
             7, -2, 10, 30, 0, -30, -22, -53, -9, -62, -17, -92, -19),),)),
     )),

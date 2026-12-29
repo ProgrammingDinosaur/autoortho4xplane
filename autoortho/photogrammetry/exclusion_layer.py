@@ -6,7 +6,8 @@ and never needs a scenery reload. It holds rectangles and nothing else.
 X-Plane applies them to the packs below it, so every airport above the layer
 keeps its buildings.
 
-One scenery_packs.ini entry, one folder. Both change only with X-Plane closed.
+A separate object-only layer sits above selected stock landmarks. Both
+layers and the scenery order change only with X-Plane closed.
 """
 from collections import defaultdict
 from contextlib import nullcontext
@@ -21,17 +22,19 @@ import time
 
 import numpy as np
 
-from . import BUILDING_LAYER as NAME, building_dsf as dsf, building_pack as pack, install, landmarks
+from . import BUILDING_LAYER as NAME, LANDMARK_LAYER, building_dsf as dsf, building_pack as pack, install, landmarks
 from .cache_paths import checked_file, lock_file, read_file
-from .geo import NROWS, STEP, axes, cell_width
+from .geo import Cell, NROWS, STEP, axes, cell_width
 from .install import SetupError, plain
 from .protocol import atomic
-from .surface_index import HEADER, START, Region, SurfaceIndex
+from .surface_index import HEADER, START, Region, SurfaceIndex, priority
 
 log = logging.getLogger(__name__)
 
 FORMAT = 3
 OWNER = pack.OWNER
+LANDMARK_OWNER = install.OWNER + ".landmarks"
+LANDMARK_ENTRY = f"Custom Scenery/{LANDMARK_LAYER}/"
 MARKER = pack.MARKER
 NAV = "Earth nav data"
 # Without streaming there are no models. The same folder under a name that
@@ -206,9 +209,10 @@ def _digest(tiles):
     return hashlib.sha256(b"".join(sorted(tiles))).hexdigest()
 
 
-def _inspect(folder):
+def _inspect(folder, owner=OWNER):
     """The marker and nav folder of a complete layer of ours. Refuse anything else."""
-    error = SetupError("Modified or unrecognized building layer. Left untouched.")
+    kind = "landmark" if owner == LANDMARK_OWNER else "building"
+    error = SetupError(f"Modified or unrecognized {kind} layer. Left untouched.")
     plain(folder)
     marker = folder/MARKER
     plain(marker, directory=False)
@@ -218,9 +222,12 @@ def _inspect(folder):
         info = json.loads(marker.read_bytes())
     except ValueError:
         raise error from None
-    if type(info) is not dict or info.get("owner") != OWNER or info.get("version") != FORMAT:
+    if type(info) is not dict or info.get("owner") != owner or info.get("version") != FORMAT:
         raise error
-    if "kinds" in info and info["kinds"] not in (["net"], [*KINDS, "net"]):
+    if owner == LANDMARK_OWNER:
+        if info.get("kinds") != ["obj"] or "sha256" not in info:
+            raise error
+    elif "kinds" in info and info["kinds"] not in (["net"], [*KINDS, "net"]):
         raise error
     names = {item.name for item in folder.iterdir()}-{MARKER}
     if names not in ({NAV}, {OFF}):
@@ -245,7 +252,7 @@ def _inspect(folder):
     if [count, size] != info.get("files"):
         raise error
     if "sha256" in info and _digest(tiles) != info["sha256"]:
-        raise _EditedLayer("Edited building layer. Left untouched.")
+        raise _EditedLayer(f"Edited {kind} layer. Left untouched.")
     return info, nav
 
 
@@ -260,18 +267,19 @@ def _inspect_or_backup(root, folder):
         return None, None
 
 
-def _version(folder):
+def _version(folder, owner=OWNER):
     try:
         plain(folder/MARKER, directory=False)
-        info = json.loads((folder/MARKER).read_bytes()[:4096])
-        return info.get("version") if info.get("owner") == OWNER else None
+        with read_file(folder/MARKER) as stream:
+            info = json.loads(stream.read(4097))
+        return info.get("version") if info.get("owner") == owner else None
     except (OSError, ValueError, AttributeError, SetupError):
         return None
 
 
-def _discard(folder):
+def _discard(folder, owner=OWNER):
     """Delete a verified layer. It contains nothing but generated files."""
-    _, nav = _inspect(folder)
+    _, nav = _inspect(folder, owner)
     for block in tuple(nav.iterdir()):
         for path in tuple(block.iterdir()):
             path.unlink()
@@ -281,7 +289,7 @@ def _discard(folder):
     folder.rmdir()
 
 
-def _write(folder, key, tiles, cells, reserved, kinds):
+def _write(folder, key, tiles, cells, reserved, kinds, owner=OWNER):
     nav = folder/OFF
     nav.mkdir(parents=True)
     size = 0
@@ -294,13 +302,13 @@ def _write(folder, key, tiles, cells, reserved, kinds):
         (block/relative.name).write_bytes(data)
         hashes.append(_tile_hash(relative, hashlib.sha256(data)))
         size += len(data)
-    info = dict(owner=OWNER, version=FORMAT, key=key, cells=cells, files=[len(tiles), size],
+    info = dict(owner=owner, version=FORMAT, key=key, cells=cells, files=[len(tiles), size],
                 sha256=_digest(hashes))
     # A marker without kinds, including every older one, means KINDS.
     if kinds != KINDS:
         info["kinds"] = kinds
     atomic(folder/MARKER, json.dumps(info, separators=(",", ":")).encode(), durable=True)
-    return _inspect(folder)[0]
+    return _inspect(folder, owner)[0]
 
 
 def _switch(folder, nav, active):
@@ -363,6 +371,83 @@ def _lower_airports(root, raw):
     return tuple(sorted(set(places)))
 
 
+# The small layer above the stock landmarks
+
+
+def hidden(root, raw, stock, tile, lat, lon):
+    """Only skip a fallback cut for a verified, active exclusion above its pack."""
+    try:
+        index, on = pack._line(raw, LANDMARK_LAYER)
+        if on and index < stock:
+            _, nav = _inspect(root/LANDMARK_ENTRY, LANDMARK_OWNER)
+            if nav.name == NAV:
+                rules = landmarks._live(root, tile, LANDMARK_ENTRY)
+                return landmarks._excluded(rules, [dsf.Zone("obj", lon, lat)])
+    except (OSError, SetupError, ValueError):
+        log.warning("Cannot verify landmark exclusions. Keeping the stock landmark cut.")
+    return False
+
+
+def _park_landmarks(root, folder):
+    """Keep foreign files in place. Disable our own entry if an edit prevents parking."""
+    if not plain(folder, optional=True):
+        return None
+    try:
+        info, nav = _inspect(folder, LANDMARK_OWNER)
+        if nav.name == NAV:
+            pack.stopped()
+            _switch(folder, nav, False)
+        return info
+    except (OSError, SetupError) as exc:
+        log.warning("Cannot park landmark exclusions: %s", exc)
+        if plain(folder/NAV, optional=True):
+            raw = pack.read_ini(root)
+            index, on = pack._line(raw, LANDMARK_LAYER)
+            if on and (_version(folder, LANDMARK_OWNER) == FORMAT
+                       or pack._interrupted(root, raw, [index], with_buildings=True)):
+                pack.stopped()
+                lines = raw.split(b"\n")
+                lines[index] = lines[index].replace(b"SCENERY_PACK", b"SCENERY_PACK_DISABLED", 1)
+                _order_update(root, raw, b"\n".join(lines), False)
+        return None
+
+
+def _landmark_order(root, folder, raw, info, grids):
+    """Stage a parked overlay and put its entry immediately above the first target."""
+    if info is None and plain(folder, optional=True):
+        return raw, False  # Foreign folder.
+    index, on = pack._line(raw, LANDMARK_LAYER)
+    if index is not None and info is None:
+        return raw, False  # An entry alone does not prove ownership.
+    rest = pack._strip(raw, index)
+    tiles = defaultdict(set)
+    first = None
+    if grids:
+        now = time.time()
+        for i, tile, lat, lon, _, choice, _ in landmarks.installed(root, rest, hide_only=True):
+            if choice != "hide" or priority(Cell.at(lat, lon), now, *grids) != 0:
+                continue
+            # OBJ commands locate the placement by its DSF anchor, even for
+            # a mesh offset from it. Rio's three objects share one anchor.
+            x, z = axes(lat)
+            tiles[tile].add((lon-30/x, lat-30/z, lon+30/x, lat+30/z))
+            first = i if first is None else min(first, i)
+    if not tiles:
+        return rest, False
+    if index is not None and not on:
+        return raw, False  # Respect a user-disabled entry.
+    tiles = {tile: sorted(boxes) for tile, boxes in tiles.items()}
+    key = pack._digest(repr(tiles).encode())
+    if not info or info.get("key") != key:
+        _stage(root, folder, key, tiles, sum(map(len, tiles.values())), bool(info), {}, ("obj",), LANDMARK_OWNER)
+    if first == index:
+        return raw, True
+    lines = rest.split(b"\n")
+    suffix = b"\r" if lines[first-1].endswith(b"\r") else b""
+    lines.insert(first, b"SCENERY_PACK "+LANDMARK_ENTRY.encode("ascii")+suffix)
+    return b"\n".join(lines), True
+
+
 # Life cycle
 
 
@@ -398,7 +483,9 @@ def arm(root, enabled, *, active=True, grids=None, auto_buildings=True, hide_roa
     if not kinds:
         enabled = False
     folder = root/"Custom Scenery"/NAME
-    if not plain(folder.parent, optional=True) or (not enabled and not plain(folder, optional=True)):
+    if not plain(folder.parent, optional=True):
+        return None
+    if not enabled and not plain(folder, optional=True) and not plain(root/LANDMARK_ENTRY, optional=True):
         return None
     with claim(root, owner):
         return _arm(root, folder, enabled, active, grids, kinds)
@@ -406,8 +493,7 @@ def arm(root, enabled, *, active=True, grids=None, auto_buildings=True, hide_roa
 
 def _arm(root, folder, enabled, active, grids, kinds):
     exists = plain(folder, optional=True)
-    if not enabled and not exists:
-        return None
+    top = root/LANDMARK_ENTRY
     version = _version(folder) if exists else None
     if install._running():
         if version == FORMAT:
@@ -419,6 +505,7 @@ def _arm(root, folder, enabled, active, grids, kinds):
     with pack.idle_workspace(root):
         # An interrupted session may have left the layer active. Make it safe
         # before even reading the order or map. A failed rebuild stays off.
+        top_info = _park_landmarks(root, top)
         info = nav = None
         if version == FORMAT:
             info, nav = _inspect_or_backup(root, folder)
@@ -431,9 +518,22 @@ def _arm(root, folder, enabled, active, grids, kinds):
                 raise SetupError("Modified or unrecognized building layer. Left untouched.")
             _retire_legacy(root, folder)
             exists = False
+        # An edited building layer may now be in the backups. Its entry
+        # still belongs to us even though the original folder is gone.
+        if not enabled and version is None and not top_info:
+            return None
         raw = pack.read_ini(root)
         if not enabled:
-            _remove(root, folder, raw, exists)
+            new = pack._strip(raw, pack._line(raw)[0]) if version is not None else raw
+            if top_info:
+                new = pack._strip(new, pack._line(new, LANDMARK_LAYER)[0])
+            _order_update(root, raw, new, False)
+            if top_info:
+                pack.stopped()
+                _discard(top, LANDMARK_OWNER)
+            if exists:
+                pack.stopped()
+                _discard(folder)
             return None
         new = ordered(raw)
         airports = _lower_airports(root, new)
@@ -449,14 +549,21 @@ def _arm(root, folder, enabled, active, grids, kinds):
         key = digest.hexdigest()
         if not info or info.get("key") != key:
             info, nav = _replace(root, folder, key, grids, airports, exists, reserved, kinds)
-        if new != raw:
-            backup = pack._backup(root, raw, "install")
-            atomic(backup/"installed.sha256", pack._digest(new).encode(), durable=True)
+        try:
+            new, use_top = _landmark_order(root, top, new, top_info, grids if "obj" in kinds else ())
+        except (SetupError, OSError, ValueError) as exc:
+            log.warning("Keeping stock landmarks. Cannot prepare exclusions: %s", exc)
+            top_info, use_top = None, False  # Leave the parked folder and its entry alone.
+        _order_update(root, raw, new, True)
+        if top_info and not use_top and pack._line(new, LANDMARK_LAYER)[0] is None:
             pack.stopped()
-            pack._replace(root, raw, new)
+            _discard(top, LANDMARK_OWNER)
         layer = Layer(info["files"][0], info["cells"], active, kinds)
         pack.stopped()
         _switch(folder, nav, active)
+        if use_top and active:
+            pack.stopped()
+            _switch(top, top/OFF, True)
         return layer
 
 
@@ -465,9 +572,15 @@ def _replace(root, folder, key, grids, airports, exists, reserved, kinds):
     tiles, cells = rectangles(grids, airports)
     if not tiles:
         raise SetupError("No 3D coverage map. Original scenery kept.")
+    info = _stage(root, folder, key, tiles, cells, exists, reserved, kinds)
+    log.info("Building layer: %d tiles, %d areas, %.1f s", len(tiles), cells, time.monotonic()-start)
+    return info, folder/OFF
+
+
+def _stage(root, folder, key, tiles, cells, exists, reserved, kinds, owner=OWNER):
     with pack._staging(root) as tmp:
-        staged, old = tmp/NAME, tmp/"previous"
-        info = _write(staged, key, tiles, cells, reserved, kinds)
+        staged, old = tmp/folder.name, tmp/"previous"
+        info = _write(staged, key, tiles, cells, reserved, kinds, owner)
         pack.stopped()
         if exists:
             folder.rename(old)
@@ -478,20 +591,17 @@ def _replace(root, folder, key, grids, airports, exists, reserved, kinds):
                 old.rename(folder)
             raise
         if exists:
-            _discard(old)
-    log.info("Building layer: %d tiles, %d areas, %.1f s", len(tiles), cells, time.monotonic()-start)
-    return info, folder/OFF
+            _discard(old, owner)
+    return info
 
 
-def _remove(root, folder, raw, exists):
-    # The verified layer is already off, even if the order update fails.
-    index, _ = pack._line(raw)
-    if index is not None:
-        pack._backup(root, raw, "remove")
+def _order_update(root, raw, new, installing):
+    if new != raw:
+        backup = pack._backup(root, raw, "install" if installing else "remove")
+        if installing:
+            atomic(backup/"installed.sha256", pack._digest(new).encode(), durable=True)
         pack.stopped()
-        pack._replace(root, raw, pack._strip(raw, index))
-    if exists:
-        _discard(folder)
+        pack._replace(root, raw, new)
 
 
 def withdraw(root, *, owner=None):
@@ -501,19 +611,28 @@ def withdraw(root, *, owner=None):
     place until it closes. The next start of AutoOrtho then settles it.
     """
     folder = root/"Custom Scenery"/NAME
-    if not plain(folder.parent, optional=True) or not plain(folder, optional=True):
+    top = root/LANDMARK_ENTRY
+    if not plain(folder.parent, optional=True):
+        return True
+    if not plain(folder, optional=True) and not plain(top, optional=True):
         return True
     with claim(root, owner):
-        if not plain(folder/NAV, optional=True):
+        building = plain(folder, optional=True) and plain(folder/NAV, optional=True)
+        landmark = plain(top, optional=True) and plain(top/NAV, optional=True)
+        if not building and not landmark:
             return True
         if install._running():
             return False
         with pack.idle_workspace(root):
-            if _version(folder) == 2:
-                pack.clear(root)
-            else:
-                _, nav = _inspect_or_backup(root, folder)
-                if nav is not None:
-                    pack.stopped()
-                    _switch(folder, nav, False)
+            try:
+                if landmark:
+                    _park_landmarks(root, top)
+            finally:
+                if building and _version(folder) == 2:
+                    pack.clear(root)
+                elif building:
+                    _, nav = _inspect_or_backup(root, folder)
+                    if nav is not None:
+                        pack.stopped()
+                        _switch(folder, nav, False)
     return True

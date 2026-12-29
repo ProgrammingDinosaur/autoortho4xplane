@@ -23,7 +23,7 @@ def _present(folder, resource):
     return path.is_file()
 
 
-def installed(root, raw, *, below=None):
+def installed(root, raw, *, below=None, hide_only=False):
     """An INI entry alone is insufficient. Require the measured DSF and the model."""
     enabled = {name.casefold(): (i, name) for i, on, name in pack.entries(raw) if on}
     for tile, (city, digest, entries) in landmark_data.TILES.items():
@@ -32,6 +32,8 @@ def installed(root, raw, *, below=None):
             continue
         priority, name = found
         if below is not None and priority <= below:
+            continue
+        if hide_only and not any(entry[3] == "hide" for entry in entries):
             continue
         folder = root/name
         try:
@@ -63,11 +65,15 @@ def _anchors(lat, lon, resource, parts):
 
 
 def reservations(root, raw):
-    """Keep only the anchors of original models below the city exclusions."""
+    """Keep original landmark anchors and buildings in verified gaps in the scan."""
     index, _ = pack._line(raw)
     tiles = {}
+    for tile, blocks in landmark_data.BARE_BLOCKS.items():
+        holes = {"/".join(f"{v:.9f}" for v in box) for box in blocks}
+        tiles[tile] = {"sim/exclude_obj": holes, "sim/exclude_fac": holes.copy()}
     for _, tile, lat, lon, resource, choice, parts in installed(root, raw, below=index):
-        if choice in ("keep", "cut"):
+        # Even a low-priority landmark must survive if the upper layer is off.
+        if choice in ("keep", "cut", "hide"):
             kinds = tiles.setdefault(tile, {})
             for zone in _anchors(lat, lon, resource, parts):
                 kinds.setdefault("sim/exclude_"+zone.kind, set()).add(zone.value())
@@ -111,9 +117,9 @@ def preserve(props, reserved):
             yield key, "/".join(f"{v:.9f}" for v in box)
 
 
-def _live(root, tile):
+def _live(root, tile, entry=pack.ENTRY):
     """A simulator already running may have loaded the old, continuous layer."""
-    path = root/pack.ENTRY/dsf.relative(tile)
+    path = root/entry/dsf.relative(tile)
     if not path.is_file():
         return {}
     data = dsf._unpack(path, lambda: None)
@@ -143,8 +149,12 @@ class Index:
             layer, active = pack._line(raw)
             rules = {}
             for priority, tile, lat, lon, resource, choice, parts in installed(root, raw):
-                if choice != "cut" or not parts:
+                if not parts or choice not in ("cut", "hide"):
                     continue
+                if choice == "hide":
+                    from .exclusion_layer import hidden
+                    if hidden(root, raw, priority, tile, lat, lon):
+                        continue
                 if active and layer < priority:
                     if tile not in rules:
                         rules[tile] = _live(root, tile)
