@@ -396,6 +396,59 @@ def test_scheduler_sees_more_than_two_blurred_areas(demand, monkeypatch):
     assert len(few()) == 2
 
 
+@pytest.mark.parametrize("empty", [None, False, True])
+def test_split_preserves_what_the_parent_actually_drew(demand, empty):
+    # MMMX. The two northern quarters returned Nothing and Protected.
+    # One last building outside the airport must survive the exchange.
+    parent = CELL.ident
+    pick = demand.picks[parent]
+    result = builder.Outcome(Job(1, pick, 18, 1024, FLAT), demand.ready[parent])
+    if empty is not None:  # A reused model may have no record of its footprint.
+        result.occupied = 0b0011 if empty else 0b0111
+    demand.complete(result)
+    a, b, c, d = below(parent)
+    put(demand, a)
+    put(demand, b)
+    demand.failure(c, 19, "NoFiner", 1.)
+    demand.failure(c, 18, "Nothing", 1.)
+    demand.failure(d, 18, "Protected", 1.)
+    expected = {a, b} if empty else {parent}
+    assert shown(demand, {parent}) == expected
+    refresh(demand, 2.)
+    assert shown(demand, expected) == expected
+    if not empty:
+        assert parent not in demand.split.children
+        assert not any(p.key in (a, b, c, d) for p in demand.quarters(2., 100))
+
+
+def test_a_missing_grandchild_only_holds_its_own_parent(demand):
+    children = below(CELL.ident)
+    area = children[1]
+    pick = demand.picks[area]
+    for key in children:
+        put(demand, key)
+    demand.complete(builder.Outcome(Job(1, pick, 19, 1024, FLAT), demand.ready[area]))
+    refresh(demand, 1.)
+    assert shown(demand, {CELL.ident}) == set(children)
+    parts = below(area)
+    for key in parts[:3]:
+        put(demand, key)
+    demand.failure(parts[3], 19, "Nothing", 2.)
+    assert shown(demand, set(children)) == set(children)
+    refresh(demand, 3.)
+    assert area not in demand.split.children
+    assert CELL.ident in demand.split.children
+
+
+def test_occupied_quarters_follow_the_final_cut():
+    import shapely
+
+    # Leave the SW and SE quarters. OBJ coordinates are east, up, south.
+    airport = shapely.box(-1000., -1000., 1000., 0.)
+    model = scenery.convert(CELL, boxes(CELL, 18), FLAT, 512, protected=airport, synthetic=True)
+    assert model.occupied == 0b0011
+
+
 def test_parent_leaves_with_the_last_quarter_and_never_earlier(demand):
     own = [p.key for p in demand.quarters(1.)]
     active = {CELL.ident}
@@ -883,3 +936,162 @@ def test_plugin_exchanges_quarters_without_a_gap_or_an_overlap(tmp_path):
             assert wire.State.read(h.base/"state.bin", p.token).active == {whole.key: whole.asset}
         finally:
             p.sock.close()
+
+
+def test_the_last_model_slot_does_not_close_near_or_visible_areas(monkeypatch):
+    from autoortho.photogrammetry import demand
+    d, rear, _ = _moving_city()
+    d.view = replace(d.view, fov=8.)
+    monkeypatch.setattr(demand, "MOST_MODELS", len(d.ready))
+    # The zone counts ground behind a moving aircraft at several times
+    # its distance. Keep the true range for the decision about retention.
+    for key in rear:
+        d.picks[key] = replace(d.picks[key], distance=d._near(key))
+    _replan(d)
+    assert set(rear) <= d.split.children.keys()
+    for key in rear:
+        d.picks[key] = replace(d.picks[key], distance=4000., seen=key == rear[-1])
+    _replan(d)
+    assert rear[-1] in d.split.children and rear[-2] not in d.split.children
+
+
+def test_old_city_gives_back_distant_unseen_files_before_near_or_visible_ones():
+    from autoortho.photogrammetry.planner import Pick
+    d, rear, _ = _moving_city()
+    # Two remote areas, one in view. More than enough room on the card.
+    far = [Cell(CELL.row+n, CELL.col) for n in (-9, 11)]
+    d.graphics = 16384
+    d.view = replace(d.view, heading=0.)
+    for c in far:
+        d.picks[c.ident] = Pick(c, c.ident, 18, 2048, d._near(c.ident), 0., 100.,
+                                seen=c.lat > CELL.lat, zone=d.zone.around(c))
+        for key in below(c.ident):
+            d.ready[key] = row(key, True)
+            d.validated.add(key)
+    records = {r.asset: NS(row=r, valid=True, size=16*MiB) for r in d.ready.values()}
+    active = {k: r.asset for k, r in d.ready.items()}
+    d.workspace(d.ready, records, 810*MiB, 1000*MiB)
+    _replan(d)
+    k = far[0].ident
+    assert set(d.releasing) == {k}
+    assert k not in d.split.children and far[1].ident in d.split.children
+    assert set(rear) <= d.split.children.keys()
+    choice, level = d.rank(1., d.graphics, 80., active=active)[0]
+    assert choice.key == k and level == 16
+    before = d.rows(d.graphics, active, records)
+    assert set(below(k)) <= before.keys()
+    # Nothing goes away before the replacement is ready.
+    d.ready[k] = row(k)
+    d.validated.add(k)
+    records[d.ready[k].asset] = NS(row=d.ready[k], valid=True, size=MiB)
+    after = d.rows(d.graphics, active, records)
+    assert k in after and not set(below(k)).intersection(after)
+    assert set(active)-set(below(k)) <= after.keys()
+
+
+def test_last_two_places_cannot_take_half_a_family(monkeypatch):
+    from autoortho.photogrammetry import demand
+    d, rear, _ = _moving_city()
+    active = {k: r.asset for k, r in d.ready.items()}
+    records = {r.asset: NS(row=r, valid=True) for r in d.ready.values()}
+    monkeypatch.setattr(demand, "MOST_MODELS", len(active)-2)
+    # Two joins opened at once. An old parent file is not available.
+    chosen = d.rows(d.graphics, active, records)
+    assert all(len(set(below(k)).intersection(chosen)) in (0, 4) for k in rear)
+    assert len(chosen) == len(active)-4
+
+
+def _city_plan(d, monkeypatch):
+    from autoortho.photogrammetry import demand
+    d.planner.picks = tuple(d.picks.values())
+    monkeypatch.setattr(d.planner, "update", lambda *args: True)
+    monkeypatch.setattr(demand, "merge", lambda view, picks, *args: (picks, {}))
+    monkeypatch.setattr(demand, "horizon", lambda *args: ())
+    d.update(d.view, d.options, 1.)
+
+
+def test_folder_pays_for_the_whole_family_before_asking_for_its_base(monkeypatch):
+    d, rear, front = _moving_city()
+    # Leave room for two 32 MiB families after land, joins and handoffs.
+    d.graphics = 4096
+    records = {r.asset: NS(row=r, valid=True, size=6*MiB) for r in d.ready.values()}
+    d.workspace(d.ready, records, 746*MiB, 1000*MiB)
+    _city_plan(d, monkeypatch)
+    assert len(set(front) & d.split.children.keys()) <= 2
+    assert set(rear) <= d.split.children.keys()
+    assert sum(d.targets.get(k, 0) >= 19 for k in front) == 2
+
+
+def test_a_passed_area_cannot_reopen_on_a_pan_alone(monkeypatch):
+    from autoortho.photogrammetry.planner import Pick
+    d, _, _ = _moving_city()
+    c = Cell(CELL.row-12, CELL.col)
+    d.ready[c.ident] = replace(row(c.ident), level=18)
+    d.validated.add(c.ident)
+    records = {r.asset: NS(row=r, valid=True, size=12*MiB) for r in d.ready.values()}
+    d.workspace(d.ready, records, 810*MiB, 1000*MiB)
+    assert c.ident in d.releasing
+    d.ready[c.ident] = row(c.ident)
+    d.workspace(d.ready, records, 720*MiB, 1000*MiB)
+    p = Pick(c, c.ident, 18, 2048, 4000., 100., 100., seen=True)
+
+    def wanted(pick):
+        d.picks = {pick.key: pick}
+        _city_plan(d, monkeypatch)
+        return d.picks[pick.key].level
+
+    assert wanted(p) == 16
+    assert wanted(replace(p, distance=2500.)) == 18
+    d.workspace(d.ready, records, 420*MiB, 1000*MiB)
+    assert wanted(p) == 18
+
+
+def test_reserve_only_one_deeper_group_and_finish_it_before_starting_more(monkeypatch):
+    d, _, front = _moving_city(4096)
+    home = front[0]
+    p = d.picks[home]
+    d.options = replace(d.options, max_level=22)
+    d.ready = {k: row(k, True) for k in below(home)}
+    d.validated = set(d.ready)
+
+    def plan(used):
+        d.picks = {home: p}
+        records = {r.asset: NS(row=r, valid=True, size=8*MiB) for r in d.ready.values()}
+        d.workspace(d.ready, records, used*MiB, 2000*MiB)
+        _city_plan(d, monkeypatch)
+        return set(below(home)) & d.split.children.keys()
+
+    group, = plan(1562)
+    child = below(group)[0]
+    d.ready[child] = row(child, True)
+    d.validated.add(child)
+    assert plan(1570) == {group}
+    assert set(below(group)) <= d.split.parts.keys()
+    assert plan(1404) == set(below(home))
+
+
+def test_requested_replacement_does_not_immediately_fund_new_work(monkeypatch):
+    d, _, front = _moving_city(4096)
+    c = Cell(CELL.row-16, CELL.col)
+    for k in below(c.ident):
+        d.ready[k] = row(k, True)
+        d.validated.add(k)
+    records = {r.asset: NS(row=r, valid=True, size=8*MiB) for r in d.ready.values()}
+    d.workspace(d.ready, records, 792*MiB, 1000*MiB)
+    _city_plan(d, monkeypatch)
+    assert d.releasing == {c.ident: 16}
+    assert not set(front) & d.split.children.keys()
+
+
+def test_cover_the_approach_before_opening_the_nearest_family(monkeypatch):
+    d, _, front = _moving_city(4096)
+    first, ahead = front[:2]
+    d.picks = {first: d.picks[first], ahead: replace(d.picks[ahead], distance=4600., seen=True)}
+    d.ready[ahead] = row(ahead)
+    records = {r.asset: NS(row=r, valid=True, size=8*MiB) for r in d.ready.values()}
+    # We have 28 MiB. A family would consume 24 of that and strand
+    # the visible approach at L16. Buy the L18 there first.
+    d.workspace(d.ready, records, 772*MiB, 1000*MiB)
+    _city_plan(d, monkeypatch)
+    assert d.picks[ahead].level == 18
+    assert first not in d.split.children

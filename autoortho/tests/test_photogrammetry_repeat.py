@@ -523,3 +523,316 @@ def test_restart_and_workspace_cleanup_keep_one_valid_candidate(tmp_path, monkey
         assert not store.removing and not store.readers and not store.reserved
         assert not city.nodes and not any(p.startswith("NodeData/") for p in calls)
         store.release(asset)
+
+
+def test_return_with_probe_drift_and_reversed_levels(tmp_path, monkeypatch):
+    """The first model may have inherited an edge from an earlier neighbour."""
+    from autoortho.photogrammetry.elevation import LEVEL
+
+    child = Cell.of(below(BASE.ident)[1])
+    field = bytes(v + i % 15 for i, v in enumerate(LEVEL))
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, cache, city, calls):
+        worker.alignment.remember(job(), BASE, worker.source.current_epoch(), field)
+        saved = {}
+        for level, cell in [(16, BASE), (18, BASE), (child.sharpest, child)]:
+            item = dispatch(worker, job(level, cell))
+            commit(worker, item)
+            saved[level] = item.row
+    with engine(tmp_path, "back", monkeypatch) as (worker, cache, city, calls):
+        heights = tuple(h + .04 - (i % 5)*.01 for i, h in enumerate(HEIGHTS))
+        for level, cell in [(18, BASE), (child.sharpest, child), (16, BASE)]:
+            request = job(level, cell, terrain=Terrain(heights, place=cell.place))
+            request.cache_only = request.persistent_hint = True
+            hit = dispatch(worker, request)
+            assert hit.origin == "persistent" and cache.accept(hit)
+            assert hit.row == saved[level]
+            assert worker.store.records[hit.row.asset].lift == field
+            worker.store.release(hit.row.asset)
+        assert not city.nodes and not worker.store.pins()
+        # The session can keep reusing the verified bytes under the live probes.
+        again = job(18, terrain=Terrain(heights))
+        again.cached = saved[18].asset
+        assert dispatch(worker, again).origin == "session"
+
+
+@pytest.mark.parametrize("change", ("water", "airport", "mesh", "epoch", "work"))
+def test_probe_drift_does_not_hide_other_changes(tmp_path, monkeypatch, change):
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, *_):
+        commit(worker, dispatch(worker, job(18)))
+    mask = shapely.box(0, 0, 1, 1) if change == "airport" else None
+    with engine(tmp_path, "back", monkeypatch, mask=mask) as (worker, cache, city, calls):
+        heights = [h + .03 for h in HEIGHTS]
+        if change == "mesh":
+            heights[17] = HEIGHTS[17] + .26
+        if change == "epoch":
+            worker.source.epoch, worker.source.expires = 2, time.monotonic()+900
+        if change == "work":
+            plan = worker.source.plan
+            worker.source.plan = lambda *a, **kw: list(reversed(plan(*a, **kw)))
+        request = job(18, terrain=Terrain(tuple(heights), int(change == "water")))
+        request.cache_only = request.persistent_hint = True
+        result = dispatch(worker, request)
+        assert result.error == "PersistentMiss" and not result.row and not city.nodes
+        assert not cache.leased and not worker.store.records and not cache.bad
+        assert ci.preview(tmp_path).count == 1
+
+
+def test_saved_area_guides_an_unsaved_coarse_pass_before_its_quarters(tmp_path, monkeypatch):
+    from autoortho.photogrammetry.elevation import LEVEL
+
+    child = Cell.of(below(BASE.ident)[1])
+    lift = bytes(v + 7 for v in LEVEL)
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, *_):
+        worker.alignment.remember(job(), BASE, worker.source.current_epoch(), lift)
+        parent = dispatch(worker, job(18))
+        commit(worker, parent)
+        sub = dispatch(worker, job(child.sharpest, child))
+        commit(worker, sub)
+    with engine(tmp_path, "back", monkeypatch, nodes=True) as (worker, cache, city, calls):
+        # The first flight had no L16 file. Its L18 fit belongs to the entire area.
+        cache.hint([(BASE.ident, 18)])
+        coarse = dispatch(worker, job())
+        assert not coarse.reused
+        assert worker.store.records[coarse.row.asset].lift == lift
+        city.deny_nodes = True
+        for level, cell, original in [(18, BASE, parent), (child.sharpest, child, sub)]:
+            request = job(level, cell)
+            request.persistent_hint = request.cache_only = True
+            hit = dispatch(worker, request)
+            assert hit.row == original.row and cache.accept(hit)
+            worker.store.release(hit.row.asset)
+
+
+def test_unanswered_lookup_never_blocks_packet_preparation(tmp_path, monkeypatch):
+    with engine(tmp_path, "first", monkeypatch) as (worker, cache, city, calls):
+        # Hold the condition to force a pending lookup, even on a fast disk.
+        with cache.condition:
+            cache.hint([(BASE.ident, 18)])
+            assert not cache.hold(BASE, 18)
+            assert not cache.hold(BASE, 16)
+            assert not cache.available({})
+
+
+def test_saved_model_does_not_wait_for_an_unrelated_packet_wave(tmp_path, monkeypatch):
+    first = job(18, Cell(BASE.row+1, BASE.col))
+    second = job(18)
+    second.persistent_hint = True
+    with engine(tmp_path, "first", monkeypatch, nodes=True) as (worker, cache, city, calls):
+        commit(worker, dispatch(worker, job(18)))
+        worker.queued = [first, second]
+        monkeypatch.setattr(worker.source, "complete", lambda *_: False)
+        monkeypatch.setattr(worker.source, "feed", lambda: pytest.fail("waited on a wave"))
+        assert worker._turn(time.monotonic()) == 1
+        worker.queued.clear()
+
+
+def test_save_queue_spends_its_last_slot_on_near_detail(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import threading
+
+    with engine(tmp_path, "seed", monkeypatch, nodes=True) as (worker, cache, *_):
+        waiting, proceed = threading.Event(), threading.Event()
+        order = []
+
+        def blocked(index, asset, receipt, record, generation):
+            order.append(asset)
+            waiting.set()
+            assert proceed.wait(3)
+
+        monkeypatch.setattr(cache, "_commit", blocked)
+        cache.save.maxsize = 2
+        first, far, nearer = [dispatch(worker, job(cell=Cell(BASE.row+i, BASE.col))) for i in range(3)]
+        sharp = dispatch(worker, job(18))
+        far.job.pick = replace(far.job.pick, distance=12000.)
+        nearer.job.pick = replace(nearer.job.pick, distance=2000.)
+        try:
+            cache.offer(first)
+            assert waiting.wait(2)
+            for item in (far, nearer, sharp):
+                cache.offer(item)
+                worker.store.release(item.row.asset)
+            assert not worker.store.readers.get(far.row.asset)
+        finally:
+            proceed.set()
+        cache.save.join()
+        assert order == [first.row.asset, sharp.row.asset, nearer.row.asset]
+        assert cache.stats["dropped"] == 1
+        assert not worker.store.readers and not cache.reading
+
+
+def test_probable_detail_keeps_its_place_in_the_terrain_queue(tmp_path, monkeypatch):
+    from autoortho.photogrammetry.session import Session
+
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, cache, *_):
+        item = dispatch(worker, job(18))
+        commit(worker, item)
+        assert cache.hold(BASE, 18)
+        pick = item.job.pick
+        demand = SimpleNamespace(picks={pick.key: pick}, zone=True, _due=lambda *_: True,
+                                 worth=lambda *_: 1., quarters=lambda *_: ())
+        session = SimpleNamespace(demand=demand, sides={}, cache={}, persistent=cache,
+                                  detail_ahead=(None, 0., ()), _groundless=lambda *_: False)
+        assert Session._detail_ahead(session, 1.) == [pick]
+        session.cache[pick.key, 18] = item.row.asset
+        assert not Session._detail_ahead(session, 2.)
+
+
+def test_a_slow_coarse_read_leaves_detail_and_downloads_running(tmp_path, monkeypatch):
+    import threading
+
+    east = Cell(BASE.row, BASE.col+1)
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, cache, *_):
+        commit(worker, dispatch(worker, job()))
+        commit(worker, dispatch(worker, job(18, east)))
+    with engine(tmp_path, "back", monkeypatch, nodes=True) as (worker, cache, city, calls):
+        waiting, proceed = threading.Event(), threading.Event()
+        restore = worker.store.restore
+
+        def blocked(meta, *args):
+            if meta.row.level == 16:
+                waiting.set()
+                assert proceed.wait(5)
+            return restore(meta, *args)
+
+        monkeypatch.setattr(worker.store, "restore", blocked)
+        coarse = job()
+        tag = BASE.ident, 16
+        cache.hint([tag])
+        with cache.condition:
+            assert cache.condition.wait_for(lambda: tag in cache.known, 2)
+        worker.current = coarse
+        result = builds.Outcome(coarse)
+        try:
+            assert worker._build(coarse, result) and waiting.wait(2)
+            detail = dispatch(worker, job(18, east))
+            assert detail.origin == "persistent" and cache.accept(detail) and not city.nodes
+            worker.store.release(detail.row.asset)
+            fresh = dispatch(worker, job(cell=Cell(BASE.row+2, BASE.col)))
+            assert fresh.row and not fresh.reused and city.nodes
+            worker.store.release(fresh.row.asset)
+        finally:
+            proceed.set()
+        assert worker.results.get(timeout=3) is result and cache.accept(result)
+        worker.store.release(result.row.asset)
+        assert not cache.leased and not worker.store.reserved
+
+
+@pytest.mark.parametrize("change", ("none", "visit", "neighbour", "grid"))
+def test_adjacent_fits_need_the_same_verified_visit(tmp_path, monkeypatch, change):
+    from autoortho.photogrammetry.elevation import LEVEL
+
+    east = Cell(BASE.row, BASE.col+1)
+    lifts = {BASE: LEVEL, east: bytes(v+2 for v in LEVEL)}
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, cache, *_):
+        epoch = worker.source.current_epoch()
+        # Parallel land conversions can both have solved their own edge
+        # before either result was visible to its neighbour.
+        for cell, lift in lifts.items():
+            if cell == east and change == "visit":
+                cache.reset()
+            request = job(18, cell)
+            worker.alignment.remember(request, cell, epoch, lift)
+            commit(worker, dispatch(worker, request))
+    with engine(tmp_path, "back", monkeypatch) as (worker, cache, city, calls):
+        first = dispatch(worker, job(18, east))
+        assert cache.accept(first)
+        second = dispatch(worker, job(18))
+        if change == "visit":
+            assert second.error == "PersistentMiss" and not second.row
+        else:
+            assert second.row
+            if change in ("neighbour", "grid"):
+                adjacent = job(18, east)
+                if change == "grid":
+                    adjacent.terrain = Terrain(HEIGHTS[:112]+(2201.,)+HEIGHTS[113:])
+                lift = bytes(v+1 for v in LEVEL) if change == "neighbour" else lifts[east]
+                worker.alignment.remember(adjacent, east, worker.source.epoch, lift)
+            assert cache.accept(second) == (change == "none")
+            worker.store.release(second.row.asset)
+        assert worker.store.records[first.row.asset].lift == lifts[east] and not city.nodes
+        worker.store.release(first.row.asset)
+
+
+def test_missing_base_meets_an_unloaded_saved_neighbour(tmp_path, monkeypatch):
+    from autoortho.photogrammetry.elevation import LEVEL
+
+    east = Cell(BASE.row, BASE.col+1)
+    lift = bytes(v+8 for v in LEVEL)
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, cache, *_):
+        worker.alignment.remember(job(), BASE, worker.source.current_epoch(), lift)
+        commit(worker, dispatch(worker, job(18)))
+    with engine(tmp_path, "back", monkeypatch, nodes=True) as (worker, cache, *_):
+        cache.hint([(BASE.ident, 18)])
+        cold = dispatch(worker, job(cell=east, terrain=Terrain(tuple(h+.03 for h in HEIGHTS))))
+        assert cold.row and not cold.reused
+        assert worker.store.records[cold.row.asset].lift[::15] == lift[14::15]
+        worker.store.release(cold.row.asset)
+        hit = dispatch(worker, job(18))
+        assert hit.origin == "persistent" and cache.accept(hit)
+        worker.store.release(hit.row.asset)
+
+
+def test_corrupt_ground_record_cannot_authorize_a_height_change(tmp_path, monkeypatch):
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, cache, *_):
+        commit(worker, dispatch(worker, job(18)))
+    with ci.Catalog(tmp_path, write=True) as index:
+        index.db.execute("UPDATE ground SET data=zeroblob(length(data))")
+    with engine(tmp_path, "back", monkeypatch) as (worker, cache, city, calls):
+        request = job(18, terrain=Terrain(tuple(h+.03 for h in HEIGHTS)))
+        request.cache_only = request.persistent_hint = True
+        result = dispatch(worker, request)
+        assert result.error == "PersistentMiss" and not result.row
+        assert not cache.problem and not cache.leased and not city.nodes
+
+
+def test_probe_jump_needs_an_unambiguous_dry_roof():
+    def match(index, jump=12.87, *, water=0, slope=0., second=False):
+        old = list(HEIGHTS)
+        old[65] += slope
+        new = [h+.03 for h in old]
+        new[index] += jump
+        if second:
+            new[index+1] += jump
+        return persistent.same_ground(Terrain(tuple(old), water), Terrain(tuple(new), water))
+
+    assert match(64)
+    assert not match(0)
+    assert not match(112)
+    assert not match(64, water=1 << 64)
+    assert not match(64, slope=1.)
+    assert not match(64, second=True)
+    assert not match(64, -12.87)
+    assert not match(64, .26)
+    assert not persistent.same_ground(Terrain(HEIGHTS), Terrain(tuple(h+.12 for h in HEIGHTS)))
+    # A knot away from the main centre can still move a quarter's origin.
+    raised = HEIGHTS[:48]+(2212.87,)+HEIGHTS[49:]
+    assert not persistent.same_ground(Terrain(HEIGHTS), Terrain(raised, place=(0., 0., .5)))
+
+
+def test_rank_view_is_stable_until_hints_change(tmp_path, monkeypatch):
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, cache, *_):
+        commit(worker, dispatch(worker, job(18)))
+        local = {}
+        first = cache.available(local)
+        assert (BASE.ident, 18) in first and cache.available(local) is first
+        cache.miss(job(18), "mismatch")
+        assert (BASE.ident, 18) not in cache.available(local)
+
+
+def test_another_probe_does_not_displace_an_active_fit(tmp_path, monkeypatch):
+    with engine(tmp_path, "out", monkeypatch, nodes=True) as (worker, cache, *_):
+        item = dispatch(worker, job(18))
+        lift = worker.store.records[item.row.asset].lift
+        commit(worker, item)
+    with engine(tmp_path, "back", monkeypatch, nodes=True) as (worker, cache, *_):
+        shifted = Terrain(tuple(h+.03 for h in HEIGHTS))
+        pending = dispatch(worker, job(18, terrain=shifted))
+        assert pending.origin == "persistent"
+        active = bytes(b ^ 1 for b in lift)
+        worker.alignment.remember(job(), BASE, worker.source.epoch, active)
+        assert not cache.accept(pending)
+        worker.store.release(pending.row.asset)
+        # A fresh pass over the same area must keep the live field too.
+        fresh = dispatch(worker, job(terrain=shifted))
+        assert not fresh.reused and worker.store.records[fresh.row.asset].lift == active
+        worker.store.release(fresh.row.asset)

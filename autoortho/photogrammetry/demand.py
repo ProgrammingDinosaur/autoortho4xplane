@@ -1,6 +1,7 @@
 """Schedule useful coarse coverage before expensive near upgrades."""
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from heapq import nsmallest
 import math
 from operator import itemgetter
@@ -39,9 +40,13 @@ LAND_BYTES = 3 << 19  # Of a coarse model, until there are some to measure.
 CLOSEST = .25
 MOST_MODELS = MAX_ACTIVE-60  # Some wait to take the place of others.
 OVERLAP = 52*MiB  # For models that wait to take the place of others.
-# A distant merged model gives way to the parts that are ready after this many
-# seconds, even when some of them are still missing. Up close it is a bare
-# sheet, and at UNDERFOOT metres any part is better.
+# Session files, including text geometry. The sizes of actual files
+# replace these estimates once the worker has written them.
+BASE_FILE, SHARP_FILE = MiB//2, 8*MiB
+FAMILY = 4*SHARP_FILE
+PLAN_SHARE = .80  # Ten percentage points before the store starts trimming.
+# Recovery of a stranded set of quarters after its split was abandoned.
+# Ordinary exchanges never time out.
 SHEET_WAIT, UNDERFOOT = 6., 1200.
 FAR_WAIT = 30.  # In the distance a gap is worse than a coarse area.
 # The reach of close models changes in steps of this part of the ordinary one.
@@ -114,6 +119,14 @@ def room_for(options, graphics):
     return int(4*options.max_cells*graphics/AUTO_GRAPHICS_MB)//100*100
 
 
+@lru_cache(maxsize=1024)
+def _land(area):
+    """All ordinary keys under a merged model, including those outside the plan."""
+    cell = Cell.of(area)
+    n = cell.span
+    return tuple((cell.row*n+i) << 16 | cell.col*n+j for i in range(n) for j in range(n))
+
+
 class Demand:
     def __init__(self, synthetic):
         self.synthetic = synthetic
@@ -138,6 +151,7 @@ class Demand:
         self.coming = 0., 0.  # Metres in which land is about to get close models or quarters.
         self.dull = set()     # Quarters without a sharper source.
         self.void = set()     # Quarters with nothing to show.
+        self.occupied = {}    # Quarter masks of converted parents.
         self.bare = set()     # Areas whose coarse model is nothing but terrain.
         self.crowded = set()  # Areas whose quarters did not fit.
         self.fitted = set()   # Areas whose close model gave its ground fit.
@@ -154,6 +168,14 @@ class Demand:
         self.pressed = False  # Not everything fitted into the last catalog.
         self.ample = True     # Keep open quarters through a zoom while there is room.
         self.tight = False  # More is on display than fits. Coarser models have to take over.
+        self.limited = False  # The session files are approaching their limit.
+        self.releasing = {}  # Whole areas to exchange for smaller files
+        self.saved = 0  # Places saved by joins on display.
+        self.files = {}  # On-disk bytes by displayed key.
+        self.targets = {}  # Paid ordinary areas and first quarters.
+        self.deeper = set()  # Paid groups below the first quarters.
+        self.passed = {}  # Distance when that area gave back space.
+        self.folder = self.pinned = 0
         self.visible = 1.   # Projected share that can show any model.
         self.regroup = False
         self.plan_after = 0.  # New models alone ask for no other plan before this time.
@@ -187,9 +209,16 @@ class Demand:
         self.detail_history.clear()
         self.alternates.clear()
         self.no_room.clear()
+        self.releasing.clear()
+        self.passed.clear()
+        self.targets.clear()
+        self.deeper.clear()
+        self.saved = 0
+        self.limited = False
         self.ample = True
         self.age.clear()
         self.empty.clear()
+        self.occupied.clear()
         self.parts, self.wanted = {}, {}
         self.held.clear()
         self.split = detail.Plan()
@@ -200,6 +229,173 @@ class Demand:
     @property
     def splitting(self):
         return detail.SPLITTING and not self.synthetic
+
+    def workspace(self, rows, records, needed, limit):
+        """Keep the sizes of the actual pinned files, including joined copies."""
+        # OBJ text, textures, and both sides of a handoff need more room
+        # than a card full of models. Start budgeting before the first burst.
+        limited = bool(self.zone and limit and (limit < 3*max(4096, self.graphics)*MiB
+                       or needed >= limit*(.70 if self.limited else PLAN_SHARE)))
+        if self.limited != limited:
+            self.regroup = True
+            self.answers.clear()
+        self.limited = limited
+        if not limited:
+            self.releasing.clear()
+            self.passed.clear()
+            return
+        self.folder, self.pinned = limit, needed
+        self.files = {key: r.size for key, row in rows.items()
+                      if row.level >= 18 and (r := records.get(row.asset))}
+        if needed > PLAN_SHARE*limit and not self.releasing:
+            # A larger than estimated file can bring the plan over budget.
+            # Do not wait for another camera movement to correct it.
+            self.regroup = True
+            self._fund((p for p in self.picks.values() if not p.key >> 32), rows)
+        else:
+            self.releasing = {k: level for k, level in self.releasing.items()
+                              if k not in rows or rows[k].level > level}
+
+    def _fund(self, picks, rows):
+        """Budget land and complete families before ordering any of their files.
+
+        A paid area keeps its place through a turn. Only a much closer
+        prospect can displace it, and only after it leaves the picture.
+        Empty places at the edge of the plan never start speculative work.
+        """
+        wanted = {p.key: p for p in picks}
+        used, depth, opened = {}, {}, set()
+        for key, r in rows.items():
+            if r.level >= 18:
+                home = key & 0xffffffff
+                used[home] = used.get(home, 0)+self.files.get(key, 0)
+                depth[home] = 19 if key >> 40 else depth.get(home, 18)
+                if key >> 40:
+                    opened.update(above(key)[:key >> 40])
+
+        # The charge already includes the singles, the parts and the
+        # joins. Leave ten percent before trim for estimates and swaps.
+        land = sum(p.key not in rows and p.key not in used and p.key not in self.empty
+                   for p in wanted.values()) * BASE_FILE
+        # Already started exchanges own the rest of their family too.
+        pending = sum(max(0, FAMILY-sum(self.files.get(k, 0) for k in below(key)))
+                      for key in opened if key in rows)
+        room = PLAN_SHARE*self.folder-self.pinned-land-pending
+        self.passed = {k: gap for k, gap in self.passed.items() if k in wanted or k in used}
+        seen = self.zone.sector(self.view)
+        old = []
+        now = time.monotonic()
+        for key in used:
+            gap = self._near(key)
+            if (gap >= 3000 and used[key] > BASE_FILE and not seen(Cell.of(key))
+                    and not self._parked(key, 16, now)):
+                old.append((gap, key))
+        old.sort()
+        releasing = {}
+
+        def give():
+            nonlocal room
+            gap, key = old.pop()
+            releasing[key] = 16
+            self.passed[key] = gap
+            room += used[key]-BASE_FILE
+            return key
+
+        available = room
+        while room < 0 and old:
+            give()
+
+        # Reserve a full set of four sharp files even while only the
+        # parent exists. Typical city files on disk are about 8 MiB.
+        targets = {k: level for k, level in depth.items() if k not in releasing}
+        close = []
+        for p in wanted.values():
+            if p.level != 18 or p.key in releasing or p.key in self.empty:
+                continue
+            distance = p.distance/p.magnification
+            if distance > (5200 if p.seen else 3700):
+                continue
+            if p.distance*2 > self.passed.get(p.key, math.inf) and room < .15*self.folder:
+                continue
+            close.append((distance*(1. if p.seen else 1.8), p.key))
+        close.sort()
+        # A single L18 across the approach matters before another four
+        # quarters. Otherwise paying for L19 that has yet to arrive can
+        # leave a wedge of coarse ground right in front of the aircraft.
+        for rank, key in close:
+            if key in targets:
+                continue
+            if available < SHARP_FILE:
+                while room < SHARP_FILE and old and old[-1][0] > max(4500., 1.5*rank):
+                    targets.pop(give(), None)
+                break
+            targets[key] = 18
+            available -= SHARP_FILE
+            room -= SHARP_FILE
+        quarters = self.splitting and self.options.max_level >= 19
+        for rank, key in close:
+            if not quarters or rank > 4200:
+                break
+            if targets.get(key) != 18:
+                continue
+            cost = max(0, FAMILY-used.get(key, SHARP_FILE))
+            # Do not trade the far side of a circuit for its other side
+            # every lap. A new district must be well inside the old one.
+            while room < cost and old and old[-1][0] > max(6500., 3*rank) and rank < 3000:
+                targets.pop(give(), None)
+            # A release pays for its successor only once it has happened.
+            if available < cost:
+                break
+            targets[key] = 19
+            available -= cost
+            room -= cost
+
+        self.targets = targets
+        self.releasing = releasing
+        # Keep L19 coverage for this neighbourhood and the next before
+        # spending any surplus on the outer ring of close models.
+        surface = math.prod(Cell.at(self.view.lat, self.view.lon).size)
+        districts = 2*math.pi*detail.FAR[0]**2/surface*FAMILY if quarters else 0
+        self.deeper = {k for k in opened if k >> 40 and k & 0xffffffff not in releasing}
+        if self.options.max_level >= 20 and available >= FAMILY:
+            extra = max(.10*self.folder, PLAN_SHARE*self.folder-districts)
+            extra -= sum(size for k, size in self.files.items() if k >> 40 >= 2)
+            places = int(min(available, extra)//FAMILY)
+            if places > 0:
+                near = {key for rank, key in close if rank < detail.FAR[1]}
+                more = self._deepen(rows, opened, wanted, near, seen, places)
+                self.deeper.update(more)
+                available -= FAMILY*len(more)
+        if available > districts+SHARP_FILE:
+            for p in wanted.values():  # Already in the planner's order.
+                if (p.level == 18 and p.key not in targets and p.key not in releasing
+                        and p.key not in self.empty and p.key not in self.passed):
+                    targets[p.key] = 18
+                    available -= SHARP_FILE
+                    if available < districts+SHARP_FILE:
+                        break
+        for key, p in wanted.items():
+            if p.level == 18 and key not in targets:
+                wanted[key] = replace(p, level=16, texture=512)
+        for key, level in releasing.items():
+            cell = Cell.of(key)
+            gap = self._near(key)
+            wanted[key] = Pick(cell, key, level, 512, gap, gap, math.inf,
+                               seen=False, zone=self.zone.around(cell))
+        return list(wanted.values())
+
+    def _deepen(self, rows, opened, wanted, near, seen, places):
+        """Each deeper split spends one more family, even through a zoom."""
+        candidates = []
+        for k in rows:
+            n = k >> 40
+            home = k & 0xffffffff
+            if (0 < n < self.options.max_level-18 and home in near
+                    and k not in opened and k not in self.dull and self.sharp(k)):
+                gap = self._near(k)/wanted[home].magnification
+                if gap < detail.FAR[n]:
+                    candidates.append((gap*(1 << n)*(1 if seen(Cell.of(k)) else 1.8), k))
+        return [k for _, k in nsmallest(places, candidates)]
 
     def _detail(self):
         """Bytes left for close models and quarters with a coarse model on all other land."""
@@ -222,6 +418,10 @@ class Demand:
             self.closer, self.regroup = closer, True  # One step per plan, until it fits.
         return max(LEAST*usable, usable-land)
 
+    @property
+    def model_limit(self):
+        return MOST_MODELS+self.saved
+
     def _keep_open(self, picks, quarters, max_level):
         """Keep displayed detail through a change of lens when memory permits.
 
@@ -240,7 +440,8 @@ class Demand:
             return
         done = self._complete(self.ready)
         homes = [p for p in picks if p.key in omitted and p.key not in self.ready
-                 and p.key not in self.crowded and done(p.key)]
+                 and p.key not in self.crowded and p.key not in self.releasing and done(p.key)
+                 and (len(self.ready) < self.model_limit or p.distance < 3000 or p.seen)]
         for home in homes:
             for key in omitted[home.key]:
                 # Restore the original path through any deeper levels. A
@@ -259,6 +460,14 @@ class Demand:
                 if self.sharp(key):
                     plan.sharp.add(key)
 
+    def _gaps(self):
+        """An empty quarter completes a split only where the parent was empty too."""
+        for key in self.void:
+            area = above(key)[0]
+            row = self.ready.get(area)
+            if row and self.occupied.get(row.asset, 0) & (1 << (key >> 32 & 3)):
+                yield area
+
     def _split(self, view, options, picks):
         """Wanted quarters as picks. Their area keeps its own pick."""
         quarters = {key: row for key, row in self.ready.items() if key >> 32 >= 256}
@@ -275,7 +484,12 @@ class Demand:
                             max(0, left-min(close, CLOSE*left if graphics else math.inf)))
         else:
             self.room = .7*graphics
-        self.split = detail.split(view, picks, options, quarters, sharp, self.dull, self.crowded, sizes,
+        crowded = self.crowded.union(self._gaps())
+        if self.limited:
+            crowded = crowded | self.releasing.keys()
+            crowded.update(p.key for p in picks if not p.key >> 32 and self.targets.get(p.key, 16) < 19)
+            crowded.update(k for k in quarters if k not in self.deeper)
+        self.split = detail.split(view, picks, options, quarters, sharp, self.dull, crowded, sizes,
                                   self.room, self.planner.speed, self.zone,
                                   self.limits[0], self.limits[0] >= GROW, self.spare,
                                   sum(sizes.values())/len(sizes) if len(sizes) >= 16 else detail.SHARP_BYTES)
@@ -287,7 +501,7 @@ class Demand:
             occupied = max(getattr(view, "used_mb", 0)*MiB, others+sum(r.weight for r in quarters.values()))
             self.ample = occupied < graphics*(.85 if self.ample else .80)
             if (self.ample and not self.tight and self.limits[0] >= GROW
-                    and options.max_level >= 19 and len(self.ready) < MOST_MODELS):
+                    and options.max_level >= 19):
                 self._keep_open(picks, quarters, options.max_level)
         ranks = {pick.key: pick.score for pick in picks}
         places = {pick.key: pick.zone for pick in picks}
@@ -445,6 +659,8 @@ class Demand:
             for pick in picks:
                 for key in above(pick.key):
                     self.wanted.setdefault(key, []).append(pick)
+        if self.limited:
+            picks = self._fund(picks, self.ready)
         if self.splitting:
             picks = (*picks, *self._split(view, options, picks))
         self.picks = {pick.key: pick for pick in picks}
@@ -480,12 +696,7 @@ class Demand:
         if now-self.reach_at < .5 or not self.picks:
             return
         self.reach_at = now
-        limit = self.options.near_m*self.reach
-        # Not the quarters. Around an airport some are always missing, and the
-        # reach stayed at its start for a whole flight. The order of the work
-        # already has those first that show more than the next ring.
-        left = sum(1 for pick in self.picks.values()
-                   if pick.level == 18 and not pick.key >> 32 and pick.keep <= limit and self._due(pick, now))
+        left = self.close_due(now)
         if left <= NEXT:
             self.reach = min(grow, self.reach+STRIDE)
         elif left > BEHIND:
@@ -498,12 +709,29 @@ class Demand:
         if spare != self.spare:
             self.spare, self.regroup = spare, True
 
+    def close_due(self, now):
+        """Ordinary close models still due inside this ring. Quarters have their own order."""
+        if self.options is None or not self.planner.zoned:
+            return 0
+        limit = self.options.near_m*self.reach
+        return sum(1 for p in self.picks.values()
+                   if p.level == 18 and not p.key >> 32 and p.keep <= limit and self._due(p, now))
+
     def _due(self, pick, now):
         """A close model that is wanted, can be had and is not there."""
         key, tag = pick.key, (pick.key, 18)
         row = self.ready.get(key)
-        return not ((row and row.level >= 18) or key in self.under or key in self.empty or tag in self.no_room
-                    or pick.keep >= self.edge or self.retries.get(tag, (0.,))[0] > now)
+        if ((row and row.level >= 18) or key in self.under or key in self.empty or tag in self.no_room
+                or pick.keep >= self.edge or self.retries.get(tag, (0.,))[0] > now
+                or (key in self.fitted and key in self.split.children)):
+            return False
+        if row:
+            return (not pick.defer_detail or tag in self.local) and pick.remaining_s >= self.cost[18]*1.25
+        # A failed base holds back its own upgrade, never the next ring.
+        # An empty coarse cut can still have buildings at level 18.
+        base = key, pick.cell.level
+        return pick.remaining_s >= self.cost[16] and (
+            key in self.bare or (base not in self.no_room and self.retries.get(base, (0.,))[0] <= now))
 
     def _parked(self, key, level, now):
         """No mesh, no room or a failure that will not be tried again soon."""
@@ -535,7 +763,7 @@ class Demand:
             return pick.distance
         rank = max(0., pick.score)
         if level >= 18:
-            rank *= .25*self._unseen(pick, LENS, 2)
+            rank *= .0625 if pick.thin_town(self.ready) else .25*self._unseen(pick, LENS, 2)
         elif self.shown_otherwise(pick):
             rank *= .25*self._unseen(pick, 1 << 17-level, 1)
         else:
@@ -555,7 +783,13 @@ class Demand:
 
     def direct(self, pick):
         """So close below a sheet that a small model would not last."""
-        return pick.level == 18 and pick.distance < self.matched and self.covered(pick.key)
+        return (pick.level == 18 and pick.distance < self.matched and self.covered(pick.key)
+                and not self._oversized(pick.key))
+
+    def _oversized(self, key):
+        """The close model of this area does not fit into one object. Its base and then quarters do."""
+        retry = self.retries.get((key, 18))
+        return bool(retry) and retry[-1] == "ValueError"
 
     def covered(self, key):
         """An area on display contains this one, or its quarters are."""
@@ -596,13 +830,38 @@ class Demand:
         if area in self.split.children:
             return all(self.filled(key) if key in self.split.children else there(key) or key in self.void
                        for key in self.split.children[area])
-        cell = Cell.of(area)
-        if distance(cell.lat, cell.lon, self.view.lat, self.view.lon)+.71*max(cell.size) > self.options.far_m:
+        if area not in self.wanted:
             return False
-        picks = self.wanted.get(area)
-        return bool(picks) and all(
-            self.filled(p.key) if p.key in self.split.children else
-            there(p.key) or p.key in self.empty or self._parked(p.key, p.cell.base, time.monotonic()) for p in picks)
+        return not self._missing_land(area, lambda k: there(k) or (
+            k in self.split.children and self.filled(k)))
+
+    def _missing_land(self, area, done):
+        """A quadrant can be replaced by one L15, four cells or their quarters."""
+        missing = []
+        now = time.monotonic()
+        for key in _land(area):
+            block = above(key)[0]
+            if block != area:
+                if done(block) or block in self.picks and (block in self.empty or block in self.bare):
+                    continue
+            if done(key) or key in self.empty:
+                continue
+            # An empty coarse cut can still earn a close model. Wait for
+            # that attempt too, except where there is no usable source.
+            pick = self.picks.get(key)
+            bare = key in self.bare
+            if bare and pick and pick.level == 16:
+                continue
+            retry = self.retries.get((key, 18 if bare else 16))
+            if retry and retry[0] > now:
+                if retry[-1] in ("Protected", "Nothing") or not bare and retry[-1] == "Missing":
+                    continue
+                if bare and retry[-1] in ("Unavailable", "Missing") and retry[1] >= 4:
+                    continue  # No base and the close model exhausted its retries.
+                if bare and retry[-1] == "ValueError":
+                    continue
+            missing.append(key)
+        return missing
 
     def _approach(self):
         """How far close models and quarters reach, with what the aircraft flies in some seconds."""
@@ -678,6 +937,13 @@ class Demand:
             if key in started:
                 continue
             row = self.ready.get(key)
+            if key in self.releasing:
+                level = self.releasing[key]
+                if ((not row or row.level > level) and (key, level) not in self.no_room
+                        and (cached_only is None or (key, level) in cached_only)
+                        and self.retries.get((key, level), (0.,))[0] <= now):
+                    giving.append((-pick.distance, pick))
+                continue
             if row and key in self.validated and row.level >= pick.level:
                 # Give the memory of a close model back without a gap. The most distant ones first.
                 if ((self.tight or self.pressed) and self.zone and row.level >= 18 > pick.level
@@ -689,7 +955,8 @@ class Demand:
             coarse = pick.cell.level
             level = (row.level if row else coarse) if base else pick.level
             if (not row and self.zone and key not in self.under and free >= 21*MiB
-                    and (self.direct(pick) or (key in self.bare and pick.level == 18))
+                    and (self.direct(pick) or (key in self.bare and key not in self.empty and pick.level == 18
+                                                 and not self._oversized(key)))
                     and (key, 18) not in self.no_room):
                 level = 18
             elif not row and key in self.under:
@@ -835,7 +1102,7 @@ class Demand:
             return [item for item in items if item[2][0].key not in started
                     and not self._done(item[2][0].key, item[2][1])][:count]
         tasks = sorted(still(land, 4)+still(close, several))
-        return ([(pick, 16) for _, pick in giving if pick.key not in started][:several]
+        return ([(pick, self.releasing.get(pick.key, 16)) for _, pick in giving if pick.key not in started][:several]
                 + [task for *_, task in tasks])
 
     def upcoming(self, now, count, local=(), coverage=None):
@@ -1010,6 +1277,9 @@ class Demand:
                 return
         elif error == "Nothing" and level <= 16:
             self.bare.add(key)
+        elif level == 16:
+            # A later refusal of the base supersedes its old empty cut.
+            self.bare.discard(key)
         elif (level == 18 and self.splitting and key in self.ready
                 and (error == "ValueError" or (attempts and error in ("Unavailable", "Missing", "Invalid")))):
             # Splitting retires the whole model. Give a temporary failure one retry first.
@@ -1033,7 +1303,7 @@ class Demand:
             pause = 900
         if level < 16 and pause > 5 and key not in self.bare:
             self.regroup = True  # Its ordinary cells take over at once.
-        self.retries[tag] = now+pause, attempts
+        self.retries[tag] = now+pause, attempts, error
         while len(self.retries) > 4096:
             self.retries.popitem(last=False)
 
@@ -1075,6 +1345,10 @@ class Demand:
         self.retries.pop((row.key, row.level), None)
         self.void.discard(row.key)
         self.successes += 1
+        if row.level == 16 and self.splitting and self._oversized(row.key):
+            self.blocked.add(row.key)
+            self.fitted.add(row.key)
+            self.regroup = True
         if row.level == 16 and outcome.samples:
             # The coarse conversion already found the buildings. Keep their
             # compact wall centres so the very first upgrade can aim at them.
@@ -1084,6 +1358,7 @@ class Demand:
                 lost, _ = self.coarse_samples.popitem(last=False)
                 self.wall_views.pop(lost, None)
         elif row.level >= 18:
+            self.occupied[row.asset] = outcome.occupied
             self.regroup = self.regroup or self.splitting
             if row.key >> 32 == 0:
                 self.fitted.add(row.key)
@@ -1153,11 +1428,33 @@ class Demand:
             level = 16 if row.level < 18 else min(19, row.level)
             self.cost[level] = .75*self.cost[level] + .25*outcome.duration
 
-    def _replaced(self, keys):
+    def _stranded(self, area, absent, active, now, since):
+        """Recover an abandoned split, never an ordinary late arrival.
+
+        A previous plan can leave only three quarters, no saved whole
+        and no more requests for the fourth. The old sheet then hides
+        all the working models. Only recover if every other part is
+        accounted for in the simulator and the full area is in the plan.
+        """
+        under = self._near(area) < UNDERFOOT
+        if not under and (len(absent) > 1 or now-since < FAR_WAIT):
+            return False
+        if under and now-since < SHEET_WAIT and not all(
+                (r := self.retries.get((key, 16))) and r[1] >= 3 and r[0] > now+60 for key in absent):
+            return False
+        if not all(key in self.picks for key in _land(area)):
+            return False
+        done = self._complete(active)
+        orphaned = [key for key in absent if key not in active]
+        return bool(orphaned) and all(
+            key not in self.split.children and (key, 16) not in self.local and (key, 18) not in self.local
+            and sum(map(done, below(key))) == 3 for key in orphaned)
+
+    def _replaced(self, keys, active=()):
         """Models that must leave the catalog in favour of another level.
 
-        A merged area stays listed until every part the view wants is in
-        place. The plugin loads those parts unseen and then exchanges the
+        A merged area stays listed until all of its land has a successor.
+        The plugin loads those parts unseen and then exchanges the
         whole group at once, in either direction.
         """
         inside = {}
@@ -1186,23 +1483,19 @@ class Demand:
             if not wanted:
                 gone.update(parts)
             else:
-                absent = [p for p in wanted if not done(p.key)]
-                bare = [p for p in absent if self._parked(p.key, p.cell.level, now)]
-                missing = len(absent)-len(bare)
-                near = self._near(area)
-                # Google has some ground in the large area only, or there is no
-                # room for a part. From here nobody would miss the detail.
-                stays = near >= self.matched and any(p.key not in self.empty and p.key not in self.bare for p in bare)
-                missing += stays
-                since, before = self.held.get(area, (now, missing))
-                held[area] = since, before = (now if missing < before else since), missing
-                below_us = near < UNDERFOOT
-                if not missing or (now-since >= (SHEET_WAIT if below_us else FAR_WAIT) and missing < len(wanted)
-                                   and (missing <= len(wanted)//2 or below_us)
-                                   and not stays):
+                absent = self._missing_land(area, done)
+                if not absent:
                     gone.add(area)
-                else:
-                    gone.update(key for key in parts if key not in self.picks and not key >> 32 >= 256)
+                    continue
+                missing = len(absent)
+                since, before = self.held.get(area, (now, missing))
+                if missing < before:
+                    since = now
+                if self._stranded(area, absent, active, now, since):
+                    gone.add(area)
+                    continue
+                held[area] = since, missing
+                gone.update(key for key in parts if key not in self.picks and not key >> 32 >= 256)
         self.held = held
         return gone
 
@@ -1220,17 +1513,44 @@ class Demand:
 
     def rows(self, graphics, active, records):
         """Preserve displayed coverage, then add eligible replacements by priority."""
+        for area in self._gaps():
+            self.split.drop(area)
+        keep = set()
         while True:
-            result, short = self._rows(graphics, active, records)
+            result, short = self._rows(graphics, active, records, keep)
             if not short:
+                if len(self.occupied) > len(result):
+                    there = {row.asset for row in result.values()}
+                    self.occupied = {k: v for k, v in self.occupied.items() if k in there}
                 return result
-            # Keep a complete area instead of three of its quarters.
+            # Keep a complete area instead of a subset of its children.
             for area in short:
-                self.crowded.add(area)
-                self.split.drop(area)
+                if level_of(area) < 16:
+                    keep.add(area)
+                else:
+                    self.crowded.add(area)
+                    self.split.drop(area)
             self.regroup = True
 
-    def _rows(self, graphics, active, records):
+    def _outside(self, candidates, replaced):
+        """Assign the last places to complete families in priority order."""
+        places = self.model_limit
+        if len(candidates)-len(replaced) <= places:
+            return ()
+        families = {}
+        for _, key, _ in candidates:
+            if key not in replaced:
+                home = key & 0xffffffff if key >> 40 else key
+                families.setdefault(home, set()).add(key)
+        outside = set()
+        for family in families.values():
+            if len(family) > places:
+                outside.update(family)
+            else:
+                places -= len(family)
+        return outside
+
+    def _rows(self, graphics, active, records, keep):
         remaining = max(0, graphics*MiB)
         cap = self.options.max_cells*3//2  # With the models that others replace.
         # Reserve overlap for a successor when possible.
@@ -1241,6 +1561,8 @@ class Demand:
             if (row.asset not in records or not records[row.asset].valid or not self.within(row)):
                 continue
             if key not in self.validated and active.get(key) != row.asset:
+                continue
+            if keep and any(area in keep for area in above(key)):
                 continue
             pick = self.picks.get(key)
             home = self.picks.get(key & 0xffffffff) if key >> 32 >= 256 else None
@@ -1283,7 +1605,8 @@ class Demand:
         else:
             candidates.sort()
         beyond = float("inf")  # The first land that did not fit.
-        replaced = self._replaced({key for _, key, _ in candidates})
+        replaced = self._replaced({key for _, key, _ in candidates}, active)
+        outside = self._outside(candidates, replaced)
         result, short = {}, set()
         ordinary = 0
         last = 0.
@@ -1301,7 +1624,7 @@ class Demand:
             if ordinary >= cap and key >> 32 < 256:
                 self.no_room.add((key, row.level))
                 continue
-            if row.weight > remaining or len(result) >= MOST_MODELS:
+            if row.weight > remaining or key in outside:
                 self.no_room.add((key, row.level))
                 if row.level < 18:
                     beyond = min(beyond, rank)
@@ -1309,13 +1632,21 @@ class Demand:
                 if area in self.split.children:
                     short.add(area)
                 old = records.get(active.get(key))
-                if not old or not old.valid or old.row.weight > remaining or len(result) >= MOST_MODELS:
+                if not old or not old.valid or old.row.weight > remaining or key in outside:
                     continue
                 row = old.row
             result[key] = row
             ordinary += key >> 32 < 256
             remaining -= row.weight
             last = max(last, rank)
+        if self.wanted and (crowded or outside or ordinary >= cap):
+            # Admission happens after the exchange decision. If it cuts
+            # even one of the successors, price the whole block instead.
+            for _, key, _ in candidates:
+                if key not in result and key not in replaced:
+                    short.update(area for area in above(key) if area in replaced and area in self.wanted)
+                    if key in self.wanted and key not in keep:
+                        short.add(key)  # The waiting parent itself did not fit.
         self.ordinary, self.full = ordinary, ordinary >= cap-8
         # Closer models may still take the place of the last ones. Anything
         # further away would be built only to be turned away again.

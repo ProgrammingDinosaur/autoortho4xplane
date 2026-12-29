@@ -30,6 +30,7 @@ DETAIL_BYTES = {1024: 2 << 20, 2048: 9 << 19}
 # Models past the ordinary reach, as a share of the areas in the settings. Each
 # one more takes a place that distant land would need.
 OUTER_CELLS = .65
+TOWN_REACH = 8000.  # Metres in view where a thin L16 can leave a visible gap.
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,9 @@ class Pick:
     seen: bool = True  # In the sector of the camera, with its margin.
     magnification: float = 1.  # Effective for ranking only. Keep real distances for safety.
     zone: float = -1.  # Metres that count from the aircraft, along its way. See zone.py.
+
+    def thin_town(self, ready):
+        return self.seen and self.distance <= TOWN_REACH and bool(getattr(ready.get(self.key), "town_faces", 0))
 
     @property
     def keep(self):
@@ -296,6 +300,35 @@ def _lens_focus(view, far, keys, ranked, priorities):
     return keep
 
 
+def _has_horizon(view, far):
+    return view.agl >= 0 and abs(view.lat) <= 74 and far >= 2.5*MERGE_M
+
+
+def _ordinary(view, far, keys, widths, retained):
+    """Split a horizon block at its last corner, gather it at its first.
+
+    Use the same latitude scale as horizon() for all sixteen cells. A saved
+    file is not a reason to start the exchange. A part already on display
+    is a reason to finish it, even on the way out.
+    """
+    row, col = keys >> 18, (keys & 65535) >> 2
+    metres = DEG*math.cos(math.radians(view.lat))
+    x = np.abs(((col+.5)*widths-view.lon) % 360 - 180)*metres
+    y = np.abs((row+.5)*(4*STEP)-90-view.lat)*DEG
+    dx, dy = widths*metres/2, 2*STEP*DEG
+    inside = np.hypot(x+dx, y+dy) <= far
+    touched = np.hypot(np.maximum(0., x-dx), np.maximum(0., y-dy)) <= far
+    if retained:
+        # Includes L15 groups and quarters. A part waiting under its L14
+        # parent has not taken over yet.
+        opened = {above(k)[-1] for k in retained if above(k)}
+        opened.difference_update(retained)
+        if opened:
+            tops = (2 << 32) | (row << 16) | col
+            inside |= touched & np.isin(tops, np.fromiter(opened, np.int64), kind="sort")
+    return inside, touched
+
+
 def select(view, options, previous=None, retained=(), synthetic=False, merging=False):
     if not view.moving:
         return ()
@@ -303,7 +336,8 @@ def select(view, options, previous=None, retained=(), synthetic=False, merging=F
     if view.agl < 0:
         near, far = min(1500, near), min(4000, far)
     margin = max(500, far*.15)
-    keys, lat, lon, scale, dx = _grid(Cell.at(view.lat, view.lon), far+margin)
+    radius = far+max(margin, 4*STEP*DEG) if _has_horizon(view, far) else far+margin
+    keys, lat, lon, scale, dx = _grid(Cell.at(view.lat, view.lon), radius)
     x = ((lon - view.lon + 180) % 360 - 180) * scale
     y = (lat - view.lat) * DEG
     dy = STEP * DEG * .5
@@ -328,7 +362,10 @@ def select(view, options, previous=None, retained=(), synthetic=False, merging=F
     # Distant land costs a few small packets for the whole circle. Have it in
     # place before the camera turns there. At unknown height stay close.
     around = merging and not synthetic and view.agl >= 0 and abs(view.lat) <= 75
-    eligible = ((closest <= far) & (inside | around)) | (old & (closest <= far+margin))
+    if around and _has_horizon(view, far):
+        eligible, _ = _ordinary(view, far, keys, 8*dx/scale, retained)
+    else:
+        eligible = ((closest <= far) & (inside | around)) | (old & (closest <= far+margin))
     ids = np.flatnonzero(eligible)
     if not len(ids):
         return ()
@@ -466,13 +503,20 @@ def outward(view, options, zone, retained=(), room=math.inf, still=False, previo
     if view.agl < 0:
         near, far = min(1500, near), min(4000, far)
     margin = max(500, far*.15)
-    keys, lat, lon, scale, dx = _grid(Cell.at(view.lat, view.lon), far+margin)
+    radius = far+max(margin, 4*STEP*DEG) if _has_horizon(view, far) else far+margin
+    keys, lat, lon, scale, dx = _grid(Cell.at(view.lat, view.lon), radius)
     x = ((lon - view.lon + 180) % 360 - 180) * scale
     y = (lat - view.lat) * DEG
     dy = STEP * DEG * .5
     closest = np.hypot(np.maximum(0, np.abs(x) - dx), np.maximum(0, np.abs(y) - dy))
     old = np.isin(keys, np.fromiter(retained, np.int64), kind="sort") if retained else np.zeros(len(keys), bool)
-    ids = np.flatnonzero((closest <= far) | (old & (closest <= far+margin)))
+    ordinary = None
+    if _has_horizon(view, far):
+        ordinary, touched = _ordinary(view, far, keys, 8*dx/scale, retained)
+        ids = np.flatnonzero(touched)
+        ordinary = ordinary[ids]
+    else:
+        ids = np.flatnonzero((closest <= far) | (old & (closest <= far+margin)))
     if not len(ids):
         return (), 0.
     x, y, dx, d, keys, old = x[ids], y[ids], dx[ids], closest[ids], keys[ids], old[ids]
@@ -526,7 +570,20 @@ def outward(view, options, zone, retained=(), room=math.inf, still=False, previo
             parts[order[:count]] = 1
             if count < len(ids):
                 whole = float(metres[order[count]])
-        chosen[order[np.cumsum(parts[order]) > cap]] = False
+        if ordinary is None:
+            chosen[order[np.cumsum(parts[order]) > cap]] = False
+        else:
+            # The model of a whole block waits for all sixteen cells. Part of
+            # them would never show and keep it waiting for ever.
+            _, first, block = np.unique((keys & 0xfffcfffc)[order], return_index=True, return_inverse=True)
+            # The one with the aircraft comes before any that is there already.
+            first[block[np.flatnonzero(order == metres.argmin())[0]]] = -1
+            ranked = np.argsort(first, kind="stable")
+            fits = np.cumsum(np.bincount(block, parts[order])[ranked]) <= cap
+            fits[0] = True
+            paid = np.empty(len(first), bool)
+            paid[ranked] = fits
+            chosen[order] = paid[block]
     order = np.argsort(score, kind="stable")
     order = order[chosen[order]]
     pixels = max(640, min(view.width, 16384)) / (2*math.tan(angle))
@@ -539,7 +596,16 @@ def outward(view, options, zone, retained=(), room=math.inf, still=False, previo
         grown = metres <= near*reach
         if close:
             grown |= (metres <= near*GROW) & np.isin(keys, np.fromiter(close, np.int64), kind="sort")
-        detail = (grown | (zoom > 1)) & (projected >= 70)
+        detail = (grown | (zoom > 1)) & (projected >= 70) & ((d <= far) | old)
+        # A thin town needs its close model while the ordinary ring is
+        # still growing. Charge it against the same texture and place limits.
+        order_m = metres
+        if isinstance(retained, dict):
+            towns = [key for key, row in retained.items() if getattr(row, "town_faces", 0)]
+            if towns:
+                thin = seen & (d <= min(far, TOWN_REACH)) & np.isin(keys, towns, kind="sort")
+                detail |= thin
+                order_m = np.where(thin, d*.25, metres)
         sharp = (projected > 1024) | (zoom > 1)
         cost = np.where(sharp, DETAIL_BYTES[2048], DETAIL_BYTES[1024])
         # Past the ordinary reach, the nearest ones that fit.
@@ -550,7 +616,7 @@ def outward(view, options, zone, retained=(), room=math.inf, still=False, previo
             detail[inner[np.cumsum(cost[inner]) > most]] = False
         room = min(room, most-cost[inner].sum())
         outer = np.flatnonzero(detail & (metres > near) & (zoom == 1))
-        outer = outer[np.argsort(metres[outer], kind="stable")]
+        outer = outer[np.argsort(order_m[outer], kind="stable")]
         detail[outer[np.cumsum(cost[outer]) > room]] = False
         detail[outer[int(OUTER_CELLS*cap):]] = False
         texture = np.where(detail, np.where(sharp, 2048, 1024), 512)
@@ -559,6 +625,14 @@ def outward(view, options, zone, retained=(), room=math.inf, still=False, previo
         remaining = np.maximum(0, (along + np.where(detail, near, far) + spread)/speed)
     else:
         remaining = np.full(len(ids), np.inf)
+    if ordinary is not None:
+        # A close model ahead of the aircraft can legitimately reach the
+        # edge. Give it its entire block, never just the selected cell.
+        ahead = detail & ~ordinary & chosen
+        if ahead.any():
+            blocks = keys & 0xfffcfffc
+            ordinary |= np.isin(blocks, blocks[ahead], kind="sort")
+        order = order[ordinary[order]]
     columns = (keys, detail, texture, d, score, remaining, share, seen, zoom, metres)
     return tuple(Pick(Cell(key >> 16, key & 65535), key, 18 if high else 16, size, gap, rank, seconds,
                       part, False, view_, lens, count)
@@ -671,7 +745,12 @@ def land(at, far, most=0):
     def visit(area):
         near = math.hypot(max(0., abs(wrap(area.lon-at[1]))*metres - area.width*metres/2),
                           max(0., abs(area.lat-at[0])*DEG - area.height*DEG/2))
-        if near > (far*HORIZON if area.level == 14 and far >= 2.5*MERGE_M else far):
+        horizon = area.level == 14 and far >= 2.5*MERGE_M
+        if near > (far*HORIZON if horizon else far):
+            return
+        if horizon and math.hypot((abs(wrap(area.lon-at[1]))+area.width/2)*metres,
+                                  (abs(area.lat-at[0])+area.height/2)*DEG) > far:
+            found.append((near, area))
             return
         limit = {14: 2*MERGE_M, 15: MERGE_M}.get(area.level, 0.)*1.02
         if near >= (limit if share or not limit else far):
@@ -688,10 +767,10 @@ def land(at, far, most=0):
 
 def horizon(view, options, picks, retained=(), zone=None):
     """Whole areas past the far distance, so that the land never just ends."""
-    if view.agl < 0 or abs(view.lat) > 74 or options.far_m < 2.5*MERGE_M:
+    if not _has_horizon(view, options.far_m):
         return ()
     far, end = options.far_m, options.far_m*HORIZON
-    known = {p.key for p in picks}
+    known = {above(p.key)[-1] if above(p.key) else p.key for p in picks}
     metres = DEG*math.cos(math.radians(view.lat))
     angle = math.radians(min(89, view.fov/2+8))
     result = []
@@ -702,9 +781,13 @@ def horizon(view, options, picks, retained=(), zone=None):
         lat, lon, width, height = area.frame
         x, y = wrap(lon-view.lon)*metres, (lat-view.lat)*DEG
         near = math.hypot(max(0., abs(x)-width*metres/2), max(0., abs(y)-height*DEG/2))
-        # Its nearest cells are ordinary picks as long as they are in reach.
-        if not far < near <= end*(1.1 if key in retained else 1.):
+        if near > end*(1.1 if key in retained else 1.):
             continue
+        if near <= far:
+            # On approach the last corner sets the distance for the handoff.
+            # Keep the zone priority tied to the actual footprint throughout.
+            # Inside, only a block without any cell of its own gets here.
+            near = math.hypot(abs(x)+width*metres/2, abs(y)+height*DEG/2)
         seen = abs(wrap(math.degrees(math.atan2(x, y))-view.heading)) <= math.degrees(angle)
         count = zone.around(area)+far if zone else -1.
         # Sixteen cells at the price of one, but so far away that half of that counts.

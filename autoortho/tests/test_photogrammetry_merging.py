@@ -128,8 +128,10 @@ def test_only_distant_groups_are_merged_and_no_ground_is_lost(demand):
         assert all(q.cell.parent(p.level) == p.cell and q.level == 16 for q in own)
     assert sorted(covered) == sorted(q.key for q in ordinary)
     assert [p.score for p in picks] == sorted(p.score for p in picks)
-    # Whole areas continue the land beyond the far distance.
-    beyond = {k: p for k, p in demand.picks.items() if p.distance > O.far_m}
+    # Whole areas continue the land beyond the far distance, and stand in
+    # where no part of the block has a model of its own.
+    own = {q.cell.parent(14).ident for q in ordinary}
+    beyond = {k: p for k, p in demand.picks.items() if p.distance > O.far_m or p.level == 14 and k not in own}
     assert demand.parts == members and set(demand.picks) - set(beyond) == {p.key for p in picks}
     assert beyond and all(p.level == 14 and p.distance <= HORIZON*O.far_m*1.1 for p in beyond.values())
 

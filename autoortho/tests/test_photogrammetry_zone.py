@@ -10,11 +10,12 @@ import pytest
 
 from autoortho.photogrammetry import demand, detail, protocol as wire, rocktree as r, session, zone
 from autoortho.photogrammetry.adaptive import Brake, Spare
+from autoortho.photogrammetry.builder import Outcome
 from autoortho.photogrammetry.coordination import MAX_CREDIT
 from autoortho.photogrammetry.demand import Demand
 from autoortho.photogrammetry.geo import Cell, DEG, above, below, distance, level_of, wrap
 from autoortho.photogrammetry.options import MiB, Options
-from autoortho.photogrammetry.planner import DETAIL_BYTES, MERGE_M, land
+from autoortho.photogrammetry.planner import DETAIL_BYTES, MERGE_M, land, outward
 from autoortho.tests.test_photogrammetry_planner import V
 from autoortho.tests.test_photogrammetry_refinement import CELL, FLAT, State
 from autoortho.tests.test_photogrammetry_waves import city, family, source, tls  # noqa: F401
@@ -321,6 +322,36 @@ def test_what_matters_first():
     assert d.worth(cell, 18, 2.) == .5*d.worth(cell, 18) or not cell.seen
 
 
+def test_an_unresolved_town_uses_the_land_rank_and_an_existing_place():
+    front = Cell.at(LAT+7500/DEG, LON)
+    rear = Cell.at(LAT-7500/DEG, LON)
+    d = Demand(False)
+    d.graphics = CITY.graphics_mb
+    d.reach, d.reach_at = 1., math.inf
+    for cell in (front, rear):
+        d.ready[cell.ident] = replace(model(cell), town_faces=1800)
+        d.validated.add(cell.ident)
+    d.update(HERE, CITY, 1.)
+    p = d.picks[front.ident]
+    assert p.seen and 7000 < p.distance < 8000 and p.level == 18 and p.texture == 1024
+    assert d.picks[rear.ident].level == 16
+    assert d.worth(p, 18) == pytest.approx(p.score/16)
+    assert d.worth(replace(p, distance=8001.), 18) > p.score/16
+    assert d.worth(replace(p, seen=False), 18) > p.score/16
+    # The normal pixel threshold would exclude this cell at low resolution.
+    small = replace(HERE, width=1024, height=576)
+    for room, level in ((0, 16), (DETAIL_BYTES[1024], 18)):
+        picks, _ = outward(small, CITY, d.zone, d.ready, room=room, reach=1.)
+        assert next(q.level for q in picks if q.key == p.key) == level
+    # An upgrade still has to fit alongside the old model, until exchanged.
+    d.picks = {p.key: p}
+    assert not d.rank(2., 512, 500)
+    assert d.rank(3., 512, 400) == [(p, 18)]
+    d.ready[p.key] = model(p.cell, 18)
+    assert d.worth(p, 18) > p.score/16
+    assert model(front).pack() == replace(model(front), town_faces=1800).pack()
+
+
 def test_detail_that_the_screen_cannot_show_comes_later():
     d = plan()
     assert d.matched == pytest.approx(1820, abs=20)  # 1.2 m a texel, seen through 80 degrees.
@@ -363,6 +394,60 @@ def test_the_reach_grows_when_the_close_models_inside_are_there(monkeypatch):
     d.validated.add(pick.key)
     assert later(20, demand.BEHIND+1) == 1.  # New land ahead. What is there stays.
     assert d.picks[pick.key].level == 18 and outer() == 1
+
+
+@pytest.mark.parametrize("reason", ["terrain", "Unavailable", "Protected", "Missing", "no_room"])
+def test_blocked_bases_do_not_hold_the_next_ring(reason):
+    d = plan(reach=1.)
+    close = [p for p in d.picks.values() if p.level == 18 and not p.key >> 32]
+    # Exactly NEXT cells can make progress. The rest have no usable ground.
+    for p in close[demand.NEXT:]:
+        if reason == "no_room":
+            d.no_room.add((p.key, 16))
+        else:
+            d.failure(p.key, 16, reason, 1.)
+    d._expand(1.5)
+    assert d.reach == 1. + demand.STRIDE
+    assert all(d._due(p, 1.5) for p in close[:demand.NEXT])
+    assert not any(d._due(p, 1.5) for p in close[demand.NEXT:])
+    d.update(HERE, CITY, 1.6)
+    assert any(p.level == 18 and p.keep > CITY.near_m for p in d.picks.values())
+    choices = d.rank(1.6, 3072, 0)
+    assert choices and all(p.keep <= CITY.near_m and level == 16 for p, level in choices)
+    # A fresh footprint or the actual deadline reopens the same cells.
+    d.no_room.clear()
+    due = 3. if reason == "terrain" else 901.
+    assert all(d._due(p, due) for p in close)
+
+
+def test_empty_coarse_cut_can_still_supply_detail():
+    d = plan(reach=1.)
+    p = next(p for p in d.picks.values() if p.level == 18)
+    d.failure(p.key, 16, "Nothing", 2.)
+    assert d._due(p, 3.)
+    d.failure(p.key, 18, "Unavailable", 3.)
+    assert not d._due(p, 4.)
+    assert d._due(p, 5.)
+    # A later refusal of the underlying terrain or mask must take precedence.
+    for reason in ("terrain", "Protected"):
+        d.failure(p.key, 16, "Nothing", 5.)
+        d.failure(p.key, 16, reason, 5.1)
+        assert not d._due(p, 6.)
+        assert all(q.key != p.key for q, _ in d.rank(6., 3072, 0))
+
+
+def test_only_runnable_upgrades_count_toward_growth():
+    d = plan(reach=1.)
+    p = next(p for p in d.picks.values() if p.level == 18)
+    assert not d._due(replace(p, remaining_s=0.), 1.)
+    d.ready[p.key] = model(p.cell, 16)
+    d.validated.add(p.key)
+    assert not d._due(replace(p, remaining_s=0.), 1.)
+    assert not d._due(replace(p, defer_detail=True), 1.)
+    assert d._due(p, 1.)
+    d.fitted.add(p.key)
+    d.split.children[p.key] = below(p.key)
+    assert not d._due(p, 1.)
 
 
 def test_an_area_without_a_coarse_model_still_gets_its_close_one():
@@ -935,6 +1020,69 @@ def test_zone_keeps_the_first_sharp_quarter_through_a_disk_hold(live, arrival):
     live.state = State(2, 1, 2, active, {}, {})
     schedule(3, 16.3)
     assert len(started) == 1 and started[0].pick.key >> 32 >= 256
+
+
+@pytest.mark.parametrize("water, expected", [(0, True), (1, True), ((1 << 112)-1, True),
+                                              ((1 << 113)-1, False), ((1 << 225)-1, False)])
+def test_schedule_detail_after_a_bare_base_without_a_saved_model(live, water, expected):
+    """The coarse job finishes with Nothing. Its finer replacement is a cold start."""
+    key = Cell.at(LAT, LON).ident
+    d = live.demand
+    d.picks = {key: d.picks[key]}
+    live.terrain[key] = session.Terrain((5.,)*225, water)
+    live.state, live.governor.state, live.guard = State(0, 1, 1, {}, {}, {}), "normal", ""
+    live.gate.clock = lambda: 1.
+    live.gate.allow(True)
+    assert live.gate.apply(1, 1., {}, MAX_CREDIT)
+    started = []
+    live.builder.jobs = NS(put_nowait=started.append)
+    live.rank_after = 0.
+    live._schedule(1.)
+    assert [j.level for j in started] == [16]
+    live._completed(Outcome(started.pop(), error="Nothing"))
+    assert [(p.key, level) for p, level in d.rank(2., 3072, 0)] == [(key, 18)]
+    live._schedule(2.)
+    assert [(j.level, j.cache_only) for j in started] == ([(18, False)] if expected else [])
+    # Water without a building must not hold back the next ring or fill the queue.
+    assert (key in d.empty) is not expected and d._due(d.picks[key], 2.) is expected
+    if not expected:
+        assert not d.rank(3., 3072, 0)
+
+
+def test_close_status_counts_only_the_current_ring(live, monkeypatch):
+    monkeypatch.setattr(session.time, "monotonic", lambda: 2.)
+    d = live.demand
+    assert live.status()["close_reach"] == 1.
+    close = [p for p in d.picks.values() if p.level == 18 and not p.key >> 32]
+    assert live.status()["close_due"] == len(close)
+    for p in close[demand.NEXT:]:
+        live._no_ground(p, 16, 1.)
+    d._expand(2.)
+    report = live.status()
+    assert report["close_reach"] == 1.25 and report["close_due"] == demand.NEXT
+    assert not report["reach_step"]
+
+
+def test_the_scheduler_uses_the_close_fallback_after_an_empty_base(live, monkeypatch):
+    d = live.demand
+    p = next(p for p in d.picks.values() if p.level == 18)
+    d.picks = {p.key: p}
+    live.terrain[p.key] = FLAT
+    live.state, live.governor.state, live.guard = State(0, 1, 1, {}, {}, {}), "normal", ""
+    live.gate.clock = lambda: 2.
+    live.gate.allow(True)
+    assert live.gate.apply(1, 2., {}, MAX_CREDIT)
+    monkeypatch.setattr(live, "_ask_terrain", lambda now: None)
+    started = []
+    live.builder.jobs = NS(put_nowait=started.append)
+    d.failure(p.key, 16, "Nothing", 1.)
+    for seq, busy in enumerate((True, False, False), 2):
+        assert live.gate.apply(seq, 2., {"network": busy}, MAX_CREDIT)
+        live.rank_after = 0.
+        live._schedule(2.)
+        if busy:
+            assert not started
+    assert [(j.pick.key, j.level, j.cache_only) for j in started] == [(p.key, 18, False)]
 
 
 def test_the_scheduler_really_builds_a_torn_area(live, monkeypatch):

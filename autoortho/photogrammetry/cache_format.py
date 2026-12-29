@@ -39,6 +39,43 @@ def digest(data):
     return hashlib.sha256(data).digest()
 
 
+# The model recipe still authenticates all 225 doubles. This small copy
+# lets the receiver reconstruct it without opening an object or blocking on SQL.
+_GROUND = struct.Struct("<225d29s32s225s16s")
+
+
+@dataclass(frozen=True, slots=True)
+class Ground:
+    ident: bytes
+    epoch: int
+    expires: int
+    heights: tuple
+    water: int
+    airport: str
+    lift: bytes
+    visit: bytes
+
+
+def pack_ground(entry, terrain, airport, lift, visit):
+    data = _GROUND.pack(*terrain.heights, terrain.water.to_bytes(29, "little"), bytes.fromhex(airport), lift, visit)
+    area = entry.cell & 0xffffffff if entry.cell >= 1 << 40 else entry.cell
+    return digest(entry.id + struct.pack("<QQ", area, entry.epoch) + data) + data
+
+
+def read_ground(area, row):
+    from .elevation import MAX_CODE
+    ident, epoch, _, expires, fit, block = row
+    if (len(block) != _GROUND.size+32 or epoch < 0
+            or digest(ident + struct.pack("<QQ", area, epoch) + block[32:]) != block[:32]):
+        return None
+    grid = _GROUND.unpack_from(block, 32)
+    heights, (wet, airport, lift, visit) = grid[:-4], grid[-4:]
+    if (max(lift) > MAX_CODE or digest(lift) != fit
+            or not all(-1000 < h < 10000 for h in heights)):
+        return None
+    return Ground(ident, epoch, expires, heights, int.from_bytes(wet, "little"), airport.hex(), lift, visit)
+
+
 def work_fingerprint(work):
     return digest(_serialize([(n.path, n.epoch, n.bulk, n.imagery, n.flags, mask)
                               for n, mask in work])).hex()

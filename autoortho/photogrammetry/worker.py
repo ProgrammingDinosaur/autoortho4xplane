@@ -2,13 +2,31 @@
 from itertools import count
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import select
 import sys
 import time
 
 from . import workshop
+from .cache_paths import SetupError
 from .coordination import MAX_PACKET, address, channel, packet, unpack
+
+
+def error_detail(operation, exc):
+    """Keep the profile path out of both the worker packet and the parent log."""
+    code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+    filename = getattr(exc, "filename", None)
+    if isinstance(exc, SetupError):
+        # Some setup checks include the rejected path in the message.
+        filename = str(exc)
+        if "/" not in filename and "\\" not in filename:
+            return filename[:200]
+    detail = type(exc).__name__
+    if code is not None:
+        detail += f" {code}"
+    if filename:
+        detail += f" ({PureWindowsPath(os.fsdecode(filename)).name})"
+    return f"{operation} failed. {detail}"[:200]
 
 
 def _status_packet(key, status, **fields):
@@ -27,7 +45,7 @@ def _status_packet(key, status, **fields):
         except ValueError:
             essential = ("protocol", "message", "linked", "camera", "stage", "source_bytes", "admission",
                          "building_request", "reductions", "graphics_mb", "areas_full", "provider_stop",
-                         "denied", "saved_3d", "disk_mb", "reserved_mb", "protected_mb",
+                         "denied", "helpers", "saved_3d", "disk_mb", "reserved_mb", "protected_mb",
                          "graphics_limit_mb", "source", "active", "loading", "load_failures", "frame_over_50")
             return packet(key, "status", status={k: status[k] for k in essential if k in status}, **fields)
 
@@ -78,14 +96,13 @@ def main(*, session_factory=None):
     try:
         report()
         from .session import Session
-        from .install import SetupError
         try:
             factory = session_factory or Session
             session = factory(root, mounts,
                               synthetic=os.environ.get("AO_PHOTO_TEST_SOURCE") == "fixture",
                               max_test_cells=int(os.environ.get("AO_PHOTO_TEST_CELLS", "0")))
         except (SetupError, OSError) as exc:
-            report(fatal=str(exc)[:200])
+            report(fatal=error_detail("Opening the 3D workspace", exc))
             return 2
         if not session_factory and os.environ.pop("AO_PHOTO_INDEX_ACTIVE", "") == "1":
             session.index_allowed = True

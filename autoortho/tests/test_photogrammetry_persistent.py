@@ -716,3 +716,19 @@ def test_stopped_maintenance_retires_a_revoked_policy_even_if_kept(tmp_path, mon
     assert not ci.clean(tmp_path, 0).freed
     assert ci.clean(tmp_path, 100 << 20).freed == entry.allocated
     assert not ci.summary(tmp_path).protected
+
+
+def test_quota_keeps_close_detail_over_newer_far_models(tmp_path):
+    with workspace(tmp_path/"build") as source, ci.Catalog(tmp_path, create=True, write=True) as index:
+        near = save(index, source, model(source, lod=18))
+        far = save(index, source, model(source, cell=Cell.at(19.55, -99.14)))
+        for entry, rank, age in [(near, 28, 1), (far, 16, 2)]:
+            index.db.execute("INSERT INTO ground VALUES(?,?,?,?,?)",
+                             (entry.id, entry.cell, entry.created, rank, b""))
+            index.db.execute("UPDATE model SET last_used=? WHERE id=?", (age, entry.id))
+        assert index.trim(1, limit=1).freed == far.allocated
+        assert index.get(near.id) and not index.get(far.id)
+        assert index.trim(1, priority=16).freed == 0
+        assert index.get(near.id)
+        assert index.trim(1, now=near.expires, priority=16).freed == near.allocated
+        assert not index.db.execute("SELECT 1 FROM ground").fetchone()

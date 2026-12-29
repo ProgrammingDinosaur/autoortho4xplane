@@ -401,9 +401,13 @@ def test_custom_detail_setting_and_confirmed_level_counts(qt_app, tmp_path, monk
         assert dict(widget.snapshot())["max_level"] == 22
         assert "rising to level 22" in widget.description.text()
         assert "512 to 1,024 MiB" in widget.description.text()
+        widget.cells.setValue(50)
+        assert "target of 50 areas" in widget.description.text()
+        assert "grow" in widget.description.text() and "graphics memory" in widget.description.text()
         widget.graphics.setValue(15360)
         assert dict(widget.snapshot())["graphics_budget_mb"] == 15360
         assert "15,360 MiB" in widget.description.text()
+        assert "target of 50 areas" in widget.description.text() and "At most" not in widget.description.text()
         assert "12 active" in widget.details.text()
         assert "9 at level 19+" in widget.details.text() and "7 at level 20+" in widget.details.text()
         assert "4 at level 21+" in widget.details.text() and "2 at level 22" in widget.details.text()

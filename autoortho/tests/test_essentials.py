@@ -344,7 +344,9 @@ def test_photogrammetry_index_details_do_not_imply_coverage_or_approval(config_u
     assert "Index 1" in details(dict(counts, area="interior"))
     offline = details({"built_in": True, "area": "unknown", "revision": 1})
     assert "Built-in 3D map" in offline and "checked locally" in offline and "Index 1" not in offline
-    assert "next start" in details(dict(counts, staged=2))
+    staged = details(dict(counts, staged=2))
+    assert "next start" in staged
+    assert "Close X-Plane and restart AutoOrtho" in staged
     for kind, label in [("unknown", "Coverage unknown"), ("mixed", "Partial coverage"),
                         ("interior", "Coverage nearby")]:
         live = details(dict(counts, map_source="github", revision=2, area=kind, staged=3))
@@ -365,6 +367,7 @@ def test_photogrammetry_live_building_notice_clears_and_respects_worker_warnings
     page._plugin = "ready"
     page.enabled.setChecked(True)
     assert "before X-Plane" in page.building_status.text()
+    assert "coverage map" in page.building_status.text() and "overlap" in page.building_status.text()
     ui.runtime_state = RuntimeState.RUNNING
     page._status()
     assert not page.building_status.isHidden()

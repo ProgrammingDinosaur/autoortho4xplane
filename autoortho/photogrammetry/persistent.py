@@ -5,12 +5,14 @@ read-only connection, the expander consumes immutable proof, and the saver
 owns the only writable connection. No catalog operation runs on Session.poll.
 """
 from collections import Counter, OrderedDict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import hashlib
+import heapq
 import logging
+import os
 from pathlib import Path
-from queue import Empty, Full as QueueFull, Queue
+from queue import Empty, PriorityQueue, Queue
 import shutil
 import sqlite3
 import threading
@@ -22,22 +24,23 @@ from . import cache_format as fmt, night
 from .cache_index import Catalog
 from .cache_paths import SetupError, read_file
 from .cache_policy import policy_for
-from .elevation import SIDE, decode
+from .elevation import SIDE, bare, decode
 from .rocktree import Missing, NoPage, Unavailable
 from .store import DISK_FLOOR, Full, WorkspaceBusy, _serialize
 
 log = logging.getLogger(__name__)
 CAPACITY = 4096
 LOOKUP = 64
-PENDING_S = .005
+SAVE_QUEUE = 512  # Receipts only. Only the active writer may pin a workspace folder.
 META_RESERVE = 512 << 10
+KNOTS = np.arange(SIDE*SIDE).reshape(SIDE, SIDE)
 
 
 @lru_cache(maxsize=4)
 def product(conversion, edition):
     """Explicit conversion ABI plus content digests of optional inputs."""
     from . import bc1, scenery
-    recipe = dict(schema=1, adapter=1, grid=15, airport=1, alignment=1, clipping=1,
+    recipe = dict(schema=1, adapter=1, grid=15, airport=1, alignment=2, clipping=1,
                   conversion=conversion, hillside=hasattr(scenery, "hillside"),
                   native=hasattr(scenery, "_native_obj8"), vertex_format=1,
                   atlas=1, bc1="ispc" if bc1._encoder() else "pillow", lighting=1, edition=edition)
@@ -66,9 +69,41 @@ def compatible(profile, lift):
     return bool(np.all(np.isnan(fixed) | (fixed == decode(lift))))
 
 
-def profile_for(history, job, epoch):
+def same_ground(saved, terrain):
+    """Allow probe jitter, never a different shore, new slope or unresolved roof."""
+    if saved.water != terrain.water:
+        return False
+    if saved.heights == terrain.heights:
+        return True
+    old = np.asarray(saved.heights)
+    current = np.asarray(terrain.heights)
+    delta = np.abs(old-current)
+    if delta.max() > .25:
+        # A single new hard roof surrounded by dry, level ground can be
+        # removed by the same roof filter as a live probe. Never extrapolate
+        # over the edge, change the model origin or guess on a slope.
+        i = int(delta.argmax())
+        r, c = divmod(i, SIDE)
+        if (terrain.water or not 0 < r < SIDE-1 or not 0 < c < SIDE-1
+                or i == len(old)//2 or current[i]-old[i] <= 3.
+                or np.count_nonzero(delta > .25) != 1
+                or np.ptp(old.reshape(SIDE, SIDE)[r-1:r+2, c-1:c+2]) > .05):
+            return False
+        cleaned = bare(terrain.heights)
+        if (abs(cleaned[i]-old[i]) > .050001
+                or abs(terrain.centre-replace(terrain, heights=saved.heights).centre) > .050001):
+            return False
+        delta[i] = 0.
+    # A lone new discontinuity in a perfectly flat grid has no evidence
+    # of a shifted probe frame. Keep that exact test even below a centimetre.
+    if np.count_nonzero(delta) == 1 and (np.ptp(old) == 0 or np.ptp(current) == 0):
+        return False
+    return np.count_nonzero(delta > .050001) <= SIDE
+
+
+def profile_for(history, job, epoch, *, adjacent=None):
     cell = job.pick.cell
-    return history.quarter(job, cell) if cell.level > 16 else history.begin(job, cell, epoch)
+    return history.quarter(job, cell) if cell.level > 16 else history.begin(job, cell, epoch, adjacent=adjacent)
 
 
 def eligible(job):
@@ -120,6 +155,25 @@ class Request:
     submitted: float
 
 
+class _Saves(PriorityQueue):
+    """Replace the least useful waiting save without waiting for disk space."""
+
+    def offer(self, item):
+        with self.not_full:
+            if self._qsize() < self.maxsize:
+                self._put(item)
+                self.unfinished_tasks += 1
+                self.not_empty.notify()
+                return None
+            worst = max(self.queue)
+            if item >= worst:
+                return item
+            self.queue.remove(worst)
+            heapq.heapify(self.queue)
+            self._put(item)
+            return worst  # One unfinished task replaces another.
+
+
 class PersistentCache:
     """A failure disables optional work. It cannot fail the live mesh worker."""
 
@@ -142,11 +196,14 @@ class PersistentCache:
         self.lookup_ms = deque(maxlen=256)
         self.restore_ms = deque(maxlen=256)
         self.generation = 0
+        self.visit = os.urandom(16)
         self.denied = False
         self.condition = threading.Condition()
         self.pending = OrderedDict()
         self.known = OrderedDict()
         self.hits = {}  # Known IDs only, never Store records or assets in Session.cache.
+        self.grounds = OrderedDict()
+        self.anchors = OrderedDict()
         self.snapshot = None
         self.leased = set()
         self.bad = set()
@@ -158,10 +215,14 @@ class PersistentCache:
         self.paused = set()
         self.need_pages = set()
         self._invalid = OrderedDict()  # Retiring IDs can no longer obtain a read lease.
-        self.save = Queue(maxsize=8)
+        self.save = _Saves(maxsize=SAVE_QUEUE)
+        # Four leases across both queues. A stalled distant read must not
+        # occupy the only worker that can make close detail visible.
         self.restore = Queue(maxsize=4)
-        self.threads = [threading.Thread(target=fn, daemon=True, name=name) for name, fn in (
-            ("PhotoSave", self._writer), ("PhotoLookup", self._lookup), ("PhotoRestore", self._reader))]
+        self.detail = Queue(maxsize=4)
+        self.threads = [threading.Thread(target=fn, args=args, daemon=True, name=name) for name, fn, args in (
+            ("PhotoSave", self._writer, ()), ("PhotoLookup", self._lookup, ()),
+            ("PhotoRestore", self._reader, (self.restore,)), ("PhotoDetail", self._reader, (self.detail,)))]
         for thread in self.threads:
             thread.start()
 
@@ -190,10 +251,13 @@ class PersistentCache:
     def reset(self, denied=False):
         with self.condition:
             self.generation += 1
+            self.visit = os.urandom(16)
             self.denied |= denied
             self.pending.clear()
             self.known.clear()
             self.hits.clear()
+            self.grounds.clear()
+            self.anchors.clear()
             self.snapshot = None
             self.display.clear()
             self.paused.clear()
@@ -221,22 +285,14 @@ class PersistentCache:
 
     def can_overlap(self, tag):
         return (self.probable(tag) and tag not in self.paused and len(self.leased) < 4
-                and self.builder.source is not None and not self.restore.full())
+                and self.builder.source is not None)
 
     def hold(self, cell, level):
-        """Exclude only speculative geometry. A true miss keeps the normal receiver."""
-        if not self.enabled():
-            return False
+        """A pending lookup is never a reason to leave a packet slot empty."""
         tag = cell.ident, level
-        with self.condition:
-            if tag in self.hits:
-                return True
-            if tag in self.pending:
-                return time.monotonic()-self.pending[tag] < PENDING_S
-            if tag not in self.known:
-                self.hint((tag,))
-                return tag in self.pending
-        return False
+        if tag not in self.known and tag not in self.pending:
+            self.hint((tag,))
+        return self.probable(tag)
 
     def available(self, existing, *, resident=False):
         if not self.enabled() or not self.hits:
@@ -244,12 +300,12 @@ class PersistentCache:
         # The scheduler reads membership and may use the value as a Store ID
         # to estimate density. An unvalidated revision never supplies one.
         with self.condition:
-            if self.snapshot is None:
-                self.snapshot = frozenset(self.hits)
-            keys = self.snapshot
+            # Demand memoizes a rank by the identity of this view.
+            if self.snapshot is None or self.snapshot.verified is not existing:
+                self.snapshot = Available(existing, frozenset(self.hits))
             if resident and self.need_pages:
-                keys = keys.difference(self.need_pages)
-            return Available(existing, keys)
+                return Available(existing, self.snapshot.probable.difference(self.need_pages))
+            return self.snapshot
 
     def _remember(self, tag, candidates):
         self.pending.pop(tag, None)
@@ -313,13 +369,20 @@ class PersistentCache:
                             tags.append(tag)
                             if len(tags) == LOOKUP:
                                 break
+                        areas = dict.fromkeys(k & 0xffffffff if k >= 1 << 40 else k for k, _ in tags)
+                        areas = [k for k in areas if k not in self.grounds]
                     start = time.monotonic()
                     with index.transaction():
                         answers = index.lookup(self.policy, tags, product=self.product)
+                        rows = list(index.grounds(self.policy, self.product, areas))
+                    grounds = {k: g for k, row in rows if (g := fmt.read_ground(k, row))}
                     self.lookup_ms.append((time.monotonic()-start)*1000)
                     with self.condition:
                         if generation != self.generation:
                             continue
+                        self.grounds.update(grounds)
+                        while len(self.grounds) > CAPACITY:
+                            self.grounds.popitem(last=False)
                         for tag, rows in answers.items():
                             if tag in self.pending:
                                 self._remember(tag, rows)
@@ -337,6 +400,89 @@ class PersistentCache:
             if tag in self.pending:
                 self.stats["late"] += 1
             return self.hits.get(tag, ())
+
+    def _grid(self, key, epoch):
+        saved = self.grounds.get(key)
+        if (saved and saved.epoch == epoch and saved.expires > time.time()
+                and saved.ident not in self.bad and saved.ident not in self._invalid):
+            return saved
+
+    def _ground(self, job, epoch):
+        key = job.pick.key
+        saved = self._grid(key & 0xffffffff if key >= 1 << 40 else key, epoch)
+        if saved and same_ground(saved, job.terrain):
+            return saved
+
+    def _anchor(self, job, saved):
+        with self.condition:
+            self.anchors[job.pick.key] = job.epoch, job.terrain, saved.ident
+            self.anchors.move_to_end(job.pick.key)
+            while len(self.anchors) > CAPACITY:
+                self.anchors.popitem(last=False)
+
+    def _paired(self, job, epoch, lift):
+        """Keep both original fields if they were solved together on the same visit.
+
+        Parallel coarse fits sometimes differ at a shared knot. Never infer
+        such a pair from proximity. Check the live neighbour's entire field
+        and grid against the same visit again at adoption.
+        """
+        if job.pick.cell.level != 16 or not self.anchors:
+            return None
+        saved = self._ground(job, epoch)
+        if not saved or saved.lift != lift:
+            return None
+
+        def adjacent(other, record, dest, src):
+            if record:
+                previous = self._grid(other.ident, epoch)
+                if (previous and previous.visit == saved.visit and previous.lift == record[1]
+                        and self.anchors.get(other.ident) == (job.epoch, record[0], previous.ident)):
+                    return None  # Both already have their original fit.
+            return record
+        return adjacent
+
+    def seed(self, job, context, profile):
+        """An unsaved base can use the fit retained with a different level."""
+        if not self.enabled() or not eligible(job) or not self.grounds or profile.prior:
+            return
+        epoch = context.get("epoch")
+        history = self.builder.alignment
+        with history.lock:
+            active = history.entries.get((job.epoch, epoch, job.pick.cell))
+        if active:
+            if same_ground(active[0], job.terrain):
+                profile.prior = active[1]
+            return
+        saved = self._ground(job, epoch)
+        if saved and saved.airport == context["airport"]:
+            if (compatible(profile, saved.lift) or
+                    compatible(profile_for(history, job, epoch, adjacent=self._paired(job, epoch, saved.lift)),
+                               saved.lift)):
+                profile.prior = saved.lift
+                self._anchor(job, saved)
+                self.stats["seeded"] += 1
+                return
+
+        # This area needs a fresh solve. Where a saved neighbour has not
+        # arrived yet, check the shared probes and shoreline knot by knot.
+        # Apply live constraints last, including at common corners.
+        terrain = job.terrain
+
+        def missing(other, record, dest, src):
+            if record:
+                return None
+            previous = self._grid(other.ident, epoch)
+            if previous:
+                for i, j in zip(np.atleast_1d(KNOTS[dest]), np.atleast_1d(KNOTS[src])):
+                    i, j = int(i), int(j)
+                    if (abs(terrain.heights[i]-previous.heights[j]) > .25
+                            or ((terrain.water >> i) ^ (previous.water >> j)) & 1):
+                        return None
+                return previous, previous.lift
+
+        hints = profile_for(history, job, epoch, adjacent=missing)
+        profile.edges = hints.edges + profile.edges
 
     def attempt(self, job, outcome, context, revision):
         """Receiver only. Validate current metadata, dispatch expansion, then leave."""
@@ -390,7 +536,21 @@ class PersistentCache:
         if not identity:
             return False
         now = int(time.time())
-        entry = next((e for e in choices if e.current(now) and e.recipe == identity.recipe), None)
+        live = identity
+        recipe = identity.recipe
+        entry = next((e for e in choices if e.current(now) and e.recipe == recipe), None)
+        if not entry and (saved := self._ground(job, epoch)):
+            # Substitute only the independently compared probes. The current
+            # masks, work, parent fit, version and texture policy still have
+            # to reproduce the exact recipe and the full on-disk receipt.
+            from .builder import _height_digest, _revision
+            terrain = replace(job.terrain, heights=saved.heights)
+            original = dict(context, terrain=[round(h, 2) for h in saved.heights])
+            del original["epoch"]
+            identity = replace(identity, context=_revision(original), heights=_height_digest(terrain).hex(),
+                               origin=terrain.centre)
+            recipe = identity.recipe
+            entry = next((e for e in choices if e.current(now) and e.recipe == recipe), None)
         if not entry:
             self._forget(tag, "mismatch")
             return False
@@ -401,7 +561,9 @@ class PersistentCache:
             self.leased.add(entry.id)
             self.stats["attempted"] += 1
             job.restoring = True
-            self.restore.put_nowait(Request(entry, identity, outcome, self.generation, time.monotonic()))
+            outcome.identity = live
+            queue = self.detail if job.level >= 18 else self.restore
+            queue.put_nowait(Request(entry, identity, outcome, self.generation, time.monotonic()))
         builder._notify()
         return True
 
@@ -418,10 +580,10 @@ class PersistentCache:
         return build_identity(job, context, revision, completed[3], self.policy, self.product,
                               profile.prior if profile else b"")
 
-    def _reader(self):
-        while not self.stop.is_set() or not self.restore.empty():
+    def _reader(self, queue):
+        while not self.stop.is_set() or not queue.empty():
             try:
-                request = self.restore.get(timeout=.1)
+                request = queue.get(timeout=.1)
             except Empty:
                 continue
             entry, outcome = request.entry, request.outcome
@@ -445,7 +607,8 @@ class PersistentCache:
                     meta, descriptors = fmt.open_entry(stream, entry, request.identity)
                     outcome.cache_open_s = time.monotonic()-start
                     lift = bytes.fromhex(meta.info["inputs"]["ground_dm"])
-                    if not compatible(profile_for(self.builder.alignment, job, entry.epoch), lift):
+                    adjacent = self._paired(job, entry.epoch, lift)
+                    if not compatible(profile_for(self.builder.alignment, job, entry.epoch, adjacent=adjacent), lift):
                         self.stats["fit"] += 1
                         raise InterruptedError("Ground fit changed")
                     check()
@@ -487,7 +650,7 @@ class PersistentCache:
                 outcome.duration = time.monotonic()-job.created
                 outcome.local_s = time.monotonic()-start
                 self.builder.results.put_nowait(outcome)
-                self.restore.task_done()
+                queue.task_done()
                 self._notify()
 
     def valid(self, entry):
@@ -511,9 +674,17 @@ class PersistentCache:
             return False
         rec = self.store.records[entry.asset]
         history, cell = self.builder.alignment, job.pick.cell
-        if not history.adopt(job, cell, entry.epoch, rec.lift, compatible):
+        adjacent = self._paired(job, entry.epoch, rec.lift)
+        if not history.adopt(job, cell, entry.epoch, rec.lift, compatible, adjacent=adjacent):
             self._forget(entry.tag, "fit")
             return False
+        # The workspace manifest stays byte-identical. Repeated requests in
+        # this session use the revision just proven against the live grid.
+        rec.context = outcome.identity.context
+        if cell.level == 16:
+            saved = self._ground(job, entry.epoch)
+            if saved and saved.lift == rec.lift and saved.airport == rec.protection[0]:
+                self._anchor(job, saved)
         self.suspect[entry.asset] = entry
         if len(self.suspect) > CAPACITY:
             self.suspect.popitem(last=False)
@@ -559,26 +730,22 @@ class PersistentCache:
             self.stats["ineligible"] += 1
             return
         asset = outcome.row.asset
-        rec = self.store.borrow(asset)
-        if not rec:
-            self.stats["unavailable"] += 1
-            return
+        job = outcome.job
+        rank = (job.pick.distance >= 3000, job.level < 18, -job.level, job.pick.distance)
         with self.condition:
             if not self.enabled() or asset in self.reading:
-                self.store.give_back(asset)
                 return
-            self.reading[asset] = True
-            try:
-                self.save.put_nowait((asset, receipt, rec, self.generation))
-            except QueueFull:
-                self._release_save(asset)
+            self.reading[asset] = job.terrain, job.pick.distance
+            dropped = self.save.offer((rank, asset, receipt, self.generation))
+            if dropped:
+                self._release_save(dropped[1])
+                self.stats["queue_full"] += 1
                 self.stats["dropped"] += 1
 
     def _release_save(self, asset):
         with self.condition:
             self.reading.pop(asset, None)
             self.recent.pop(asset, None)
-        self.store.give_back(asset)
 
     def _duplicate(self, index, old, identity, check):
         """Verify the existing member bytes off the demand path before deduplication."""
@@ -616,6 +783,8 @@ class PersistentCache:
                 return
         reserve = (meta.reserve+4095) & ~4095
         # Leave headroom for the next WAL transaction before making a file.
+        terrain, distance = self.reading[asset]
+        priority = meta.entry.lod + (10 if distance < 3000 else 0)
         need = reserve + META_RESERVE
         totals = index.totals()
         if totals.overhead + totals.protected + totals.reserved + need > self.budget:
@@ -624,7 +793,8 @@ class PersistentCache:
         if totals.disk + totals.reserved + need > self.budget:
             with self.condition:
                 readers = set(self.leased)
-            index.trim(self.budget, need, leased=readers, policy=self.policy, product=self.product)
+            index.trim(self.budget, need, leased=readers, policy=self.policy,
+                       product=self.product, priority=priority)
             totals = index.totals()
             if totals.disk + totals.reserved + need > self.budget:
                 self.stats["quota"] += 1
@@ -645,7 +815,8 @@ class PersistentCache:
                 check()
                 if shutil.disk_usage(self.layout.root).free < DISK_FLOOR:
                     raise InterruptedError("Low disk space")
-                entry = index.publish(entry, check=check)
+                ground = fmt.pack_ground(entry, terrain, record.protection[0], record.lift, self.visit)
+                entry = index.publish(entry, check=check, ground=ground, priority=priority)
             except BaseException:
                 index.abandon(meta.entry.id)
                 raise
@@ -705,17 +876,26 @@ class PersistentCache:
                         item = self.save.get(timeout=.1)
                     except Empty:
                         continue
+                    _, asset, receipt, generation = item
+                    record = self.store.borrow(asset)
                     try:
+                        if not record:
+                            self.stats["unavailable"] += 1
+                            self.stats["dropped"] += 1
+                            continue
                         if self.bad:
                             self._maintain(index)
-                        self._commit(index, *item)
+                        self._commit(index, asset, receipt, record, generation)
                     except (InterruptedError, Full):
+                        self.stats["interrupted"] += 1
                         self.stats["dropped"] += 1
                     except (OSError, SetupError, ValueError, sqlite3.Error, fmt.zstd.ZstdError) as exc:
                         self.stats["save_failed"] += 1
                         log.warning("Skipping optional 3D save (%s)", type(exc).__name__)
                     finally:
-                        self._release_save(item[0])
+                        if record:
+                            self.store.give_back(asset)
+                        self._release_save(asset)
                         self.save.task_done()
                 self._maintain(index, final=True)
         except Exception as exc:
@@ -723,7 +903,9 @@ class PersistentCache:
         finally:
             while True:
                 try:
-                    self._release_save(self.save.get_nowait()[0])
+                    self._release_save(self.save.get_nowait()[1])
+                    self.stats["shutdown"] += 1
+                    self.stats["dropped"] += 1
                     self.save.task_done()
                 except Empty:
                     break

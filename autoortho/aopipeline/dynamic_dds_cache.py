@@ -50,9 +50,9 @@ except ImportError:
     from diagnostics import profiled_stage
 
 try:
-    from autoortho import chunk_store
+    from autoortho import cache_files, chunk_store
 except ImportError:
-    import chunk_store
+    import cache_files, chunk_store
 
 from .disk_usage import allocated_size
 
@@ -414,6 +414,8 @@ def cleanup_source_jpegs(cache_dir: str, col: int, row: int,
     bytes_freed = 0
     store = chunk_store.store_for(cache_dir)
     legacy_files = store is None or store.legacy_pending()
+    if legacy_files:
+        cache_dir = store.cache_dir if store is not None else cache_files.resolve_root(cache_dir)
     for zoom in range(max_zoom, min_zoom - 1, -1):
         zoom_diff = tilename_zoom - zoom
         if zoom_diff >= 0:
@@ -450,12 +452,15 @@ def cleanup_source_jpegs(cache_dir: str, col: int, row: int,
                 if protect_jpeg is not None and protect_jpeg(jpeg_name):
                     continue  # the low-zoom base is kept for good
                 jpeg_path = os.path.join(cache_dir, jpeg_name)
+                info = cache_files.legacy_stat(cache_dir, jpeg_path)
+                if info is None:
+                    continue
                 for attempt in range(3):
                     try:
-                        file_size = os.path.getsize(jpeg_path)
-                        os.remove(jpeg_path)
+                        if not cache_files.remove_legacy(cache_dir, jpeg_path, info):
+                            break
                         deleted += 1
-                        bytes_freed += file_size
+                        bytes_freed += info.st_size
                         break
                     except FileNotFoundError:
                         break
@@ -527,7 +532,7 @@ class DynamicDDSCache:
                          soft limit).
         """
         self._cache_dir = cache_dir
-        self._dds_root = os.path.join(cache_dir, "dds_cache")
+        self._dds_root = cache_files.dds_root(cache_dir)
         self._max_size = max_size_mb * 1024 * 1024 if max_size_mb > 0 else 0  # 0 = unlimited
         self._enabled = enabled
         self._current_size = 0
@@ -1012,7 +1017,7 @@ class DynamicDDSCache:
             from utils.cache_paths import get_dds_cache_path
 
         base = get_dds_cache_path(
-            self._cache_dir, row, col, maptype, tilename_zoom, max_zoom
+            self._cache_dir, row, col, maptype, tilename_zoom, max_zoom, dds_root=self._dds_root
         )
         return base + ".dds", base + ".ddm"
 
@@ -4654,11 +4659,19 @@ class DynamicDDSCache:
                     self._evictions += 1
                     to_delete.append((key, dds_path, ddm_path))
 
-        # Delete files outside the lock
+        # Use one directory listing per batch for the actual spelling on
+        # case-insensitive volumes. Avoid scanning a whole cell for one pair.
+        folders = {}
         for key, dds_path, ddm_path in to_delete:
             self._tell("entry_gone", key)
             self._forget_complete_key(key)
-            self._delete_pair(dds_path, ddm_path)
+            folders.setdefault(os.path.dirname(dds_path), []).append((dds_path, ddm_path))
+        for folder, pairs in folders.items():
+            names = None
+            if len(pairs) > 1 and cache_files.texture_directory(self._dds_root, folder):
+                names = {entry.name for entry in cache_files.entries_in(folder)}
+            for dds_path, ddm_path in pairs:
+                self._delete_pair(dds_path, ddm_path, names)
 
         if freed > 0:
             self._bump("dds_cache_evicted", len(to_delete))
@@ -4749,7 +4762,7 @@ class DynamicDDSCache:
         read_meta = 0
         started = time.monotonic()
         try:
-            for dirpath, files in self._scan_directories(self._dds_root):
+            for dirpath, files in cache_files.dds_directories(self._dds_root):
                 for fname, entry in files.items():
                     orphan_of = None
                     if fname.endswith(".dds"):
@@ -4763,7 +4776,7 @@ class DynamicDDSCache:
                             # scan runs while reads and stores already do.
                             continue
                         try:
-                            os.remove(entry.path)
+                            cache_files.remove_texture(self._dds_root, entry.path, listed=True)
                         except OSError:
                             pass
 
@@ -4804,7 +4817,7 @@ class DynamicDDSCache:
                         if listed is None:
                             continue
                         try:
-                            st = listed.stat()
+                            st = listed.stat(follow_symlinks=False)
                             size += allocated_size(path, st)
                             mtimes.append(st.st_mtime)
                         except OSError:
@@ -4857,36 +4870,6 @@ class DynamicDDSCache:
         except OSError:
             return True
 
-    @staticmethod
-    def _scan_directories(root: str):
-        """Yield ``(directory, {file name: DirEntry})`` for every directory
-        under ``root`` that has files. Linked directories are not entered.
-
-        A ``DirEntry`` carries the file's size, attributes and time from the
-        listing on Windows, so sizing an entry costs no call per file.
-        """
-        stack = [root]
-        while stack:
-            dirpath = stack.pop()
-            files = {}
-            try:
-                listing = os.scandir(dirpath)
-            except OSError:
-                continue
-            with listing:
-                for entry in listing:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            is_junction = getattr(entry, "is_junction", None)
-                            if not (is_junction is not None and is_junction()):
-                                stack.append(entry.path)
-                        else:
-                            files[entry.name] = entry
-                    except OSError:
-                        continue
-            if files:
-                yield dirpath, files
-
     def _key_from_path(self, ddm_name: str, maptype: str, cell: str) -> Optional[str]:
         """The tracking key of the entry ``<row>_<col>_z<max zoom>.ddm`` in
         the folder ``<1 degree cell>/<maptype>``, or None when the path does
@@ -4935,7 +4918,7 @@ class DynamicDDSCache:
         rows_path = self._row_records_path(ddm_path)
         if has_rows and not meta.get("partial_mipmaps"):
             try:
-                os.remove(rows_path)
+                cache_files.remove_texture(self._dds_root, rows_path)
             except OSError:
                 pass
             has_rows = False
@@ -4970,7 +4953,7 @@ class DynamicDDSCache:
         start = time.monotonic()
 
         try:
-            for dirpath, _dirnames, filenames in os.walk(self._dds_root):
+            for dirpath, filenames in cache_files.dds_directories(self._dds_root):
                 for fname in filenames:
                     if not fname.endswith(".ddm"):
                         continue
@@ -4983,7 +4966,10 @@ class DynamicDDSCache:
                         continue
 
                     dds_path = ddm_path[:-4] + ".dds"
-                    if not os.path.isfile(dds_path):
+                    if fname[:-4] + ".dds" not in filenames:
+                        continue
+                    source = cache_files.texture_stat(self._dds_root, dds_path, listed=True)
+                    if source is None:
                         continue
 
                     try:
@@ -4993,6 +4979,8 @@ class DynamicDDSCache:
 
                         compressed = self._compress_dds(raw)
                         if len(compressed) >= original_size:
+                            continue
+                        if not cache_files.same_file(source, cache_files.texture_stat(self._dds_root, dds_path, listed=True)):
                             continue
 
                         tmp = dds_path + f".tmp.{os.getpid()}"
@@ -5634,13 +5622,13 @@ class DynamicDDSCache:
         self._bump("dds_cache_entry_gone_under_write")
         return True
 
-    @staticmethod
-    def _delete_pair(dds_path: str, ddm_path: str) -> None:
+    def _delete_pair(self, dds_path: str, ddm_path: str, names=None) -> None:
         """Delete a DDS entry and its partial-row records, if any."""
         for path in (dds_path, ddm_path,
                      DynamicDDSCache._row_records_path(ddm_path)):
             try:
-                os.remove(path)
+                if names is None or os.path.basename(path) in names:
+                    cache_files.remove_texture(self._dds_root, path, listed=names is not None)
             except OSError:
                 pass
 

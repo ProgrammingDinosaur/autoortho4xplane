@@ -738,7 +738,9 @@ protect_sim_fps = True
 enabled = False
 # Hide models and stop new work without changing satellite scenery.
 show_models = True
-# Hide X-Plane's own buildings and trees wherever 3D scenery exists.
+# Hide original buildings and trees in mapped 3D areas. On first use they
+# may overlap. Once the coverage map downloads, close X-Plane and restart
+# AutoOrtho. Start streaming before reopening X-Plane.
 auto_buildings = True
 # Hide X-Plane roads, street lamps and moving traffic together in mapped 3D areas.
 # Start streaming before opening X-Plane for this change to take effect.
@@ -751,7 +753,7 @@ near_m = 3000
 far_m = 12000
 # Custom maximum geometry level. Choose 16, 18, 19, 20, 21 or 22.
 max_level = 20
-# Custom upper bound on displayed cells.
+# Starting target for visible cells. It can grow with available graphics memory.
 max_cells = 400
 # Custom ceiling on estimated 3D model and texture memory in MiB. Zero is
 # automatic. Aim to keep 1/16 of the card free (512 to 1,024 MiB). Grow only

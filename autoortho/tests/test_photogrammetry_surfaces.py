@@ -217,6 +217,83 @@ def test_finer_models_keep_every_surface():
         scenery.fit(CELL, [sheet(CELL, hill, level=16, off=5.)], hill, profile=settled)
 
 
+def hillside_houses(land, shift, *, green=False, houses=True):
+    # Low houses 40 m apart. The coarse mesh has lost every vertical wall.
+    n = 31
+    patch = sheet(CELL, land, 16, 0., n=n)
+    uv = patch.xyz[:, (0, 2)]/CELL.size+.5
+    patch.xyz[:, 1] += shift+8.*np.sin(uv[:, 0]*2*np.pi)
+    if houses:
+        patch.xyz[:, 1].reshape(n, n)[1::2, 1::2] += 6.
+    grey = np.random.default_rng(42).integers(60, 200, (32, 32), dtype=np.uint8)
+    texture = np.stack((grey, grey+50 if green else grey, grey), axis=2)
+    data = io.BytesIO()
+    Image.fromarray(texture).resize((256, 256), Image.Resampling.NEAREST).save(data, "JPEG")
+    return scenery.Piece(patch.xyz, uv, patch.faces, data.getvalue(), level=16)
+
+
+@pytest.mark.parametrize("shift", [-18., 15.])
+def test_a_hillside_town_follows_the_ground_even_with_no_walls(shift):
+    land = slope(CELL, .1)
+    town = hillside_houses(land, shift)
+    source = town.xyz.copy()
+    (p,), *_ = scenery.fit(CELL, [town], land, profile=scenery.Profile(prior=LEVEL))
+    assert np.array_equal(town.xyz, source)
+    assert .15 < len(p.faces)/len(town.faces) < .85
+    height = p.xyz[:, 1]+land.centre-land.sample(p.xyz[:, (0, 2)], CELL)[0]
+    assert 2. < height.max() < 9.
+    # The boundary of every opening, including at the cell edge, reaches grade.
+    edges = np.concatenate([p.faces[:, [i-1, i]] for i in range(3)])
+    edge, count = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+    assert height[edge[count == 1]].max() <= .01
+
+
+def test_a_hillside_town_stops_before_water():
+    land = scenery.Terrain(slope(CELL, .1).heights, 1 << 112)
+    town = hillside_houses(land, 15.)
+    (p,), *_ = scenery.fit(CELL, [town], land, profile=scenery.Profile(prior=LEVEL))
+    assert land.water_crossing(town.xyz[:, (0, 2)], town.faces, CELL).any()
+    assert not land.water_crossing(p.xyz[:, (0, 2)], p.faces, CELL).any()
+
+
+def test_a_hillside_town_needs_both_texture_and_local_relief_and_clear_land():
+    land = slope(CELL, .1)
+    for piece, mask in [(hillside_houses(land, 15., green=True), None),
+                        (hillside_houses(land, 15., houses=False), None),
+                        (hillside_houses(land, 15.), shapely.box(-400, -400, 400, 400))]:
+        with pytest.raises(scenery.NoVisibleGeometry):
+            scenery.fit(CELL, [piece], land, mask, profile=scenery.Profile(prior=LEVEL))
+
+
+def test_steep_town_reports_the_missing_houses_to_the_saved_model(tmp_path):
+    # This slope is outside the safe range for the correction. One tower
+    # survives the ordinary wall cut. An airport or bare ridge gets no bonus.
+    from dataclasses import replace
+    from autoortho.photogrammetry import store
+    from autoortho.photogrammetry.protocol import State
+
+    land = slope(CELL, .24)
+    town = hillside_houses(land, 0.)
+    patch = sheet(CELL, land, 16, 0., tower=40., n=31)
+    patch.xyz[:len(town.xyz)] = town.xyz
+    piece = scenery.Piece(patch.xyz, patch.xyz[:, (0, 2)]/CELL.size+.5, patch.faces, town.jpeg, level=16)
+    result = scenery.convert(CELL, [piece], land, 512, profile=scenery.Profile(prior=LEVEL))
+    assert 0 < result.triangles < 500
+    assert result.town_faces == len(piece.faces)
+    with store.Store(tmp_path, 8 << 20, free_space=0) as workspace:
+        workspace.reconcile(State(0, 1, 1, {}, {}, {}))
+        row = workspace.write(CELL, CELL.ident, 16, result, "town", {"grid": [0]*9})
+        assert row.town_faces == result.town_faces
+        assert workspace.verify(row.asset)
+        assert store._read(workspace.folder(row.asset), row.asset).row.town_faces == row.town_faces
+    rock = replace(piece, jpeg=picture((135, 135, 135)))
+    plain = scenery.convert(CELL, [rock], land, 512, profile=scenery.Profile(prior=LEVEL))
+    assert not plain.town_faces
+    airport = scenery.convert(CELL, [piece], land, 512, shapely.box(90, 20, 140, 70),
+                              profile=scenery.Profile(prior=LEVEL))
+    assert not airport.town_faces
+
+
 def picture(rgb):
     data = io.BytesIO()
     Image.new("RGB", (64, 64), rgb).save(data, "JPEG")
@@ -278,6 +355,87 @@ def test_opposite_slopes_do_not_turn_a_forested_ridge_into_flat_ground(level):
     building.jpeg = forest
     parts = scenery.fit(cell, [building], land, profile=fitted)[0]
     assert max(p.xyz[:, 1].max() for p in parts) > 80.
+
+
+@pytest.mark.parametrize("level", [14, 15, 16])
+@pytest.mark.parametrize("case", ["edge", "viaduct", "town", "gentle", "water", "near", "mixed", "low", "finer"])
+def test_only_steep_unsupported_hillside_pieces_go(level, case):
+    cell = CELL.parent(level)
+    land = slope(cell, {"town": 0., "gentle": .05}.get(case, .15))
+    if case == "water":
+        land = scenery.Terrain(land.heights, (1 << 225)-1)
+    half = cell.size[0]/2 if case == "viaduct" else 20.
+    edge = cell.size[1]/2
+    panel = wall((-half, 0., half), 0. if case == "near" else edge, 0., 50.)
+    panel.level = 18 if case == "finer" else level
+    clearance = 10. - RAISE.get(level, 0.) if case == "low" else 30.
+    panel.xyz[:, 1] += land.sample(panel.xyz[:, (0, 2)], cell)[0] + clearance
+    panel.faces = np.vstack((panel.faces, panel.faces[:, ::-1]))
+    parts = [panel]
+    if case in ("near", "mixed"):
+        # An offset support underneath, or buildings elsewhere on the same hill.
+        z = -1. if case == "near" else 0.
+        base = wall((-5., 0., 5.), z, 100., 129.)
+        base.level = level
+        base.faces = np.vstack((base.faces, base.faces[:, ::-1]))
+        parts.append(base)
+    fitted = scenery.Profile(prior=LEVEL)
+    if case == "edge":
+        with pytest.raises(scenery.NoVisibleGeometry):
+            scenery.fit(cell, parts, land, profile=fitted)
+    else:
+        result = scenery.fit(cell, parts, land, profile=fitted)[0]
+        assert len(result) == len(parts) and len(result[0].faces) == len(panel.faces)
+
+
+def test_keep_a_high_deck_and_a_panel_supported_across_a_seam():
+    land = slope(CELL, .15)
+    panel = wall((-20., 0., 20.), 0., 130., 150.)
+    panel.level = 16
+    # Two walls and a short flat deck. The walls have more faces than the top.
+    xyz = np.vstack((panel.xyz, panel.xyz-[0., 0., 7.]))
+    faces = np.vstack((panel.faces, panel.faces[:, ::-1]+6, [(1, 3, 7), (3, 9, 7), (3, 5, 9), (5, 11, 9)]))
+    deck = scenery.Piece(xyz, np.zeros((len(xyz), 2)), faces, b"", level=16)
+    (kept,), *_ = scenery.fit(CELL, [deck], land, profile=scenery.Profile(prior=LEVEL))
+    assert len(kept.faces) == len(faces)
+    # A separate packet contains the foot of the wall, with its own UVs.
+    foot = wall((-20., 0., 20.), 0., 100., 130.)
+    foot.level = 16
+    foot.faces = np.vstack((foot.faces, foot.faces[:, ::-1]))
+    panel.faces = np.vstack((panel.faces, panel.faces[:, ::-1]))
+    kept = scenery.fit(CELL, [panel, foot], land, profile=scenery.Profile(prior=LEVEL))[0]
+    assert [len(p.faces) for p in kept] == [len(panel.faces), len(foot.faces)]
+
+
+def test_a_gently_rising_green_deck_with_two_sides_stays_on_a_crest():
+    heights = np.full((15, 15), 45.)
+    heights[:, 7] = 100.
+    land = scenery.Terrain(tuple(heights.ravel()))
+    xyz = np.array([[x, y+.04*x, z] for y in (120., 130.) for z in (-5., 5.) for x in (-100., 100.)])
+    faces = np.array([[0, 1, 4], [1, 5, 4], [2, 6, 3], [3, 6, 7], [4, 5, 6], [5, 7, 6]], np.int32)
+    deck = scenery.Piece(xyz, np.zeros((len(xyz), 2)), faces, picture((70, 120, 75)), level=16)
+    (kept,), *_ = scenery.fit(CELL, [deck], land, profile=scenery.Profile(prior=LEVEL))
+    assert len(kept.faces) == len(faces)
+
+
+@pytest.mark.parametrize("green, rugged", [(False, True), (True, False), (True, True)])
+def test_a_green_crest_can_have_walls_at_its_cut_edges(green, rugged):
+    # Relief at column 5 makes column 7 a ridge, but the canopy continues into column 8.
+    heights = np.full((15, 15), 100.)
+    heights[:, 5] = 45. if rugged else 75.
+    land = scenery.Terrain(tuple(heights.ravel()))
+    xyz = np.array([[-30., 102., 0.], [-10., 130., 0.], [20., 145., 0.], [-10., 112., 0.],
+                    [10., 120., 20.], [35., 134., 20.], [45., 118., 0.]])
+    faces = np.array([[0, 1, 3], [1, 3, 2], [3, 4, 2], [2, 4, 5], [2, 5, 6]], np.int32)
+    jpeg = picture((70, 120, 75) if green else (130, 120, 115))
+    patch = scenery.Piece(xyz, np.zeros((len(xyz), 2)), faces, jpeg, level=16)
+    fitted = scenery.Profile(prior=LEVEL)
+    if green and rugged:
+        with pytest.raises(scenery.NoVisibleGeometry):
+            scenery.fit(CELL, [patch], land, profile=fitted)
+    else:
+        (kept,), *_ = scenery.fit(CELL, [patch], land, profile=fitted)
+        assert len(kept.faces) == len(faces)
 
 
 def fitted_origin(cell):

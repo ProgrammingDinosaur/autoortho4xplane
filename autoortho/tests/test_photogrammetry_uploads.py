@@ -15,7 +15,7 @@ JOINED, SINGLE, TINY = 11_184_952, 699_192, 174_904
 def queue(*textures, slow=True):
     s = object.__new__(Session)
     s.view = NS(seq=1, snapshot=1, pending=0, used_mb=0, frame_ms=20.)
-    s.state = s.placed = NS(revision=1, active={}, pending={}, warming={})
+    s.state = s.placed = NS(revision=1, active={}, pending={}, warming={}, failed={})
     s.options, s.sent = NS(far_m=12000), []
     s.gate, s.governor = NS(clear=lambda _: True), NS(level=int(slow))
     s.frames, s.pace_after = deque(maxlen=24), 0.

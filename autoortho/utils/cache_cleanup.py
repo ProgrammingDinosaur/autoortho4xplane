@@ -7,15 +7,13 @@ directory pointed at a shared location never loses unrelated user files.
 
 import os
 import re
-import shutil
 from enum import Enum
 from typing import Callable, Optional, Tuple
 
-# Folders AutoOrtho creates directly under the cache directory ("chunks" is
-# the packed chunk store, autoortho/chunk_store.py).
-# Saved 3D has a separate lease and checked catalog. It must never be
-# recursively removed along with imagery, even for Delete all.
-CACHE_SUBDIRS = ("dds_cache", "terrain_index", "chunks")
+if __package__.startswith("autoortho."):
+    from autoortho import cache_files, chunk_store
+else:
+    import cache_files, chunk_store
 
 
 class Scope(str, Enum):
@@ -74,94 +72,101 @@ def maintain(controller, cache_dir, scope, budget, *, cancel_event, progress,
             return False, " ".join(messages)+f" Saved 3D cleanup skipped. {exc}", False
     return True, " ".join(messages), cancel_event.is_set()
 
-# Interrupted atomic writes: ".{name}.{uuid}.tmp" (chunk downloads) and
-# "{name}.tmp.{pid}" (DDS cache writes).
-_TEMP_RE = re.compile(r"(^\..+\.tmp$)|(\.tmp\.\d+$)", re.IGNORECASE)
 
-# Seasons index cache, e.g. "+24+049.si".
-_SEASON_INDEX_RE = re.compile(r"^[+-]\d{2}[+-]\d{3}\.si$", re.IGNORECASE)
+# Older versions wrote these textures alongside the JPEGs in the cache root.
+_OLD_DDS = re.compile(r"[0-9]{1,8}_[0-9]{1,8}_([A-Za-z0-9]+)_[0-9]{1,2}_[0-9]{1,2}\.dds")
+_CHUNK_TEMP = re.compile(r"\.(.+\.jpg)\.[0-9a-f]{32}\.tmp|(.+\.jpg)\.[0-9]+\.[0-9]+\.tmp")
+_DDS_TEMP = re.compile(r"(.+\.dds)\.tmp\.[0-9]+")
+_SEASON = re.compile(r"(?:[+-][0-9]{2}[+-][0-9]{3}\.si|(?:ao|global)_[+-][0-9]{2}[+-][0-9]{3}\.dsf\.txt"
+                     r"|temp_mesh_(?:7z_)?[+-][0-9]{2}[+-][0-9]{3}\.dsf)")
+_TERRAIN = re.compile(r"[0-9a-f]{64}\.json")
 
-# Seasons DSF processing scratch files.
-_SEASON_SCRATCH_RE = re.compile(
-    r"^((ao|global)_.+\.dsf\.txt|temp_mesh_(7z_)?.+\.dsf)$", re.IGNORECASE
-)
 
-_IMAGE_EXTS = (".jpg", ".jpeg", ".dds")
+def _old_dds(name):
+    match = _OLD_DDS.fullmatch(name)
+    return bool(match and cache_files.known_provider(match[1]))
 
 
 def is_temp_file(name: str) -> bool:
-    return bool(_TEMP_RE.search(name))
+    match = _CHUNK_TEMP.fullmatch(name)
+    if match:
+        return cache_files.legacy_key(match[1] or match[2]) is not None
+    match = _DDS_TEMP.fullmatch(name)
+    return bool(match and _old_dds(match[1]))
 
 
 def is_cache_file(name: str) -> bool:
     """Return True if a top-level file name is an AutoOrtho cache artifact."""
-    lower = name.lower()
-    return (
-        lower.endswith(_IMAGE_EXTS)
-        or is_temp_file(name)
-        or bool(_SEASON_INDEX_RE.match(name))
-        or bool(_SEASON_SCRATCH_RE.match(name))
-    )
+    return (cache_files.legacy_key(name) is not None or _old_dds(name)
+            or is_temp_file(name) or bool(_SEASON.fullmatch(name)))
+
+
+def _remove_files(root, folder, matches, cancel_event=None):
+    removed = failures = 0
+    if not cache_files.directory(root) or not cache_files.directory(folder):
+        return 0, 0
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if not matches(entry.name):
+                continue
+            try:
+                if (cache_files.directory(root) and cache_files.directory(folder)
+                        and cache_files.regular(entry.path)):
+                    os.remove(entry.path)
+                    removed += 1
+            except OSError:
+                failures += 1
+    return removed, failures
 
 
 def remove_stale_temp_files(cache_dir: str, cancel_event=None) -> int:
     """Delete leftover temp files from interrupted writes. Returns count."""
-    removed = 0
-    if not os.path.isdir(cache_dir):
-        return 0
-    for entry in os.scandir(cache_dir):
-        if cancel_event is not None and cancel_event.is_set():
-            break
-        if entry.is_file() and is_temp_file(entry.name):
-            try:
-                os.remove(entry.path)
-                removed += 1
-            except OSError:
-                pass
-    return removed
+    cache_dir = cache_files.resolve_root(cache_dir)
+    return _remove_files(cache_dir, cache_dir, is_temp_file, cancel_event)[0]
+
+
+def remove_legacy_files(cache_dir, cancel_event=None):
+    cache_dir = cache_files.resolve_root(cache_dir)
+    return _remove_files(cache_dir, cache_dir, cache_files.legacy_key, cancel_event)[0]
 
 
 def delete_all_cache_contents(
     cache_dir: str,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> Tuple[int, int]:
-    """Remove the imagery artifacts and ancillary files in ``cache_dir``.
-
-    Returns ``(files_removed, failures)``. Files that cannot be removed
-    (for example because another process holds them open) are counted as
-    failures instead of raising.
-    """
-    emit = progress_callback or (lambda _msg: None)
-    removed = 0
-    failures = 0
-    if not os.path.isdir(cache_dir):
+    """Delete recognized imagery and ancillary files. Shared folders can contain anything."""
+    cache_dir = cache_files.resolve_root(cache_dir)
+    if not cache_files.directory(cache_dir):
         return 0, 0
+    chunk_store.close_all()
+    removed, failures = _remove_files(cache_dir, cache_dir, is_cache_file)
+    root = cache_files.dds_root(cache_dir)
+    for folder, files in cache_files.dds_directories(root):
+        for entry in files.values():
+            try:
+                removed += cache_files.remove_texture(root, entry.path, listed=True)
+            except OSError:
+                failures += 1
+        cache_files.remove_empty_texture_dirs(root, folder)
 
-    # This process's open chunk stores hold their files open (Windows cannot
-    # delete them then); a store opened again later starts empty.
-    try:
-        try:
-            from autoortho import chunk_store
-        except ImportError:
-            import chunk_store
-        chunk_store.close_all()
-    except Exception:
-        pass
+    def packed(name):
+        return name == chunk_store.LEGACY_MARKER or cache_files.packed_name(name)
 
-    for entry in os.scandir(cache_dir):
-        try:
-            if entry.is_dir(follow_symlinks=False):
-                if entry.name in CACHE_SUBDIRS:
-                    shutil.rmtree(entry.path, ignore_errors=True)
-                    if os.path.exists(entry.path):
-                        failures += 1
-                    else:
-                        removed += 1
-            elif entry.is_file(follow_symlinks=False) and is_cache_file(entry.name):
-                os.remove(entry.path)
-                removed += 1
-        except OSError:
-            failures += 1
+    for name, match in (("dds_cache", None), ("terrain_index", _TERRAIN.fullmatch),
+                        (chunk_store.STORE_DIRNAME, packed)):
+        folder = os.path.join(cache_dir, name)
+        if match:
+            count, errors = _remove_files(cache_dir, folder, match)
+            removed += count
+            failures += errors
+        if cache_files.directory(folder):
+            try:
+                os.rmdir(folder)  # only if empty
+            except OSError:
+                pass
 
-    emit(f"Deleted {removed} cache entries.")
+    if progress_callback:
+        progress_callback(f"Deleted {removed} cache entries.")
     return removed, failures

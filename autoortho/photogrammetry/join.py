@@ -5,14 +5,13 @@ them cost a flight over Mexico City 4 ms in some frames. Here some neighbours
 become one model with the same triangles and the very same texture blocks.
 """
 from dataclasses import dataclass
-import io
 import math
 
 import numpy as np
 from PIL import Image
 
 from . import native
-from .bc1 import DAY_SIDES, LIGHT_SIDES, LIT_DIRECTIVE, LIT_SIZES, _header, _portable
+from .bc1 import DAY_SIDES, LIGHT_SIDES, LIT_DIRECTIVE, LIT_SIZES, _header
 from .obj8 import _HEADER, obj8
 from .protocol import WholeRow
 
@@ -115,11 +114,14 @@ def texture(corners, sources, width, height):
         w, h = max(1, width >> level), max(1, height >> level)
         if any(side and side >> level < 4 for side in whole):
             if last is None:
-                head = bytes(_header(2*w, 2*h)[0][:128])
-                with Image.open(io.BytesIO(head+bytes(result[offset-sizes[level-1]:offset]))) as image:
-                    last = image.convert("RGB")
+                # Use the same Pillow BC1 codec without wrapping each tiny mip in a DDS file.
+                data = bytes(result[offset-sizes[level-1]:offset])
+                last = Image.frombytes("RGBA", (2*w, 2*h), data, "bcn", 1).convert("RGB")
             last = last.resize((w, h), Image.Resampling.BOX)
-            result[offset:offset+size] = _portable(last.convert("RGBA"), size)
+            blocks = last.convert("RGBA").tobytes("bcn", 1)
+            if len(blocks) != size:
+                raise ValueError("Invalid BC1 level")
+            result[offset:offset+size] = blocks
         target = np.frombuffer(result, "V8", size//8, offset).reshape(max(1, h >> 2), max(1, w >> 2))
         for (x, y), levels, side in zip(corners, parts, whole):
             if side and side >> level >= 4:
@@ -133,7 +135,9 @@ def texture(corners, sources, width, height):
 def _part(lib, obj, head, move, place, base):
     """Text of the points and the indices of one model within the whole."""
     n, m = map(int, head.groups())
-    if n <= 0 or m <= 0 or m % 3:
+    # Even single-digit coordinates need 19 bytes per VT and two per index.
+    if (not 0 < n <= 1_000_000-base or not 0 < m <= 3*MAX_TRIANGLES or m % 3
+            or 19*n+2*m > len(obj)-head.end() or not obj.endswith(b"\nTRIS 0 %d\n" % m)):
         raise ValueError("Cannot join a damaged model")
     if lib is not None:
         text = np.frombuffer(obj, np.uint8, offset=head.end())
@@ -151,7 +155,7 @@ def _part(lib, obj, head, move, place, base):
                    _digits(v[:, 6:]*place[:2]+place[2:], 6)), index+base)
 
 
-def join(area, models):
+def join(area, models, *, pool=None):
     """One model for models, pairs of a cell inside area and its files."""
     days = [_side(model.dds) for _, model in models]
     width, height = sheet(days)
@@ -161,19 +165,28 @@ def join(area, models):
     altitude = round(sum(model.altitude for _, model in models)/len(models), 3)
     home, axes = frame(area.lat, area.lon, altitude)
     lib = native.engine()
-    points, order, total = [], [], 0
+    parts, total, indices = [], 0, 0
     for (cell, model), (x, y), day in zip(models, corners, days):
         head = _HEADER.match(model.obj)
         if not head:
             raise ValueError("Unsupported OBJ8 header or material")
+        count = int(head[2])
+        indices += count
+        if indices > 3*MAX_TRIANGLES or count != 3*model.triangles:
+            raise ValueError("Unexpected join triangle count")
         at, own = frame(cell.lat, cell.lon, model.altitude)
         # OBJ8 counts from the lower left corner.
         place = np.array([day/width, day/height, x/width, 1-(y+day)/height])
-        text, index = _part(lib, model.obj, head, np.column_stack((axes @ own.T, axes @ (at-home))), place, total)
-        points.append(text)
-        order.append(index)
+        move = np.column_stack((axes @ own.T, axes @ (at-home)))
+        parts.append((lib, model.obj, head, move, place, total))
         total += int(head[1])
-    order = np.concatenate(order).astype("i4")
+    if pool is not None and lib is not None and total >= 1000:
+        # The native transforms release the GIL. Reuse the source readers.
+        tasks = [pool.submit(_part, *args) for args in parts]
+        points, order = zip(*(task.result() for task in tasks))
+    else:
+        points, order = zip(*(_part(*args) for args in parts))
+    order = np.concatenate(order).astype("i4", copy=False)
     dds = texture(corners, [model.dds for _, model in models], width, height)
     lit = b""
     shares = {day//_side(model.lit) for (_, model), day in zip(models, days) if model.lit}

@@ -404,6 +404,8 @@ static const uint8_t *read(const uint8_t *at, const uint8_t *end, double *value)
 API int64_t ao_mesh_part_v1(const uint8_t *text, int64_t size, int n, int m, const double *move, const double *place,
                             int base, char *points, int64_t room, int32_t *index)
 {
+    if (base < 0 || n <= 0 || n > 1000000-base || m <= 0 || m > 1200000 || m%3 || size < 19*n+2*m)
+        return -1;
     const uint8_t *at = text, *end = text+size;
     char *out = points;
     if (room < 100*(int64_t)n)
@@ -444,9 +446,10 @@ API int64_t ao_mesh_part_v1(const uint8_t *text, int64_t size, int n, int m, con
     }
     for (int i = 0; i < m; i++) {
         if (i%10 == 0 || i >= m/10*10) {
-            if (end-at < 4 || memcmp(at, "IDX", 3))
+            const int width = i < m/10*10 ? 5 : 3;
+            if (end-at < width || memcmp(at, "IDX10", width))
                 return -1;
-            at += i < m/10*10 ? 5 : 3;
+            at += width;
         }
         int32_t value = 0;
         if (at >= end || *at++ != ' ' || at >= end || *at < '0' || *at > '9')
@@ -459,6 +462,11 @@ API int64_t ao_mesh_part_v1(const uint8_t *text, int64_t size, int n, int m, con
         if ((i%10 == 9 || i >= m/10*10) && (at >= end || *at++ != '\n'))
             return -1;
     }
+    char footer[24] = "TRIS 0";
+    char *tail = number(footer+6, (uint64_t)m, 0, 0);
+    *tail++ = '\n';
+    if (end-at != tail-footer || memcmp(at, footer, (size_t)(tail-footer)))
+        return -1;
     return out-points;
 }
 

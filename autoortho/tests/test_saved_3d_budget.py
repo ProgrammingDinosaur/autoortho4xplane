@@ -80,10 +80,11 @@ def test_storage_and_clean_jpeg_leave_private_namespace_alone(tmp_path, monkeypa
         assert dbpath.exists() and overhead > 0
         (tmp_path/"own.txt").write_bytes(b"other")
         (index.layout.root/"not-a-model.jpg").write_bytes(b"foreign")
-        (tmp_path/"dds_cache").mkdir()
-        (tmp_path/"dds_cache"/"x.dds").write_bytes(b"texture")
+        dds = tmp_path/"dds_cache"/"+20+040"/"+24+049"/"BI"
+        dds.mkdir(parents=True)
+        (dds/"1_2_z16.dds").write_bytes(b"texture")
         (tmp_path/"chunks").mkdir()
-        (tmp_path/"chunks"/"x.db").write_bytes(b"1234")
+        (tmp_path/"chunks"/"+20+040.sqlite").write_bytes(b"1234")
         summary = StorageService().inspect(cache).value
         assert (summary.dds, summary.jpeg, summary.other) == (7, 4, 5)
         assert summary.used_bytes == summary.saved.disk+16 == summary.managed+5
@@ -189,3 +190,14 @@ def test_two_imagery_mounts_and_restarted_mesh_worker_share_one_budget(tmp_path,
         else:
             assert not any(k.startswith("AO_PHOTO_SAVED_") for k in env)
     assert not cache.exists() and not (tmp_path/"new-folder").exists()
+
+def test_settings_excludes_foreign_files_from_managed_imagery(tmp_path):
+    for name in ("my.jpeg", "1_2_16_trip.jpg", "Camera/1_2_16_BI.jpg",
+                 "chunks/my.db", "dds_cache/photo.dds"):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"personal")
+    (tmp_path / "1_2_16_BI.jpg").write_bytes(b"tile")
+    summary = StorageService().inspect(str(tmp_path)).value
+    assert summary.managed == summary.imagery == summary.jpeg == 4
+    assert not summary.dds

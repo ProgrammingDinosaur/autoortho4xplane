@@ -1,7 +1,7 @@
 """On-demand Google Earth mesh source. No credentials or HTTP redirects.
 
-All provider work happens in the optional mesh process. One receiver owns a
-single connection with bounded HTTP/2 mesh streams. It must check the shared resource allowance before each read.
+All provider work happens in the optional mesh process. One receiver owns
+the HTTP/2 connections. It checks the shared resource allowance before each read.
 """
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
@@ -16,14 +16,14 @@ import zlib
 
 import numpy as np
 
-from .coordination import CHUNK, FAST_FEED, MAX_STREAMS
+from .coordination import CHUNK, FAST_FEED, MAX_PARALLEL, MAX_STREAMS
 from . import native
 from .geo import RADIUS, tangent
 
 
 BASE = "https://kh.google.com/rt/earth/"
 MAX_BODY = 8 << 20
-WAVE_BODY = 16 << 20  # Of all the responses that are open together.
+WAVE_BODY = 48 << 20  # Wire bytes of all the responses that are open together.
 MAX_METADATA = 8 << 20
 GEOMETRY_BUDGET = 48 << 20
 PACKET_BUDGET = 8 << 20  # Included in GEOMETRY_BUDGET.
@@ -38,10 +38,14 @@ MAX_OCTANTS = 16384  # One small layer summary per recently decoded split packet
 AHEAD_BUDGET, MAX_AHEAD = 256 << 20, 4096
 DEPARTURE = 128 << 20, 1600  # Of these, for the land around a loading screen.
 BUSY = 8  # From this many streams on, a group refills each one as it ends.
-MAX_WAVE = 3*MAX_STREAMS  # Packets of one group. At most a third of them are open at once.
+# Require a full round above the 100 Mbit/s class before opening another
+# connection. Measure useful bytes as well as requests (index pages are tiny).
+EXPAND_RATE = 16_000_000  # Bytes per second per full connection.
+MAX_WAVE = 3*MAX_PARALLEL  # Three rounds at maximum width.
 # A group that is still growing ends after this many packets or seconds. Its
 # speed then sets the number of streams of the next one.
 MAX_FLIGHT, FLIGHT_S = 8*MAX_WAVE, 4.
+HANDOFF = 64 << 20  # Stop refilling if the receiver has not collected this much.
 # Packets ahead make room for others. Those of the last models in line go when
 # this many places lie between them and the first model that still lacks some.
 # What nobody has used for this many seconds goes too, and stays away as long.
@@ -114,7 +118,7 @@ def _check_path(path):
 class Flight:
     """One group on its way while the receiver builds what it already has.
 
-    The receiver lends its connection to this thread. Anything it needs in the
+    The receiver lends the transport to this thread. Anything it needs in the
     meantime goes to the front of the group, and what comes after that to the
     end. The line then never falls silent for a round trip between two groups,
     and each packet can be used as soon as it is there.
@@ -126,6 +130,8 @@ class Flight:
         self.count = len(paths)
         self.until = time.monotonic()+FLIGHT_S
         self.bodies = {}  # Here, but not collected by the receiver.
+        self.held = 0
+        self.width = MAX_STREAMS
         self.growing = False
         self.receiving = receiving
         self.cancel, self.done = threading.Event(), threading.Event()
@@ -148,7 +154,7 @@ class Flight:
                 self.done.set()
                 self.lock.notify_all()
 
-    def extend(self, paths, plans=(), first=False):
+    def extend(self, paths, plans=(), first=False, after=()):
         """Add to the group. False if it takes no more."""
         for path in paths:
             _check_path(path)
@@ -161,7 +167,17 @@ class Flight:
             for cell, keys in dict(plans).items():
                 self.plans[cell] = (*self.plans.get(cell, ()), *keys)
             if first:
+                # Leave the receiver's own requests at the head of the line.
+                pos = 0
+                if after:
+                    for key in self.waiting:
+                        if key not in after:
+                            break
+                        pos += 1
+                    self.waiting.rotate(-pos)
                 self.waiting.extendleft(reversed(paths))
+                if pos:
+                    self.waiting.rotate(pos)
             else:
                 self.waiting.extend(paths)
             return True
@@ -174,7 +190,7 @@ class Flight:
     @property
     def short(self):
         """Fewer than two more rounds of packets are waiting for a stream."""
-        return (self.growing and len(self.waiting) < 2*MAX_STREAMS and self.count < MAX_FLIGHT-MAX_STREAMS
+        return (self.growing and len(self.waiting) < 2*self.width and self.count < MAX_FLIGHT-self.width
                 and time.monotonic() < self.until)
 
     def take(self):
@@ -185,6 +201,7 @@ class Flight:
         with self.lock:
             self.paths.discard(path)
             self.bodies[path] = body
+            self.held += len(body)
             self.lock.notify_all()
 
     def collect(self, paths=None):
@@ -192,8 +209,11 @@ class Flight:
         with self.lock:
             if paths is None:
                 found, self.bodies = self.bodies, {}
+                self.held = 0
                 return found
-            return {path: self.bodies.pop(path) for path in paths if path in self.bodies}
+            found = {path: self.bodies.pop(path) for path in paths if path in self.bodies}
+            self.held -= sum(map(len, found.values()))
+            return found
 
     def wait(self, paths, timeout=.03):
         """Until one more packet is here, unless none of these is on its way."""
@@ -228,6 +248,7 @@ class Transport:
             from .curl_lane import CurlLane
             transport = CurlLane()
         self.client = transport
+        self.capacity = getattr(transport, "capacity", MAX_STREAMS)
         headers = [f"{key}: {value}".encode("ascii") for key, value in BROWSER_HEADERS.items()]
         extra = getattr(transport, "header_suppressions", ())
         self.headers_gzip = [*headers, b"Accept-Encoding: gzip", *extra]
@@ -265,15 +286,17 @@ class Transport:
         self.history = deque(maxlen=2048)
         self.until = self.cooldown = 0.
 
-    def _record(self, failed):
+    def _record(self, failed, probe=0.):
         now = self.clock()
         if self.until:
-            # One sequential probe after a pause. A new Retry-After set
-            # on that probe can only extend the wait.
+            # Only the serial request admitted after this deadline is a
+            # probe. A sibling can finish even after the pause has expired.
+            if probe != self.until or now < self.until:
+                return
             if not failed:
                 self.cooldown = self.until = 0.
                 self.history.clear()
-            elif self.until <= now:
+            else:
                 self.cooldown = min(600., max(60., self.cooldown*2))
                 self.until = now+self.cooldown
             return
@@ -307,7 +330,7 @@ class Transport:
     def _join(self, paths):
         """Let the running group bring these next. None if they need one of their own."""
         flight = self.flight
-        if flight is None:
+        if flight is None or self.denied or self.until:
             return None
         fresh = flight.absent(paths)
         if fresh and not flight.extend(fresh, first=True):
@@ -329,16 +352,17 @@ class Transport:
             raise Deferred("Google requests are cooling down")
         if not re.fullmatch(r"(?:PlanetoidMetadata|(?:BulkMetadata|NodeData)/pb=[!a-z0-9]+)", path):
             raise ValueError("Invalid provider path")
+        probe = self.until
         try:
             body = self._request(path)
         except (Retry, ValueError):
-            self._record(True)
+            self._record(True, probe)
             raise
         except Missing:
             # A valid absence is not a server outage.
-            self._record(False)
+            self._record(False, probe)
             raise
-        self._record(False)
+        self._record(False, probe)
         return body
 
     def width(self):
@@ -346,12 +370,24 @@ class Transport:
         # cooldown probes and pressure recovery strictly sequential.
         if not self.h2 or self.until or not hasattr(self.client, "get_many"):
             return 1
-        return max(1, min(MAX_STREAMS, self.window, self.stream_limit()))
+        return max(1, min(self._capacity(), self.window, self.stream_limit()))
+
+    def _capacity(self):
+        return MAX_STREAMS if 0 < self.pace <= EXPAND_RATE else self.capacity
 
     def depth(self):
         """Packets of the next group. At the full rate, streams refill as they end."""
         width = self.width()
         return 3*width if width >= BUSY else width
+
+    def _ceiling(self, width, size, span):
+        # Fill one connection first. Small pages or a slow line can carry
+        # many requests per second without needing another connection.
+        if width < MAX_STREAMS or size < EXPAND_RATE*span:
+            return MAX_STREAMS
+        if width < 2*MAX_STREAMS or size < 2*EXPAND_RATE*span:
+            return min(self.capacity, 2*MAX_STREAMS)
+        return self.capacity
 
     def settle(self):
         """Wait until nothing else uses the connection. Keep the result for land()."""
@@ -373,24 +409,29 @@ class Transport:
 
     def mesh_wave(self, paths):
         """One planned group of independent mesh packets, in plan order."""
-        if self.flight and (found := self._join(paths)):
-            return found
-        self.settle()
+        if self.flight:
+            if found := self._join(paths):
+                return found
+            self.settle()
+            # The previous round can shrink the window while the receiver
+            # prepares this batch. Return a prefix as on an early end.
+            if 1 < (depth := self.depth()) < len(paths) <= MAX_WAVE:
+                paths = paths[:depth]
         return self._wave(paths)
 
     def _wave(self, paths, flight=None):
         if self.denied:
             raise Denied("Google declined this session")
-        if self.clock() < self.until:
+        if self.until:  # Even after expiry, the probe must go alone.
             raise Deferred("Google requests are cooling down")
-        if (not 2 <= len(paths) <= MAX_WAVE or not self.h2 or self.until or
+        if (not 2 <= len(paths) <= MAX_WAVE or not self.h2 or
                 len(set(paths)) != len(paths)):
             raise ValueError("Invalid mesh wave")
         for path in paths:
             _check_path(path)
         from curl_cffi import CurlError
 
-        for _ in range(min(MAX_STREAMS, len(paths))):
+        for _ in range(min(self._capacity(), len(paths))):
             self.before_read(0)
         # A group that can grow may begin with a few packets and still fill the line.
         width = self.width()
@@ -426,15 +467,21 @@ class Transport:
             if not paced and blocked > max(.04, min(.16, .5*span), .25*span):
                 suited = width//2
             elif paced or blocked < max(.02, .05*span):
-                suited = min(MAX_STREAMS, 2*width, int(done*(.5+(wave.first_body or 0.))/max(.01, span)))
+                suited = min(self._ceiling(width, got, span), 2*width,
+                             int(done*(.5+(wave.first_body or 0.))/max(.01, span)))
             # Fewer than BUSY do not refill. That can only come with the next group.
             self.window = max(BUSY, suited)
-            width = max(BUSY, min(self.window, self.stream_limit()))
+            width = max(BUSY, min(self.window, self._capacity(), self.stream_limit()))
+            flight.width = width
             self.peak_streams = max(self.peak_streams, width)
 
         def request():
             """Called again whenever a stream ends. An early end is no error."""
             nonlocal count, waiting, starved
+            if self.denied or self.until:
+                if flight:
+                    flight.growing = False
+                return None
             if growing and len(wave.responses) >= width:
                 return None
             if not waiting:
@@ -443,12 +490,16 @@ class Transport:
                     wave.emptied = wave.delivered, time.perf_counter()-wave.started
                 return None
             if count >= initial:
-                if flight and wave.remaining < WAVE_BODY//2:
+                if flight and (wave.remaining < WAVE_BODY//2 or flight.held >= HANDOFF):
                     return None  # Until some of the open ones are here.
-                if wave.remaining < WAVE_BODY//2 or self.denied or not self.more():
+                if wave.remaining < WAVE_BODY//2 or not self.h2 or not self.more():
                     waiting = ()
                     if flight:
                         flight.growing = False
+                    return None
+                # A lowered cap need not wait for an entire fast round to
+                # complete at the new, slower rate. Drain down to it first.
+                if growing and len(wave.responses) >= min(self._capacity(), self.stream_limit()):
                     return None
             path = flight.take() if flight else waiting.popleft()
             count += 1
@@ -480,6 +531,7 @@ class Transport:
 
         if flight:
             wave.deliver = deliver
+            flight.width = width
             flight.growing = growing
         self.waves += 1
         self.peak_streams = max(self.peak_streams, width)
@@ -489,7 +541,7 @@ class Transport:
                 # Use only measured mesh traffic as evidence. Metadata,
                 # tiny responses and cold starts do not request extra credit.
                 self.opening(prior > 0 and self.bytes_by_kind["NodeData"] >= prior*2*CHUNK)
-                self.client.get_many(_Feed(request), MAX_STREAMS if growing else width)
+                self.client.get_many(_Feed(request), self.capacity if growing else width)
                 bodies = [r.finish() for r in wave.responses]
             except Exception as exc:
                 # Completions need not arrive in issue order. A refusal
@@ -532,13 +584,17 @@ class Transport:
                 carried = int(done*(.5+first)/max(.01, span-first)) if done >= self.window else self.window
             else:
                 carried = int(count*(.5+first)/max(.01, wave.elapsed))
-            self.window = min(MAX_STREAMS, self.window*2, max(2, carried))
+            self.window = min(self._ceiling(width, size, wave.elapsed), self.window*2, max(2, carried))
         return None if flight else dict(zip(opened, bodies, strict=True))
 
     def _request(self, path):
         from curl_cffi import CurlError
 
         self.before_read(0)
+        if self.denied:
+            raise Denied("Google declined this session")
+        if self.clock() < self.until:
+            raise Deferred("Google requests are cooling down")
         self.requests += 1
         kind = path.split("/", 1)[0]
         self.request_counts[kind] += 1
@@ -588,12 +644,9 @@ class _Wave:
         try:
             self.tx.before_read(amount)
         finally:
-            delay = time.perf_counter() - start
-            self.blocked += delay
-            # A local credit wait suspends the entire multi loop.
-            for response in self.responses:
-                if response.stamp is not None:
-                    response.stamp += delay
+            # One clock for every sibling. A grant wait stops the entire
+            # multi loop, including any streams still waiting for headers.
+            self.blocked += time.perf_counter() - start
 
     def finish(self):
         self.elapsed = time.perf_counter() - self.started
@@ -631,14 +684,14 @@ class _Response:
             self.wave.deliver(self)
 
     def resume(self):
-        self.stamp = time.perf_counter()
+        self.stamp = time.perf_counter() - (self.wave.blocked if self.wave else 0.)
 
     def pause(self):
         if self.stamp is not None:
-            elapsed = time.perf_counter() - self.stamp
-            self.stamp = None
+            stamp, self.stamp = self.stamp, None
             if self.wave is not None:
                 return
+            elapsed = time.perf_counter() - stamp
             if self.reading:
                 self.tx.http_read_s += elapsed
             else:
@@ -673,6 +726,8 @@ class _Response:
             raise Retry(f"Google HTTP {code}")
 
     def header(self, line):
+        if self.tx.denied:
+            raise Denied("Google declined this session")
         # curl delivers complete header lines, including interim responses
         # and trailers. Only the final response can open the body gate.
         self.header_bytes += len(line)
@@ -687,11 +742,13 @@ class _Response:
                 raise Retry("Invalid mesh response status")
             self.status = int(fields[1])
             if self.status >= 200:
-                self.tx.h2 = fields[0] == b"HTTP/2"
-                if self.tx.h2:
+                # If a replacement socket falls back to HTTP/1, a late
+                # HTTP/2 response from a sibling must not re-enable waves.
+                if fields[0] == b"HTTP/2":
                     self.tx.http2_responses += 1
                 elif fields[0].startswith(b"HTTP/1."):
                     self.tx.http1_responses += 1
+                self.tx.h2 = fields[0] == b"HTTP/2" and not self.tx.http1_responses
             self.headers.clear()
         elif not line.strip():
             if 100 <= self.status < 200:
@@ -748,6 +805,8 @@ class _Response:
 
     def write(self, chunk):
         self.pause()
+        if self.tx.denied:
+            raise Denied("Google declined this session")
         if not self.reading or len(chunk) > self.credit:
             raise ValueError("Unbudgeted mesh response")
         self.credit -= len(chunk)
@@ -1071,6 +1130,8 @@ class Source:
         self.refill_at = 0.
         self.deepest = 0    # The finest level with a mesh that any index page listed.
         self.outlines = {}  # Packets of the models after this one, by cell and level.
+        self.oversized = OrderedDict()  # Whole models that cannot fit in this source revision.
+        self.supplied = OrderedDict()  # Recently received out of the order of an older prediction.
         self.ahead_dropped = self.ahead_dropped_bytes = 0
         self.since, self.shelved, self.roomed = {}, {}, None  # When their last packet came, and what waits.
         self.pages = {}  # Index pages in the group on its way.
@@ -1142,6 +1203,7 @@ class Source:
 
     def clear_ahead(self):
         self.ahead_dropped_bytes += self.ahead_bytes
+        self.supplied.clear()
         self.ahead.clear()
         self.stock.clear()
         self.ahead_bytes = self.stock_bytes = 0
@@ -1376,7 +1438,7 @@ class Source:
                         want[key] = None
             except (Unavailable, ValueError):
                 continue
-            receive(MAX_WAVE)
+            receive(max(3*MAX_STREAMS, self.get.depth()))
         receive(2)
 
     def _open_pages(self, models, check):
@@ -1479,6 +1541,7 @@ class Source:
         self.completed_work = None
         self.epoch = self.expires = self.entries = 0
         self.refused_ahead.clear()
+        self.oversized.clear()
         self.coverage = None
         self.bulks.clear()
         self.keep_until = 0.
@@ -1523,6 +1586,16 @@ class Source:
             self._publish_coverage()
         return self.epoch
 
+    def _too_large(self, cell, level, reason, *, remember):
+        # Older forecasts can outlive both a failed job and its packets.
+        # Never apply a whole model's limit to a preview or its quarters.
+        if self.split and remember:
+            self.outlines.pop((cell, level), None)
+            self.oversized[cell, level] = reason
+            if len(self.oversized) > 256:
+                self.oversized.popitem(last=False)
+        return ValueError(reason)
+
     def plan(self, cell, level, refinement=None, *, required_epoch=None, resident=False):
         if level not in (cell.base, cell.sharpest):
             raise ValueError("Unsupported detail level")
@@ -1530,6 +1603,11 @@ class Source:
             self.current_epoch()
         elif required_epoch != self.epoch or self.clock() >= self.expires:
             raise Unavailable("Source revision no longer current")
+        if (self.oversized and self.split and refinement is None and not self.suspended
+                and not self.quarantine and not getattr(self.get, "denied", False)):
+            reason = self.oversized.get((cell, level))
+            if reason:
+                raise ValueError(reason)
         horizontal = cell.path()
         base = len(horizontal)
         work = []
@@ -1583,7 +1661,8 @@ class Source:
                 return False
             if not node.flags & 8 and mask != 255:
                 if len(work) >= MAX_PARTS:
-                    raise ValueError("Too many mesh pieces")
+                    raise self._too_large(cell, level, "Too many mesh pieces",
+                                          remember=refinement is None and not absent)
                 if refinement is not None and depth == 18:
                     refinement.consider(node, tree)
                 work.append((node, mask))
@@ -1678,15 +1757,30 @@ class Source:
         its packets with the next wave.
         """
         flight = getattr(self.get, "flight", self)
-        if flight is self or (flight and not (lead or flight.short)):
+        if flight is self:
             return
-        self._make_room(cell, width)
+        refill = not flight or lead or flight.short
+        if not refill and not (self.companions and flight.growing and width >= BUSY):
+            return
+        if refill:
+            self._make_room(cell, width)
         need = dict.fromkeys(lead)
         skip = {**skip, **need}
         first = width//2 if self.urgent is None else min(width//2, max(width//8, self.urgent))
         plans, pages = {}, {}
+        landed = False
         if self.companions and width >= BUSY and first:
             plans = self._fill(need, first, pages)
+            # Newly visible land need not wait for the long detail queue
+            # to run short. Insert it after the current model, before guesses.
+            if flight and flight.growing and len(need) > len(lead):
+                land = tuple(key for key in need if key not in lead)
+                if flight.extend(land, plans, first=True, after=flight.plans.get(cell, ())):
+                    self.pages.update(pages)
+                    need, plans, pages = dict.fromkeys(lead), {}, {}
+                    landed = True
+        if not refill:
+            return
         coming = len(flight.paths) if flight else 0
 
         def add(owner, keys):
@@ -1706,11 +1800,24 @@ class Source:
             plans[cell] = (*lead, *plans.get(cell, ()))
         ahead = dict.fromkeys((*self.queued, *self.following))
         self.outlines = {task: self.outlines[task] for task in ahead if task in self.outlines}
+        # One refill can add 864 packets. Leave space for those already
+        # coming and count each new model before looking another one up.
+        # Keep the same reserve for queued jobs and the current model.
+        spare = AHEAD_BUDGET*3//4 - self.ahead_bytes
+        slots = MAX_AHEAD - width - len(self.ahead) - coming
+        average = max(1, self.ahead_bytes // max(1, len(self.ahead)))
+        # Do not fill the whole store with a prediction of a moving view.
+        # One wave beyond actual jobs is enough to overlap the next turn.
+        horizon = max(3*MAX_STREAMS, width) - len(self.ahead) - coming
+        forecast = min(slots, spare//average - coming, horizon)
         for other, level in ahead:
-            if len(need) >= width:
+            if len(need) >= width or spare <= 0 or slots < 0:
                 break
-            if self.ahead_bytes >= AHEAD_BUDGET*3//4 or len(self.ahead)+coming > MAX_AHEAD-width:
-                break  # More would push out what the next model needs.
+            if (other, level) not in self.queued:
+                if len(need) >= forecast:
+                    break
+                if (other, level) in self.supplied:
+                    continue  # Only a real job can request this model again.
             if other == cell or other in plans or other in self.shelved:
                 continue
             if self.persistent and self.persistent.hold(other, level):
@@ -1731,11 +1838,13 @@ class Source:
             self._land(True)  # It takes no more. Begin the next one with these.
             flight = None
         if flight:
-            # The pages first. They are small, and the next models need them.
-            if pages and flight.extend(tuple(pages), first=True):
+            # Repeatedly prepending the next jobs can strand the very packet
+            # the receiver is waiting for, for the whole length of a group.
+            first = not landed and flight.paths.isdisjoint(flight.plans.get(cell, ()))
+            if pages and flight.extend(tuple(pages), first=first):
                 self.pages.update(pages)
             if rush:
-                flight.extend(rush, early, first=True)
+                flight.extend(rush, early, first=first)
             if rest:
                 rested = set(rest)
                 flight.extend(rest, {c: own for c, keys in plans.items()
@@ -1767,6 +1876,7 @@ class Source:
             elif len(need) > 1:
                 check()
                 bodies = self.get.mesh_wave(tuple(need))
+                width = min(width, self.get.depth())  # The window may have shrunk.
                 if len(bodies) < len(need):
                     # It ended early. The rest begins the next group.
                     stop = next(i for i in range(cursor, stop)
@@ -1964,7 +2074,14 @@ class Source:
         work = self.plan(cell, level, refinement, required_epoch=required_epoch)
         if refinement is not None:
             refinement.epoch = self.epoch
-        result = self._assemble(cell, work, check, refinement)
+        result = self._assemble(cell, work, check, refinement, level=level)
+        if self.split and level >= 18:
+            # Older jobs still predict this one after it has passed them.
+            # The packet cache may already have evicted its first pieces.
+            self.supplied[cell, level] = None
+            self.supplied.move_to_end((cell, level))
+            if len(self.supplied) > SWAP:
+                self.supplied.popitem(last=False)
         # Publish only the plan of a successful attempt, after any 404 retry
         # and after nested side jobs have finished changing the receiver state.
         if self.persistent:
@@ -1988,7 +2105,8 @@ class Source:
             raise Unavailable("Restored base spans changed")
         return result
 
-    def _assemble(self, cell, work, check, refinement):
+    def _assemble(self, cell, work, check, refinement, *, level=None):
+        epoch = self.epoch
         result = []
         triangles = vertices = compressed = 0
         contributing = []
@@ -2003,7 +2121,8 @@ class Source:
                 compressed += len(piece.jpeg)
                 if (triangles > MAX_TRIANGLES or vertices > MAX_VERTICES or
                         compressed > MAX_CELL_JPEG or len(result) >= MAX_PARTS):
-                    raise ValueError("Cell exceeds geometry budget")
+                    raise self._too_large(cell, level, "Cell exceeds geometry budget",
+                                          remember=refinement is None and self.epoch == epoch)
                 result.append(piece)
             if refinement is not None and len(result) > start:
                 contributing.append((node, mask))

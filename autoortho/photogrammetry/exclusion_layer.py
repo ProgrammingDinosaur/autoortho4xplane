@@ -9,6 +9,7 @@ keeps its buildings.
 One scenery_packs.ini entry, one folder. Both change only with X-Plane closed.
 """
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -21,6 +22,7 @@ import time
 import numpy as np
 
 from . import BUILDING_LAYER as NAME, building_dsf as dsf, building_pack as pack, install, landmarks
+from .cache_paths import checked_file, lock_file, read_file
 from .geo import NROWS, STEP, axes, cell_width
 from .install import SetupError, plain
 from .protocol import atomic
@@ -191,6 +193,19 @@ def overlay(tile, boxes, reserved=None, kinds=KINDS):
 # Folder
 
 
+class _EditedLayer(SetupError):
+    """A complete generated layer whose tiles no longer match its marker."""
+
+
+def _tile_hash(path, digest):
+    return (path.parent.name+"/"+path.name).encode("utf-8") + digest.digest()
+
+
+def _digest(tiles):
+    # Fixed-format paths relative to NAV or OFF, independent of the OS and traversal order.
+    return hashlib.sha256(b"".join(sorted(tiles))).hexdigest()
+
+
 def _inspect(folder):
     """The marker and nav folder of a complete layer of ours. Refuse anything else."""
     error = SetupError("Modified or unrecognized building layer. Left untouched.")
@@ -213,6 +228,7 @@ def _inspect(folder):
     nav = folder/names.pop()
     plain(nav)
     count = size = 0
+    tiles = []
     for block in nav.iterdir():
         plain(block)
         if not BLOCK.fullmatch(block.name):
@@ -223,9 +239,25 @@ def _inspect(folder):
                 raise error
             count += 1
             size += path.stat().st_size
+            if "sha256" in info:
+                with read_file(path) as stream:
+                    tiles.append(_tile_hash(path, hashlib.file_digest(stream, "sha256")))
     if [count, size] != info.get("files"):
         raise error
+    if "sha256" in info and _digest(tiles) != info["sha256"]:
+        raise _EditedLayer("Edited building layer. Left untouched.")
     return info, nav
+
+
+def _inspect_or_backup(root, folder):
+    try:
+        return _inspect(folder)
+    except _EditedLayer:
+        backup = pack._backup(root, pack.read_ini(root), "edited")
+        pack.stopped()
+        folder.rename(backup/NAME)
+        log.warning("Moved the edited building layer to %s.", pack.BACKUPS)
+        return None, None
 
 
 def _version(folder):
@@ -253,14 +285,17 @@ def _write(folder, key, tiles, cells, reserved, kinds):
     nav = folder/OFF
     nav.mkdir(parents=True)
     size = 0
+    hashes = []
     for tile, boxes in tiles.items():
         relative = dsf.relative(tile)
         block = nav/relative.parent.name
         block.mkdir(exist_ok=True)
         data = overlay(tile, boxes, reserved.get(tile), kinds)
         (block/relative.name).write_bytes(data)
+        hashes.append(_tile_hash(relative, hashlib.sha256(data)))
         size += len(data)
-    info = dict(owner=OWNER, version=FORMAT, key=key, cells=cells, files=[len(tiles), size])
+    info = dict(owner=OWNER, version=FORMAT, key=key, cells=cells, files=[len(tiles), size],
+                sha256=_digest(hashes))
     # A marker without kinds, including every older one, means KINDS.
     if kinds != KINDS:
         info["kinds"] = kinds
@@ -339,7 +374,17 @@ def _retire_legacy(root, folder):
     folder.rename(backup/NAME)
 
 
-def arm(root, enabled, *, active=True, grids=None, auto_buildings=True, hide_roads=False):
+def claim(root, owner=None):
+    """Cover the gap before the child takes its own workspace lock, including restarts."""
+    plain(root/"Output")
+    path = root/"Output"/".autoortho-buildings.lock"
+    if owner is not None:
+        checked_file(path, owner)
+        return nullcontext()
+    return lock_file(path, resource="building layer")
+
+
+def arm(root, enabled, *, active=True, grids=None, auto_buildings=True, hide_roads=False, owner=None):
     """Register, refresh or remove the layer. Return a Layer, or None without one.
 
     Both the order and the folder change with X-Plane closed only. A running
@@ -353,9 +398,16 @@ def arm(root, enabled, *, active=True, grids=None, auto_buildings=True, hide_roa
     if not kinds:
         enabled = False
     folder = root/"Custom Scenery"/NAME
-    if not plain(folder.parent, optional=True):
+    if not plain(folder.parent, optional=True) or (not enabled and not plain(folder, optional=True)):
         return None
+    with claim(root, owner):
+        return _arm(root, folder, enabled, active, grids, kinds)
+
+
+def _arm(root, folder, enabled, active, grids, kinds):
     exists = plain(folder, optional=True)
+    if not enabled and not exists:
+        return None
     version = _version(folder) if exists else None
     if install._running():
         if version == FORMAT:
@@ -364,19 +416,25 @@ def arm(root, enabled, *, active=True, grids=None, auto_buildings=True, hide_roa
         if enabled:
             raise SetupError("Start streaming before X-Plane to hide original scenery.")
         return None
-    raw = pack.read_ini(root) if enabled or exists else b""
-    if not enabled:
-        if not raw:
-            return None
-        with pack.idle_workspace(root):
-            _remove(root, folder, raw, version)
-        return None
     with pack.idle_workspace(root):
-        if exists and version != FORMAT:
+        # An interrupted session may have left the layer active. Make it safe
+        # before even reading the order or map. A failed rebuild stays off.
+        info = nav = None
+        if version == FORMAT:
+            info, nav = _inspect_or_backup(root, folder)
+            exists = info is not None
+            if exists:
+                pack.stopped()
+                nav = _switch(folder, nav, False)
+        elif exists:
             if version != 2:
                 raise SetupError("Modified or unrecognized building layer. Left untouched.")
             _retire_legacy(root, folder)
             exists = False
+        raw = pack.read_ini(root)
+        if not enabled:
+            _remove(root, folder, raw, exists)
+            return None
         new = ordered(raw)
         airports = _lower_airports(root, new)
         grids = coverage() if grids is None else grids
@@ -389,9 +447,6 @@ def arm(root, enabled, *, active=True, grids=None, auto_buildings=True, hide_roa
         for grid in grids:
             digest.update(grid._data)
         key = digest.hexdigest()
-        info = nav = None
-        if exists:
-            info, nav = _inspect(folder)
         if not info or info.get("key") != key:
             info, nav = _replace(root, folder, key, grids, airports, exists, reserved, kinds)
         if new != raw:
@@ -399,9 +454,10 @@ def arm(root, enabled, *, active=True, grids=None, auto_buildings=True, hide_roa
             atomic(backup/"installed.sha256", pack._digest(new).encode(), durable=True)
             pack.stopped()
             pack._replace(root, raw, new)
+        layer = Layer(info["files"][0], info["cells"], active, kinds)
         pack.stopped()
         _switch(folder, nav, active)
-        return Layer(info["files"][0], info["cells"], active, kinds)
+        return layer
 
 
 def _replace(root, folder, key, grids, airports, exists, reserved, kinds):
@@ -427,35 +483,37 @@ def _replace(root, folder, key, grids, airports, exists, reserved, kinds):
     return info, folder/OFF
 
 
-def _remove(root, folder, raw, version):
-    if version == FORMAT:
-        # X-Plane lists an unknown pack above all others. Without its entry
-        # an active layer would then reach the airports.
-        _switch(folder, _inspect(folder)[1], False)
-    elif version == 2:
-        _retire_legacy(root, folder)
-    else:
-        raise SetupError("Modified or unrecognized building layer. Left untouched.")
+def _remove(root, folder, raw, exists):
+    # The verified layer is already off, even if the order update fails.
     index, _ = pack._line(raw)
     if index is not None:
         pack._backup(root, raw, "remove")
         pack.stopped()
         pack._replace(root, raw, pack._strip(raw, index))
-    if version == FORMAT:
+    if exists:
         _discard(folder)
 
 
-def withdraw(root):
+def withdraw(root, *, owner=None):
     """Give the original buildings back after streaming. True if that is done.
 
     A running simulator indexed these files when it started. Leave them in
     place until it closes. The next start of AutoOrtho then settles it.
     """
     folder = root/"Custom Scenery"/NAME
-    if not plain(folder.parent, optional=True) or not plain(folder, optional=True) or _version(folder) != FORMAT:
+    if not plain(folder.parent, optional=True) or not plain(folder, optional=True):
         return True
-    if install._running():
-        return False
-    _, nav = _inspect(folder)
-    _switch(folder, nav, False)
+    with claim(root, owner):
+        if not plain(folder/NAV, optional=True):
+            return True
+        if install._running():
+            return False
+        with pack.idle_workspace(root):
+            if _version(folder) == 2:
+                pack.clear(root)
+            else:
+                _, nav = _inspect_or_backup(root, folder)
+                if nav is not None:
+                    pack.stopped()
+                    _switch(folder, nav, False)
     return True

@@ -779,6 +779,34 @@ def test_fresh_credit_request_advances_only_an_eligible_heartbeat():
     assert s._control_due(10.19, 10.19, 3)  # keep sending normal control
 
 
+@pytest.mark.parametrize("path", [r"C:\Users\ExamplePilot\X-Plane 12\Output\tiles", "/Users/ExamplePilot/Output/tiles"])
+def test_worker_startup_error_reaches_parent_without_the_profile(tmp_path, monkeypatch, caplog, path):
+    from unittest.mock import Mock
+    from autoortho.photogrammetry import supervisor, worker
+
+    key, replies = bytes(16), []
+    sock = Mock()
+    sock.sendto.side_effect = lambda data, dest: replies.append((data, ("127.0.0.1", 13002)))
+    monkeypatch.setattr(worker, "channel", lambda: sock)
+    monkeypatch.setenv("AO_PHOTO_PARENT", "13000/"+key.hex())
+    monkeypatch.setenv("AO_PHOTO_XPLANE", str(tmp_path))
+
+    def denied(*args, **kwargs):
+        raise PermissionError(13, "Access denied", path)
+
+    assert worker.main(session_factory=denied) == 2
+    monkeypatch.setattr(supervisor.install, "xplane_root", lambda _: tmp_path)
+    monkeypatch.setattr(supervisor, "channel", Mock)
+    parent = supervisor.Supervisor(NS(cfg=NS(paths=NS(xplane_path=str(tmp_path)))))
+    parent.boot = key
+    parent.child = NS(pid=os.getpid(), poll=lambda: 2)
+    parent.sock.recvfrom.side_effect = [*replies, BlockingIOError(), BlockingIOError(), BlockingIOError()]
+    parent._spawn = lambda: None
+    parent._run()
+    assert "ExamplePilot" not in str(replies) + caplog.text + parent.fault
+    assert "tiles" in caplog.text and "13" in caplog.text and "workspace" in caplog.text
+
+
 def test_worker_reports_refusal_before_another_poll_or_disk_write(tmp_path, monkeypatch):
     from unittest.mock import Mock
     from autoortho.photogrammetry import builder, worker

@@ -46,6 +46,10 @@ def _clipped(cell, level, synthetic):
     return Nothing if level <= 16 and not synthetic else Unavailable
 
 
+def _revision(context):
+    return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+
+
 def _height_digest(terrain):
     # The regular asset revision rounds to centimetres. Even a smaller
     # change near the height cutoff could make a previously empty cell visible.
@@ -209,6 +213,7 @@ class Outcome:
     checked_level: int = 0
     recovered: bool = False
     sight: object = None
+    occupied: int = 15  # Assume full coverage when reusing an older model.
     identity: object = None
     receipt: object = None
     cache_entry: object = None
@@ -328,11 +333,7 @@ class Builder:
             pass
         for _ in range(LAND_LANES):
             self.land.put(None)
-        for _ in range(FINE_LANES):
-            try:
-                self.fine.put_nowait(None)
-            except QueueFull:
-                break  # They see the shutdown after their current model.
+        self._stop_fine()
         self.cancel_ahead()
         self.shop.close()
         deadline = time.monotonic() + .45
@@ -343,11 +344,28 @@ class Builder:
         self.wake.close()
         self._signal.close()
 
+    def _stop_fine(self):
+        # The pool can outgrow its bounded queue. Each lane wakes the next.
+        try:
+            self.fine.put_nowait(None)
+        except QueueFull:
+            pass  # A waiting lane will pick up an item and see the stop.
+
     def _notify(self):
         try:
             self._signal.send(b"1")
         except OSError:
             pass  # Full, so a wake-up is already pending, or closing.
+
+    def adjust_helpers(self, extra):
+        """Keep a conversion lane free for the next helper, as at startup."""
+        self.shop.adjust(extra, time.monotonic())
+        fine = len(self.lanes)-LAND_LANES
+        if self.shop.count >= fine and not self.shutdown.is_set():
+            lane = threading.Thread(name=f"PhotoFine{fine}", target=self._lane_loop,
+                                    args=(self.fine,), daemon=True)
+            self.lanes.append(lane)
+            lane.start()
 
     def rouse(self):
         """Consume pending wake-ups. Called only by the control loop."""
@@ -970,8 +988,7 @@ class Builder:
                     raise Deferred("Waiting for the ground fit of this area")
                 fit = shared.prior
             context["fit"] = hashlib.sha256(fit).hexdigest()[:16] if fit else "own"
-        revision = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
-        return context, revision, mask
+        return context, _revision(context), mask
 
     def _build(self, job, outcome):
         if job.fault:
@@ -1102,6 +1119,8 @@ class Builder:
                 raise Deferred("Waiting for the ground fit of this area")
         else:
             profile = self.alignment.begin(job, cell, context.get("epoch"))
+            if self.persistent and cell.level == 16 and not profile.prior:
+                self.persistent.seed(job, context, profile)
 
         neighbours = {(*k, d) for k, group in mixed.neighbours.items() for d in group} if mixed else ()
         ground = ()
@@ -1149,6 +1168,7 @@ class Builder:
                 result = self.shop.convert(
                     convert, lambda: self._check("cpu"), cell, parts, terrain, side, protected=mask,
                     synthetic=self.synthetic, camera=job.camera, profile=profile, lighting=not self.synthetic,
+                    land=job.level < 18,
                     samples=outcome.samples if outcome.catalog or (
                                      job.level == 16 and job.max_level >= 19 and not self.synthetic) else None)
         except NoVisibleGeometry as exc:
@@ -1165,6 +1185,7 @@ class Builder:
         del parts
         outcome.convert_s = time.monotonic()-start
         outcome.sight = result.sight
+        outcome.occupied = result.occupied
         outcome.fit_error_m = result.residual
         outcome.raw_error_m = result.raw_residual
         outcome.removed = result.removed
@@ -1236,6 +1257,9 @@ class Builder:
         thread = threading.current_thread()
         while not self.shutdown.is_set():
             args = queue.get()
+            if queue is self.fine and self.shutdown.is_set():
+                self._stop_fine()
+                return
             if args is None:
                 return
             self.at_work[thread] = args[0]
@@ -1376,7 +1400,9 @@ class Builder:
         if len(self.queued) < 2 or now-self.queued[0].created >= PASSED_S:
             return 0
         for i, job in enumerate(self.queued):
-            if job.cancel.is_set() or job.cached or self.source.complete(job.pick.cell, job.level):
+            if (job.cancel.is_set() or job.cached
+                    or job.persistent_hint and self.persistent and self.persistent.can_overlap((job.pick.key, job.level))
+                    or self.source.complete(job.pick.cell, job.level)):
                 return i
         # Begun now, a model would hold up all that are complete before it.
         self._announce()

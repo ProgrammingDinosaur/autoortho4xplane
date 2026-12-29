@@ -441,6 +441,9 @@ class AOMount:
         self._download_broker = None
         self._download_broker_env = {}
         self._photo_supervisor = None
+        # A killed parent cannot withdraw its layer. Recover even if this
+        # launch opens Settings and never gets as far as starting a mount.
+        self._prepare_photogrammetry(recover=True)
 
         # Start shared stats manager and reporter/log servers
         self.start_stats_manager()
@@ -1694,10 +1697,10 @@ class AOMount:
                     ret,
                 )
 
-    def _prepare_photogrammetry(self):
+    def _prepare_photogrammetry(self, *, recover=False):
         section = getattr(self.cfg, "photogrammetry", None)
         try:
-            if str(getattr(section, "enabled", False)).lower() not in ("true", "1", "on", "yes"):
+            if recover or str(getattr(section, "enabled", False)).lower() not in ("true", "1", "on", "yes"):
                 # A prior start can have registered a building layer. Check
                 # only physical directories here, never a streamed DSF.
                 if __package__:
@@ -1705,14 +1708,19 @@ class AOMount:
                 else:
                     from photogrammetry import BUILDING_BACKUPS, BUILDING_LAYER
                 path = getattr(getattr(self.cfg, "paths", None), "xplane_path", None)
-                if not path or not (os.path.lexists(os.path.join(path, "Custom Scenery", BUILDING_LAYER))
-                                    or os.path.lexists(os.path.join(path, "Output", BUILDING_BACKUPS))):
+                if not path:
+                    return
+                if (not os.path.lexists(os.path.join(path, "Custom Scenery", BUILDING_LAYER))
+                        and (recover or not os.path.lexists(os.path.join(path, "Output", BUILDING_BACKUPS)))):
                     return
             if __package__:
-                from .photogrammetry.supervisor import prepare
+                from .photogrammetry import supervisor
             else:
-                from photogrammetry.supervisor import prepare
-            self._photo_supervisor = prepare(self)
+                from photogrammetry import supervisor
+            if recover:
+                supervisor.publish(building_status=supervisor.recover(path))
+            else:
+                self._photo_supervisor = supervisor.prepare(self)
         except Exception:
             log.exception("Photogrammetry is unavailable. Continuing with satellite imagery.")
 
@@ -1747,7 +1755,7 @@ class AOMount:
         self._prepare_photogrammetry()
         try:
             handle = self._launch_scenery_worker(root, mountpoint, threading_enabled)
-        except Exception:
+        except BaseException:
             self._stop_photogrammetry()
             raise
         self._start_photogrammetry()
@@ -1876,24 +1884,29 @@ class AOMount:
             log.exception("Failed to launch scenery mount workers")
             self.unmount_sceneries(force=True)
             return False
+        except BaseException:
+            self._stop_photogrammetry()
+            raise
 
-        if not blocking:
-            log.info("Running mounts in non-blocking mode.")
-            time.sleep(1)
-            workers_alive = self.mount_workers_alive()
-            if not workers_alive:
-                self._log_dead_startup_workers()
-            healthy = workers_alive and diagnose(self.cfg)
-            if not healthy:
-                log.error("Mount startup diagnostics failed")
-                self.unmount_sceneries(force=True)
-                return False
+        try:
+            if not blocking:
+                log.info("Running mounts in non-blocking mode.")
+                time.sleep(1)
+                workers_alive = self.mount_workers_alive()
+                if not workers_alive:
+                    self._log_dead_startup_workers()
+                healthy = workers_alive and diagnose(self.cfg)
+                if not healthy:
+                    log.error("Mount startup diagnostics failed")
+                    self.unmount_sceneries(force=True)
+                    return False
             self.start_governor()
             self._start_photogrammetry()
+        except BaseException:
+            self._stop_photogrammetry()
+            raise
+        if not blocking:
             return True
-
-        self.start_governor()
-        self._start_photogrammetry()
 
         healthy = True
         try:

@@ -15,12 +15,17 @@
 
 #include "visibility.h"
 
-#define MAX_LOADS 8
 #define MAX_GRANT (16u<<20)
 /* Models that take their place on one frame. Each is an instance to create. */
 #define SETTLED 3
-#define MAX_FAULTS 128
+#define MAX_FAULTS 128  /* Places for failure notices in any state report. */
+#define FAULT_LIMIT 6144  /* More than a catalog holds, so forgetting the others makes room. */
 #define SLOT_COUNT 8192
+/* Keep room to report every failed key, even when all loads fail together. */
+#define MAX_OWNED (MAX_REFERENCES - MAX_FAULTS)
+_Static_assert(MAX_ACTIVE + MAX_LOADS < MAX_OWNED && MAX_OWNED <= MAX_ROWS &&
+               MAX_ROWS < SLOT_COUNT && MAX_ROWS < FAULT_LIMIT && FAULT_LIMIT < SLOT_COUNT,
+               "Exchange and reference capacity");
 /* X-Plane reads the texture of a new model from its smallest levels up, so
    for a moment a sharper successor looks worse than what it replaces. It
    spends that time this many metres below the terrain. */
@@ -33,7 +38,7 @@
 typedef struct {
     Row row, coming;
     XPLMInstanceRef instance, next;
-    uint64_t since;
+    uint64_t since, blocked, tried;  /* The last two while an exchange waits for a better list. */
     Place place;
     XPLMDrawInfo_t draw;
     FrontBox box;
@@ -58,10 +63,12 @@ typedef struct {
 static Slot slots[SLOT_COUNT];
 static int slot_map[SLOT_COUNT]; /* dense slot index+1, zero unused */
 static Load loads[MAX_LOADS];
-static Fault faults[MAX_FAULTS];
+static Fault faults[FAULT_LIMIT];
+static unsigned fault_count;
+static int fault_map[SLOT_COUNT]; /* fault index+1, zero unused */
 static Catalog *catalog;
 static Endpoint endpoint;
-static uint32_t epoch = 1, count, unseen, warming, pending, failures, active_google;
+static uint32_t epoch = 1, count, unseen, warming, pending, failures;
 static uint64_t bytes, applied, requested, sequence, revision, last_echo;
 static int enabled, ready, changed, valid_camera, paused, replay, allow, relocate;
 static XPLMDataRef scenery_loading, on_ground;
@@ -198,7 +205,6 @@ static void drop(unsigned i) {
         XPLMDestroyInstance(s->next);
         unseen--;
     }
-    if (!(s->row.key & 0x80000000u)) active_google--;
     bytes -= weight(&s->row);
     if (--count != i) {
         int old;
@@ -346,11 +352,13 @@ static int covered(uint64_t key) {
     return 0;
 }
 
-static void put_ref(const Row *row, uint32_t status) {
+static int put_ref(const Row *row, uint32_t status) {
+    if (state.head.count >= MAX_REFERENCES) return 0;
     Reference *ref = state.rows + state.head.count++;
     ref->key = row->key;
     memcpy(ref->asset, row->asset, 16);
     ref->status = status;
+    return 1;
 }
 
 static void report(void) {
@@ -361,31 +369,61 @@ static void report(void) {
     h->mode = (uint32_t)(revision + 1);
     h->epoch = epoch;
     h->count = 0;
+    /* A partial ownership list could release a live file. Keep the worker's
+       previous pins and retry instead. Only failure notices can be omitted. */
     for (unsigned i=0; i<count; i++) {
-        put_ref(&slots[i].row, slots[i].instance ? ACTIVE : WAITING);
-        if (slots[i].instance && slots[i].next) put_ref(&slots[i].coming, WARMING);
+        if (!put_ref(&slots[i].row, slots[i].instance ? ACTIVE : WAITING)) return;
+        if (slots[i].instance && slots[i].next && !put_ref(&slots[i].coming, WARMING)) return;
     }
     for (int i=0; i<MAX_LOADS; i++)
-        if (loads[i].busy) put_ref(&loads[i].row, PENDING);
-    for (int i=0; i<MAX_FAULTS; i++)
-        if (faults[i].attempts) put_ref(&faults[i].row, LOAD_FAILED);
+        if (loads[i].busy && !put_ref(&loads[i].row, PENDING)) return;
+    /* What the worker still offers comes first, then the latest. */
+    for (int offered=1; offered>=0; --offered)
+        for (unsigned i=fault_count; i--;)
+            if (faults[i].attempts && (catalog && same(&faults[i].row, lookup(catalog, faults[i].row.key))) == offered
+                    && !put_ref(&faults[i].row, LOAD_FAILED)) goto full;
+full:
     if (io_publish(&state)) {
         revision++;
         changed = 0;
     }
 }
 
+static unsigned fault_place(uint64_t key) {
+    unsigned h = mix_key(key) >> 19;  /* SLOT_COUNT places */
+    while (fault_map[h] && faults[fault_map[h]-1].row.key != key) h = (h+1) & (SLOT_COUNT-1);
+    return h;
+}
+
 static Fault *fault_for(const Row *r) {
-    for (int i=0; i<MAX_FAULTS; i++)
-        if (faults[i].attempts && faults[i].row.key == r->key) return &faults[i];
-    return NULL;
+    int at = fault_count ? fault_map[fault_place(r->key)] : 0;
+    return at ? faults+at-1 : NULL;
+}
+
+/* An asset that the catalog still offers keeps its history. Otherwise a long
+   list of bad files would erase its own retry limit and load for ever. */
+static void forget_faults(void) {
+    unsigned keep = 0;
+    memset(fault_map, 0, sizeof(fault_map));
+    for (unsigned i=0; i<fault_count; ++i) {
+        if (!faults[i].attempts || !same(&faults[i].row, lookup(catalog, faults[i].row.key))) continue;
+        faults[keep] = faults[i];
+        fault_map[fault_place(faults[keep].row.key)] = (int)keep+1;
+        ++keep;
+    }
+    fault_count = keep;
 }
 
 static void fail(const Row *r) {
     static const unsigned delays[] = {2000, 10000, 60000};
     Fault *f = fault_for(r);
-    if (!f) f = &faults[failures % MAX_FAULTS];
-    if (!same(r, &f->row) || f->row.key != r->key) f->attempts = 0;
+    if (!f) {
+        if (fault_count == FAULT_LIMIT) forget_faults();
+        f = faults+fault_count;
+        fault_map[fault_place(r->key)] = (int)++fault_count;
+        f->attempts = 0;
+    }
+    if (!same(r, &f->row)) f->attempts = 0;
     f->row = *r;
     f->until = f->attempts < 3 ? host_ms()+delays[f->attempts] : UINT64_MAX;
     f->attempts++;
@@ -459,35 +497,58 @@ static void advance(void) {
     }
 }
 
+/* A list may offer an area together with its parts, which load out of sight
+   beneath it. If one of those parts is on display, this exchange waits two
+   seconds for a list without the overlap. Then the area takes over all the
+   same, and the part loads again beneath it. */
+static int undecided(Slot *old) {
+    uint64_t now = host_ms();
+    if (!old->blocked || now-old->tried > 1500) old->blocked = now;
+    old->tried = now;
+    return now-old->blocked < 2000;
+}
+
 /* A shown model left the catalog. If the catalog has others for the same
    ground, keep it until all of them are in memory, then exchange them
    within this callback. Returns 0 if there is nothing to wait for. */
 static int exchange(unsigned i) {
-    static unsigned successor[MAX_ROWS];
+    static unsigned successor[MAX_ROWS], retiring[MAX_ROWS];
     Place p = slots[i].place;
-    unsigned found = 0;
+    unsigned found = 0, leaving = 0, appearing = 0;
     for (unsigned k=0; k<catalog->head.count; ++k) {
-        if (!overlaps(&p, &catalog->places[k])) continue;
+        /* Parts of another listed area stay beneath it, ready or not. */
+        if (!overlaps(&p, &catalog->places[k]) || covering_row(catalog, catalog->rows[k].key)) continue;
         int slot = find_slot(catalog->rows[k].key, NULL);
         if (slot < 0 || (!slots[slot].instance &&
                 (!same(&slots[slot].row, catalog->rows+k) || !warm(slots+slot)))) return 1;
-        successor[found++] = k;
+        appearing += !slots[slot].instance;
+        successor[found++] = (unsigned)slot;
     }
     if (!found) return 0;
-    /* Every other model on this ground that the catalog gave up. Go from the
-       end, because drop() moves the last slot into the gap. */
+    /* Reveal before drop needs one extra visible position. A merge can
+       always take it, even when a split would put us over the limit. */
+    if (count-unseen + appearing > MAX_ACTIVE+1) return 1;
+    /* Keep the old picture until the entire group can move. */
+    int listed = 0;
     for (unsigned s=count; s-- > 0;) {
+        int stays = lookup(catalog, slots[s].row.key) != NULL;
+        if (stays && !slots[s].instance) continue;  /* Out of sight already. */
         for (unsigned f=0; f<found; ++f) {
-            if (!overlaps(&slots[s].place, &catalog->places[successor[f]])) continue;
-            if (!lookup(catalog, slots[s].row.key)) drop(s);
+            unsigned next = successor[f];
+            if (s == next || !overlaps(&slots[s].place, &slots[next].place)) continue;
+            listed |= stays;
+            retiring[leaving++] = s;
             break;
         }
     }
+    if (listed && undecided(slots+i)) return 1;
+    /* Reveal before releasing anything. No drawing runs in this callback.
+       Retire in descending order because drop moves the last slot. */
     for (unsigned f=0; f<found; ++f) {
-        uint64_t key = catalog->rows[successor[f]].key;
-        int slot = find_slot(key, NULL);
-        if (slot >= 0 && !slots[slot].instance && !covered(key)) reveal(slots+slot);
+        Slot *s = slots + successor[f];
+        if (!s->instance) reveal(s);
     }
+    for (unsigned s=0; s<leaving; ++s) drop(retiring[s]);
     return 1;
 }
 
@@ -501,14 +562,14 @@ static void settle(Load *l) {
     }
     int pos;
     int previous = find_slot(r->key, &pos);
-    if (previous < 0 && count >= MAX_ROWS) {
+    if (previous < 0 && (pos < 0 || count >= MAX_ROWS)) {
         finished(l);
         return;
     }
     /* Keep it out of sight while this or another level shows the ground.
        Bare ground gets its first model at once. */
     int shown = previous >= 0 && slots[previous].instance;
-    int hold = !shown && covered(r->key);
+    int hold = !shown && (count-unseen >= MAX_ACTIVE || covered(r->key));
     XPLMDrawInfo_t draw;
     XPLMInstanceRef inst = l->obj ? instantiate(l->obj, desired, shown || hold ? DEPTH : 0., &draw) : NULL;
     if (!inst) {
@@ -526,9 +587,9 @@ static void settle(Load *l) {
         } else {
             s = slots + count++;
             slot_map[pos] = (int)count;
-            if (!(r->key & 0x80000000u)) active_google++;
         }
         s->since = host_ms();
+        s->blocked = 0;
         if (shown) {
             s->coming = *desired;
             s->next = inst;
@@ -587,17 +648,33 @@ static int loadable(const Row *r, uint64_t now) {
     if (weight(r)+bytes > ((uint64_t)ceiling_mb << 20) || r->texture > max_bytes) return 0;
     if (metres(r->lat, r->lon) > 1.5*far_m) return 0;
     Fault *f = fault_for(r);
-    return !(f && same(r, &f->row) && f->until > now);
+    return !(f && f->attempts && same(r, &f->row) && f->until > now);
 }
 
-/* An exchange needs all its models in memory. With every place taken, several
-   half-loaded ones would wait for each other for ever. Finish one at a time,
-   for a moment past the limit. */
+/* Each request reserves one reference until it fails or becomes a slot
+   or a warming successor. Only merges may take the final batch. */
+static int room(int merge) {
+    return allow > 0 && pending < MAX_LOADS &&
+           count+warming+pending < MAX_OWNED - (merge ? 0 : MAX_LOADS);
+}
+
+/* Above the ordinary limit, finish merges first. Each needs just one
+   load to retire a whole group. Then work on one split at a time. */
 static void finish_exchange(uint64_t now) {
     static unsigned next;
     static uint64_t again;
-    if (pending || now < again) return;
+    if (pending || now < again || !room(1)) return;
     again = now + 50;
+    for (unsigned i=0; i<count; ++i) {
+        const Slot *s = slots+i;
+        if (!s->instance || lookup(catalog, s->row.key)) continue;
+        const Row *r = covering_row(catalog, s->row.key);
+        if (r && find_slot(r->key, NULL) < 0 && loadable(r, now)) {
+            submit(r);
+            if (!room(1)) return;
+        }
+    }
+    if (pending || !room(0)) return;
     for (unsigned looked=0; looked<count; ++looked, ++next) {
         if (next >= count) next = 0;
         const Slot *s = slots + next;
@@ -606,7 +683,7 @@ static void finish_exchange(uint64_t now) {
             const Row *r = catalog->rows + i;
             if (!overlaps(&s->place, catalog->places+i) || find_slot(r->key, NULL) >= 0 || !loadable(r, now)) continue;
             submit(r);
-            if (allow <= 0 || pending >= MAX_LOADS || count + pending >= MAX_ROWS) return;
+            if (!room(0)) return;
         }
         if (pending) return;
     }
@@ -617,8 +694,8 @@ static void finish_exchange(uint64_t now) {
 static void admit(uint64_t now) {
     if (!catalog || catalog->head.mode != SHOW || !allow || pending >= MAX_LOADS ||
         requested != applied || now >= expiry || now < cooldown) return;
-    int full = 0;
-    for (unsigned i=0; i<catalog->head.count; ++i) {
+    int full = !room(0);
+    for (unsigned i=0; i<catalog->head.count && room(0); ++i) {
         const Row *r = catalog->rows + i;
         int old = find_slot(r->key, NULL);
         /* One successor at a time. It takes its place within half a second. */
@@ -629,7 +706,6 @@ static void admit(uint64_t now) {
         }
         if (!loadable(r, now)) continue;
         submit(r);
-        if (allow <= 0 || pending >= MAX_LOADS) break;
     }
     if (full) finish_exchange(now);
 }
@@ -649,7 +725,8 @@ static void new_epoch(void) {
     changed = 1;
     cursor = 0;
     relocate = count != 0;
-    memset(faults, 0, sizeof(faults));
+    fault_count = 0;
+    memset(fault_map, 0, sizeof(fault_map));
 }
 
 static void refresh_catalog(void) {
@@ -724,7 +801,8 @@ static void update_instances(int moving, uint64_t now) {
         if (relocate && s->next) position(s->next, s->instance ? &s->coming : &s->row, DEPTH);
         if (!s->instance) {
             if (same(&s->row, r)) refresh_row(s, r);
-            if (reconciled && same(&s->row, r) && !covered(s->row.key)) reveal(s);
+            if (reconciled && count-unseen < MAX_ACTIVE &&
+                same(&s->row, r) && !covered(s->row.key)) reveal(s);
         } else if (relocate || (same(&s->row, r) && fabs(s->row.altitude - r->altitude) > .01)) {
             if (same(&s->row, r)) refresh_row(s, r);
             place_visible(s);
@@ -1238,18 +1316,15 @@ static float tick(float elapsed, float since_loop, int counter, void *context) {
     return -1;
 }
 
-static int credit(XPLMDrawingPhase phase, int before, void *unused) {
+#ifdef AO_LAB_REFERENCE
+static int drawing;
+static int lab_paint(XPLMDrawingPhase phase, int before, void *unused) {
     (void)phase; (void)before; (void)unused;
-    LAB_CALL(lab_draw_info());
-    if (active_google) {
-        float rgb[3] = {1,1,1};
-        XPLMDrawTranslucentDarkBox(6, 30, 194, 5);
-        XPLMDrawString(rgb, 12, 12, "3D imagery: Google Earth", NULL, xplmFont_Basic);
-    }
+    lab_draw_info();
     return 1;
 }
+#endif
 
-static int drawing;
 /* Keep a complete signature in the binary for the local installer. */
 static const char identity[] __attribute__((used)) = "org.autoortho4xplane.photogrammetry";
 PLUGIN_API int XPluginStart(char *name, char *signature, char *description) {
@@ -1263,8 +1338,11 @@ PLUGIN_API int XPluginStart(char *name, char *signature, char *description) {
     memset(&endpoint, 0, sizeof(endpoint));
     memset(loads, 0, sizeof(loads));
     memset(slot_map, 0, sizeof(slot_map));
-    count = unseen = warming = active_google = failures = pending = 0;
-    revision = bytes = sequence = last_echo = 0;
+    count = unseen = warming = failures = pending = 0;
+    revision = bytes = last_echo = 0;
+    /* A reload can get the same port back. The worker drops views that do
+       not follow the last one from there. Views are far rarer than this clock. */
+    sequence = host_ms();
     slow_frames = very_slow = 0;
     memset(&metrics, 0, sizeof(metrics));
     frame_ms = 0;
@@ -1306,12 +1384,10 @@ PLUGIN_API int XPluginEnable(void) {
     origin_lon = XPLMFindDataRef("sim/flightmodel/position/lon_ref");
     probe = XPLMCreateProbe(xplm_ProbeY);
     if (!probe) return 0;
-    drawing = XPLMRegisterDrawCallback(credit, xplm_Phase_Window, 0, NULL);
-    if (!drawing) {
-        XPLMDestroyProbe(probe);
-        probe = NULL;
-        return 0;
-    }
+#ifdef AO_LAB_REFERENCE
+    /* A normal build draws nothing over the view. The source is named in AutoOrtho. */
+    drawing = XPLMRegisterDrawCallback(lab_paint, xplm_Phase_Window, 0, NULL);
+#endif
     enabled = 1;
     on_ground = XPLMFindDataRef("sim/flightmodel/failures/onground_any");
     scenery_loading = XPLMFindDataRef("sim/graphics/scenery/async_scenery_load_in_progress");
@@ -1343,7 +1419,9 @@ PLUGIN_API void XPluginDisable(void) {
     view_loop=NULL;
     view_guard(0);
     LAB_CALL(lab_close());
-    if (drawing) XPLMUnregisterDrawCallback(credit, xplm_Phase_Window, 0, NULL);
+#ifdef AO_LAB_REFERENCE
+    if (drawing) XPLMUnregisterDrawCallback(lab_paint, xplm_Phase_Window, 0, NULL);
+#endif
     new_epoch();
     for (int i=0; i<MAX_LOADS; ++i)
         if (loads[i].busy && loads[i].ready) finished(&loads[i]);

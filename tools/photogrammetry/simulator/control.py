@@ -78,6 +78,7 @@ class Pressure:
 class Budget:
     """The lab supplies controlled spare capacity. The worker still enforces every limit."""
     worker_rss = imagery_mb = unknown_graphics = total_graphics = 0
+    system_free = rss = ram_limit = 0  # No extra helpers, so replays stay comparable.
 
     def __init__(self, graphics, processor=None, threads=32):
         self.graphics, self.threads = graphics, threads

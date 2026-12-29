@@ -42,6 +42,7 @@ static uint32_t checksum(const void *p, size_t n) {
 }
 
 static int save_state(Snapshot *s) {
+    if (s->head.count > MAX_REFERENCES) return 0;
     size_t bytes = s->head.count * sizeof(Reference);
     s->head.crc = checksum(s->rows, bytes);
     return host_replace(directory, s, sizeof(Header)+bytes);
@@ -60,6 +61,28 @@ const Row *lookup(const Catalog *table, uint64_t key) {
         h = (h + 1) & 8191;
     }
     return NULL;
+}
+
+/* As in geo.above(), at most six ancestors of a validated key. */
+const Row *covering_row(const Catalog *table, uint64_t key) {
+    uint32_t tag = (uint32_t)(key >> 32), cell = (uint32_t)key;
+    for (int level=FINE_LEVEL; level>TOP_LEVEL && tag!=16-TOP_LEVEL; --level) {
+        if (tag >= 256) {
+            tag = (tag >> 8) == 1 ? 0 : ((tag >> 8)-1)*256 + ((tag & 255) >> 2);
+        } else {
+            ++tag;
+            cell = (cell >> 1) & 0x7fff7fff;
+        }
+        const Row *r = lookup(table, ((uint64_t)tag << 32) | cell);
+        if (r) return r;
+    }
+    return NULL;
+}
+
+static void index_row(Catalog *c, unsigned i) {
+    unsigned slot = hash_key(c->rows[i].key);
+    while (c->by_key[slot]) slot = (slot+1) & 8191;
+    c->by_key[slot] = i + 1;
 }
 
 static int load_catalog(Catalog *c, const Endpoint *ep, uint64_t seq) {
@@ -81,9 +104,7 @@ static int load_catalog(Catalog *c, const Endpoint *ep, uint64_t seq) {
             r->level < (depth ? 17+depth : 16-tag) || r->level > FINE_LEVEL+2 || !r->texture || r->texture > (14u<<20) ||
             !r->geometry || r->geometry > (48u<<20) || !r->triangles || r->triangles > 400000 ||
             lookup(c, r->key)) return 0;
-        unsigned slot = hash_key(r->key);
-        while (c->by_key[slot]) slot = (slot+1) & 8191;
-        c->by_key[slot] = i + 1;
+        index_row(c, i);
         c->places[i] = place_of(r->key);
     }
     return 1;
@@ -137,9 +158,11 @@ static HOST_ENTRY run(void *unused) {
         int publish = 0;
         host_lock(&lock);
         if (dirty) {
-            memcpy(&writing, &snapshot, sizeof(Header) + snapshot.head.count * sizeof(Reference));
+            if (snapshot.head.count <= MAX_REFERENCES) {
+                memcpy(&writing, &snapshot, sizeof(Header) + snapshot.head.count * sizeof(Reference));
+                publish = 1;
+            }
             dirty = 0;
-            publish = 1;
         }
         host_unlock(&lock);
         if (publish && !save_state(&writing)) {
@@ -194,7 +217,7 @@ Catalog *io_take(Catalog *old) {
 }
 
 int io_publish(const Snapshot *s) {
-    if (!host_try_lock(&lock)) return 0;
+    if (s->head.count > MAX_REFERENCES || !host_try_lock(&lock)) return 0;
     memcpy(&snapshot, s, sizeof(Header) + s->head.count * sizeof(Reference));
     dirty = 1;
     host_unlock(&lock);

@@ -14,10 +14,12 @@ FAST_FEED = os.environ.get("AO_PHOTO_FEED") != "0"  # Flight comparison only.
 MAX_PACKET = 8192
 TTL = .4
 CHUNK = 16384
-MAX_STREAMS = 96  # Mesh requests open at once, on one connection.
+MAX_CONNECTIONS = 3
+MAX_STREAMS = 96  # Per HTTP/2 connection.
+MAX_PARALLEL = MAX_STREAMS * MAX_CONNECTIONS
 # Grants come every 50 to 100 ms, and a group needs a round trip of about 90 ms
 # before its first bytes arrive. Ask for what the line has shown it can carry.
-MAX_CREDIT, FIRST_CREDIT = 8 * 1024 * 1024, 1024 * 1024
+MAX_CREDIT, FIRST_CREDIT = 24 << 20, 1 << 20  # Match the broker. Still start with a small probe.
 LEAD_S = .25  # Traffic to ask for ahead of use. Below TTL, so none of it can pile up.
 
 

@@ -77,6 +77,260 @@ def folder(root):
     return root/"Custom Scenery"/pack.NAME
 
 
+@pytest.fixture
+def mount(xp, monkeypatch):
+    from autoortho.photogrammetry.options import Options
+    monkeypatch.setattr(install, "status", lambda _: "ready")
+    monkeypatch.setattr(layer, "coverage", lambda: [grid(block(MMMX))])
+    return NS(cfg=NS(photogrammetry=Options(enabled=True), paths=NS(xplane_path=str(xp))),
+              mount_workers=(NS(pid=1),), _resource_limits=lambda: None)
+
+
+@pytest.mark.parametrize("failure", ["channel", "opening", "limits", "thread", "spawn"])
+def test_aborted_start_releases_the_layer_and_socket(xp, mount, monkeypatch, failure):
+    from unittest.mock import Mock
+    from autoortho.photogrammetry import opening, supervisor
+
+    layer.arm(xp, True)  # Previous AutoOrtho was killed.
+    channel = Mock()
+    monkeypatch.setattr(supervisor, "channel", channel)
+    fail = Mock(side_effect=RuntimeError("startup failed"))
+    if failure == "channel":
+        channel.side_effect = OSError("no endpoint")
+    if failure == "opening":
+        monkeypatch.setattr(opening, "Opening", fail)
+    parent = supervisor.prepare(mount)
+    if failure in ("channel", "opening"):
+        assert parent is None
+    elif failure == "spawn":
+        monkeypatch.setattr(parent, "_spawn", fail)
+        parent._run()
+    else:
+        if failure == "thread":
+            monkeypatch.setattr(supervisor.threading.Thread, "start", fail)
+        else:
+            mount._resource_limits = fail
+        with pytest.raises(RuntimeError, match="startup failed"):
+            parent.start()
+        parent.stop()  # The mount also cleans up. Never join an unstarted thread.
+    if failure != "channel":
+        channel.return_value.close.assert_called_once()
+    assert not (folder(xp)/layer.NAV).exists()
+    assert not supervisor.status().get("building_exclusions")
+    assert "hidden where" not in supervisor.status().get("building_status", "")
+
+
+@pytest.mark.parametrize("failure", ["map", "write", "order"])
+def test_stale_layer_is_off_before_a_failed_refresh(xp, mount, monkeypatch, failure):
+    from autoortho.photogrammetry import supervisor
+
+    parent = supervisor.prepare(mount)
+    monkeypatch.setattr(install, "_running", lambda: True)
+    parent.stop()
+    assert (folder(xp)/layer.NAV).is_dir()
+    assert "X-Plane" in supervisor.status().get("building_status", "")
+    monkeypatch.setattr(install, "_running", lambda: False)
+    if failure == "map":
+        monkeypatch.setattr(layer, "coverage", lambda: [])
+    elif failure == "write":
+        monkeypatch.setattr(layer, "coverage", lambda: [grid(block(MMMX, 5))])
+
+        def full(*args, **kwargs):
+            raise OSError(28, "disk full")
+        monkeypatch.setattr(layer, "atomic", full)  # Staged tiles written, marker cannot be committed.
+    else:
+        (xp/"Custom Scenery"/"scenery_packs.ini").write_bytes(b"")
+    again = supervisor.prepare(mount)
+    try:
+        assert again.building_notice and not again.layer
+        if failure == "write":
+            assert "disk" in again.building_notice
+        assert (folder(xp)/layer.OFF).is_dir() and not (folder(xp)/layer.NAV).exists()
+    finally:
+        again.stop()
+
+
+def test_registration_failing_after_the_rename_still_withdraws(xp, mount, monkeypatch):
+    from autoortho.photogrammetry import supervisor
+
+    arm = layer.arm
+
+    def failed(*args, **kwargs):
+        assert arm(*args, **kwargs).active
+        raise OSError("late close error")
+
+    monkeypatch.setattr(layer, "arm", failed)
+    parent = supervisor.prepare(mount)
+    try:
+        assert parent.layer is None and parent.building_notice
+        assert (folder(xp)/layer.OFF).is_dir()
+    finally:
+        parent.stop()
+
+
+def test_child_crash_clears_the_last_report_as_well_as_the_layer(xp, mount, monkeypatch):
+    from autoortho.photogrammetry import supervisor
+
+    parent = supervisor.prepare(mount)
+    monkeypatch.setattr(parent, "_spawn", lambda: None)
+    monkeypatch.setattr(parent, "_receive", lambda: None)
+    parent.child = NS(poll=lambda: 1)
+    parent.last = time.monotonic()
+    parent.fault = "worker failed"
+    parent._run()
+    assert (folder(xp)/layer.OFF).is_dir()
+    assert parent.layer is None
+    assert supervisor.status()["message"] == "worker failed"
+    assert supervisor.status()["building_exclusions"] == 0
+    assert parent.sock.fileno() == -1
+
+
+def test_competing_start_cannot_disarm_the_prepared_parent(xp, mount):
+    from autoortho.photogrammetry import supervisor
+
+    parent = supervisor.prepare(mount)
+    try:
+        assert parent.layer.active
+        assert supervisor.prepare(mount) is None
+        mount.cfg.photogrammetry = NS(enabled=False)
+        assert supervisor.prepare(mount) is None
+        assert (folder(xp)/layer.NAV).is_dir()
+        with pytest.raises(install.SetupError):
+            layer.arm(xp, False)
+    finally:
+        parent.stop()
+    assert (folder(xp)/layer.OFF).is_dir()
+    assert supervisor.prepare(mount) is None and not folder(xp).exists()
+
+
+def test_withdraw_respects_an_independent_workspace_owner(xp, mount):
+    from autoortho.photogrammetry import store, supervisor
+
+    layer.arm(xp, True)
+    with store.workspace_lock(store.root_for(xp)/".worker.lock"):
+        with pytest.raises(install.SetupError, match="owns"):
+            layer.withdraw(xp)
+        mount.cfg.photogrammetry = NS(enabled=False)
+        assert supervisor.prepare(mount) is None
+        assert (folder(xp)/layer.NAV).is_dir()
+        assert "owns" in supervisor.status()["building_status"]
+    assert layer.withdraw(xp)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_unreadable_layer_reports_unknown_instead_of_zero(xp, mount, monkeypatch, caplog, enabled):
+    from autoortho.photogrammetry import supervisor
+
+    layer.arm(xp, True)
+    mount.cfg.photogrammetry = NS(enabled=enabled)
+
+    def denied(folder):
+        raise PermissionError(13, "Access denied", r"C:\Users\ExamplePilot\Output\secret.dsf")
+
+    monkeypatch.setattr(layer, "_inspect", denied)
+    parent = supervisor.prepare(mount)
+    try:
+        assert (folder(xp)/layer.NAV).is_dir()
+        assert supervisor.status()["building_status"]
+        assert supervisor.status()["building_exclusions"] is None
+        assert "ExamplePilot" not in caplog.text
+        assert "secret.dsf" in caplog.text and "13" in caplog.text
+    finally:
+        if parent:
+            parent.stop()
+
+
+def test_failed_withdrawal_never_claims_originals_are_back(xp, mount, monkeypatch):
+    from autoortho.photogrammetry import supervisor
+
+    parent = supervisor.prepare(mount)
+
+    def denied(*args):
+        raise PermissionError
+    monkeypatch.setattr(layer, "_switch", denied)
+    parent.stop()
+    assert (folder(xp)/layer.NAV).is_dir()
+    notice = supervisor.status()["building_status"]
+    assert notice and "Original scenery kept" not in notice
+    assert supervisor.status()["building_exclusions"] == 6
+
+
+@pytest.fixture
+def mount_class(xp, monkeypatch):
+    monkeypatch.setenv("HOME", str(xp.parent))
+    monkeypatch.setenv("USERPROFILE", str(xp.parent))
+    from autoortho.autoortho import AOMount
+    return AOMount
+
+
+def test_next_application_start_recovers_even_without_mounts(xp, mount, monkeypatch, mount_class):
+    layer.arm(xp, True)
+    for name in ("start_stats_manager", "start_reporter", "start_log_server", "_start_chunk_converter"):
+        monkeypatch.setattr(mount_class, name, lambda self: None)
+    mount_class(mount.cfg)
+    assert (folder(xp)/layer.OFF).is_dir()
+
+
+def test_mount_failure_between_prepare_and_thread_start(xp, mount, mount_class):
+    instance = mount_class.__new__(mount_class)
+    instance.cfg = mount.cfg
+    instance.cfg.scenery_mounts = [dict(root="root", mount="mount")]
+    instance.cfg.fuse = NS(threading=True)
+    instance.mount_workers, instance._active_mountpoints = [], []
+    instance._ensure_parent_services = lambda: None
+    instance._launch_scenery_worker = lambda *args: None
+    instance._shared_worker_enabled = lambda: False
+
+    def failed():
+        assert (folder(xp)/layer.NAV).is_dir()
+        raise RuntimeError("service failed")
+
+    instance.start_governor = failed
+    with pytest.raises(RuntimeError, match="service failed"):
+        instance.mount_sceneries()
+    assert instance._photo_supervisor is None
+    assert (folder(xp)/layer.OFF).is_dir()
+
+
+def test_disabled_while_xplane_runs_reports_the_existing_layer(xp, mount, monkeypatch):
+    from autoortho.photogrammetry import supervisor
+
+    layer.arm(xp, True)
+    mount.cfg.photogrammetry = NS(enabled=False)
+    monkeypatch.setattr(install, "_running", lambda: True)
+    assert supervisor.prepare(mount) is None
+    assert (folder(xp)/layer.NAV).is_dir()
+    assert "X-Plane" in supervisor.status()["building_status"]
+    assert supervisor.status()["building_exclusions"] == 6
+
+
+def test_linked_lock_file_cannot_authorize_a_change(xp, mount, tmp_path):
+    layer.arm(xp, True)
+    lock = xp/"Output"/".autoortho-buildings.lock"
+    lock.touch(exist_ok=True)
+    try:
+        (tmp_path/"another name").hardlink_to(lock)
+    except OSError:
+        pytest.skip("Cannot create a hard link on this host")
+    with pytest.raises(install.SetupError):
+        layer.withdraw(xp)
+    assert (folder(xp)/layer.NAV).is_dir()
+
+
+def test_linked_nav_is_never_renamed(xp, mount, tmp_path):
+    layer.arm(xp, True)
+    nav = folder(xp)/layer.NAV
+    saved = tmp_path/"external"
+    nav.rename(saved)
+    try:
+        nav.symlink_to(saved, target_is_directory=True)
+    except OSError:
+        pytest.skip("Cannot create a link on this host")
+    with pytest.raises(install.SetupError):
+        layer.withdraw(xp)
+    assert nav.is_symlink() and (saved/dsf.relative((19, -100)).relative_to(layer.NAV)).exists()
+
+
 # Coverage
 
 
@@ -224,6 +478,43 @@ def test_opting_out_restores_the_exact_order(xp):
     assert layer.arm(xp, False) is None
 
 
+@pytest.mark.parametrize("operation", ["disable", "refresh", "withdraw"])
+@pytest.mark.parametrize("edit", ["contents", "path"])
+def test_edited_dsf_moves_intact_to_backups(xp, operation, edit):
+    grids = [grid(block(MMMX))]
+    layer.arm(xp, True, grids=grids)
+    tile = 19, -100
+    path = folder(xp)/dsf.relative(tile)
+    if edit == "contents":
+        changed = layer.overlay(tile, [(w+.00001, s, e, n) for w, s, e, n in boxes(path)])
+        assert len(changed) == path.stat().st_size and path.read_bytes() != changed
+        path.write_bytes(changed)
+    else:
+        path = path.rename(path.with_name("+19-098.dsf"))
+    saved = path.read_bytes()
+    if operation == "withdraw":
+        assert layer.withdraw(xp)
+    elif operation == "refresh":
+        assert layer.arm(xp, True, grids=[grid(block(MMMX, 5))]).active
+    else:
+        assert layer.arm(xp, False) is None and ini(xp) == INI
+    backup, = (xp/"Output"/pack.BACKUPS).glob(f"*/{pack.NAME}")
+    assert (backup/path.relative_to(folder(xp))).read_bytes() == saved
+    assert not path.exists() or path.read_bytes() != saved
+
+
+def test_legacy_marker_without_digest_still_reuses_and_removes_the_layer(xp):
+    grids = [grid(block(MMMX))]
+    layer.arm(xp, True, grids=grids)
+    marker = folder(xp)/layer.MARKER
+    info = json.loads(marker.read_bytes())
+    assert info.pop("sha256")
+    marker.write_bytes(json.dumps(info).encode())
+    assert layer.withdraw(xp)
+    assert layer.arm(xp, True, grids=grids).active
+    assert layer.arm(xp, False) is None and not folder(xp).exists()
+
+
 def test_a_new_map_replaces_the_files(xp):
     layer.arm(xp, True, grids=[grid(block(MMMX))])
     tokyo = Cell.at(35.68, 139.76)
@@ -336,14 +627,14 @@ def test_supervisor_reads_the_road_choice_only_for_visible_3d(xp, monkeypatch):
         assert boxes(path, "net") and not boxes(path)
         assert "street lamps" in parent.building_notice and "buildings" not in parent.building_notice
     finally:
-        parent.sock.close()
+        parent.stop()
 
     photo.show_models = False
     parent = supervisor.prepare(mount)
     try:
         assert parent.layer is None and ini(xp) == INI and not folder(xp).exists()
     finally:
-        parent.sock.close()
+        parent.stop()
     photo.show_models = True
     monkeypatch.setattr(install, "status", lambda path: "missing")
     assert supervisor.prepare(mount) is None and not folder(xp).exists()
@@ -381,7 +672,7 @@ def test_supervisor_gives_the_buildings_back_after_streaming(xp, monkeypatch):
         parent._withdraw()
         assert (folder(xp)/layer.OFF).is_dir()
     finally:
-        parent.sock.close()
+        parent.stop()
     # Mounting can fail between the preparation and the start.
     parent = supervisor.prepare(mount)
     assert parent.layer.active and (folder(xp)/layer.NAV).is_dir()
@@ -392,7 +683,7 @@ def test_supervisor_gives_the_buildings_back_after_streaming(xp, monkeypatch):
     try:
         assert not parent.layer.active and "Restart X-Plane" in parent.building_notice
     finally:
-        parent.sock.close()
+        parent.stop()
     monkeypatch.setattr(install, "_running", lambda: False)
     cfg.photogrammetry = Options(enabled=False)
     assert supervisor.prepare(mount) is None

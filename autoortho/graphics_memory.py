@@ -34,7 +34,7 @@ else:
 log = logging.getLogger(__name__)
 
 SIMULATOR = "x-plane.exe"
-KEEP_S = .2          # Everyone who asks within this time gets the same reading.
+KEEP_S = 1.          # Reuse a reading for imagery for up to a second.
 SEARCH_S = 15.       # Between two searches for a simulator that is not running.
 INTEGRATED_MB = 1024  # A card with less memory of its own shares that of the PC.
 
@@ -54,6 +54,7 @@ class Margins(NamedTuple):
 
 
 def margins(total: int) -> Margins:
+    """Free memory and step size for 3D scenery only."""
     low = min(1024, max(512, total//16))
     return Margins(low, 2*low, min(512, max(128, total//32//64*64)))
 
@@ -75,10 +76,14 @@ def combine(cards, simulator, ram=(0, 0)) -> Optional[Reading]:
     """One reading from {card: (total, used)} and {card: (budget, usage)} of X-Plane.
 
     X-Plane's own card counts. Before it runs, the one with the most memory does.
+    None instead of the numbers stands for a card that did not answer. That
+    says nothing about its free memory, and no other card can stand in for it.
     """
-    ours = {card: use for card, use in simulator.items() if use[1] > 0 and card in cards}
+    ours = {card: use for card, use in simulator.items() if use[1] > 0}
     if ours:
         card = max(ours, key=lambda c: ours[c][1])
+        if not cards.get(card):
+            return None
         (total, used), (budget, usage) = cards[card], ours[card]
         left = max(0, budget-usage)
         if total < INTEGRATED_MB:
@@ -87,10 +92,10 @@ def combine(cards, simulator, ram=(0, 0)) -> Optional[Reading]:
         # Windows keeps a little for itself, and lowers the budget of X-Plane
         # when other programs need their share.
         return Reading(total, min(max(0, total-used), left) if budget else max(0, total-used), usage)
-    total, used = max(cards.values(), default=(0, 0))
+    total, used = max(filter(None, cards.values()), default=(0, 0))
     if total >= INTEGRATED_MB:
         return Reading(total, max(0, total-used), None)
-    return shared(ram) if cards else None
+    return shared(ram) if cards and None not in cards.values() else None
 
 
 def _ram():
@@ -178,8 +183,8 @@ class _Windows:
         if self.pdh.PdhGetFormattedCounterArrayW(self.counter, large, ct.byref(size), ct.byref(count), data):
             return {}
         rows = ct.cast(data, ct.POINTER(_Counter))
-        return {rows[i].name.lower(): max(0, rows[i].value) >> 20 for i in range(count.value)
-                if rows[i].status in (0, 1)}
+        return {rows[i].name.lower(): max(0, rows[i].value) >> 20 if rows[i].status in (0, 1) else None
+                for i in range(count.value)}
 
     def _find(self):
         """A handle that may ask about X-Plane, or None."""
@@ -220,15 +225,19 @@ class _Windows:
 
     def read(self, now) -> Optional[Reading]:
         used = self._used()
-        cards = {name: (own, sum(n for k, n in used.items() if k.startswith(name)))
-                 for name, (_, own) in self.adapters.items() if any(k.startswith(name) for k in used)}
+        cards = {}
+        for name, (_, own) in self.adapters.items():
+            parts = [n for k, n in used.items() if k.startswith(name)]
+            if parts:
+                cards[name] = None if None in parts else (own, sum(parts))
         return combine(cards, self._simulator(now), _ram())
 
 
 class _Linux:
     def __init__(self, root="/sys/class/drm"):
         devices = glob.glob(os.path.join(root, "card*/device"))
-        self.cards = [d for d in devices if os.path.exists(os.path.join(d, "mem_info_vram_used"))]
+        self.cards = [d for d in devices if any(os.path.exists(os.path.join(d, "mem_info_vram_"+name))
+                                                for name in ("total", "used"))]
         # Intel's own cards publish their size, but not how full they are.
         silent = [f for d in devices for f in glob.glob(os.path.join(d, "tile*/physical_vram_size_bytes"))
                   if self._number(f)]
@@ -249,22 +258,23 @@ class _Linux:
             raise OSError("no driver that tells")
 
     @staticmethod
-    def _number(path) -> int:
+    def _number(path, unknown=0):
         try:
             with open(path, encoding="ascii") as file:
-                return int(file.read().strip(), 0)
+                number = int(file.read().strip(), 0)
+                return number if number >= 0 else unknown
         except (OSError, ValueError):
-            return 0
+            return unknown
 
     def read(self, now) -> Optional[Reading]:
         cards = {"built in": (0, 0)} if self.built_in else {}
         for path in self.cards:
-            cards[path] = tuple(self._number(os.path.join(path, "mem_info_vram_"+name)) >> 20
-                                for name in ("total", "used"))
+            total, used = (self._number(os.path.join(path, "mem_info_vram_"+name), None) for name in ("total", "used"))
+            cards[path] = None if not total or used is None else (total >> 20, used >> 20)
         for i, handle in enumerate(self.handles):
             memory = (ct.c_ulonglong*3)()  # Total, free, used.
-            if not self.nvml.nvmlDeviceGetMemoryInfo(handle, memory):
-                cards[i] = memory[0] >> 20, (memory[0]-memory[1]) >> 20
+            failed = self.nvml.nvmlDeviceGetMemoryInfo(handle, memory)
+            cards[i] = None if failed else (memory[0] >> 20, (memory[0]-memory[1]) >> 20)
         return combine(cards, {}, _ram())
 
 
@@ -272,13 +282,14 @@ class _Mac:
     """Apple processors. The system allows graphics a fixed part of the RAM."""
     def __init__(self):
         if __package__:
-            from autoortho.hardware import apple_unified_vram
+            from autoortho.hardware import _is_apple_silicon, apple_unified_vram
         else:
-            from hardware import apple_unified_vram
-        self.size = apple_unified_vram(_ram()[0] << 20) >> 20
+            from hardware import _is_apple_silicon, apple_unified_vram
+        # Intel Macs do not tell how full their own cards are.
+        self.size = apple_unified_vram(_ram()[0] << 20) >> 20 if _is_apple_silicon() else 0
 
     def read(self, now) -> Optional[Reading]:
-        return shared(_ram(), self.size)
+        return shared(_ram(), self.size) if self.size else None
 
 
 _lock = threading.Lock()
@@ -286,12 +297,12 @@ _source = None   # False once it is clear that nobody can tell.
 _last = (-float("inf"), None)
 
 
-def read(now: Optional[float] = None) -> Optional[Reading]:
+def read(now: Optional[float] = None, *, max_age: float = KEEP_S) -> Optional[Reading]:
     """The reading now, or None on a PC that does not tell. Any thread may ask."""
     global _source, _last
     now = time.monotonic() if now is None else now
     with _lock:
-        if 0 <= now-_last[0] < KEEP_S:
+        if 0 <= now-_last[0] < max_age:
             return _last[1]
         try:
             if _source is None:

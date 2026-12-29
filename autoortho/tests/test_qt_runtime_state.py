@@ -333,7 +333,7 @@ def test_settings_schema_renders_and_each_category_is_navigable(
     }
 
     expected.insert(expected.index("Auto-Tuning"), "Photogrammetry")
-    expected_groups["Photogrammetry"] = {"X-Plane plugin", "3D scenery", "Live status"}
+    expected_groups["Photogrammetry"] = {"X-Plane plugin", "3D scenery (beta)", "Live status"}
     assert page.category_names() == expected
     # Opening the main window must not start the modal first-run wizard.
     config_ui.cfg.general.setup_complete = True
@@ -933,6 +933,24 @@ def test_delete_cache_honors_exact_scope_and_kept_confirmation(config_ui, monkey
         config_ui.on_delete_cache()
         assert confirmations == ([reviewed] if three_d else [])
         assert calls == ([dict(scope=scope, reviewed=reviewed, allow_kept=three_d)] if scope else [])
+
+
+@pytest.mark.parametrize("scope", ["jpeg", "trim", "delete"])
+def test_settings_cleanup_keeps_foreign_imagery(config_ui, tmp_path, scope):
+    tile = tmp_path / "1_2_16_GO2.jpg"
+    photos = [tmp_path / "party.jpeg", tmp_path / "portrait.jpg",
+              tmp_path / "1_2_16_unknown.jpg", tmp_path / "dds_cache/notes.dds"]
+    for path in [tile, *photos]:
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"image")
+    options = dict(progress_callback=lambda text: None)
+    if scope == "jpeg":
+        result = config_ui.clean_jpegs_only(str(tmp_path), **options)
+    else:
+        result = config_ui.clean_cache(str(tmp_path), 30, delete_imagery=scope == "delete", **options)
+    assert result[0] and not result[2]
+    assert not tile.exists()
+    assert all(path.exists() for path in photos)
 
 
 def test_jpeg_cleanup_cancels_without_partial_delete(config_ui, tmp_path):

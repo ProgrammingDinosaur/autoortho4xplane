@@ -457,10 +457,15 @@ class History:
             while len(self.latest) > MOST_FITS:
                 self.latest.popitem(last=False)
 
-    def adopt(self, job, cell, epoch, field, compatible):
+    def adopt(self, job, cell, epoch, field, compatible, *, adjacent=None):
         """Recheck edges and register a restored result atomically with fresh fits."""
         with self.lock:
-            profile = self.quarter(job, cell) if cell.level > 16 else self.begin(job, cell, epoch)
+            # A new probe can differ even while the same area is on screen.
+            active = self.entries.get((job.epoch, epoch, cell))
+            if active and active[1] != field:
+                return False
+            profile = (self.quarter(job, cell) if cell.level > 16 else
+                       self.begin(job, cell, epoch, adjacent=adjacent))
             if not compatible(profile, field):
                 return False
             self.remember(job, cell, epoch, field)
@@ -468,7 +473,7 @@ class History:
                 self.settle(job, cell, field)
             return True
 
-    def begin(self, job, cell, epoch):
+    def begin(self, job, cell, epoch, *, adjacent=None):
         if cell.level != 16 or len(job.terrain.heights) != SIDE*SIDE:
             return Profile()
         edges = []
@@ -487,13 +492,17 @@ class History:
                     continue
                 other = Cell(row, (cell.col+dc) % round(360/width))
                 record = self.entries.get((job.epoch, epoch, other))
-                if not record:
+                if not record and not adjacent:
                     continue
-                terrain, data = record
                 r = (0, -1) if dr > 0 else (-1, 0)
                 c = (0, -1) if dc < 0 else (-1, 0)
                 dest = (r[0] if dr else slice(None), c[0] if dc else slice(None))
                 src = (r[1] if dr else slice(None), c[1] if dc else slice(None))
+                if adjacent:
+                    record = adjacent(other, record, dest, src)
+                    if not record:
+                        continue
+                terrain, data = record
                 previous = np.asarray(terrain.heights).reshape(SIDE, SIDE)[src]
                 # The shift does not depend on single knots. Two areas can
                 # fill the same roof differently and still share their edge.

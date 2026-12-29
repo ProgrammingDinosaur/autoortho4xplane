@@ -97,6 +97,30 @@ def test_a_damaged_model_is_not_joined(engine, monkeypatch):
         join(AREA, parts)
 
 
+@pytest.mark.parametrize("engine", ("native", "python"))
+@pytest.mark.parametrize("footer", (123, 120))
+def test_join_rejects_three_undeclared_indices(engine, footer, monkeypatch):
+    if engine == "python":
+        monkeypatch.setattr(native, "engine", lambda: None)
+    elif native.engine() is None:
+        pytest.skip("Needs the native helper")
+    parts = [(cell, model(i)) for i, cell in enumerate(cells()[:2])]
+    part = parts[1][1]
+    part.obj = part.obj.replace(b"0 0 123\n", b"0 0 120\n").replace(b"TRIS 0 123\n", b"TRIS 0 %d\n" % footer)
+    part.triangles = 40
+    with pytest.raises(ValueError):
+        join(AREA, parts)
+
+
+@pytest.mark.parametrize("points, indices", ((1_000_001, 123), (40, 1_200_003), (900_000, 123), (40, 900_000)))
+def test_join_bounds_counts_before_allocation(points, indices, monkeypatch):
+    obj = model().obj.replace(b"40 0 0 123\n", b"%d 0 0 %d\n" % (points, indices))
+    obj = obj.replace(b"TRIS 0 123\n", b"TRIS 0 %d\n" % indices)
+    monkeypatch.setattr(np, "empty", lambda *args: pytest.fail("Allocated using untrusted counts"))
+    with pytest.raises(ValueError):
+        joining._part(object(), obj, joining._HEADER.match(obj), None, None, 0)
+
+
 def test_each_level_of_the_pictures_is_copied_block_by_block():
     sides = (1024, 512, 512, 512)
     parts = [(cell, model(i, side, side//4)) for i, (cell, side) in enumerate(zip(cells(level=15), sides))]
@@ -189,6 +213,17 @@ def written(store, some, first=0, **kw):
         r = store.write(cell, cell.ident, cell.level if cell.level <= 16 else cell.level+1, model(first+i, **kw), "test", {})
         rows[r.key] = r
     return rows
+
+
+@pytest.mark.parametrize("member", (*FILES[:2], joins.LIT_FILE))
+def test_join_checks_each_source_checksum(store, member):
+    row = next(iter(written(store, cells()[:1]).values()))
+    path = store.folder(row.asset) / member
+    data = bytearray(path.read_bytes())
+    data[-2] ^= 1
+    path.write_bytes(data)
+    with pytest.raises(ValueError):
+        joins.Joins._files(NS(store=store), row)
 
 
 def test_a_joined_model_survives_verification_and_a_restart(store, tmp_path):
@@ -286,10 +321,10 @@ def test_replanning_during_a_join_does_not_build_it_twice(city, monkeypatch):
     rows = written(city.store, cells())
     started, resume = threading.Event(), threading.Event()
 
-    def slow(area, models):
+    def slow(area, models, **kwargs):
         started.set()
         assert resume.wait(8.)
-        return join(area, models)
+        return join(area, models, **kwargs)
 
     monkeypatch.setattr(joins, "join", slow)
     try:
@@ -521,7 +556,7 @@ def loading():
     s = object.__new__(session.Session)
     rows = [NS(key=i, asset=bytes([i])*16, texture=1 << 20, weight=1 << 20) for i in range(10)]
     s.view = NS(seq=1, snapshot=5, pending=0, used_mb=0)
-    s.state = s.placed = NS(revision=5, active={}, pending={}, warming={})
+    s.state = s.placed = NS(revision=5, active={}, pending={}, warming={}, failed={})
     s.options, s.gate, s.sent = NS(far_m=12000), NS(clear=lambda name: True), []
     s.last_budget, s.pace, s.credit, s.reported, s.allowed = 100., 96 << 20, 16 << 20, 100., set()
     s.slow_until = 0.
@@ -544,7 +579,7 @@ def test_loads_go_on_while_the_report_is_a_step_behind(loading):
     assert loading.next(100.2, snapshot=6, pending=4) == (4, 4)
     assert loading.next(100.3, snapshot=8, pending=2) == (3, 3)  # Only three were never allowed.
     assert loading.next(100.4, snapshot=9) == (0, 0)
-    loading.state = loading.placed = NS(revision=9, pending={}, warming={},
+    loading.state = loading.placed = NS(revision=9, pending={}, warming={}, failed={},
                                         active={r.key: r.asset for r in loading.offered[:6]})
     assert loading.next(100.5, snapshot=9) == (4, 4)  # What it did not take is allowed again.
 
@@ -558,3 +593,178 @@ def test_a_long_frame_holds_back_what_x_plane_has_to_load(loading):
 def test_an_old_report_allows_nothing(loading):
     assert loading.next(100.+session.STATE_AGE, snapshot=6) == (0, 0)
     assert loading.next(100.+session.STATE_AGE, snapshot=5)[0] == wire.MAX_LOADS
+
+
+def test_places_saved_by_a_join_are_returned_before_it_comes_apart(city):
+    from autoortho.photogrammetry.demand import MOST_MODELS, Demand
+    from autoortho.photogrammetry.options import Options
+    from autoortho.photogrammetry.planner import Pick
+
+    parts, whole = joined_city(city)
+    city.joins.gate.clear = lambda *a: False
+    d = Demand(False)
+    d.options = Options(max_cells=2000, far_m=30000)
+    d.view = NS(lat=AREA.lat, lon=AREA.lon)
+    d.ready = dict(parts)
+    # Fill to eight places short with complete families on other ground.
+    for i in range((MOST_MODELS-8)//4):
+        home = Cell(AREA.row*4+5+i//40, AREA.col*4+i%40-20)
+        for child in below(home.ident):
+            r = row(Cell.of(child), str(child), level=19)
+            d.ready[child] = r
+            city.store.records[r.asset] = NS(valid=True, row=r, size=r.weight)
+    d.validated.update(d.ready)
+    for i, key in enumerate(d.ready):
+        d.picks[key] = Pick(Cell.of(key), key, d.ready[key].level, 512, i, i, 60.)
+    s = NS(demand=d, store=city.store, joins=city.joins, graphics=16384, state=city.host.report())
+    chosen, offered = session.Session._catalog(s, 150.)
+    assert chosen.keys() == d.ready.keys()
+    assert whole in offered and len(offered) == len(chosen)-15 <= MOST_MODELS
+    cell = cells()[5]
+    better = city.store.write(cell, cell.ident, 18, model(77, 1024, 256), "test", {})
+    d.ready[cell.ident] = better
+    session.Session._catalog(s, 151.)
+    chosen, offered = session.Session._catalog(s, 152.+joins.HOLD)
+    assert len(offered) == MOST_MODELS <= wire.MAX_ACTIVE < wire.MAX_ROWS
+    assert better in offered and whole not in offered and set(parts) <= chosen.keys()
+    assert set(offered) == set(chosen.values())
+    assert all(set(below(above(k)[0])) <= chosen.keys() for k in chosen if k >> 40)
+
+
+def test_a_full_display_keeps_the_join_until_all_members_fit(city):
+    parts, whole = joined_city(city)
+    city.joins.gate.clear = lambda *a: False
+    c = cells()[5]
+    parts[c.ident] = city.store.write(c, c.ident, 18, model(77, 1024, 256), "test", {})
+
+    def offer(t, free):
+        return city.joins.arrange(parts, lambda *a: False, t, 1 << 34, places=free)
+
+    assert offer(200., 14) == (whole,)
+    assert offer(202., 14) == (whole,) and city.joins.waiting
+    assert set(offer(203., 15)) == set(parts.values())
+
+
+def test_incomplete_quarters_wait_inside_the_join_that_covers_them(city):
+    parts, whole = joined_city(city)
+    # The plugin cannot warm a child under a parent it sees only as
+    # part of a larger join. On frame 3946 of r14-small three appeared.
+    home = cells()[5]
+    children = written(city.store, [Cell.of(k) for k in below(home.ident)], first=77)
+    pending = parts | dict(list(children.items())[:3])
+    city.joins.gate.clear = lambda *a: False
+    for _ in range(2):
+        catalog, state = city.publish(pending, seconds=joins.HOLD+1)
+        assert catalog == (whole,)
+        assert home.ident in state.active and not children.keys() & state.active.keys()
+    complete = parts | children
+    del complete[home.ident]
+    city.publish(complete)
+    catalog, state = city.publish(complete, seconds=joins.HOLD+1)
+    assert set(children) <= state.active.keys() and home.ident not in state.active
+
+
+def test_unreleased_files_can_outgrow_the_handoff_reserve(city):
+    rows = written(city.store, cells())
+    old = rows.pop(next(iter(rows)))
+    city.store.offer(1, [old])
+    for row in rows.values():
+        city.store.release(row.asset)
+    city.store.release(old.asset)
+    city.store.limit = 100*MB
+    city.store.records[old.asset].size = 25*MB
+    city.store.used = 88*MB
+    singles = sum(city.store.records[r.asset].size for r in rows.values())
+    city.joins.pins(rows, tuple(rows.values()))
+    assert city.joins.needed == singles+15*MB
+    city.store.offer(2, list(rows.values()))
+    city.store.reconcile(wire.State(2, 2, 2, {}, {}, {}))
+    city.joins.pins(rows, tuple(rows.values()))
+    assert city.joins.needed == singles
+
+
+def test_small_joins_continue_after_sixty_percent_of_storage(city):
+    rows = written(city.store, cells())
+    city.joins.needed = int(.72*city.store.limit)
+    city.publish(rows, filled=lambda area: True)
+    city.built()
+    catalog, state = city.publish(rows)
+    assert len(catalog) == 1 and len(state.active) == len(rows)
+
+
+def test_needing_three_quarters_of_storage_does_not_multiply_objects(city):
+    rows, whole = joined_city(city)
+    city.joins.needed = int(.78*city.store.limit)
+    city.publish(rows, seconds=1.)
+    catalog, _ = city.publish(rows)
+    assert catalog == (whole,) and whole.asset not in city.store.retired
+
+
+def test_expensive_duplicates_leave_space_for_cheap_neighbours(city):
+    # At one end of the city the same number of objects costs much more.
+    small = written(city.store, cells())
+    other = Cell(AREA.row+1, AREA.col, AREA.level)
+    expensive = written(city.store, cells(other), first=100)
+    for r in expensive.values():
+        city.store.records[r.asset].size = 6*MB
+    rows = small | expensive
+    city.joins.needed = int(.45*city.store.limit)
+    city.joins.gate.clear = lambda *_: False
+    catalog, _ = city.publish(rows, filled=lambda area: True)
+    assert set(catalog) == set(expensive.values())
+
+
+def test_a_storage_cut_cannot_undo_a_join_owned_by_the_plugin(city):
+    rows, whole = joined_city(city)
+    city.store.offer(1, [whole])
+    city.store.reconcile(wire.State(1, 1, 1, {whole.key: whole.asset}, {}, {}))
+    city.store.limit = city.joins.needed-1
+    city.publish(rows, seconds=1.)
+    catalog, state = city.publish(rows)
+    assert catalog == (whole,) and state.active == {k: r.asset for k, r in rows.items()}
+    assert whole.asset in city.store.kept and whole.asset not in city.store.retired
+
+
+def test_a_busy_trim_does_not_stop_a_small_join(city):
+    rows = written(city.store, cells())
+    city.joins.needed = int(.76*city.store.limit)
+    city.store.draining = True
+    city.publish(rows, filled=lambda area: True)
+    city.built()
+    assert len(city.publish(rows)[0]) == 1
+
+
+def test_cheap_joins_can_use_a_full_workspace_before_the_trim_margin(city):
+    rows = written(city.store, cells())
+    city.joins.needed = int(.86*city.store.limit)
+    city.publish(rows, filled=lambda area: True)
+    city.built()
+    assert len(city.publish(rows)[0]) == 1
+
+
+def test_a_passing_join_is_not_written_again_on_every_lap(city):
+    rows, whole = joined_city(city)
+    city.publish({})
+    city.joins.needed = int(.78*city.store.limit)
+    city.publish({}, seconds=joins.UNUSED+1)
+    assert whole.asset in city.store.retired
+    city.joins.gate.clear = lambda *a: False
+    result, _ = city.publish(rows, seconds=1., filled=lambda area: True)
+    assert set(result) == set(rows.values())
+    assert not city.joins.asked
+
+
+def test_a_held_join_cannot_lose_the_area_that_turned_into_quarters(city):
+    rows, whole = joined_city(city)
+    home = cells()[5]
+    children = written(city.store, [Cell.of(k) for k in below(home.ident)], first=77)
+    # The new offer fits, the previous join no longer does. Splitting
+    # the held join into surviving parts alone would lose home entirely.
+    current = dict(list(rows.items())[:4]) | children
+    room = sum(r.weight for r in current.values())
+    assert room < whole.weight
+    city.joins.gate.clear = lambda *a: False
+    catalog, state = city.publish(current, room=room)
+    assert set(children) <= state.active.keys()
+    assert set(current) == state.active.keys()
+    assert sum(r.weight for r in catalog) <= room

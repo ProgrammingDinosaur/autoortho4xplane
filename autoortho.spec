@@ -52,6 +52,8 @@ psutil_datas, psutil_binaries, psutil_hiddenimports = safe_collect_all('psutil')
 
 # Numerical/scientific
 numpy_datas, numpy_binaries, numpy_hiddenimports = safe_collect_all('numpy')
+# Do not request the test package explicitly excluded from Analysis below.
+numpy_hiddenimports = [name for name in numpy_hiddenimports if not name.startswith('numpy.testing')]
 
 # Async/networking (gevent stack)
 greenlet_datas, greenlet_binaries, greenlet_hiddenimports = safe_collect_all('greenlet')
@@ -74,11 +76,13 @@ markupsafe_datas, markupsafe_binaries, markupsafe_hiddenimports = safe_collect_a
 # Character encoding
 charset_datas, charset_binaries, charset_hiddenimports = safe_collect_all('charset_normalizer')
 
-# Modular Qt UI packages include conditional direct-execution imports that are
-# not always visible to PyInstaller's static analysis.
-ui_hiddenimports = collect_submodules('autoortho.ui')
-# The update helper is imported only when AO_RUN_MODE=apply_update.
-ui_hiddenimports += collect_submodules('autoortho.updater')
+# Discovery runs from the checkout. The frozen entry point imports these
+# packages directly from autoortho/, including the worker and update helper.
+app_hiddenimports = [
+    name.removeprefix('autoortho.')
+    for package in ('autoortho.ui', 'autoortho.updater', 'autoortho.photogrammetry')
+    for name in collect_submodules(package)
+]
 
 # Collect all datas/binaries/hiddenimports for native modules
 native_module_datas = (
@@ -202,10 +206,7 @@ photo_inputs = photo_build["photo_files"](photo_dir)
 photo_payload = [(os.path.join("photogrammetry", p.name), str(p), "DATA") for p in photo_inputs]
 for name in ("night-brightness-v1.bin", "night-landmarks-v1.bin", "night-sources.txt"):
     datas.append((os.path.join(autoortho_path, "photogrammetry", name), "photogrammetry"))
-# Ship only the approved built-in hints, never local downloaded revisions.
-hints = os.path.join(autoortho_path, "photogrammetry", "surface-hints-v1.bin")
-if os.path.isfile(hints):
-    datas.append((hints, "photogrammetry"))
+# Surface hints are a separate data distribution. Never bundle local indexes.
 datas.append((os.path.join(aopipeline_lib_path, 'native-build.json'),
               'autoortho/aopipeline/lib/' + platform_name))
 
@@ -330,36 +331,28 @@ hiddenimports = [
     'PIL.Image',
     # Flask-SocketIO async drivers (required for frozen apps)
     'engineio.async_drivers.threading',
-    'socketio.async_drivers.threading',
     # AoPipeline modules (lazy imports - PyInstaller won't detect automatically)
-    'autoortho.aopipeline',
-    'autoortho.aopipeline.AoCache',
-    'autoortho.aopipeline.AoDecode',
-    'autoortho.aopipeline.AoDDS',
-    'autoortho.aopipeline.fallback_resolver',
+    'aopipeline',
+    'aopipeline.AoCache',
+    'aopipeline.AoDecode',
+    'aopipeline.AoDDS',
+    'aopipeline.fallback_resolver',
     # Cache path utilities
-    'autoortho.utils.cache_paths',
+    'utils.cache_paths',
     # The frozen entry point runs with autoortho/ on sys.path.
     'cache_budget',
-    'photogrammetry.cache_index',
-    'photogrammetry.cache_repair',
-    'photogrammetry.worker',
-    'photogrammetry.persistent',
-    'photogrammetry.cache_format',
+    'graphics_memory',
     'compression.zstd', '_zstd',
-    'photogrammetry.fixtures',
     'PIL.DdsImagePlugin',
     'PIL.JpegImagePlugin',
     'shapely',
     'shapely.affinity',
     'shapely.geometry',
-    'ui.cache_actions',
-    'ui.widgets.saved_3d',
     'sqlite3', '_sqlite3',
     # Removes mount points Dokan leaves behind without admin rights
-    'autoortho.utils.win_mountpoint',
+    'utils.win_mountpoint',
     # 7-Zip wrapper (replaces py7zr)
-    'autoortho.utils.sevenzip',
+    'utils.sevenzip',
     # Async/networking stack
     'greenlet',
     'gevent',
@@ -389,11 +382,7 @@ if sys.platform == 'darwin':
         'macfuse_worker',
     ])
 elif sys.platform == 'win32':
-    hiddenimports.extend([
-        'winsetup',
-        'winfspy',
-        'winfspy.plumbing',
-    ])
+    hiddenimports.append('winsetup')
 
 # =============================================================================
 # Analysis
@@ -405,7 +394,7 @@ a = Analysis(
     datas=datas + native_module_datas,
     hiddenimports=(
         hiddenimports
-        + ui_hiddenimports
+        + app_hiddenimports
         + native_module_hiddenimports
     ),
     hookspath=[],
@@ -481,10 +470,8 @@ coll = COLLECT(
     a.datas,
     photo_payload,
     strip=False,
-    upx=True,
-    # Compression would change the native artifact hashes in its manifest.
-    upx_exclude=['aopipeline.dll', 'ao-crash-collector.exe', 'libgomp-1.dll',
-                 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll', 'libturbojpeg.dll'],
+    # Keep native binaries identical to the files checked at build time.
+    upx=False,
     name='autoortho',
 )
 
@@ -510,5 +497,7 @@ if sys.platform == 'darwin':
 # The release make targets invoke PyInstaller directly on every platform.
 check_photo = photo_build["verify_photo_bundle"]
 check_photo(os.path.join(DISTPATH, "autoortho", "ao_files", "photogrammetry"), photo_inputs)
+if sys.platform == "win32":
+    photo_build["verify_windows_package"](os.path.join(DISTPATH, "autoortho"), coll.toc)
 if sys.platform == "darwin":
     check_photo(os.path.join(DISTPATH, "AutoOrtho.app", "Contents", "Frameworks", "photogrammetry"), photo_inputs)

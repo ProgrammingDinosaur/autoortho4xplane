@@ -23,6 +23,12 @@ SHARED = {"live_network", "live_outstanding", "live_queued", "live_deferred", "n
 # are a quarter of what the cache takes before it drops images.
 ROWS_BEHIND = 128 << 20
 
+# capture.py remembers even a brief crossing of LivePressureController's
+# six-read threshold. Keep room for each read, the worker and up to four
+# helpers (workshop.helpers). Without that room keep the original veto.
+READ_BURST = 6
+MESH_THREADS = 5
+
 # This is also the required trace schema. Missing observations must never
 # silently turn into zeroes. A held image alone occupies no resource.
 VETOES = {
@@ -100,6 +106,7 @@ class Observer:
         if type(workers) is not int or workers < 1:
             raise ValueError("Expected a positive number of workers")
         self._workers = workers
+        self.free_threads = 0
         self._last = {}
         self._quiet_since = {}
         self._reasons = {}
@@ -129,6 +136,13 @@ class Observer:
                 for key in resources:
                     reasons[key].add(gauge)
         shared = SHARED if sample.values["row_queue_bytes"] < ROWS_BEHIND else SHARED-{"row_queue_bytes"}
+        if sample.values["live_build"] and self.free_threads >= READ_BURST + MESH_THREADS:
+            shared = shared | {"live_build"}
+            # Even one completed write sets row_writing. Two consecutive
+            # samples without the queue shrinking keep the disk for imagery.
+            if (sample.values["row_writing"] and previous and previous.values["row_writing"]
+                    and sample.values["row_queue_bytes"] >= previous.values["row_queue_bytes"]):
+                shared = shared - {"row_writing"}
         for since, ignored in ((self._quiet_since[worker], set()), (self._waiting_since[worker], shared)):
             for key in RESOURCES:
                 if reasons[key]-ignored:
@@ -141,7 +155,7 @@ class Observer:
     def blockers(self, now: float, share: bool = False) -> dict[str, set[str]]:
         """Reasons to defer each resource at this simulated request time.
 
-        With share, SHARED gauges do not count.
+        With share, allow overlapping reads only with measured headroom.
         """
         if not isfinite(now) or any(s.recorded > now for s in self._last.values()):
             raise ValueError("Cannot use future samples")
@@ -158,4 +172,17 @@ class Observer:
                     reasons.update(self._reasons[worker][key])
                 elif now - quiet[key] < QUIET_S:
                     reasons.add("settling")
+        if share and any(s.values["live_build"] for s in self._last.values()):
+            # Across mounts a current native reservation matters even with
+            # idle cores. Two converters beside a live native team raised
+            # p99 from 13 to 16 ms. A peak alone can be over already.
+            reads = sum(s.values["live_reads"] for s in self._last.values())
+            if (self.free_threads < max(READ_BURST, reads) + MESH_THREADS
+                    or any(s.values["native_threads"] for s in self._last.values())):
+                result["cpu"].add("live_build")
+            # We have no disk service times. While the burst is still
+            # waiting, keep writes and new starts behind those reads.
+            # Neither precaution alone restarts the two-second timer.
+            if reads >= READ_BURST:
+                result["disk"].add("live_build")
         return result

@@ -55,10 +55,6 @@ if __package__:
     from autoortho.prefetch_ledger import MISS_KINDS, PAUSE_REASONS
 else:
     from prefetch_ledger import MISS_KINDS, PAUSE_REASONS
-if __package__:
-    from autoortho.graphics_memory import margins
-else:
-    from graphics_memory import margins
 
 
 def _wait_bands():
@@ -114,7 +110,7 @@ FRAME_SLOW_MS = 25.0
 # against the budget; at this share the texture cap engages (when allowed).
 # Where the card itself can be read (graphics_memory), only that counts: it is
 # full when 3D scenery has given back what it can and it is still short, for
-# VRAM_SHORT_S, and has room again after VRAM_ROOM_S of twice that much free.
+# VRAM_SHORT_S, and has room again after VRAM_ROOM_S of four times that much free.
 # X-Plane itself fills a card that has room, with more detail in its textures,
 # and takes about a minute to go back once nothing is left. That is no shortage.
 VRAM_FULL = 0.95
@@ -863,12 +859,13 @@ class Governor:
         if not w.card_total_bytes:
             self._card_short_since = self._card_room_since = None
             return
-        limits = margins(w.card_total_bytes >> 20)
+        # Keep the imagery thresholds independent of the smaller 3D cushion.
+        low = min(2048, max(512, (w.card_total_bytes >> 20) // 16))
         free = w.card_free_bytes >> 20
         # 3D scenery gives way within seconds, so it goes first.
-        short = free < limits.low and not w.scenery_3d_can_give
+        short = free < low and not w.scenery_3d_can_give
         self._card_short_since = (self._card_short_since or now) if short else None
-        room = free >= 2 * limits.roomy
+        room = free >= 4 * low
         self._card_room_since = (self._card_room_since or now) if room else None
 
     def _card_has_room(self) -> bool:

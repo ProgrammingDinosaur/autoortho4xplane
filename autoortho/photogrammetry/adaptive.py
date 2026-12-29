@@ -1,11 +1,13 @@
 """Reduce the cost of new mesh work without dropping displayed scenery."""
 from collections import deque
+from functools import partial
 import math
 
 if __package__.startswith("autoortho."):
     from autoortho.graphics_memory import margins, read as read_card
 else:
     from graphics_memory import margins, read as read_card
+from .geo import distance
 from .options import MOST_GRAPHICS_MB
 from .zone import GROW
 
@@ -349,6 +351,22 @@ class Brake:
         return self.load < self.LOW
 
 
+def nearby_models(view, placed, records, radius):
+    """Keep actual instances around camera and aircraft until the last moment.
+
+    Use the plugin's snapshot before joins are expanded. A pending replacement
+    must neither take its predecessor's place nor require a new load here.
+    """
+    for key, asset in placed.active.items():
+        rec = records.get(asset)
+        if key in placed.waiting or not rec or not rec.valid or rec.row.key != key:
+            continue
+        row = rec.row
+        if (distance(view.lat, view.lon, row.lat, row.lon) <= radius or
+                view.flags & 8 and distance(view.aircraft_lat, view.aircraft_lon, row.lat, row.lon) <= radius):
+            yield row
+
+
 class Spare:
     """The part of the graphics memory that 3D scenery may use now.
 
@@ -375,10 +393,11 @@ class Spare:
     USED = .5
     PATIENCE = 120.  # Seconds for X-Plane to take its own textures back.
 
-    def __init__(self, card=read_card):
+    def __init__(self, card=partial(read_card, max_age=.2)):
         self.card = card
         self.reading = None
         self.share = self.base = None  # MiB now, and the ordinary share it started from.
+        self.before = 0      # MiB it had when a limit took all of it.
         self.since = self.grow_at = 0.
         self.looked = -math.inf
         self.short = 0       # Readings in a row with too little free.
@@ -408,7 +427,8 @@ class Spare:
 
     def can_give(self, now):
         """3D scenery still has memory to give, so nobody else has to."""
-        return self.share is not None and now-self.looked < 4*self.LOOK and not self.spent
+        return (bool(self.share) and self.reading is not None and now-self.looked < 4*self.LOOK
+                and not self.spent)
 
     def _floor(self, reading=None):
         return min(self.base, max(384, (reading or self.reading).total//32))
@@ -434,11 +454,20 @@ class Spare:
         if self.reading is None:
             self.short = 0
             self.least, self.full_since, self.waiting = math.inf, None, False
-            self.share, self.urgent = None, False
-            return min(options.graphics_mb, limit, most)
+            self.gave, self.enough, self.useless = None, None, 0
+            self.urgent = False
+            # What it had to give is no more its own because nobody can tell now.
+            reduced = self.share if self.share is not None and self.share < (self.base or 0) else math.inf
+            return min(options.graphics_mb, limit, most, reduced)
         total, free = self.reading[:2]
         most = min(most, total)
         self.base = min(options.graphics_mb, limit if budget or base is None else base, most)
+        # A worker waiting at zero cannot report normal admission. On its
+        # return it gets back what it had, as far as that still fits.
+        if not most and self.share:
+            self.before = self.share
+        if self.share == 0 and most:
+            self.share = min(self.before, most, used+max(0, free-margins(total).roomy)) or None
         if self.share is None:
             self.share, self.gave, self.enough, self.useless = self.base, None, None, 0
             # Even the first allowance has to fit beside what is already on the card.

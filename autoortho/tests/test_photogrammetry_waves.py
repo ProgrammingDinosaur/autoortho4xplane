@@ -360,6 +360,58 @@ def test_repeated_packet_in_two_plans_occupies_one_slot():
     assert not src.ahead and not src.ahead_bytes
 
 
+@pytest.mark.parametrize("resource", ("MAX_VERTICES", "MAX_TRIANGLES"))
+def test_known_dense_cell_cannot_refill_an_old_queue_after_eviction(city, monkeypatch, resource):
+    src = source(16)
+    with closing(src.get):
+        src.split = True
+        src.plan(CELL, 18)
+        assert list(src._outline(CELL, 18))  # Cached by an earlier look ahead.
+        limit = getattr(r, resource)
+        monkeypatch.setattr(r, resource, 500)
+        with pytest.raises(ValueError, match="geometry budget"):
+            src.pieces(CELL, 18)
+        fetched = mesh(city)
+        assert fetched
+        src.clear_geometry()
+        src.following = ((CELL, 18),)
+        src._send_ahead([], 0, {}, None, 16)
+        src._land(True)
+        assert mesh(city) == fetched
+        assert src.complete(CELL, 18)
+        with pytest.raises(ValueError, match="geometry budget"):
+            src.pieces(CELL, 18)
+        assert mesh(city) == fetched
+        assert src.pieces(CELL, 16)
+        monkeypatch.setattr(r, resource, limit)
+        # A selective build and a new source revision can both fit.
+        src.split = False
+        assert src.pieces(CELL, 18, refinement=r.Refinement((), preview=(0,)))
+        src.reset()
+        src.split = True
+        assert src.pieces(CELL, 18)
+
+
+def test_repeated_lookahead_stops_walking_an_oversized_tree(city, monkeypatch):
+    src = source(16)
+    with closing(src.get):
+        src.split = True
+        src.plan(CELL, 18)
+        monkeypatch.setattr(r, "MAX_PARTS", 10)
+        assert src.complete(CELL, 18)
+        hits = src.bulk_hits
+        assert src.complete(CELL, 18)
+        assert src.bulk_hits == hits
+        with pytest.raises(ValueError, match="Too many mesh pieces"):
+            src.pieces(CELL, 18)
+        assert not mesh(city)
+        # Root validation and refusals still take precedence.
+        src.expires = 0
+        city.refuse = city.calls + 1
+        with pytest.raises(r.Denied):
+            src.pieces(CELL, 18)
+
+
 def test_split_layer_summary_requires_every_mesh_and_octant():
     from tools.photogrammetry.packet_fixture import field, var
 
@@ -461,6 +513,71 @@ def test_a_slow_builder_keeps_the_group_running(city):
             time.sleep(.03)
         src._land(True)
         assert src.staged >= set(near) and set(mesh(city).values()) == {1}
+
+
+def test_refilling_cannot_push_the_current_model_behind_later_ones():
+    """A continuous supply of queued cells used to strand the first model."""
+    def key(i):
+        return f"NodeData/pb=!1s{i}"
+
+    flight = r.Flight(None, (key(0),), {0: (key(0),)}, None)
+    flight.growing = True
+    src = r.Source(NS(flight=flight))
+    src._outline = lambda other, level: (key(other),)
+    for other in range(1, 4):
+        src.queued = ((other, 19),)
+        src._send_ahead((), 0, {}, 0, 24)
+    assert flight.take() == key(0)
+    assert set(flight.waiting) == {key(i) for i in range(1, 4)}
+
+
+@pytest.mark.parametrize("count", [4, 24])
+def test_new_land_passes_speculation_but_not_the_current_model(count):
+    keys = [f"NodeData/pb=!1s{i}" for i in range(30)]
+    flight = r.Flight(None, keys[:count], {0: (keys[0],)}, None)
+    flight.growing, flight.width = True, 8
+    src = r.Source(NS(flight=flight))
+    src.companions = (CELL,)
+    src.plan = lambda *a, **kw: [(r.Node("27", 1, 1, 1, 0), 0)]
+    land = src.plan()[0][0].resource()
+    src._send_ahead((), 0, {}, 0, 24)
+    assert [flight.take() for _ in range(3)] == [keys[0], land, keys[1]]
+
+
+def test_old_predictions_do_not_fetch_a_model_already_received_out_of_order():
+    keys = [f"NodeData/pb=!1s{i}" for i in range(4)]
+    flight = r.Flight(None, keys[:1], {}, None)
+    flight.growing = True
+    src = r.Source(NS(flight=flight))
+    src.split = True
+    src._outline = lambda other, level: (keys[other],)
+    src.plan = lambda *a, **kw: ()
+    src._assemble = lambda *a, **kw: ()
+    src.pieces(1, 19)
+    src.following = ((1, 19), (2, 19))  # Queued before model 1 finished.
+    src._send_ahead((), 0, {}, 0, 24)
+    assert flight.paths == {keys[0], keys[2]}
+    src.queued = ((1, 19),)  # An actual retry or rebuild always gets through.
+    src._send_ahead((), 0, {}, 0, 24)
+    assert flight.paths == set(keys[:3])
+
+
+def test_refill_reserves_space_for_incoming_and_planned_packets(monkeypatch):
+    """A wide refill used to open a full batch for the last few free places."""
+    monkeypatch.setattr(r, "AHEAD_BUDGET", 64 << 10)
+    keys = [f"NodeData/pb=!1s{i}" for i in range(90)]
+    flight = r.Flight(None, keys[44:46], {}, None)
+    flight.growing = True
+    src = r.Source(NS(flight=flight))
+    src._keep_ahead({0: keys[:44]}, dict.fromkeys(keys[:44], bytes(1024)))
+    src._outline = lambda other, level: (keys[other],)
+    src.following = tuple((i, 19) for i in range(46, 90))
+    src._send_ahead((), 0, {}, 0, 24)
+    assert list(flight.waiting) == keys[44:48]
+    # The next queued job still gets through, even with the forecast full.
+    src.queued = ((80, 19),)
+    src._send_ahead((), 0, {}, 0, 24)
+    assert flight.take() == keys[80]
 
 
 def test_a_group_ends_after_a_while_so_that_its_speed_counts(city, monkeypatch):

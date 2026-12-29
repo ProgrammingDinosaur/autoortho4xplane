@@ -11,10 +11,10 @@ import struct
 import time
 
 from . import protocol as wire
-from .adaptive import Governor, Reach
+from .adaptive import Governor, Reach, nearby_models
 from .builder import Builder, Job, MAX_SIDES, Preparation
-from .coordination import LOCAL, MAX_STREAMS, TTL, Gate, channel
-from .demand import Demand, FILLED, OVERLAP
+from .coordination import LOCAL, MAX_PARALLEL as MAX_STREAMS, TTL, Gate, channel
+from .demand import Demand, FILLED, MOST_MODELS, OVERLAP
 from .detail import camera_space, magnified
 from .elevation import bare, patched
 from .geo import Cell, STEP, cell_width, distance, wrap
@@ -23,7 +23,7 @@ from .options import MOST_GRAPHICS_MB, MiB, Options
 from .planner import following_track, refinement_targets, surface_projection, visible_blocks, wall_view
 from .rocktree import BUSY
 from .scenery import BC1_SIDES, Terrain
-from .store import Store
+from .store import HIGH_WATER, Store
 from .visibility import same_view
 
 
@@ -59,7 +59,7 @@ UPLOAD_PACE = 4*MiB, 96*MiB
 
 
 def streams(rate):
-    """Requests open at once for a limit in Mbit/s. The connection still grows up to it."""
+    """Requests open at once for a limit in Mbit/s. The receiver still grows up to it."""
     return next(n for least, n in ((64, MAX_STREAMS), (24, 16), (16, 8), (8, 4), (0, 2)) if rate >= least)
 
 
@@ -533,7 +533,7 @@ class Session:
         inherited = self.persistent and bool(self.store.unclaimed)
         self.store.reconcile(state)
         if (inherited and not self.store.draining
-                and self.store.used + self.store.reserved < self.store.limit * .95):
+                and self.store.used + self.store.reserved < self.store.limit * HIGH_WATER):
             # Give verified returns one normal maintenance interval to claim
             # old folders. New reservations can still trim under pressure.
             self.last_trim = now
@@ -742,6 +742,9 @@ class Session:
                        if self.placed.active.get(row.key) != row.asset and row.asset not in self.allowed and
                        row.key not in self.placed.pending and row.key not in self.placed.warming and
                        v.used_mb*MiB + row.weight <= self.graphics*MiB]
+            # X-Plane refused these. A later attempt must not hold up the rest.
+            if self.placed.failed:
+                waiting.sort(key=lambda row: self.placed.failed.get(row.key) == row.asset)
             chosen = []
             if waiting:
                 # A joined atlas can exceed the whole slow allowance. Only
@@ -831,10 +834,31 @@ class Session:
             self.persistent.superseded(entry)
             self.rank_after = 0.
 
+    def _catalog(self, now):
+        """Give back the slots that joined models save on screen."""
+        demand, joins = self.demand, self.joins
+        joins.fresh = False
+        demand.saved = joins.savings()
+        # A change of detail or memory pressure may break up a group.
+        # Price that change before publication. Select again by priority
+        # rather than cutting the end off a family of quarters.
+        for attempt in range(3):
+            chosen = demand.rows(self.graphics, self.state.active, self.store.records)
+            rows = joins.arrange(chosen, demand.settled, now, self.graphics*MiB,
+                                 demand.filled, wait=attempt < 2, places=max(0, MOST_MODELS-len(joins.active)))
+            if len(rows) <= MOST_MODELS:
+                break
+            # If selection itself breaks another group, the last pass
+            # budgets every single and skips holds on the previous plan.
+            demand.saved = max(0, len(chosen)-len(rows)) if not attempt else 0
+        return chosen, rows
+
     def _publish(self, now):
         if not self.state:
             return
-        if not self.need_publish:
+        zero = not self.graphics and self.give_by > 0 and 0 <= now-self.gate.stamp < TTL
+        expired = zero and now >= self.give_by
+        if not self.need_publish and not (expired and self.mode != wire.CLEAR):
             # With nothing left to build, no result ends the wait of a sheet
             # or of finished neighbours.
             if not self.joins.fresh:
@@ -848,16 +872,24 @@ class Session:
         if self.persistent and self.restored:
             self._review_restored()
         hidden = self.stopping or not self.options.enabled or not self.options.show_models
-        if hidden:
+        if hidden or expired:
             mode, rows = wire.CLEAR, ()
             self.store.kept = frozenset()
+        elif (zero and now >= self.give_by-1. and self.mode == wire.SHOW and self.view.moving
+              and now-self.last_view <= 2 and self.placed.revision == self.view.snapshot):
+            # Give distant models a second to leave before clearing the rest.
+            rows = tuple(nearby_models(self.view, self.placed, self.store.records, self.options.near_m))
+            if not rows:
+                self.need_publish = False
+                return
+            mode = wire.SHOW
         elif self.guard or (getattr(self, "buildings", None) and now < self.buildings.hold_until):
             return  # The second one takes a moment and compares what is on display.
         else:
-            chosen = self.demand.rows(self.graphics, self.state.active, self.store.records)
-            self.joins.fresh = False
-            rows = self.joins.arrange(chosen, self.demand.settled, now, self.graphics*MiB, self.demand.filled)
+            chosen, rows = self._catalog(now)
             self.store.kept = self.joins.pins(chosen, rows)
+            self.demand.workspace(chosen, self.store.records, self.joins.needed, self.store.limit)
+            self.store.exchanges = frozenset(self.demand.releasing.items())
             mode = wire.SHOW if rows else (wire.CLEAR if self.withdrawn else wire.HOLD)
         if rows != self.offered or mode != self.mode:
             seq = self.store.last_offer + 1
@@ -878,7 +910,7 @@ class Session:
         self.await_publish.clear()
         if self.persistent:
             self.restored.clear()
-        if not hidden:
+        if not hidden and not zero:
             self.demand.ready = dict(chosen)
             self.demand.validated.intersection_update(self.demand.ready)
         self.need_publish = False
@@ -1390,7 +1422,9 @@ class Session:
         lane = zone and self.builder.stream_cap >= BUSY
         refused = getattr(self.builder.source, "refused_ahead", ())
         for pick, level in choices:
-            if lane and level < 18 and pick.key not in self.demand.ready and pick.cell not in refused:
+            if self.demand.releasing.get(pick.key) == level:
+                first.append((pick, level))
+            elif lane and level < 18 and pick.key not in self.demand.ready and pick.cell not in refused:
                 rest.append((pick, level))
             elif zone:
                 saved = ((pick.key, level) in self.cache
@@ -1432,7 +1466,9 @@ class Session:
         if self.detail_ahead[0] == state and 0 <= now-self.detail_ahead[1] < .1:
             return self.detail_ahead[2]
         found = []
-        local = self.persistent.available(self.cache) if self.persistent else self.cache
+        # A probable disk hit still needs a live grid. Keep it within the
+        # same horizon. The packet sender checks hold() separately.
+        local = self.cache
         for pick in demand.picks.values():
             if (pick.level == 18 and not pick.key >> 32 and pick.key not in self.sides
                     and (pick.key, 18) not in local and demand._due(pick, now)
@@ -1644,15 +1680,22 @@ class Session:
             if cached and (cached not in self.store.records or cached in self.store.retired):
                 self.cache.pop((key, level), None)
                 cached = None
-            # No detail transfer before a normal coarse base. If local
-            # validation fails, _collect evicts the stale cache entry.
+            # The base must come first. If its coarse cut was empty, rank()
+            # offers level 18 as the first model that could show.
             quarter = key >> 32 >= 256
-            cache_only = bool(waiting_for_network or (
-                level == 18 and not quarter and key not in self.demand.ready
-                and not (self.demand.zone and self.demand.covered(key))))
+            cache_only = bool(waiting_for_network)
+            if level == 18 and not quarter and key not in self.demand.ready:
+                bare = key in self.demand.bare
+                terrain = self.terrain.get(key)
+                if bare and not cached and terrain and terrain.water.bit_count()*2 >= len(terrain.heights):
+                    # Mostly water without a building. A sharper look costs up
+                    # to 40 packets, and nobody may wait for it.
+                    self.demand.empty.add(key)
+                    continue
+                cache_only |= not (self.demand.zone and (bare or self.demand.covered(key)))
             candidate = not cached and (key, level) in available
-            if candidate and self.persistent and len(self.restoring) >= 4:
-                # Let a real miss run instead of duplicating the queued read.
+            if candidate and self.persistent and len(self.restoring) >= (4 if level >= 18 else 3):
+                # Keep one grant for detail and let a real miss run in parallel.
                 continue
             if not cached and not candidate and cache_only:
                 if not (staging and level <= 16 and pick.share >= .04 and key not in self.terrain):
@@ -1819,6 +1862,9 @@ class Session:
             self.denied = self.provider_stop["reason"]
             if self.persistent:
                 self.persistent.reset(denied=True)
+        if "extra_helpers" in control:
+            free = not self.denied and not self.guard and self.governor.state == "normal"
+            self.builder.adjust_helpers(control["extra_helpers"] if free else 0)
         options = Options.read(control["options"]).effective()
         if self.spare_disk is None:
             try:
@@ -1827,16 +1873,22 @@ class Session:
                 self.spare_disk = 0
         self.store.limit = options.storage(self.spare_disk)
         # Store.reserve enforces the disk limit in file bytes, independently of VRAM.
-        goal = max(0, min(options.graphics_budget_mb or MOST_GRAPHICS_MB, control["graphics"]))
+        allowance = control.get("graphics")
+        goal = max(0, min(options.graphics_budget_mb or MOST_GRAPHICS_MB, allowance or 0))
+        if allowance is None:
+            self.give_by = 0.  # Pause without retiring the existing scene.
+        elif (not goal and not self.give_by) or (goal != self.goal and (
+                self.goal >= self.graphics or goal >= self.graphics)):
+            self.give_by = time.monotonic()+GIVING  # Further cuts cannot restart this deadline.
+            self.need_publish = True
         if goal != self.goal:
-            if self.goal >= self.graphics or goal >= self.graphics:
-                self.give_by = time.monotonic()+GIVING  # Further cuts cannot restart this deadline.
             self.goal = goal
             self.demand.regroup = True
         if control.get("urgent"):
             self.give_by = min(self.give_by, time.monotonic()+URGENT)
         graphics = self.graphics
-        if (goal >= graphics or not self.view or self.view.used_mb <= goal or time.monotonic() > self.give_by):
+        if (not goal or goal >= graphics or not self.view or self.view.used_mb <= goal
+                or time.monotonic() > self.give_by):
             graphics = goal
         else:
             graphics = min(graphics, self.view.used_mb + OVERLAP//MiB)
@@ -2030,7 +2082,7 @@ class Session:
             self._schedule(now)
         if now-self.last_trim > 2 and self.state:
             if (self.store.retired or self.store.draining or
-                    self.store.used >= self.store.limit*.95) and self.gate.clear("disk"):
+                    self.store.used >= self.store.limit*HIGH_WATER) and self.gate.clear("disk"):
                 self.builder.maintenance.set()
             self.last_trim = now
             if len(self.cache) > len(self.store.records):
@@ -2119,6 +2171,7 @@ class Session:
             quarters_ready=sum(key >> 32 >= 256 for key in self.demand.ready),
             quarters_empty=len(self.demand.void), quarters_plain=len(self.demand.dull),
             admission=self.governor.state, limiting=self.governor.reason, reductions=self.governor.level,
+            close_reach=self.demand.reach, close_due=self.demand.close_due(now),
             reach_step=self.reach.step, reach_trials=self.reach.trials, reach_kept=self.reach.kept,
             mean_frame_ms=round(self.reach.mean, 1),
             transitions=self.governor.transitions, transition_time=round(self.governor.changed_at, 3),

@@ -10,9 +10,7 @@ Three kinds of data are kept per tile.
   the built textures under ``dds_cache/<10 degree band>/<1 degree tile>/``.
 - saved 3D models by centre, counted once from the catalog's area summaries.
 
-:func:`scan` uses ``os.scandir`` for scenery and imagery (the
-directory entries carry size and mtime on Windows, so ~150k chunk files take
-well under a second). :func:`delete_cells`, :func:`pin_cells` and
+:func:`scan` uses the same imagery file checks as the disk budget. :func:`delete_cells`, :func:`pin_cells` and
 :func:`keep_offline` change what is stored; callers must only use them while
 AutoOrtho is stopped.
 """
@@ -32,10 +30,11 @@ import sqlite3
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 if __package__:
-    from . import chunk_store, tile_stream
+    from . import cache_files, chunk_store, tile_stream
     from .photogrammetry import cache_index as photo
     from .aopipeline.disk_usage import allocated_size
 else:  # running from inside the autoortho folder
+    import cache_files
     import chunk_store
     import tile_stream
     from photogrammetry import cache_index as photo
@@ -49,9 +48,7 @@ Cell = Tuple[int, int]
 # then its masks in one read), so a few in parallel fill the connection.
 KEEP_WORKERS = 4
 
-CHUNK_RE = re.compile(r"^(\d+)_(\d+)_(\d+)_([A-Za-z0-9]+)\.jpg$")
 DDS_DIR = "dds_cache"
-DDS_TILE_RE = re.compile(r"^[+-]\d{2}[+-]\d{3}$")
 DDS_ZOOM_RE = re.compile(r"_z(\d+)\.dd[sm]$")
 
 # Average chunk JPEG size when the cache has none at a zoom level yet
@@ -408,6 +405,7 @@ def _scan_chunks(inv: CacheInventory, cache_dir: str,
                  cancelled: Callable[[], bool]) -> None:
     mapper = _CellMapper()
     store = chunk_store.store_for(cache_dir)
+    root = store.cache_dir if store is not None else cache_files.resolve_root(cache_dir)
     if store is not None:
         # The packed store: one row per chunk, no file to stat.
         for i, (col, row, zoom, maptype, status, size, fetched) in enumerate(
@@ -418,54 +416,36 @@ def _scan_chunks(inv: CacheInventory, cache_dir: str,
             if status & 3 != chunk_store.STATUS_DATA:
                 continue
             _count_chunk(inv, mapper(col, row, zoom), zoom, maptype, size, fetched)
-    match = CHUNK_RE.match
-    for i, f in enumerate(_scandir(cache_dir)):
+    for i, (entry, st) in enumerate(cache_files.legacy_files(root)):
         if i % 5000 == 0 and cancelled():
             return
-        m = match(f.name)
-        if not m:
-            continue
-        try:
-            st = f.stat()
-        except OSError:
-            continue
-        col, row, zoom = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        _count_chunk(inv, mapper(col, row, zoom), zoom, m.group(4),
-                     st.st_size, st.st_mtime)
+        col, row, zoom, provider = cache_files.legacy_key(entry.name)
+        _count_chunk(inv, mapper(col, row, zoom), zoom, provider, st.st_size, st.st_mtime)
 
 
 def _scan_dds(inv: CacheInventory, cache_dir: str,
               cancelled: Callable[[], bool]) -> None:
-    for band in _scandir(os.path.join(cache_dir, DDS_DIR)):
+    for folder, files in cache_files.dds_directories(cache_files.dds_root(cache_dir)):
         if cancelled():
             return
-        if not band.is_dir():
+        tile, provider = os.path.split(folder)
+        cell = tile_stream.dsf_cell(os.path.basename(tile) + ".dsf")
+        if cell is None:
             continue
-        for tile in _scandir(band.path):
-            cell = tile_stream.dsf_cell(tile.name + ".dsf")
-            if cell is None or not tile.is_dir():
+        usage = inv.cell(cell)
+        for f in files.values():
+            try:
+                st = f.stat(follow_symlinks=False)
+                usage.dds_bytes += allocated_size(f.path, st)
+            except OSError:
                 continue
-            usage = None
-            for maptype in _scandir(tile.path):
-                if not maptype.is_dir():
-                    continue
-                for f in _scandir(maptype.path):
-                    try:
-                        st = f.stat()
-                    except OSError:
-                        continue
-                    if usage is None:
-                        usage = inv.cell(cell)
-                    # Disk space used: a partial texture is a sparse file.
-                    usage.dds_bytes += allocated_size(f.path, st)
-                    usage.dds_files += 1
-                    usage.maptypes.add(maptype.name)
-                    m = DDS_ZOOM_RE.search(f.name)
-                    if m:
-                        usage.zooms.add(int(m.group(1)))
-                    if st.st_mtime > usage.imagery_used:
-                        usage.imagery_used = st.st_mtime
-                    inv.files += 1
+            usage.dds_files += 1
+            usage.maptypes.add(provider)
+            m = DDS_ZOOM_RE.search(f.name)
+            if m:
+                usage.zooms.add(int(m.group(1)))
+            usage.imagery_used = max(usage.imagery_used, st.st_mtime)
+            inv.files += 1
 
 
 def scan_photo(cache_dir, cancelled=None, *, on_photo=None):
@@ -576,28 +556,27 @@ def _delete_imagery(cache_dir: str, cells: Set[Cell], result: ChangeResult) -> N
             count, freed = store.delete_many(maptype, zoom, keys, return_bytes=True)
             result.files += count
             result.bytes += freed
-    for f in _scandir(cache_dir):
-        m = CHUNK_RE.match(f.name)
-        if m and mapper(int(m.group(1)), int(m.group(2)), int(m.group(3))) in cells:
-            _remove(f.path, result)
-    dds_root = os.path.join(cache_dir, DDS_DIR)
-    for cell in cells:
-        band = os.path.join(dds_root, band_name(cell))
-        tile = os.path.join(band, cell_name(cell))
-        for maptype in _scandir(tile):
-            if maptype.is_dir():
-                for f in _scandir(maptype.path):
-                    _remove(f.path, result)
-                _rmdir(maptype.path)
-        _rmdir(tile)
-        _rmdir(band)
-
-
-def _rmdir(path: str) -> None:
-    try:
-        os.rmdir(path)  # only succeeds when empty
-    except OSError:
-        pass
+    cache_dir = store.cache_dir if store is not None else cache_files.resolve_root(cache_dir)
+    root = cache_files.dds_root(cache_dir)
+    for entry, info in cache_files.legacy_files(cache_dir):
+        col, row, zoom, _ = cache_files.legacy_key(entry.name)
+        if mapper(col, row, zoom) in cells:
+            try:
+                if cache_files.remove_legacy(cache_dir, entry.path, info):
+                    result.bytes += info.st_size
+                    result.files += 1
+            except OSError as exc:
+                result.errors.append(f"{entry.path}: {exc}")
+    for folder, files in cache_files.dds_directories(root, {cell_name(c) for c in cells}):
+        for entry in files.values():
+            try:
+                size = entry.stat().st_size
+                if cache_files.remove_texture(root, entry.path, listed=True):
+                    result.bytes += size
+                    result.files += 1
+            except OSError as exc:
+                result.errors.append(f"{entry.path}: {exc}")
+        cache_files.remove_empty_texture_dirs(root, folder)
 
 
 def delete_cells(ao_scenery_dir: str, cache_dir: str, cells: Iterable[Cell],

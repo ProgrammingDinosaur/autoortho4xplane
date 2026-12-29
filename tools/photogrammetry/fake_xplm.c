@@ -388,7 +388,7 @@ int XPLMUnregisterDrawCallback(XPLMDrawCallback_f cb, XPLMDrawingPhase phase, in
 }
 void XPLMDrawTranslucentDarkBox(int l, int t, int r, int b) { check(); }
 void XPLMDrawString(float rgb[3], int x, int y, const char *s, int *w, XPLMFontID font) {
-    check(); if (strstr(s, "Google Earth")) credits++;
+    check(); credits++;
 }
 void XPLMGetScreenSize(int *w, int *h) { check(); *w = flying ? (int)flight[WIDTH] : 1920; *h = flying ? (int)flight[HEIGHT] : 1080; }
 void XPLMWorldToLocal(double a, double b, double alt, double *x, double *y, double *z) {

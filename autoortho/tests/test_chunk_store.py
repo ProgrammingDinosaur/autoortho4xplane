@@ -38,6 +38,8 @@ def test_aligned_square_is_one_morton_range():
 def test_parse_chunk_name():
     assert chunk_store.parse_chunk_name("/x/125744_72992_18_BI.jpg") == (125744, 72992, 18, "BI")
     assert chunk_store.parse_chunk_name(".125744_72992_18_BI.jpg.tmp") is None
+    assert chunk_store.parse_chunk_name("125744_72992_18_album.jpg") is None
+    assert chunk_store.parse_chunk_name("125744_72992_16_BI.jpg") is None
     assert chunk_store.parse_chunk_name("a_b_18_BI.jpg") is None
 
 

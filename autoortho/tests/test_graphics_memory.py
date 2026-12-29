@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from autoortho import graphics_memory
+from autoortho import graphics_memory, hardware
 from autoortho.graphics_memory import Reading, combine, margins, shared
 from autoortho.hardware import apple_unified_vram
 from autoortho.photogrammetry import protocol
@@ -58,9 +58,19 @@ def test_the_plugin_accepts_every_share():
 
 
 def test_a_mac_reads_its_ram(monkeypatch):
+    monkeypatch.setattr(hardware.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(graphics_memory, "_ram", lambda: (16384, 9000))
     reading = graphics_memory._Mac().read(1.)
     assert reading.shared and reading.total == 16384*2//3 and reading.free == 9000-2560
+
+
+def test_only_apple_silicon_and_rosetta_share_mac_ram(monkeypatch):
+    monkeypatch.setattr(graphics_memory, "_ram", lambda: (32768, 24576))
+    monkeypatch.setattr(hardware.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(hardware, "_run", lambda command: "0")
+    assert graphics_memory._Mac().read(1.) is None
+    monkeypatch.setattr(hardware, "_run", lambda command: "1")
+    assert graphics_memory._Mac().read(2.) == shared((32768, 24576), 32768*2//3)
 
 
 def drm(folder, **cards):
@@ -87,6 +97,56 @@ def test_linux_reads_what_its_drivers_tell(tmp_path, monkeypatch):
             linux(drm(tmp_path/name, **cards))
 
 
+@pytest.mark.parametrize("bad", [None, "", "not a number", "-1"])
+def test_a_failed_linux_counter_is_unknown_until_it_recovers(tmp_path, monkeypatch, bad):
+    monkeypatch.setattr(graphics_memory, "_ram", lambda: (32768, 24576))
+    monkeypatch.setattr(graphics_memory.ct, "CDLL", lambda name: (_ for _ in ()).throw(OSError()))
+    amd = {"mem_info_vram_total": str(8192 << 20), "mem_info_vram_used": str(8050 << 20)}
+    card = graphics_memory._Linux(drm(tmp_path, card0=amd, card1={"vendor": "0x8086"}))
+    path = tmp_path/"card0/device"
+    assert card.read(1.) == Reading(8192, 142, None)
+    for name in ("mem_info_vram_used", "mem_info_vram_total"):
+        if bad is None:
+            (path/name).unlink()
+        else:
+            (path/name).write_text(bad)
+        assert card.read(2.) is None
+    (path/"mem_info_vram_used").write_text("0")
+    assert card.read(3.) is None
+    (path/"mem_info_vram_total").write_text(amd["mem_info_vram_total"])
+    assert card.read(4.) == Reading(8192, 8192, None)
+
+
+def test_a_single_unreadable_linux_device_does_not_hide_a_good_discrete_card(tmp_path, monkeypatch):
+    monkeypatch.setattr(graphics_memory.ct, "CDLL", lambda name: (_ for _ in ()).throw(OSError()))
+    partial = {"mem_info_vram_total": str(8192 << 20)}
+    good = {"mem_info_vram_total": str(4096 << 20), "mem_info_vram_used": str(3500 << 20)}
+    card = graphics_memory._Linux(drm(tmp_path, card0=partial, card1=good))
+    assert card.read(1.) == Reading(4096, 596, None)
+    (tmp_path/"card0/device/mem_info_vram_used").write_text(str(6000 << 20))
+    assert card.read(2.) == Reading(8192, 2192, None)
+
+
+def test_a_failed_card_does_not_turn_into_the_integrated_gpu():
+    card = graphics_memory._Linux.__new__(graphics_memory._Linux)
+    card.handles, card.built_in, card.cards = [1], True, []
+    card.nvml = NS(nvmlDeviceGetMemoryInfo=lambda handle, data: 1)
+    assert card.read(1.) is None
+    # Windows knows which adapter X-Plane is using even if its counter drops out.
+    assert combine({"laptop": (128, 10)}, {"card": (8192, 7000)}, (32768, 20000)) is None
+
+
+def test_windows_rejects_partial_counters_only_on_the_affected_card(monkeypatch):
+    card = graphics_memory._Windows.__new__(graphics_memory._Windows)
+    card.adapters = {"card_": (1, 8192), "other_": (2, 4096)}
+    card._used = lambda: {"card_0": 100, "card_1": None, "other_0": 2048}
+    monkeypatch.setattr(graphics_memory, "_ram", lambda: (32768, 24576))
+    card._simulator = lambda now: {"card_": (8192, 7000)}
+    assert card.read(1.) is None
+    card._simulator = lambda now: {"other_": (4096, 1024)}
+    assert card.read(2.) == Reading(4096, 2048, 1024)
+
+
 @pytest.mark.parametrize("total", [4096, 8188, 12282, 16376, 24564, 32187, 49000])
 def test_margins_fit_the_card(total):
     m = margins(total)
@@ -103,6 +163,22 @@ def test_a_pc_without_its_own_card_never_has_more_free_than_there_is():
 def test_a_real_reading_never_fails():
     reading = graphics_memory.read()
     assert reading is None or 0 <= reading.free <= reading.total
+
+
+def test_only_scenery_needs_faster_card_readings(monkeypatch):
+    calls = []
+    source = NS(read=lambda now: calls.append(now) or Reading(24576, 8000, None))
+    monkeypatch.setattr(graphics_memory, "_source", source)
+    monkeypatch.setattr(graphics_memory, "_last", (-float("inf"), None))
+    now = 100.
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    for now in (100., 100.25, 100.99, 101.):
+        graphics_memory.read()
+    assert calls == [100., 101.]
+    spare = Spare()
+    for now in (101., 101.25, 101.5):
+        spare.graphics(now, Options(), 512, 0)
+    assert calls == [100., 101., 101.25, 101.5]
 
 
 def test_a_pc_without_a_reading_is_asked_once(monkeypatch):
@@ -411,6 +487,164 @@ def test_worker_does_not_cap_grants_at_three_quarters_of_the_disk_or_postpone_re
     assert worker.graphics == worker.goal == 14848
 
 
+@pytest.fixture
+def displayed(tmp_path, monkeypatch):
+    """Two displayed models, a real store and catalogs, no worker threads or sends."""
+    from contextlib import closing
+    from unittest.mock import Mock
+    from autoortho.photogrammetry import session
+    from autoortho.photogrammetry.coordination import Gate
+
+    sock = Mock()
+    sock.getsockname.return_value = ("127.0.0.1", 13000)
+    monkeypatch.setattr(session, "channel", lambda: sock)
+    with closing(session.Session(tmp_path, (), synthetic=True)) as s:
+        now = 100.
+        monkeypatch.setattr(time, "monotonic", lambda: now)
+        s.gate = Gate(lambda: now)
+        s.options = Options(enabled=True).effective()
+        s.goal = s.graphics = 512
+        s.view = NS(lat=19., lon=-99., flags=1, moving=True, used_mb=512, pending=0,
+                    seq=1, snapshot=1, frame_ms=16.)
+        s.generation = 7
+        rows = tuple(protocol.Row(i, bytes([i])*16, lat, -99., 10., 16, 1 << 20, 1 << 20, 100)
+                     for i, lat in enumerate((19., 19.06), 1))
+        for row in rows:
+            s.store.records[row.asset] = NS(row=row, valid=True, size=row.weight)
+            s.demand.ready[row.key] = row
+            s.demand.validated.add(row.key)
+            s.demand.picks[row.key] = NS(keep=row.key, level=row.level)
+        s.demand.view, s.demand.options = s.view, s.options
+        s.state = s.placed = protocol.State(0, s.generation, 1, {r.key: r.asset for r in rows}, {}, {})
+        s.store.reconcile(s.state)
+        s.need_publish = True
+        s._publish(now)
+        assert s.mode == protocol.SHOW and s.offered == rows
+        s.state.applied = s.seq
+        s.store.reconcile(s.state)
+
+        def control(at, mb, urgent=True):
+            nonlocal now
+            now = s.last_view = at
+            s.configure(dict(seq=s.gate.seq+1, at=now, blocks={}, grant=0, stop=False,
+                             options=dict(enabled=True), graphics=mb, urgent=urgent))
+            s.guard = s._budget(now)
+            s.gate.allow(not s.guard, s.guard)
+            s._publish(now)
+            s._display(now)
+            catalog = (s.store.root/"catalog.bin").read_bytes()
+            assert catalog == protocol.catalog(s.token, s.seq, s.generation, s.mode, s.offered)
+            grant = protocol.GRANT.unpack(sock.sendto.call_args.args[0])
+            assert grant[4] == s.seq
+            return grant[6:]
+
+        yield s, rows, control
+
+
+@pytest.mark.parametrize("urgent, delay", [(True, 5.), (False, 20.)])
+def test_zero_graphics_releases_far_first_then_clears_and_can_resume(displayed, urgent, delay):
+    s, rows, control = displayed
+    held = {r.asset for r in rows}
+    assert control(101., 0, urgent) == (0, 0, 0)
+    assert s.mode == protocol.SHOW and s.offered == rows
+    end = 101.+delay
+    assert control(end-.5, 0, urgent) == (0, 0, 0)
+    assert s.mode == protocol.SHOW and s.offered == rows[:1]
+    assert control(end, 0, urgent) == (0, 0, 0)
+    assert s.mode == protocol.CLEAR and not s.offered
+    assert held <= s.store.pins() and not s.cleared
+    seq = s.seq
+    control(end+300, 0, urgent)
+    assert s.seq == seq
+    s.state = s.placed = protocol.State(seq, s.generation, 2, {}, {}, {})
+    s.store.reconcile(s.state)
+    assert s.cleared and not s.store.pins()
+    s.view.used_mb, s.view.snapshot = 0, 2
+    assert control(end+301, 512)[2] > 0
+    assert s.seq > seq and s.mode == protocol.SHOW and s.offered == rows
+
+
+def test_a_confirmed_zero_replaces_show_even_if_no_view_arrived_during_the_grace(displayed):
+    s, rows, control = displayed
+    control(101., 0)
+    assert control(107., 0) == (0, 0, 0)
+    assert s.mode == protocol.CLEAR and not s.offered and not s.cleared
+    assert s.store.pins() == {r.asset for r in rows}
+
+
+def test_a_failed_clear_is_retried_without_releasing_the_files(displayed, monkeypatch):
+    s, rows, control = displayed
+    seq = s.seq
+    control(101., 0)
+    with monkeypatch.context() as patch:
+        def busy(*args):
+            raise OSError
+        patch.setattr(protocol, "atomic", busy)
+        control(107., 0)
+        assert s.seq == seq and s.mode == protocol.SHOW
+    control(108., 0)
+    assert s.seq > seq and s.mode == protocol.CLEAR and not s.cleared
+    assert s.store.pins() == {r.asset for r in rows}
+
+
+def test_last_second_protects_the_aircraft_and_camera_but_not_waiting_successors(displayed):
+    s, rows, control = displayed
+    s.view.flags = 9
+    s.view.aircraft_lat, s.view.aircraft_lon = rows[1].lat, rows[1].lon
+    control(101., 0)
+    control(105.5, 0)
+    assert s.offered == rows
+    control(107., 512)
+    s.placed.waiting = frozenset([rows[0].key])
+    control(108., 0)
+    control(112.5, 0)
+    assert s.offered == rows[1:]
+
+
+def test_brief_zero_or_missing_information_keeps_the_scene(displayed):
+    s, rows, control = displayed
+    seq = s.seq
+    control(101., 0)
+    control(102., 512)
+    control(110., 0)
+    assert control(113., None) == (0, 0, 0)
+    assert control(130., None) == (0, 0, 0)
+    control(131., 0)
+    s._publish(140.)  # No fresh instruction from the supervisor.
+    assert s.seq == seq and s.offered == rows
+    control(141., 0)
+    assert s.mode == protocol.CLEAR
+
+
+def test_short_zero_restores_the_reserve_for_exchanges_too(displayed):
+    s, rows, control = displayed
+    s.view.used_mb = sum(row.weight for row in rows) >> 20
+    spare = Spare(lambda: Reading(8192, 3000, None))
+    spare.share = s.graphics
+    seq = s.seq
+    control(101., spare.graphics(101., s.options, 0, s.view.used_mb, budget=4096, held=3900))
+    control(102., spare.graphics(102., s.options, 512, s.view.used_mb, budget=4096, held=1000))
+    assert s.seq == seq and s.offered == rows
+
+
+def test_a_short_zero_does_not_shrink_a_large_scene_to_the_starting_share():
+    spare = Spare(lambda: Reading(8192, 3000, None))
+    spare.share = 2400
+    options = Options(enabled=True).effective()
+    assert spare.graphics(100., options, 0, 2400, budget=4096, held=3900) == 0
+    assert spare.graphics(101., options, 512, 2400, budget=4096, held=1000) == 2400
+
+
+def test_zero_allowance_can_recover_while_the_worker_is_waiting():
+    spare = Spare(lambda: Reading(8192, 3000, None))
+    options = Options(enabled=True).effective()
+    spare.update(100., False)
+    assert spare.graphics(100., options, 0, 512, budget=4096, held=3900) == 0
+    assert not spare.can_give(100.)
+    # No 'normal' admission report until the worker has an allowance again.
+    assert spare.graphics(101., options, 512, 0, budget=4096, held=1000) == 512
+
+
 def test_missing_card_after_pressure_clears_the_supervisor_warning():
     low = Reading(8192, 240, None)
     readings = iter((low, low, None, low))
@@ -419,11 +653,23 @@ def test_missing_card_after_pressure_clears_the_supervisor_warning():
         spare.graphics(now, Options(), 512, 512)
     assert spare.spent
 
-    assert spare.graphics(106., Options(), 512, 512) == 512
+    # It keeps what was left to it.
+    assert spare.graphics(106., Options(), 512, 512) == 384
     assert not spare.spent and not spare.can_give(106.) and not spare.urgent
     # Once the card can be read again, one low sample is enough to give way.
     assert spare.graphics(109., Options(), 512, 512) < 512
     assert spare.urgent
+
+
+def test_losing_the_counter_cannot_increase_a_reduced_grant():
+    spare = Spare(lambda: Reading(8192, 100, None))
+    before = spare.graphics(100., Options(), 1024, 384)
+    assert before == 384
+    spare.card = lambda: None
+    for t in (101., 110., 130.):
+        assert spare.graphics(t, Options(), 1024, 384) == before
+        assert not spare.can_give(t)
+    assert spare.graphics(131., Options(), 256, 384) == 256
 
 
 def test_an_unknown_card_keeps_the_estimate():
@@ -479,6 +725,14 @@ def test_the_real_parts_fit_together(tmp_path, monkeypatch, limit, reserve):
         app = NS(_photo_supervisor=control)
         assert AOMount._graphics_card(app) == (12282 << 20, 6000 << 20, False, False)
         assert AOMount._graphics_card(NS())[2] is False
+        # Stale mount counters still constrain admission, but cannot empty the view.
+        control.spare = Spare(lambda: None)
+        control.slots = {1: 0}
+        for stamp, expected in ((now, 0 if limit or reserve else None), (now-13, None)):
+            control.graphics_gauges[1] = stamp, 7900 << 20
+            control._control(now+.6, False)
+            packet = unpack(control.sock.sendto.call_args.args[0], control.boot)
+            assert packet["graphics"] == expected
     finally:
         control.sock.close()
 

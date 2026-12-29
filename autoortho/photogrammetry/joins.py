@@ -1,4 +1,4 @@
-"""Which neighbours X-Plane gets as one model. The planner never hears about it.
+"""Which neighbours X-Plane gets as one model. The planner gets the places they save.
 
 Demand decides about single models, by area and level, and everything else in
 the worker does too: jobs, saved models, night pictures and exclusions. Here,
@@ -11,6 +11,7 @@ models, exactly as they were built. Joining sixteen of them again takes less
 time than reading one from a disk.
 """
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import logging
 import os
@@ -21,7 +22,7 @@ from types import SimpleNamespace
 from .geo import Cell, above
 from .join import fits, join
 from .options import MiB
-from .store import FILES, LIT_FILE, Full
+from .store import FILES, HIGH_WATER, LIT_FILE, Full, _digest
 
 
 log = logging.getLogger(__name__)
@@ -33,9 +34,10 @@ UNUSED = 30.   # A joined model that nothing shows goes after this time.
 MOST = 512     # Refused groups to remember.
 MOST_EARNED = 256*MiB  # Of those bytes, so that not many follow one another.
 SOON = 8       # Groups that will be ready in a moment. Nothing loads their parts any more.
-# Files of a joined model lie beside those of its parts. With this part of the
-# storage in use nothing else is joined, and past the other some come apart.
-ROOM, TIGHT = .6, .75
+# Pay for the duplicate only when it saves enough real objects. Stop
+# expensive copies first. A cheap one may use the space up to trim.
+ROOM, TIGHT = .75, 1.
+PER_PLACE = 3*MiB
 TURN = 4       # Bytes for bare ground or better detail to one for a model that only saves objects.
 
 
@@ -128,6 +130,10 @@ class Joins:
         return replace(state, active=active, waiting=frozenset(waiting), pending=single(state.pending),
                        warming=single(state.warming), failed=single(state.failed))
 
+    def savings(self):
+        """Extra singles that fit because X-Plane shows one model in their place."""
+        return sum(len(self.assets[a].parts)-1 for a in self.active.values() if a in self.assets)
+
     def outside(self, models):
         """The objects in X-Plane that show these models."""
         inside = {}
@@ -181,7 +187,7 @@ class Joins:
                 del left[k]
         return tuple(result)+tuple(left.values())
 
-    def arrange(self, rows, settled, now, room, filled=lambda area: False):
+    def arrange(self, rows, settled, now, room, filled=lambda area: False, *, wait=True, places=None):
         """rows by key become those of the catalog. room is the graphics memory in bytes.
 
         settled(key, row) tells whether nothing better is meant to come soon,
@@ -190,6 +196,15 @@ class Joins:
         self._take(now)
         if not self.enabled:
             return tuple(rows.values())
+        # When a parent lives inside a displayed join, the plugin cannot
+        # warm three quarters under that parent on its own. Breaking the
+        # join would uncover the fourth. Keep the siblings until the
+        # complete family takes over in Demand._replaced.
+        parents = {key for a in self.active.values() if a in self.assets
+                   for key in self.assets[a].parts if key in rows}
+        if parents:
+            rows = {k: r for k, r in rows.items()
+                    if not k >> 40 or not any(home in parents for home in above(k))}
         tops = {}
         for key, row in rows.items():
             up = above(key)
@@ -197,6 +212,7 @@ class Joins:
         for top in self.areas.keys()-tops.keys():
             del self.areas[top]
         result = []
+        blocked = holding = False
         for top, inside in tops.items():
             area = self.areas.setdefault(top, Area())
             signature = tuple(row.asset for row in inside.values())
@@ -210,13 +226,25 @@ class Joins:
             if signature != area.signature:
                 area.signature, area.since = signature, now
             chosen, area.made = self._choice(top, inside, now), self.version
-            if area.shown and chosen != area.shown and self._waits(area, chosen, now):
+            extra = max(0, len(chosen)-len(area.shown))
+            if (wait and area.shown and chosen != area.shown
+                    and self._waits(area, chosen, now, places is not None and extra > places)):
+                blocked |= places is not None and extra > places
+                holding = True
                 chosen = area.shown
             else:
+                if places is not None and area.late:
+                    places = max(0, places-extra)
                 area.shown, area.late = chosen, 0.
             result.extend(chosen)
+        if holding and sum(row.weight for row in result) > room:
+            # _fit can only recover the parts still in rows. A held
+            # group may contain a parent whose four successors are there
+            # instead. Drop the wait and price the complete new offer.
+            return self.arrange(rows, settled, now, room, filled, wait=False, places=places)
         result = self._fit(result, rows, room)
         self._plan(tops, settled, filled, now)
+        self.waiting |= blocked
         held = self._held(rows, now)
         result = [row for row in result if row.asset not in held]
         # The plugin loads in this order. A joined model that only takes the
@@ -283,7 +311,7 @@ class Joins:
             result.extend(rows[k] for k in self.assets[asset].parts if k in rows)
         return result
 
-    def _waits(self, area, chosen, now):
+    def _waits(self, area, chosen, now, full):
         """Whether to keep what is there until the new groups of an area are ready."""
         gone = {row.asset for row in area.shown}-{row.asset for row in chosen}
         if not any(asset in self.assets and self._valid(asset) for asset in gone):
@@ -294,7 +322,10 @@ class Joins:
                 return False
         if not area.late:
             area.late, area.pending, self.next_plan = now, True, 0.
-        return area.pending and now-area.late < HOLD
+        # A complete active group may have more parts than free places.
+        # Keep it together until splitting no longer displaces other land.
+        return (area.pending and now-area.late < HOLD or
+                full and all(self.active.get(r.key) == r.asset for r in area.shown))
 
     def pins(self, rows, catalog):
         """Everything whose files have to stay: the wanted models and all parts of joined ones."""
@@ -308,6 +339,11 @@ class Joins:
             for group in (*self.asked.values(), self.building or ()):
                 result.update(row.asset for _, row in group)
         self.needed = sum(self._size(asset) for asset in result)
+        # The plan already leaves a tenth of the folder for work and
+        # handoffs. Charge any excess until X-Plane releases its files.
+        if self.store.used+self.store.reserved > .80*self.store.limit:
+            other = sum(self._size(a) for a in self.store.pins()-result)
+            self.needed += max(0, other+self.store.reserved-self.store.limit//10)
         return frozenset(result)
 
     def _size(self, asset):
@@ -317,11 +353,13 @@ class Joins:
     # What to join next
 
     def _plan(self, tops, settled, filled, now):
-        if now < self.next_plan or self.store.draining:
+        if now < self.next_plan:
             return
         if self.needed > TIGHT*self.store.limit:
-            # Sharp ones take the most and save the least.
-            shown = [w for w in self.assets.values() if w.used == now]
+            # A reduced manual limit can leave an unclaimed duplicate
+            # over budget. Never cancel a join that the plugin owns.
+            shown = [w for w in self.assets.values() if w.used == now
+                     and w.row.asset not in self.store.owned and w.row.asset not in self.store.offered]
             if shown:
                 worst = max(shown, key=lambda w: self._size(w.row.asset)/(len(w.parts)-1))
                 self._refuse(worst.parts.items())
@@ -343,13 +381,25 @@ class Joins:
                     area.pending = True
         for whole in [w for w in self.assets.values() if now-w.used > UNUSED
                       and self.active.get(w.row.key) != w.row.asset]:
+            # A passing edge can come back on every lap. Do not keep
+            # writing exactly the same temporary group under pressure.
+            if self.needed >= ROOM*self.store.limit:
+                self._refuse(whole.parts.items(), smaller=False)
             self._forget(whole)
         space = ROOM*self.store.limit-self.needed
         first = OrderedDict()
-        for key, group in sorted(wanted.items(), key=lambda item: -len(item[1])):
-            space -= sum(self._size(row.asset) for _, row in group)
-            if space > 0:
-                first[key] = group
+        costs = {k: sum(self._size(row.asset) for _, row in group) for k, group in wanted.items()}
+        for key in sorted(wanted, key=lambda k: costs[k]/(len(wanted[k])-1)):
+            cost = costs[key]
+            places = len(wanted[key])-1
+            # Past three quarters full, pay at most a MiB per place.
+            # Keep the trim and replacement margins clear even then.
+            room = space
+            if cost <= MiB*places and cost < .05*self.store.limit:
+                room += (HIGH_WATER-ROOM)*self.store.limit
+            if cost < room and cost <= PER_PLACE*places:
+                first[key] = wanted[key]
+                space -= cost
         with self.condition:
             self.waiting |= bool(first)
             # A join can outlast a plan, or finish between _take and here.
@@ -382,7 +432,7 @@ class Joins:
             if len(keys) < 2 or area in rows or used.intersection(keys) or not fine.issuperset(keys):
                 continue
             items = frozenset((key, rows[key].asset) for key in keys)
-            if items not in have:
+            if items not in have and self.refused.get(items, True):
                 group = [rows[key] for key in keys]
                 if items in self.refused or not fits(group):
                     continue
@@ -396,9 +446,11 @@ class Joins:
         return any(self.active.get(area) in self.assets
                    and self.assets[self.active[area]].parts.get(key) == asset for area in above(key))
 
-    def _refuse(self, assets):
+    def _refuse(self, assets, *, smaller=True):
+        # A failed join can still work in smaller pieces. Rebuilding
+        # an expired group in four pieces would cost just as much again.
         with self.condition:
-            self.refused[frozenset(assets)] = True
+            self.refused[frozenset(assets)] = smaller
             while len(self.refused) > MOST:
                 self.refused.popitem(last=False)
 
@@ -441,9 +493,17 @@ class Joins:
         lit = (folder / LIT_FILE).read_bytes() if rec.lit_hash else b""
         if len(dds)+len(lit) != row.texture:
             raise ValueError("Unexpected texture")
-        return SimpleNamespace(obj=obj, dds=dds, lit=lit, altitude=row.altitude)
+        if (_digest(obj) != rec.obj_hash or _digest(dds) != rec.dds_hash
+                or rec.lit_hash and _digest(lit) != rec.lit_hash):
+            raise ValueError("Join source checksum mismatch")
+        return SimpleNamespace(obj=obj, dds=dds, lit=lit, altitude=row.altitude, triangles=row.triangles)
 
     def _run(self):
+        # Overlap reads and SHA-256 on independent parts. Keep the planner's order.
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="PhotoPart") as readers:
+            self._build(readers)
+
+    def _build(self, readers):
         while not self.closed:
             with self.condition:
                 self.condition.wait_for(lambda: self.asked or self.closed, 1.)
@@ -457,7 +517,8 @@ class Joins:
             try:
                 self._check()
                 cell = Cell.of(area)
-                result = join(cell, [(part, self._files(row)) for part, row in group])
+                parts, rows = zip(*group)
+                result = join(cell, list(zip(parts, readers.map(self._files, rows))), pool=readers)
                 self._check()
                 row = self.store.write(cell, area, min(row.level for _, row in group), result, "joined",
                                        {"joined": [row.asset.hex() for _, row in group]}, self._check)

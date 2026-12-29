@@ -100,7 +100,8 @@ class Rig:
             if check():
                 return
             time.sleep(.014)
-        raise AssertionError((supervisor.status(), self.host.stats, self.seen))
+        age = f"last report {time.monotonic()-self.control.last:.1f} s ago"
+        raise AssertionError((age, supervisor.status(), self.host.stats, self.seen))
 
     def delay(self, seconds):
         until = time.monotonic()+seconds

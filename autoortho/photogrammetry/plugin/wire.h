@@ -6,6 +6,8 @@
 #include <stddef.h>
 
 #define MAX_ROWS 4096
+#define MAX_LOADS 8
+#define MAX_REFERENCES (MAX_ROWS + MAX_LOADS)
 #define MAX_ACTIVE 3500
 #define GRID 15
 #define SAMPLES (GRID * GRID)
@@ -152,7 +154,7 @@ typedef struct {
 } Catalog;
 typedef struct {
     Header head;
-    Reference rows[MAX_ROWS + 8];
+    Reference rows[MAX_REFERENCES];
 } Snapshot;
 
 /* Match protocol.py, including unaligned fields and the file prefixes of
@@ -229,3 +231,4 @@ void io_request(uint64_t seq);
 Catalog *io_take(Catalog *old);
 int io_publish(const Snapshot *state);
 const Row *lookup(const Catalog *table, uint64_t key);
+const Row *covering_row(const Catalog *table, uint64_t key);

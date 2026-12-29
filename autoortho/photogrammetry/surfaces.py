@@ -34,6 +34,7 @@ WALLED, STEEP, ONE_SIDED = .25, .5, .6
 ERROR, AROUND, CLIFF = .4, 86., .5
 DRIFT = 1.5  # Times STAND. The most that a coarse surface can be too high on level ground.
 CLEARANCE = 3.
+HILL_CLEARANCE = 10.  # Metres above the simulator's ground on a coarse hillside.
 MAX_GROUPS = 48
 
 
@@ -136,7 +137,7 @@ def _ground(grid, window):
     return grid
 
 
-def low_sheets(cell, xyz, faces, above, hill, stand, ids, green=None, part=(0., 0., 1.)):
+def low_sheets(cell, xyz, faces, above, hill, stand, ids, green=None, part=(0., 0., 1.), *, rugged=False):
     """Coarse faces that are the ground itself, or too low to be more than a blur on it.
 
     Take the lowest surfaces nearby as the ground, whatever their height above
@@ -145,7 +146,8 @@ def low_sheets(cell, xyz, faces, above, hill, stand, ids, green=None, part=(0., 
     hillside() and ids from positions() of the vertices. green tells which of
     some faces are plants. On a hill they are the forest, which is already in
     the imagery. A quarter can have coarse faces where the source has no finer
-    ones. part is its place in the area that hill covers.
+    ones. part is its place in the area that hill covers. Only a wholly
+    coarse, dry area with sustained relief counts as rugged.
     """
     size = 64
     place = xyz[faces][..., (0, 2)]/cell.size+.5
@@ -189,22 +191,88 @@ def low_sheets(cell, xyz, faces, above, hill, stand, ids, green=None, part=(0., 
         # Opposite slopes cancel at a crest. The local relief can still be
         # much too high for the level-ground cap. Remove only whole, sloping
         # forest patches, never part of a building that crosses the crest.
-        crest = np.flatnonzero(ridge & ~low)
-        if green is not None and len(crest):
+        if green is not None and (ridge & ~low).any():
+            # A crest can extend into a neighbouring level square. Judge the
+            # whole patch, including its lower contacts, without cutting it up.
+            plateau = level if rugged else ridge
+            crest = np.flatnonzero(plateau & ~low)
             corners = ids[faces[crest]]
             group = _connected(corners)
             attached = np.zeros(len(ids), bool)
-            attached[ids[faces[~low & ~ridge]]] = True
+            attached[ids[faces[~low & ~plateau]]] = True
             wall = _built(xyz, faces[crest], ids, stand[crest])
-            keep = attached[corners].any(axis=1) | wall
             tri = xyz[faces[crest]]
             normal = _normals(tri)
-            slope = ((np.ptp(tri[..., 1], axis=1) >= stand[crest])
-                     & (np.abs(normal[:, 1]) > STEEP*np.linalg.norm(normal, axis=1)))
-            forest = np.bincount(group, green(crest)) > .5*np.bincount(group)
-            omit = forest & (np.bincount(group, keep) == 0) & (np.bincount(group, slope) > 0)
+            area, up = np.linalg.norm(normal, axis=1), np.abs(normal[:, 1])
+            slope = (np.ptp(tri[..., 1], axis=1) >= stand[crest]) & (up > STEEP*area)
+            count = np.bincount(group)
+            plants = np.bincount(group, green(crest))
+            forest = ((plants > count*.5) & (np.bincount(group, wall | ~ridge[crest]) == 0)
+                      & (np.bincount(group, slope) > 0))
+            if rugged:
+                # Cut ends can look like walls. Only override them for continuous
+                # sloping canopy, mostly on the ridge and high above the terrain.
+                high = height[crest].min(axis=1) > HILL_CLEARANCE
+                forest |= ((plants == count) & (np.bincount(group, ridge[crest]) > count*.5)
+                           & (np.bincount(group, high) > count*.5)
+                           & (np.bincount(group, slope & (up < .95*area)) > 0))
+            omit = forest & (np.bincount(group, attached[corners].any(axis=1)) == 0)
             low[crest[omit[group]]] = True
     return low
+
+
+def hillside_town(cell, xyz, faces, ids, above, height, colours, lower, crossing=None, keep=None):
+    """Seat dense low houses whose walls have disappeared at level 16.
+
+    height is the relief after removing the slow drift of the ground fit.
+    At the water's edge keep carries the usual shore and bridge decisions.
+    """
+    tri = xyz[faces]
+    normals = _normals(tri)
+    area = np.abs(normals[:, 1])*.5
+    total = area.sum()
+    # A bare ridge can be grey too. Require repeated short rises across
+    # the slope and light, near-neutral, varied texture over much of it.
+    span = np.ptp(tri[..., (0, 2)], axis=1).max(axis=1)
+    rise = np.ptp(height[faces], axis=1)
+    rough = (span < 60.) & (rise >= 3.) & (rise < 15.) & (rise > .15*span)
+    if total < .6*np.prod(cell.size) or area[rough].sum() < .06*total:
+        return None
+    green, town = colours()
+    if area[green].sum() > .1*total or area[town].sum() < .45*total:
+        return None
+
+    # Keep a whole fan of faces around each high point. Never let a
+    # vertical seam, open edge, tree or water crossing be that high point.
+    fixed = np.ones(len(ids), bool)
+    fixed[ids[faces[area > 1.]]] = False
+    if crossing is not None:
+        saved = np.zeros(len(ids), bool)
+        saved[ids[faces[keep]]] = True
+        green |= crossing | saved[ids[faces]].any(axis=1)
+    fixed[ids[faces[green]]] = True
+    fixed[_foot(ids, faces, above, np.inf)] = True
+    height = lower(cell, xyz, height, fixed[ids])
+    add = (height > 0.)[faces].any(axis=1)
+    if not add.any():
+        return None
+    # Reject a torn or unsupported roof as a whole. Roofs touching only
+    # at ground level are independent.
+    selected = faces[add]
+    moved = tri[add]
+    moved[:, :, 1] += (height-above)[selected]
+    bad = _distorted(normals[add], _normals(moved))
+    high = (height > 0.)[selected]
+    corners = np.where(high, ids[selected], -1)
+    group = _connected(np.where(high, corners, corners.max(axis=1, keepdims=True)))
+    sound = (np.bincount(group, bad) == 0) & (np.bincount(group, ~high.all(axis=1)) > 0)
+    add[add] = sound[group]
+    if not add.any():
+        return None
+    vertices = faces[add].ravel()
+    xyz[vertices, 1] += height[vertices]-above[vertices]
+    above[vertices] = height[vertices]
+    return add
 
 
 def quay_feet(faces, ids, above, keep, wall):
@@ -392,17 +460,39 @@ def _shell(corners, offsets, normals):
     return all(edges.get((b, a)) == n for (a, b), n in edges.items())
 
 
-def _unsupported(cell, xyz, triangles, ids, above, nearby, *, water=False):
+def _hanging(cell, hill, points, lo, hi, shared):
+    """An upright remnant on a steep hillside, possibly at a cell corner."""
+    # Keep long spans, even where only the side of a viaduct survives.
+    span = max(hi[0]-lo[0], hi[2]-lo[2])
+    if span >= min(.5*min(cell.size), 5*(hi[1]-lo[1])):
+        return False
+    slopes, error = hill
+    at = points.mean(axis=1)[:, (0, 2)]/cell.size+.5
+    u, v = np.clip(np.rint(at*(len(slopes)-1)).astype(int), 0, len(slopes)-1).T
+    # Where buildings stand, a panel at the margin may continue into the
+    # next cell. Require at least 50 m of local relief there.
+    if (slopes[v, u] < 1.).any() or (shared and (error[v, u] < 50.*ERROR).any()):
+        return False
+    # A flat deck can have many more triangles in its sides than in its top.
+    normal = _normals(points)
+    area = np.abs(normal[:, 1])
+    flat = area > .95*np.linalg.norm(normal, axis=1)
+    return not flat.any() or 2*area[flat].sum() < area.sum()
+
+
+def _unsupported(cell, xyz, triangles, ids, above, nearby, *, water=False, hill=None):
     """Find small airborne wall panels without a possible neighbouring support.
 
-    Exclude roofs, large structures, the shared cell margin and components
-    with a path down to 5 m AGL. On dry land a single small triangle with
-    its exact reverse can also float at any tilt. Small closed shells
-    require a clear footprint down to grade. A nearby face box suffices
-    to keep an ambiguous panel, including T-junctions in quantized meshes.
+    Keep roofs, large structures and paths down to 5 m AGL. At a shared
+    margin consider only coarse hillside remnants clear to grade by over
+    10 m. On dry land a small triangle with its exact reverse can also
+    float at any tilt. Small closed shells require a clear footprint down
+    to grade. Keep an ambiguous panel near any other face box, including
+    T-junctions in quantized meshes.
     """
     high = (above[triangles] > 5.).all(axis=1)
-    if not high.any() or high.all():
+    all_high = high.all()
+    if not high.any() or (hill is None and all_high):
         return ()
     corners = ids[triangles[high]]
     roots = np.arange(len(ids), dtype=np.int32)
@@ -440,7 +530,13 @@ def _unsupported(cell, xyz, triangles, ids, above, nearby, *, water=False):
         points = xyz[triangles[idx]]
         lo, hi = points.min(axis=(0, 1)), points.max(axis=(0, 1))
         extent = (hi-lo).max()
-        if extent > 32 or (np.maximum(abs(lo), abs(hi))[[0, 2]] >= margin).any():
+        edge = (np.maximum(abs(lo), abs(hi))[[0, 2]] >= margin).any()
+        if (hill is not None and above[triangles[idx]].min() > HILL_CLEARANCE
+                and _hanging(cell, hill, points, lo, hi, edge and not all_high)
+                and not nearby(idx, lo, hi, CLEARANCE, horizontal=True)):
+            rejected.extend(idx)
+            continue
+        if all_high or extent > 32 or edge:
             continue
         a, b, c = points.transpose(1, 0, 2)
         normal = np.cross(b-a, c-a)
@@ -528,11 +624,12 @@ def _settle(xyz, faces, ids, above, lower):
         before, exported = before[keep], exported[keep]
 
 
-def repair(cell, xyz, faces, above, *, water=False, ids=None, floor=GROUND, crossing=None):
+def repair(cell, xyz, faces, above, *, water=False, ids=None, floor=GROUND, crossing=None, hill=None):
     """Return excluded face indices and move only exposed land footings to grade.
 
     floor is the height up to which a surface counts as ground, for all
-    vertices or for each of them.
+    vertices or for each of them. Pass hill only for wholly coarse, dry
+    areas with substantial relief.
 
     Receives a private, fitted vertex buffer. The decoded source and all
     retained parent revisions remain immutable. No extra triangles or texture.
@@ -542,7 +639,7 @@ def repair(cell, xyz, faces, above, *, water=False, ids=None, floor=GROUND, cros
     if ids is None:
         ids = positions(xyz)
     nearby = _support(xyz, faces)
-    rejected = _unsupported(cell, xyz, faces, ids, above, nearby, water=water)
+    rejected = _unsupported(cell, xyz, faces, ids, above, nearby, water=water, hill=hill)
     if not water:
         scraps = _scraps(cell, xyz, faces, ids, above, nearby)
         if scraps:

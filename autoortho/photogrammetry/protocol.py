@@ -30,7 +30,8 @@ REFRESH = struct.Struct("<4s16sQIII2d")
 REPLACEMENT = struct.Struct("<Q16s")
 MAX_REPLACEMENTS = 48
 GRANT = struct.Struct("<4s16sQIQIIII")
-MAX_LOADS, MAX_GRANT = 8, 16 << 20  # Same as plugin.c
+MAX_LOADS, MAX_GRANT = 8, 16 << 20
+MAX_REFERENCES = MAX_ROWS + MAX_LOADS  # Snapshot in plugin/wire.h
 MAX_GRIDS = 12
 PROBE = struct.Struct("<4s16sII" + "Q4d"*MAX_GRIDS)
 GRID = 15
@@ -48,6 +49,7 @@ class Row:
     texture: int
     geometry: int  # Bytes on the graphics card, see drawn(). The text file is twice as large.
     triangles: int
+    town_faces: int = field(default=0, compare=False)  # Scheduling hint in the manifest only.
     MOST: ClassVar = 4 << 20, 48 << 20, 240_000  # Texture and geometry in bytes, triangles
 
     @property
@@ -214,7 +216,7 @@ class State:
             data = f.read(MAX_BYTES + 1)
         magic, session, seq, epoch, revision, count, crc = HEADER.unpack_from(data)
         body = memoryview(data)[HEADER.size:]
-        if (magic != b"APS1" or token != session or count > MAX_ROWS + 8 or not revision
+        if (magic != b"APS1" or token != session or count > MAX_REFERENCES or not revision
                 or len(body) != count * STATE.size or zlib.crc32(body) != crc):
             raise ValueError("Invalid plugin state")
         tables = {ACTIVE: {}, PENDING: {}, FAILED: {}, WARMING: {}}

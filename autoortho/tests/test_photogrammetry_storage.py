@@ -265,6 +265,24 @@ def test_incomplete_folder_without_an_identifiable_manifest_is_left_alone(tmp_pa
         assert s.verify(tile(s).asset)
 
 
+def test_occupied_asset_after_restart_is_not_a_full_drive(tmp_path):
+    with Store(tmp_path, 64 << 20, free_space=0) as s:
+        s.reconcile(state(0))
+        row = tile(s)
+        s.release(row.asset)
+        manifest = s.folder(row.asset) / "manifest.json"
+        manifest.write_bytes(b"{}")
+    with Store(tmp_path, 64 << 20, free_space=0) as s:
+        s.reconcile(state(0))
+        s.trim(all_unused=True)
+        assert row.asset not in s.records
+        with pytest.raises(FileExistsError, match=manifest.parent.name):
+            tile(s)
+        assert manifest.read_bytes() == b"{}"
+        assert not s.reserved and not s.draining and not s._publishing
+        assert s.verify(tile(s, key=2).asset)
+
+
 def test_foreign_files_left_alone(tmp_path):
     folder = tmp_path / "Output/AutoOrthoPhoto"
     folder.mkdir(parents=True)
@@ -413,3 +431,109 @@ def test_restored_elevation_and_deep_revision_match_published_metadata(tmp_path)
         assert saved.source_epoch == 33 and saved.lift == profile
         assert saved.version == CONVERSION_VERSION and saved.displayed_level == 22
         assert restored.verify(row.asset)
+
+
+def test_a_write_can_use_the_space_reclaimed_by_one_bounded_pass(tmp_path):
+    with Store(tmp_path, 32 << 20, free_space=0) as s:
+        s.reconcile(state(0))
+        live = tile(s, 1, mesh(bytes(12 << 20)))
+        s.offer(1, [live])
+        s.reconcile(state(1, [live]))
+        s.release(live.asset)
+        for i in range(2, 42):
+            s.release(tile(s, i).asset)
+        s.limit = int(s.used/.951)
+        # The first 24 old files free less than five percent of the
+        # workspace. The next model still fits while collection continues.
+        s.reserve(4096)
+        assert s.trimmed == 24 and s.draining
+        assert s.used+s.reserved < .95*s.limit and s.verify(live.asset)
+        s.release_space(4096)
+
+
+def test_reclamation_begins_before_a_burst_can_reach_the_write_ceiling(tmp_path):
+    with Store(tmp_path, 32 << 20, free_space=0) as s:
+        s.reconcile(state(0))
+        for i in range(5):
+            s.release(tile(s, i, mesh(bytes(1 << 20))).asset)
+        s.limit = int(s.used/.91)
+        s.trim()
+        assert s.trimmed and s.used <= .8*s.limit
+
+
+def test_a_pinned_city_at_ninety_percent_can_still_stage_its_replacement(tmp_path):
+    with Store(tmp_path, 32 << 20, free_space=0) as s:
+        s.reconcile(state(0))
+        live = tile(s, 1, mesh(bytes(9 << 20)))
+        old = tile(s, 2, mesh(bytes(1 << 20)))
+        s.release(old.asset)
+        s.offer(1, [live])
+        s.reconcile(state(1, [live]))
+        s.release(live.asset)
+        # At the high water mark trim every free file, leaving just below
+        # 90 percent pinned. The 80 percent target can never be reached.
+        s.limit = int((s.used-s.records[old.asset].size)/.899)
+        s.trim()
+        assert set(s.records) == {live.asset}
+        successor = tile(s, 1, mesh(bytes(64 << 10)))
+        s.offer(2, [successor])
+        s.release(successor.asset)
+        s.trim()
+        assert s.verify(live.asset) and s.verify(successor.asset)
+        s.reconcile(state(2, [successor]))
+        s.trim(all_unused=True)
+        assert set(s.records) == {successor.asset}
+
+
+def test_an_exchange_alone_can_use_the_last_reservation(tmp_path):
+    with Store(tmp_path, 32 << 20, free_space=0) as s:
+        s.reconcile(state(0))
+        live = tile(s, 1, mesh(bytes(10 << 20)))
+        s.offer(1, [live])
+        s.release(live.asset)
+        s.reconcile(state(1, [live]))
+        s.limit = int(s.used/.949)
+        s.exchanges = {(1, 16)}
+        s.reserve(96 << 10)  # The builder's check, before the publication.
+        s.release_space(96 << 10)
+        with pytest.raises(Full):
+            tile(s, 2, mesh(bytes(96 << 10)))
+        next_row = tile(s, 1, mesh(bytes(96 << 10)))
+        assert s.used <= s.limit and s.verify(next_row.asset) and s.verify(live.asset)
+        with pytest.raises(Full):
+            tile(s, 1, mesh(bytes(2 << 20)))
+
+
+def test_only_a_complete_ownership_report_can_release_earlier_offers(tmp_path):
+    """A dropped failure notice cannot evict a model the plugin can still use."""
+    from autoortho.photogrammetry import protocol as wire
+    import zlib
+
+    token = bytes(16)
+    with Store(tmp_path, 64 << 20, free_space=0) as store:
+        store.reconcile(state(0))
+        rows = [tile(store, k, mesh(bytes([k]))) for k in range(1, 6)]
+        store.offer(1, rows)
+        for r in rows:
+            store.release(r.asset)
+        store.offer(2, [rows[-1]])  # Failed callback, still eligible for retry.
+        path = tmp_path/"state.bin"
+        statuses = wire.ACTIVE, wire.WAITING, wire.WARMING, wire.PENDING
+        keys = (1, 2, 1, 3)
+        body = b"".join(wire.STATE.pack(k, r.asset, s) for k, r, s in zip(keys, rows, statuses))
+        packet = wire.HEADER.pack(b"APS1", token, 2, 1, 3, 4, zlib.crc32(body))+body
+        path.write_bytes(packet[:-1])
+        with pytest.raises(ValueError):
+            wire.State.read(path, token)
+        assert store.pins() == {r.asset for r in rows}
+        path.write_bytes(packet)
+        report = wire.State.read(path, token)
+        assert not report.failed and report.waiting == {2}
+        assert report.pinned == {r.asset for r in rows[:-1]}
+        store.reconcile(report)
+        store.trim(all_unused=True)
+        assert set(store.records) == {r.asset for r in rows}
+        store.offer(3, [])
+        store.reconcile(state(3))
+        store.trim(all_unused=True)
+        assert not store.records

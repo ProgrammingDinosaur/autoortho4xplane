@@ -1,9 +1,10 @@
-"""One bounded libcurl connection shared by the admitted mesh streams."""
+"""One bounded libcurl multi handle for the admitted mesh streams."""
+import os
 import time
 
 from curl_cffi import Curl, CurlError, CurlInfo, CurlMOpt, CurlOpt, CurlHttpVersion, ffi, lib
 
-from .coordination import CHUNK, FAST_FEED, MAX_STREAMS
+from .coordination import CHUNK, FAST_FEED, MAX_CONNECTIONS, MAX_STREAMS
 
 
 READ_TIMEOUT = 2.5
@@ -30,6 +31,9 @@ class CurlLane:
 
     def __init__(self):
         self.connections = 0
+        setting = os.environ.get("AO_PHOTO_CONNECTIONS")  # Comparison flight only.
+        limit = int(setting) if setting in ("1", "2", "3") else MAX_CONNECTIONS
+        self.capacity = limit * MAX_STREAMS
         self.easy = Curl()
         self.pool = [self.easy]
         self.slots = {}  # Of the handles that are ready for another request like their last one.
@@ -38,8 +42,8 @@ class CurlLane:
             self.easy.close()
             raise CurlError("Cannot initialize the mesh transfer lane")
         self.multi = ffi.gc(multi, lib.curl_multi_cleanup)
-        for option, value in ((CurlMOpt.MAX_HOST_CONNECTIONS, 1),
-                              (CurlMOpt.MAX_TOTAL_CONNECTIONS, 1),
+        for option, value in ((CurlMOpt.MAX_HOST_CONNECTIONS, limit),
+                              (CurlMOpt.MAX_TOTAL_CONNECTIONS, limit),
                               (CurlMOpt.MAX_CONCURRENT_STREAMS, MAX_STREAMS)):
             # curl_cffi exposes libcurl's variadic long as a void* slot.
             # Pass the number itself. A pointer to a long sets the address.
@@ -102,7 +106,7 @@ class CurlLane:
         and end the group early. It is asked again whenever a stream is free,
         also after it had nothing. Never more than the given streams are open.
         """
-        if self.multi is None or not 1 <= streams <= MAX_STREAMS:
+        if self.multi is None or not 1 <= streams <= self.capacity:
             raise CurlError("Invalid mesh lane or stream count")
         active, idle = {}, list(reversed(self.pool))
         queue = iter(requests)
@@ -159,6 +163,7 @@ class CurlLane:
         self.connections += curl.getinfo(CurlInfo.NUM_CONNECTS)
 
     def _drive(self, active, feed=lambda: False, done=lambda curl, good: None):
+        failure = None
         while active:
             code = lib.curl_multi_perform(self.multi, self.running)
             if code not in (0, -1):
@@ -174,33 +179,47 @@ class CurlLane:
                 if error is not None:
                     raise error
                 if result:
-                    raise CurlError("Mesh request failed", result)
+                    # A lost socket need not discard successful streams on
+                    # another one. Drain the current round before reporting
+                    # the failure. A veto from a callback still wins at once.
+                    failure = CurlError("Mesh request failed", result)
+                    continue
                 complete = getattr(response, "complete", None)
                 if complete:
                     complete()
-            if feed():
-                continue
-            if not active:
-                return
-            if not self.running[0]:
-                raise CurlError("Missing mesh completion")
-            timeout = POLL_MS
+            # A stopped callback can precede its DONE message. Observe
+            # every such veto before admitting any more requests.
             for curl, response in active.values():
-                # A write or header callback can abort while HTTP/2 still
-                # has siblings to drive. libcurl may not queue its DONE until
-                # the next perform. The callback stopped its timer on entry.
                 if response.stamp is None:
                     error = curl._get_callback_exception()
                     if error is not None:
                         raise error
                     response.check_status()
                     raise CurlError("Mesh callback stopped without a completion")
-                response.check_cancelled()
+            if failure is None and feed():
+                continue
+            if not active:
+                if failure is not None:
+                    raise failure
+                return
+            if not self.running[0]:
+                raise CurlError("Missing mesh completion")
+            timeout = POLL_MS
+            # A wave shares both the cancellation signal and the clock
+            # that excludes waits for local credit. Deadlines are per stream.
+            first = next(iter(active.values()))[1]
+            wave = getattr(first, "wave", None)
+            now = time.perf_counter() - (wave.blocked if wave else 0.)
+            for curl, response in active.values():
+                if response is first or wave is None:
+                    response.check_cancelled()
                 # Before the headers, connection setup only extends the
                 # deadline. Query curl once it could affect this poll. Doing
                 # it for every young stream gives up the GIL on each call.
-                left = READ_TIMEOUT - (time.perf_counter() - response.stamp)
-                if not response.reading and (not FAST_FEED or left <= POLL_MS / 1000):
+                left = READ_TIMEOUT - (now - response.stamp)
+                if FAST_FEED and left > POLL_MS / 1000:
+                    continue
+                if not response.reading:
                     elapsed = curl.getinfo(CurlInfo.PRETRANSFER_TIME)
                     if not elapsed:
                         continue

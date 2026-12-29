@@ -28,6 +28,10 @@ MARKER = ".autoortho-photo"
 FILES = ("mesh.obj", "texture.dds", "manifest.json")
 LIT_FILES = (*FILES, LIT_FILE)
 DISK_FLOOR = 2 << 30
+# Trim in small batches before writers hit the ceiling. A replacement
+# can use the last five percent until the plugin releases its predecessor.
+HIGH_WATER = .90
+WRITE_LIMIT = .95
 CONTROL = 2 * MiB
 ASSET_ID = re.compile(r"pg-([0-9a-f]{32})")
 TEMP_ID = re.compile(r"\.work-([0-9a-f]{32})")
@@ -269,6 +273,7 @@ class Store:
         self.cache_reserved = 0  # Planned writes to a persistent store on this volume.
         self.cancel_save = threading.Event()
         self.kept = frozenset()  # Models that joined ones stand for.
+        self.exchanges = frozenset()  # (key, level) of space-saving replacements
         self.owned = set()
         self.offered = {}
         self.reconciled = False
@@ -429,7 +434,7 @@ class Store:
         with self._lock:
             if not self.reconciled:
                 return
-            if self.used+self.reserved+required >= self.limit*.95:
+            if self.used+self.reserved+required >= self.limit*HIGH_WATER:
                 self.draining = True
             if not all_unused and not self.draining and not self.retired and not self._trash:
                 return
@@ -471,21 +476,26 @@ class Store:
                 self.retired.discard(key)
                 self.records.pop(key)
         with self._lock:
-            if self.used+self.reserved+required <= self.limit*.8 or not self.records:
+            if (self.used+self.reserved+required <= self.limit*.8 or not self.records
+                    or count < maximum and self.used+self.reserved+required < self.limit*HIGH_WATER):
                 self.draining = False
 
-    def reserve(self, amount, *, allow_trim=True):
+    def reserve(self, amount, *, allow_trim=True, exchange=None):
         if amount <= 0:
             raise ValueError("Invalid workspace reservation")
         # Old models from the last flight can wait for the maintenance pass.
         # A new model only deletes some of them when it needs their space.
-        if allow_trim and (self.draining or self.used+self.reserved+amount >= self.limit*.95):
+        if allow_trim and (self.draining or self.used+self.reserved+amount >= self.limit*HIGH_WATER):
             self.trim(amount)
         free = shutil.disk_usage(self.root).free
         with self._lock:
-            if not allow_trim and (self.draining or self.used+self.reserved+amount >= self.limit*.95):
+            if not allow_trim and (self.draining or self.used+self.reserved+amount >= self.limit*HIGH_WATER):
                 raise Full("No spare space for optional detail")
-            ceiling = self.limit*.9 if self.draining else self.limit
+            # The builder preflights up to 52 MiB before it has a file
+            # to identify. Actual writes and restores always pass a bool.
+            if exchange is None:
+                exchange = bool(self.exchanges)
+            ceiling = self.limit if exchange else self.limit*WRITE_LIMIT
             if not self.reconciled or self.used+self.reserved+amount > ceiling:
                 raise Full("Storage ceiling or active simulator references")
             if free < self.free_space+self.reserved+self.cache_reserved+amount:
@@ -506,7 +516,7 @@ class Store:
         def disk():
             return sum(_size(p.stat().st_size) for p in self.index.iterdir())
         before = disk()
-        self.reserve(32 * MiB)
+        self.reserve(32 * MiB, exchange=False)
         try:
             yield self.index
         finally:
@@ -525,6 +535,8 @@ class Store:
             raise ValueError("Unexpected night texture size")
         fields = dict(key=key, lat=cell.lat, lon=cell.lon, altitude=result.altitude, level=level,
                       texture=len(result.dds)+len(lit), geometry=len(result.obj), triangles=result.triangles)
+        if getattr(result, "town_faces", 0):
+            fields["town_faces"] = result.town_faces
         info = {"version": VERSION, "row": fields, "context": context, "inputs": details,
                 "obj": _digest(result.obj), "dds": _digest(result.dds)}
         if lit:
@@ -549,7 +561,7 @@ class Store:
                 return self._reuse(row, manifest, check)
             size = BLOCK + sum(_size(n) for n in lengths.values())
             try:
-                self.reserve(size)
+                self.reserve(size, exchange=kind is Row and (key, level) in self.exchanges)
             except Full:
                 if not lit or kind is WholeRow:
                     raise
@@ -559,6 +571,11 @@ class Store:
                 return self.write(cell, key, level, plain_day, context, details, check)
             return self._stage(row, info, size, lengths, ((name, pieces(data)) for name, data in files), check)
 
+    @staticmethod
+    def _check_destination(dest):
+        if os.path.lexists(dest):
+            raise FileExistsError(f"Unrecognized model at {dest.name}. Back up that folder before moving it aside.")
+
     @contextmanager
     def _publication(self, asset):
         with self._lock:
@@ -566,6 +583,8 @@ class Store:
                 raise WorkspaceBusy("Another publication is in progress")
             self._publishing.add(asset)
         try:
+            if asset not in self.records:
+                self._check_destination(self.folder(asset))
             yield
         finally:
             with self._lock:
@@ -622,7 +641,7 @@ class Store:
             lengths = dict(zip((FILES[0], FILES[1], LIT_FILE), meta.sizes))
             lengths[FILES[2]] = len(meta.manifest)
             size = BLOCK + sum(_size(n) for n in lengths.values())
-            self.reserve(size)
+            self.reserve(size, exchange=(row.key, row.level) in self.exchanges)
             return self._stage(row, meta.info, size, lengths, contents, check), False
 
     def _stage(self, row, info, size, lengths, contents, check):
@@ -665,8 +684,7 @@ class Store:
             with self._lock:
                 if not self.reconciled or self.used + self.reserved > self.limit:
                     raise Full("Workspace constraints changed")
-                if os.path.lexists(dest):
-                    raise Full("Occupied simulator asset path")
+                self._check_destination(dest)
                 staging.rename(dest)
                 staged = False
                 self.records[asset] = rec

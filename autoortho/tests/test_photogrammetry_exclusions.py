@@ -772,13 +772,13 @@ def test_supervisor_only_registers_when_the_matching_plugin_and_setting_are_read
         assert instance.building_focus is None and instance.layer.active
         assert target(xp).read_bytes().count(b"sim/exclude_fac") > 1
     finally:
-        instance.sock.close()
+        instance.stop()
     cfg.photogrammetry = Options(enabled=True, auto_buildings=False)
     instance = supervisor.prepare(mount)
     try:
         assert instance.layer is None and ini(xp).read_bytes() == INI and not managed(xp).exists()
     finally:
-        instance.sock.close()
+        instance.stop()
     pack.arm(xp, True)
     install.change(xp, remove=True)
     assert not managed(xp).exists() and ini(xp).read_bytes() == INI

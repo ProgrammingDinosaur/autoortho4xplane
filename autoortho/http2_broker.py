@@ -219,7 +219,7 @@ MAX_PENDING_LIMIT = 4096
 # and may draw on the reserved slice of `max_pending`. getortho uses
 # PRIORITY_LIVE=0..~20 for live mipmaps and >=100 for prefetch/healing.
 DEFAULT_LIVE_PRIORITY_THRESHOLD = 100
-MAX_MESH_CREDIT = 8 * 1024 * 1024  # Largest single grant for 3D scenery. See photogrammetry/coordination.py.
+MAX_MESH_CREDIT = 24 << 20  # Largest single grant for 3D scenery. See photogrammetry/coordination.py.
 # Fraction of `max_pending` that only live requests may occupy.
 DEFAULT_RESERVED_LIVE_FRACTION = 0.25
 # Extra wall time granted on top of the per-request timeout before the client

@@ -3,6 +3,8 @@ from contextlib import suppress
 from dataclasses import replace
 import itertools
 import os
+from pathlib import Path
+import shutil
 import socket
 import subprocess
 from statistics import quantiles
@@ -78,7 +80,13 @@ class Peer:
         data = wire.catalog(self.token, self.seq, self.last.epoch, mode, rows)
         if corrupt:
             data = data[:-1] + bytes([data[-1] ^ 1])
-        wire.atomic(self.host.base / "catalog.bin", data)
+        for attempt in range(20):
+            try:
+                return wire.atomic(self.host.base / "catalog.bin", data)
+            except PermissionError:  # The plugin is reading the last one.
+                if attempt == 19:
+                    raise
+                time.sleep(.01)
 
 
 def row(idx, generation, lat=40.7484):
@@ -131,6 +139,23 @@ def test_start_signal_follows_the_endpoint_without_flight_callbacks(tmp_path):
         finally:
             peer.sock.close()
     assert not second.exists()
+
+
+def test_plugin_reload_keeps_view_numbers_increasing_on_a_reused_port(tmp_path):
+    views = []
+    for i in range(2):
+        with Host(tmp_path/str(i)) as h:
+            p = Peer(h)
+            try:
+                p.until(lambda: p.last and p.last.moving)
+                if not i:
+                    p.wait(.55)
+                views.append(p.last)
+            finally:
+                p.sock.close()
+    # The same loopback address has to clear both worker checks.
+    assert views[1].epoch != views[0].epoch
+    assert views[1].seq > views[0].seq
 
 
 def test_protect_the_view_without_retiring_objects(tmp_path):
@@ -228,6 +253,36 @@ def _complete_view(tmp_path):
         assert h.stub.fake_watchers() == 0
 
 
+def test_bad_catalog_lengths_do_not_displace_owners_or_block_a_repair(tmp_path):
+    with Host(tmp_path) as h:
+        p = Peer(h)
+        try:
+            p.until(lambda: p.last and p.last.moving)
+            p.publish([row(1, 1)])
+            p.until(lambda: h.stats["pending"])
+            h.finish()
+            p.until(lambda: h.stats["shown"] == 1)
+            p.seq += 1
+            path = h.base/"catalog.bin"
+            data = wire.catalog(p.token, p.seq, p.last.epoch, wire.SHOW, [row(2, 1)])
+            head = wire.HEADER.unpack_from(data)
+            for bad in (data[:1], data[:-1], data + bytes(wire.ROW.size*wire.MAX_ROWS),
+                        *(wire.HEADER.pack(*head[:-2], n, head[-1])+data[wire.HEADER.size:]
+                          for n in (0, 2, wire.MAX_ROWS+1, 0xffffffff))):
+                wire.atomic(path, bad)
+                p.wait(.32)
+                assert h.stats["loads"] == h.stats["shown"] == 1
+                assert not h.stats["drops"] and p.last.applied == p.seq-1
+            # Even the same sequence must recover when the file is complete.
+            wire.atomic(path, data)
+            p.until(lambda: h.stats["pending"])
+            h.finish()
+            p.until(lambda: p.last.applied == p.seq and h.stats["shown"] == 1)
+            assert h.stats["loads"] == 2 and h.stats["drops"] == 1
+        finally:
+            p.sock.close()
+
+
 def test_instance_lifetime(tmp_path):
     with Host(tmp_path / "Scenery with spaces é") as h:
         p = Peer(h)
@@ -250,7 +305,7 @@ def test_instance_lifetime(tmp_path):
         assert h.path == f"Output/AutoOrthoPhoto/tiles/pg-{row(1, 1).asset.hex()}/mesh.obj"
         h.finish()
         p.tick()
-        assert h.stats["instances"] == h.stats["credits"] == 1
+        assert h.stats["instances"] == 1 and not h.stats["credits"]  # No text over the view.
         p.publish([row(1, 2)])
         p.until(lambda: h.stats["pending"])
         h.finish(0)
@@ -480,6 +535,126 @@ def test_full_slots_cannot_strand_partial_splits_or_merges(tmp_path):
             show(second + fixed)
             show(first + fixed, swapping=True)
             assert h.stats["shown"] == h.stats["instances"] == wire.MAX_ACTIVE
+        finally:
+            p.sock.close()
+
+
+@pytest.mark.parametrize("conflict", ["retained", "parent_first", "parent_last"])
+def test_exchange_waits_for_a_non_overlapping_catalog(tmp_path, conflict):
+    """Do not uncover three siblings or one missing quarter while a join changes."""
+    area = Cell.at(40.7484, -73.9857).parent(15)
+    cells = [Cell(area.row*2+i, area.col*2+j) for i in range(2) for j in range(2)]
+    parts = [replace(row(c.ident, 1), lat=c.lat, lon=c.lon, level=18) for c in cells]
+    block = wire.WholeRow(area.ident, bytes([7]*16), area.lat, area.lon, 15, 18, 1024, 1000, 100)
+    quarters = [replace(row(k, 1), level=19) for k in below(parts[0].key)]
+    if conflict == "retained":
+        # A new join would cover the fourth cell which still has its own row.
+        before, mixed, after = parts, [block, parts[-1]], [block]
+    else:
+        # A split of a join includes a full cell alongside three of its quarters.
+        before = [block]
+        mixed = parts + quarters[:3] if conflict == "parent_first" else quarters[:3] + parts
+        after = quarters + parts[1:]
+
+    with Host(tmp_path) as h:
+        p = Peer(h)
+        p.allow = wire.MAX_LOADS
+        try:
+            p.until(lambda: p.last and p.last.moving)
+
+            def poll():
+                while h.stats["pending"]:
+                    h.finish()
+                return wire.State.read(h.base/"state.bin", p.token)
+
+            def complete(rows):
+                s = poll()
+                return (s.applied == p.seq and not s.waiting and not s.pending
+                        and s.active == {r.key: r.asset for r in rows})
+
+            p.publish(before)
+            p.until(lambda: complete(before))
+            p.publish(mixed)
+
+            def loaded():
+                state = poll()
+                return state.applied == p.seq and all(state.active.get(r.key) == r.asset for r in mixed)
+            p.until(loaded)
+            # The wait must last beyond the half-second below ground.
+            p.wait(.8)
+            state = poll()
+            # A block opens into its complete parts. The three quarters stay beneath one of them.
+            now = before if len(before) > 1 else parts
+            assert all(state.displayed(r.key, r.asset) for r in now)
+            assert h.stats["shown"] == len(now)
+            p.publish(after)
+
+            def exchanged():
+                assert h.stats["shown"] in {len(now), len(after)}
+                return complete(after)
+            p.until(exchanged)
+            assert h.stats["shown"] == h.stats["instances"] == len(after)
+        finally:
+            p.sock.close()
+
+
+def test_permanent_overlap_settles_on_the_whole_area(tmp_path):
+    """A continuing series of mixed catalogs must not restart the wait."""
+    parent = row(Cell.at(40.7484, -73.9857).ident, 1)
+    children = [replace(row(k, 1), level=18) for k in below(parent.key)]
+    with Host(tmp_path) as h:
+        p = Peer(h)
+        p.allow = wire.MAX_LOADS
+        try:
+            def settled(rows):
+                while h.stats["pending"]:
+                    h.finish()
+                s = wire.State.read(h.base/"state.bin", p.token)
+                return (s.applied == p.seq and not s.waiting and not s.pending
+                        and s.active == {r.key: r.asset for r in rows})
+
+            p.until(lambda: p.last and p.last.moving)
+            p.publish(children)
+            p.until(lambda: settled(children))
+            for _ in range(12):
+                p.publish([children[-1], parent])
+                p.wait(.25)
+                while h.stats["pending"]:
+                    h.finish()
+            # The part that is still listed waits again, beneath the whole.
+            p.until(lambda: h.stats["shown"] == 1, 1.)
+            state = wire.State.read(h.base/"state.bin", p.token)
+            assert state.displayed(parent.key, parent.asset)
+            p.publish(children)
+            p.until(lambda: settled(children))
+        finally:
+            p.sock.close()
+
+
+def test_parts_wait_beneath_a_listed_area_for_as_long_as_it_takes(tmp_path):
+    """This is how each area gets its detail. Nothing may be loaded twice."""
+    parent = row(Cell.at(40.7484, -73.9857).ident, 1)
+    children = [replace(row(k, 1), level=18) for k in below(parent.key)]
+    with Host(tmp_path) as h:
+        p = Peer(h)
+        p.allow = wire.MAX_LOADS
+        try:
+            def poll():
+                while h.stats["pending"]:
+                    h.finish()
+                return wire.State.read(h.base/"state.bin", p.token)
+
+            p.until(lambda: p.last and p.last.moving)
+            p.publish([parent])
+            p.until(lambda: poll().displayed(parent.key, parent.asset))
+            for _ in range(14):
+                p.publish([parent, *children[:3]])
+                p.wait(.25)
+                poll()
+            assert (h.stats["loads"], h.stats["shown"], h.stats["instances"]) == (4, 1, 4)
+            p.publish(children)
+            p.until(lambda: poll().active == {r.key: r.asset for r in children} and h.stats["shown"] == 4)
+            assert h.stats["loads"] == 5
         finally:
             p.sock.close()
 
@@ -763,3 +938,51 @@ def test_probe_cache_rejects_misses_expired_samples_and_new_scenery(tmp_path):
             assert calls >= 225 and flags == b"\2"*225
         finally:
             p.sock.close()
+
+
+@pytest.fixture(scope="module")
+def capacity(tmp_path_factory):
+    from tools.photogrammetry.build_plugin import STUB
+
+    root = Path(__file__).resolve().parents[2]
+    sdk = Path(os.environ.get("XPLANE_SDK", root/"build/xpsdk"))/"CHeaders/XPLM"
+    cc = os.getenv("CC") or shutil.which("gcc") or shutil.which("cc")
+    if not cc or not (sdk/"XPLMPlugin.h").is_file():
+        pytest.skip("Set XPLANE_SDK and CC for the native catalog stress tests")
+    src = root/"autoortho/photogrammetry/plugin"
+    stub = Path(os.environ["AO_TEST_PHOTO_PLUGIN"]).resolve().parent/STUB
+    exe = tmp_path_factory.mktemp("capacity")/("stress.exe" if os.name == "nt" else "stress")
+    flags = (["-lws2_32"] if os.name == "nt" else
+             ["-D_DARWIN_C_SOURCE", "-lm"] if sys.platform == "darwin" else
+             ["-D_POSIX_C_SOURCE=200809L", "-pthread", "-lm"])
+    system = "IBM" if os.name == "nt" else "APL" if sys.platform == "darwin" else "LIN"
+    subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-D{system}=1",
+                    *(f"-DXPLM{i}=1" for i in (200, 210, 300, 301, 303, 400)),
+                    "-I", str(sdk), "-I", str(src), str(Path(__file__).with_name("plugin_capacity.c")),
+                    str(src/"io.c"), str(stub), *flags, "-o", str(exe)], check=True)
+    return exe, dict(os.environ, PATH=str(stub.parent)+os.pathsep+os.environ["PATH"],
+                     DYLD_LIBRARY_PATH=str(stub.parent), LD_LIBRARY_PATH=str(stub.parent))
+
+
+@pytest.mark.parametrize("case", ["partial", "full", "all", "warm", "random", "refusals", "churn", "mixed"])
+def test_catalog_transitions(capacity, case):
+    exe, env = capacity
+    subprocess.run([exe, case], env=env, check=True, timeout=90)
+
+
+def test_state_limit_matches_both_ends(capacity, tmp_path):
+    import zlib
+
+    exe, env = capacity
+    limit = int(subprocess.check_output([exe, "bounds"], env=env, timeout=10))
+    assert limit == wire.MAX_REFERENCES
+    path, token = tmp_path/"state.bin", bytes(16)
+    for count in (limit, limit+1):
+        body = b"".join(wire.STATE.pack(i, i.to_bytes(16, "big"), wire.ACTIVE if i <= wire.MAX_ROWS
+                                        else wire.PENDING) for i in range(1, count+1))
+        path.write_bytes(wire.HEADER.pack(b"APS1", token, 1, 1, 1, count, zlib.crc32(body))+body)
+        if count == limit:
+            assert len(wire.State.read(path, token).pinned) == count
+        else:
+            with pytest.raises(ValueError):
+                wire.State.read(path, token)

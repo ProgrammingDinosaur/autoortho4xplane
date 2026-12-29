@@ -313,6 +313,13 @@ class Catalog:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("PRAGMA wal_autocheckpoint=256")
                 db.execute("PRAGMA journal_size_limit=1048576")
+                # Additive to private v1 catalogs. Models without a ground
+                # record retain the original exact-only lookup semantics.
+                db.execute("""CREATE TABLE IF NOT EXISTS ground(
+                    id BLOB PRIMARY KEY, area INTEGER NOT NULL, created INTEGER NOT NULL,
+                    priority INTEGER NOT NULL, data BLOB NOT NULL
+                ) STRICT, WITHOUT ROWID""")
+                db.execute("CREATE INDEX IF NOT EXISTS by_area ON ground(area,created DESC)")
             loc.check_database()
         except BaseException:
             self.close()
@@ -416,6 +423,21 @@ class Catalog:
                     result[entry.tag] += (entry,)
         return result
 
+    def grounds(self, policy, product, areas):
+        """One indexed seek per new footprint, including those saved only as quarters."""
+        now = int(time.time())
+        sql = """SELECT m.id,m.epoch,m.created,m.expires,m.fit,g.data
+                 FROM ground AS g CROSS JOIN model AS m
+                 WHERE g.area=? AND m.id=g.id AND m.state=0 AND m.product=?
+                   AND m.provider=? AND m.dataset=? AND m.generation=?
+                   AND m.created<=? AND m.expires>?
+                 ORDER BY (m.cell=g.area) DESC,g.created DESC LIMIT 1"""
+        args = product, policy.provider, policy.dataset, policy.generation, now, now
+        for key in areas:
+            row = self.db.execute(sql, (key, *args)).fetchone()
+            if row and policy.accepts(row[2], row[3], now):
+                yield key, row
+
     def get(self, ident):
         row = self.db.execute(f"SELECT {_COLUMNS} FROM model WHERE id=?", (ident,)).fetchone()
         return Entry(*row) if row else None
@@ -492,7 +514,7 @@ class Catalog:
         self.db.execute("DELETE FROM intent WHERE id=?", (ident,))
         return freed
 
-    def publish(self, entry, *, check=lambda: None):
+    def publish(self, entry, *, check=lambda: None, ground=None, priority=0):
         loc = self.layout
         if not self.lease:
             raise SetupError("A writer lease is required.")
@@ -532,6 +554,10 @@ class Catalog:
                     retire.append(old)
             self._retire(retire)
             self.db.execute(f"INSERT INTO model({_COLUMNS}) VALUES({_VALUES})", astuple(entry))
+            if ground is not None:
+                area = entry.cell & 0xffffffff if entry.cell >= 1 << 40 else entry.cell
+                self.db.execute("INSERT INTO ground VALUES(?,?,?,?,?)",
+                                (entry.id, area, entry.created, priority, ground))
             self.db.execute("DELETE FROM intent WHERE id=?", (entry.id,))
             self._change([(entry.lat, entry.lon, entry.sub)], size, kept=size*entry.protected)
         return entry
@@ -609,6 +635,7 @@ class Catalog:
                     result.retry.append(entry.id)
         if done:
             with self.transaction(write=True):
+                self.db.executemany("DELETE FROM ground WHERE id=?", [(e.id,) for e in done])
                 self.db.executemany("DELETE FROM model WHERE id=? AND state<>0", [(e.id,) for e in done])
                 self._change((), pending=-sum(e.allocated for e in done))
         return result
@@ -642,7 +669,7 @@ class Catalog:
         self._unfinished(result, limit=limit)
         return self.reclaim(limit, result=result)
 
-    def trim(self, budget, reserve=0, *, leased=(), limit=16, now=None, policy=None, product=None):
+    def trim(self, budget, reserve=0, *, leased=(), limit=16, now=None, policy=None, product=None, priority=None):
         """One bounded expiry/LRU pass. The caller may defer a write instead of blocking."""
         if budget <= 0 or limit <= 0:
             return Result()
@@ -660,7 +687,19 @@ class Catalog:
             if len(selected) >= limit or reclaimed >= 32 << 20 or (not expiry and need-reclaimed <= target):
                 return
             hint = " INDEXED BY " + index if index else ""
-            for values in self.db.execute(f"SELECT {_COLUMNS} FROM model{hint} WHERE state=0 AND "+sql, args):
+            rows = self.db.execute(f"SELECT {_COLUMNS} FROM model{hint} WHERE state=0 AND "+sql, args)
+            if index == "trim":
+                # Rank only the bounded oldest batch. A speculative distant
+                # save must not evict a close model from that batch.
+                ranked = []
+                for values in rows:
+                    row = self.db.execute("SELECT priority FROM ground WHERE id=?", (values[0],)).fetchone()
+                    rank = row[0] if row else 0
+                    if priority is None or rank <= priority:
+                        ranked.append((rank, values))
+                ranked.sort(key=lambda pair: pair[0])
+                rows = (values for _, values in ranked)
+            for values in rows:
                 if len(selected) >= limit or reclaimed >= 32 << 20:
                     break
                 if not expiry and need-reclaimed <= target:

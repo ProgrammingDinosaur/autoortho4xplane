@@ -1,5 +1,6 @@
 """One parent arbiter for every mount process and a supervised scenery worker."""
 from dataclasses import asdict
+import errno
 import json
 import logging
 import math
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 import psutil
 
@@ -23,6 +25,7 @@ from .admission import Observer, Sample
 from .coordination import LOCAL, MAX_CREDIT, MAX_PACKET, channel, packet, unpack
 from .geo import distance
 from .options import MiB, Options
+from .worker import error_detail
 
 
 log = logging.getLogger(__name__)
@@ -39,6 +42,33 @@ def status():
 def publish(**record):
     global _latest
     _latest = record
+
+
+CLOSE_SIMULATOR = ("X-Plane still has the scenery exclusions. To restore original scenery, close X-Plane, "
+                   "restart AutoOrtho with 3D off, then reopen X-Plane.")
+
+
+def _layer_error(exc):
+    if isinstance(exc, install.SetupError):
+        return error_detail("Checking the building layer", exc)
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return "Not enough disk space to update the building layer. Free space and restart AutoOrtho."
+    if isinstance(exc, PermissionError):
+        return "Cannot access the building layer. Close X-Plane and check access to Custom Scenery and Output."
+    return "Could not verify the building layer. Check the scenery order."
+
+
+def recover(path, owner=None):
+    """Withdraw a verified layer after a crash, including a killed parent."""
+    try:
+        from . import exclusion_layer
+        if exclusion_layer.withdraw(install.xplane_root(path), owner=owner):
+            return ""
+        log.warning("%s", CLOSE_SIMULATOR)
+        return CLOSE_SIMULATOR
+    except Exception as exc:
+        log.warning("%s", error_detail("Withdrawing the building layer", exc))
+        return _layer_error(exc)
 
 
 def _launcher(pid, expected):
@@ -66,6 +96,7 @@ class Capacity:
         self.previous = {}
         self.graphics = self.total_graphics = 0
         self.imagery_mb = self.unknown_graphics = 0
+        self.exhausted = False
         self.threads = 1
         self.ram_limit = 0
 
@@ -113,15 +144,19 @@ class Capacity:
     def graphics_available(self, now, pids, gauges):
         # These are existing held-texture estimates published by the mount
         # cleanup threads. Do not rescan a live texture table or poll stats.
-        held = unknown = 0
+        held = fresh = unknown = 0
         for pid in pids:
             gauge = gauges.get(pid)
             if gauge is None or not 0 <= now-gauge[0] <= 12.:
                 unknown += 1
+            else:
+                fresh += gauge[1]
             if gauge is not None:
                 held += gauge[1]
         self.imagery_mb = (held + MiB-1)//MiB
         self.unknown_graphics = unknown
+        # Old counters can limit growth, but only fresh ones can require a clear.
+        self.exhausted = self.total_graphics > 0 and (fresh+MiB-1)//MiB >= int(.95*self.total_graphics)
         cap = min(256, self.graphics) if unknown else self.graphics
         if self.total_graphics:
             left = max(0, int(.95*self.total_graphics)-self.imagery_mb)
@@ -157,7 +192,6 @@ class Supervisor:
             self.cache_parent = os.path.abspath(os.path.expanduser(self.cache_parent))
         if self.cache_budget.problem:
             log.warning(self.cache_budget.problem)
-        self.sock = channel()
         self.key = secrets.token_bytes(16)
         self.boot = b""
         self.child = self.peer = None
@@ -179,6 +213,7 @@ class Supervisor:
         self.building_focus = None
         self.building_destination = None
         self.building_notice = ""
+        self.layer_unknown = False
         self.layer = None
         self.fault = ""
         self.restarts = 0
@@ -189,6 +224,8 @@ class Supervisor:
         self.budget = 0.
         self.issued = 0
         self.spare, self.brake = Spare(), Brake()
+        self.layer_lock = None
+        self.sock = channel()
 
     @property
     def target(self):
@@ -199,31 +236,47 @@ class Supervisor:
         return self.redirected.pid if self.redirected else self.child.pid
 
     def start(self):
-        handles = tuple(self.mount.mount_workers)
-        self.slots = {m.pid: i for i, m in enumerate(handles)}
-        self.observer = Observer(len(handles))
-        self.limits = self.mount._resource_limits()
-        self.thread = threading.Thread(target=self._run, name="PhotoSupervisor", daemon=True)
-        self.thread.start()
+        try:
+            handles = tuple(self.mount.mount_workers)
+            self.slots = {m.pid: i for i, m in enumerate(handles)}
+            self.observer = Observer(len(handles))
+            self.limits = self.mount._resource_limits()
+            self.thread = threading.Thread(target=self._run, name="PhotoSupervisor", daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self):
-        self.quit.set()
-        if self.thread:
+        if self.thread and self.thread.ident is not None:
+            self.quit.set()
             self.thread.join(timeout=3.5)
             if self.thread.is_alive():
                 log.warning("Photogrammetry is still shutting down independently")
-        else:
-            # Prepared, but the mounts never started.
+        elif not self.quit.is_set():
+            # Prepared, but the mounts or the supervisor thread never started.
+            self.quit.set()
+            self._close("Photogrammetry did not start.")
+
+    def _close(self, message):
+        try:
             self._withdraw()
+            self._publish(message=message)
+        finally:
+            if self.layer_lock:
+                self.layer_lock.close()
             self.sock.close()
 
     def _publish(self, **record):
+        record["building_status"] = self.building_notice
+        record["building_exclusions"] = _exclusions(self.layer, self.layer_unknown)
         # A replacement's startup message must not hide the refusal.
         if self.provider_stop and not record.get("provider_stop"):
             record.update(provider_stop=self.provider_stop, denied=True,
                           message=self.provider_stop["reason"]+". 3D downloads stopped for this session. "
                                   + record.get("message", ""))
         publish(**record)
+        return record
 
     def _spawn(self):
         self.boot = secrets.token_bytes(16)
@@ -375,7 +428,13 @@ class Supervisor:
                                   self.limits, self.worker_pid, self.senders,
                                   self.latest.get("helpers") or ())
             self.last_measure = now
-            self.brake.measure(self.capacity.load())
+            load = self.capacity.load()
+            self.brake.measure(load)
+            # Use the unsmoothed load for headroom. It also accounts for
+            # the user's CPU limit. guard() still vetoes a failed reading.
+            free = int(self.capacity.threads*(100-load)/100)
+            free -= max(0, len(self.latest.get("helpers") or ()) - workshop.BASE)
+            self.observer.free_threads = max(0, free) if self.brake.roomy else 0
         # The broker says so with each grant. Without one it means nothing.
         self.brake.update(now, self.latest.get("source_bytes") or 0,
                           now-self.last_credit < 1 and getattr(broker, "imagery_slow", False))
@@ -396,6 +455,8 @@ class Supervisor:
         graphics = self.spare.graphics(now, opts, graphics, self.latest.get("graphics_mb") or 0,
                                        self.capacity.total_graphics if own else 0, self.capacity.imagery_mb,
                                        bool(self.latest.get("areas_full")), self.capacity.graphics)
+        if not graphics and not (own and self.capacity.last and self.capacity.exhausted):
+            graphics = None  # No grant, and no confirmed limit of zero.
         start, place, sure = None, {}, True
         if not self.camera_seen:
             if self.opening:
@@ -419,8 +480,11 @@ class Supervisor:
             # Only the startup layer uses this choice. Live changes would make the worker replan.
             worker_options = asdict(opts)
             del worker_options["hide_roads"]
+            extra = 0 if any(reasons.values()) else workshop.extra_helpers(
+                self.capacity, self.brake, self.spare.reading, graphics, self.latest)
             message = packet(self.boot, "control", seq=self.sent, at=now, blocks=reasons,
                              grant=grant, options=worker_options, stop=stopping,
+                             extra_helpers=extra,
                              provider_stop=self.provider_stop,
                              building_focus=self.building_focus,
                              building_destination=getattr(self, "building_destination", None),
@@ -442,9 +506,7 @@ class Supervisor:
             limit = self._speed(opts)
             record.update(download_limit=round(limit) if limit < math.inf else None, held_by=self.brake.reason,
                           processor=round(self.brake.load))
-            record["building_status"] = self.building_notice
-            record["building_exclusions"] = self.layer.cells if self.layer and self.layer.active else 0
-            self._publish(**record)
+            record = self._publish(**record)
             message = record.get("message")
             # An explicit flight recording also needs short-lived placements
             # and turns. Reuse the existing one-second UI sample in that mode.
@@ -467,17 +529,14 @@ class Supervisor:
                 from . import building_pack
                 building_pack.after_worker(self.root)
             except Exception as exc:
+                self.layer_unknown = True
                 self.building_notice = "Check the building layer before the next flight."
                 log.warning("Could not empty the building overlay (%s)", type(exc).__name__)
-        if self.layer is None:
-            return
-        try:
-            from . import exclusion_layer
-            if not exclusion_layer.withdraw(self.root):
-                log.info("X-Plane is still running. The building layer stays until the next streaming start.")
-        except Exception as exc:
-            self.building_notice = "Check the building layer before the next flight."
-            log.warning("Could not switch off the building layer (%s)", type(exc).__name__)
+        if self.layer and self.layer.active:
+            self.building_notice = recover(self.root, self.layer_lock)
+            if not self.building_notice:
+                self.layer = None
+                self.building_notice = "Original scenery restored."
 
     def _terminate(self):
         if self.redirected:
@@ -527,6 +586,7 @@ class Supervisor:
             log.warning("GPU memory unavailable. Keeping the conservative 3D limit.")
 
     def _run(self):
+        message = "Photogrammetry stopped"
         try:
             self._graphics_limits()
             self._spawn()
@@ -561,9 +621,8 @@ class Supervisor:
                     if stop_by:
                         break
                     if self.fault or self.restarts >= 3:
-                        reason = self.fault or "Photogrammetry stopped after repeated failures"
-                        self._publish(message=reason)
-                        log.warning("%s. Satellite imagery is still available.", reason)
+                        message = self.fault or "Photogrammetry stopped after repeated failures"
+                        log.warning("%s. Satellite imagery is still available.", message)
                         return
                     self.restarts += 1
                     restart_at = now + (1, 3, 10)[self.restarts-1]
@@ -575,20 +634,32 @@ class Supervisor:
                 select.select([self.sock], [], [], max(.001, next_control-time.monotonic()))
             if self.latest.get("protocol"):
                 log.info("Photogrammetry final %s", json.dumps(self.latest, separators=(",", ":")))
-            self._publish(message="Photogrammetry stopped")
-        except Exception:
-            log.exception("Photogrammetry supervisor failed. Satellite imagery continues.")
-            self._publish(message="Photogrammetry unavailable. See the AutoOrtho log.")
+        except Exception as exc:
+            # Where it happened, without the folders of this PC.
+            steps = " < ".join(f"{os.path.basename(f.filename)}:{f.lineno}"
+                               for f in reversed(traceback.extract_tb(exc.__traceback__)[-6:]))
+            log.error("%s at %s. Satellite imagery continues.",
+                      error_detail("Supervising photogrammetry", exc), steps)
+            message = "Photogrammetry unavailable. See the AutoOrtho log."
         finally:
-            self._terminate()
-            self._withdraw()
-            self.sock.close()
+            try:
+                self._terminate()
+            finally:
+                self._close(message)
+
+
+def _exclusions(layer, unknown):
+    if unknown:
+        return None
+    return layer.cells if layer and layer.active else 0
 
 
 def prepare(mount):
+    supervisor = None
+    path = getattr(getattr(mount.cfg, "paths", None), "xplane_path", None)
     try:
+        from . import exclusion_layer
         opts = Options.read(getattr(mount.cfg, "photogrammetry", None))
-        path = mount.cfg.paths.xplane_path
         plugin_message = "Install or update the X-Plane plugin in Settings."
         try:
             ready = opts.enabled and install.status(path) == "ready"
@@ -596,38 +667,46 @@ def prepare(mount):
             # Even a missing or modified plugin must not leave a previously
             # published, verified exclusion layer active on the next start.
             ready = False
-            plugin_message = str(exc)[:200]
+            plugin_message = error_detail("Checking the 3D plugin", exc)
+        if ready:
+            supervisor = Supervisor(mount)
+            supervisor.layer_lock = exclusion_layer.claim(supervisor.root)
+            if opts.show_models:
+                from .opening import Opening
+                supervisor.opening = Opening(supervisor.root)
         buildings, roads = opts.exclusions
         arm = ready and (buildings or roads)
-        layer, notice = None, ""
+        layer, notice, unknown = None, "", False
+        owner = supervisor.layer_lock if supervisor else None
         try:
-            from . import exclusion_layer
-            layer = exclusion_layer.arm(install.xplane_root(path), arm, auto_buildings=buildings, hide_roads=roads)
+            root = supervisor.root if supervisor else install.xplane_root(path)
+            layer = exclusion_layer.arm(root, arm, auto_buildings=buildings, hide_roads=roads, owner=owner)
             if arm and layer is None:
                 notice = "Building layer unavailable. Original scenery kept."
             elif layer:
-                notice = layer.notice
-        except PermissionError:
-            notice = "Cannot access the building layer. Close X-Plane and check access to Custom Scenery and Output."
-            log.warning("Building layer registration denied by the file system.")
+                notice = CLOSE_SIMULATOR if layer.active and not arm else layer.notice
         except Exception as exc:
-            notice = (str(exc) if isinstance(exc, install.SetupError) else
-                      "Could not verify the building layer. Check the scenery order.")
-            log.warning("Building layer unavailable (%s)", type(exc).__name__)
-        if not opts.enabled:
-            publish(message="Photogrammetry is off.", building_status=notice)
-            return None
+            # Even a late error after the final rename can leave no Layer to stop.
+            warning = recover(path, owner)
+            unknown = bool(warning)
+            notice = warning or _layer_error(exc)
+            log.warning("%s", error_detail("Registering the building layer", exc))
         if not ready:
-            publish(message=plugin_message, building_status=notice)
+            publish(message=plugin_message if opts.enabled else "Photogrammetry is off.",
+                    building_status=notice, building_exclusions=_exclusions(layer, unknown))
             return None
-        supervisor = Supervisor(mount)
         supervisor.layer = layer
         supervisor.building_notice = notice
-        if opts.show_models:
-            from .opening import Opening
-            supervisor.opening = Opening(supervisor.root)
+        supervisor.layer_unknown = unknown
+        supervisor._publish(message="Preparing photogrammetry")
         return supervisor
-    except Exception as exc:
-        publish(message=str(exc)[:200])
-        log.warning("Photogrammetry unavailable: %s", exc)
+    except BaseException as exc:
+        if supervisor:
+            supervisor.stop()
+        notice = recover(path)
+        if not isinstance(exc, Exception):
+            raise
+        message = error_detail("Starting photogrammetry", exc)
+        publish(message=message, building_status=notice)
+        log.warning("%s", message)
         return None

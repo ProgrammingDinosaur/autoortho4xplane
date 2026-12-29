@@ -26,6 +26,7 @@ if __package__ and __package__.startswith("autoortho."):
     from autoortho.utils.cache_cleanup import (
         Scope,
         delete_all_cache_contents,
+        remove_legacy_files,
         remove_stale_temp_files,
     )
     from autoortho.utils.dynamic_zoom import DynamicZoomManager, BASE_ALTITUDE_FT
@@ -122,6 +123,7 @@ else:
     from utils.cache_cleanup import (
         Scope,
         delete_all_cache_contents,
+        remove_legacy_files,
         remove_stale_temp_files,
     )
     from utils.dynamic_zoom import DynamicZoomManager, BASE_ALTITUDE_FT
@@ -1357,7 +1359,7 @@ class ConfigUI(QMainWindow):
             "Photogrammetry",
             [self.photo_settings],
             recommendation=(
-                "Add Google Earth 3D scenery in X-Plane 12. Satellite imagery keeps priority. "
+                "Beta: add Google Earth 3D scenery in X-Plane 12. Satellite imagery keeps priority. "
                 "Coverage varies and some objects may overlap existing scenery."
             ),
             restore_defaults=False, essential=True,
@@ -12282,29 +12284,17 @@ class ConfigUI(QMainWindow):
             target_bytes = size_gb * (1024 ** 3)
 
             # --- Phase 1: JPEGs ---
-            jpeg_count = 0
-            for entry in os.scandir(cache_dir):
-                if cancel_event is not None and cancel_event.is_set():
-                    return True, "Cache cleanup cancelled safely.", True
-                if entry.is_file() and entry.name.lower().endswith(('.jpg', '.jpeg')):
-                    try:
-                        os.remove(entry.path)
-                        jpeg_count += 1
-                    except OSError:
-                        pass
+            jpeg_count = remove_legacy_files(cache_dir, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return True, "Cache cleanup cancelled safely.", True
             jpeg_count += self._clear_chunk_store(cache_dir)
             emit_progress(f"Phase 1: Deleted {jpeg_count} JPEG files.")
 
             # --- Phase 2: DDS cache (LRU, only if still over target) ---
-            dds_root = os.path.join(cache_dir, "dds_cache")
             if cancel_event is not None and cancel_event.is_set():
                 return True, "Cache cleanup cancelled safely.", True
             if delete_imagery:
-                if os.path.isdir(dds_root):
-                    shutil.rmtree(dds_root, ignore_errors=True)
-                    emit_progress("Phase 2: Deleted all DDS cache files.")
-                # --- Phase 3: everything else AutoOrtho keeps in the cache
-                # (terrain index, seasons index, interrupted temp files) ---
+                # Remove recognized DDS entries, indexes and interrupted writes.
                 _, failures = delete_all_cache_contents(cache_dir)
                 if failures:
                     emit_progress(
@@ -12367,7 +12357,7 @@ class ConfigUI(QMainWindow):
                 return 0
             count = sum(1 for _ in store.iter_chunks())
             store.clear()
-            store.set_legacy_pending(False)
+            store.set_legacy_pending(chunk_store.folder_has_legacy_chunks(cache_dir))
             chunk_store.close_all()
             return count
         except Exception as exc:
@@ -12388,13 +12378,9 @@ class ConfigUI(QMainWindow):
         )
 
         try:
-            jpeg_count = 0
-            for entry in os.scandir(cache_dir):
-                if cancel_event is not None and cancel_event.is_set():
-                    return True, "JPEG cleanup cancelled safely.", True
-                if entry.is_file() and entry.name.lower().endswith(('.jpg', '.jpeg')):
-                    os.remove(entry.path)
-                    jpeg_count += 1
+            jpeg_count = remove_legacy_files(cache_dir, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return True, "JPEG cleanup cancelled safely.", True
             jpeg_count += self._clear_chunk_store(cache_dir)
 
             if jpeg_count > 0:

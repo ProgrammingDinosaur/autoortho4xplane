@@ -75,14 +75,21 @@ class PhotoSettings(QWidget):
                               "AutoOrthoPhoto uses its own folder under Resources/plugins."))
         outer.addWidget(group)
 
-        group = QGroupBox("3D scenery")
+        group = QGroupBox("3D scenery (beta)")
         layout = QVBoxLayout(group)
+        layout.addWidget(text(
+            "This is a beta. Expect gaps, coarse buildings or scenery that overlaps in some places. "
+            "Switch it off at any time. Satellite imagery works without it."))
+        if sys.platform != "win32":
+            layout.addWidget(text(
+                "3D scenery should work on Linux and macOS and passes our automatic tests there, but it has not "
+                "been flown on them yet. Your reports help to make it stable."))
         self.enabled = QCheckBox("Enable photogrammetry on the next streaming start")
         self.show_models = QCheckBox("Show models while flying")
         layout.addWidget(self.enabled)
         layout.addWidget(text(
-            "3D requests send the camera area and may include your expected departure to "
-            "Google Earth. No API key is used. Availability can change. Use only where permitted."))
+            "3D imagery: Google Earth. Requests send it the camera area and may include your expected "
+            "departure. No API key is used. Availability can change. Use only where permitted."))
         layout.addWidget(self.show_models)
         layout.addWidget(text("Hiding models pauses 3D downloads after Apply. Scenery hidden by AutoOrtho "
                               "can still be missing until you restart X-Plane."))
@@ -117,6 +124,7 @@ class PhotoSettings(QWidget):
                              "behind in flight. They go up to four times as far once everything inside is done.")
         self.far = spin("far_m", "m", 500)
         self.cells = spin("max_cells", "cells", 50)
+        self.cells.setToolTip("The starting target can grow when more graphics memory is available.")
         self.graphics = spin("graphics_budget_mb", "MiB", 128)
         self.graphics.setSpecialValueText("Automatic")
         self.graphics.setToolTip("Automatic aims to keep one sixteenth of graphics memory free "
@@ -335,7 +343,7 @@ class PhotoSettings(QWidget):
                                         auto_buildings=buildings, hide_roads=roads)
             if enabled:
                 self._layer_problem = layer is None
-                self._layer_notice = ("Ready to hide the selected scenery. Start streaming before X-Plane."
+                self._layer_notice = ("Ready to hide the selected scenery in mapped 3D areas."
                                       if layer is not None else "Building layer unavailable. Originals kept.")
         except (OSError, install.SetupError, ValueError, RuntimeError) as exc:
             self._layer_problem = True
@@ -416,7 +424,8 @@ class PhotoSettings(QWidget):
         elif text and revision and status.get("area") in ("interior", "mixed", "outside"):
             text += f"  ·  Index {revision}"
         if status.get("staged"):
-            text += "\nNew index ready for the next start"
+            text += ("\nCoverage map ready for the next start. Close X-Plane and restart AutoOrtho. "
+                     "Start streaming before reopening X-Plane.")
         if source in ("github", "bundled"):
             text += "\n3D coverage data © Google Maps"
         return text
@@ -437,11 +446,12 @@ class PhotoSettings(QWidget):
         if self._plugin != "ready" or not self.show_models.isChecked() or running:
             return ""
         if self._saved.exclusions == (buildings, roads):
-            if current and self._layer_notice:
-                return self._layer_notice
-            return "Selected scenery will be hidden in mapped 3D areas. Start streaming before X-Plane."
-        return ("Select Apply and start streaming before X-Plane to hide the selected scenery in mapped 3D areas. "
-                "AutoOrtho backs up scenery_packs.ini first.")
+            notice = (self._layer_notice if current and self._layer_notice else
+                      "Selected scenery can be hidden in mapped 3D areas.")
+        else:
+            notice = "Select Apply to hide the selected scenery. AutoOrtho backs up scenery_packs.ini first."
+        return (notice + " Buildings may overlap on first use. Once the coverage map arrives, "
+                "close X-Plane and restart AutoOrtho. Start streaming before X-Plane.")
 
     def snapshot(self):
         return tuple(asdict(Options(
@@ -479,12 +489,13 @@ class PhotoSettings(QWidget):
         self.custom.setVisible(values.quality == "custom")
         detail = (f"Level 18 nearby, rising to level {values.max_level} around the camera."
                   if values.max_level >= 19 else f"Level {values.max_level} near the camera.")
-        limits = (f"At most {values.max_cells} areas and {values.graphics_budget_mb:,} MiB of estimated graphics memory."
+        limits = (f"The graphics ceiling is {values.graphics_budget_mb:,} MiB."
                   if values.graphics_budget_mb else
-                  f"{values.max_cells} areas. Automatic aims to keep 512 to 1,024 MiB of graphics memory free.")
+                  "Automatic aims to keep 512 to 1,024 MiB of graphics memory free.")
         self.description.setText(
             f"Up to {values.far_m/1000:g} km out. {detail} "
-            f"{limits} When X-Plane slows down because of it, the most distant detail goes first."
+            f"The starting target of {values.max_cells} areas can grow with available graphics memory. "
+            f"{limits} If X-Plane slows down, the most distant detail goes first."
         )
         self.show_models.setEnabled(self.enabled.isChecked())
         self.keep_original_buildings.setEnabled(self.enabled.isChecked())

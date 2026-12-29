@@ -245,7 +245,7 @@ quality = medium
                 print("Host", host.stats, flush=True)
                 assert ready and texture is None and revisit is None
                 if live_database:
-                    assert high and host.stats["credits"] > 0 and host.stats["errors"] == 0
+                    assert high and host.stats["credits"] == 0 and host.stats["errors"] == 0
                     assert len(shown) == 2 and shown[0][1] == 512
                 elif enabled:
                     assert host.stats["instances"] == 2

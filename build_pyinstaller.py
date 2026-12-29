@@ -31,10 +31,50 @@ def photo_files(directory, platform=sys.platform):
 def verify_photo_bundle(directory, original=None, platform=sys.platform):
     """Check the actual output, including both slices of universal Mac builds."""
     files = photo_files(directory, platform)
+    if (Path(directory) / "surface-hints-v1.bin").exists():
+        raise ValueError("Surface hints must not be bundled")
     if original:
         for path, source in zip(files, original, strict=True):
             if path.read_bytes() != source.read_bytes():
                 raise ValueError(f"Packaged photogrammetry binary changed: {path.name}")
+
+
+def verify_windows_package(app, collected):
+    """Compare the executable's actual worker code and native inputs to this build."""
+    from filecmp import cmp
+    import marshal
+    from PyInstaller.archive.readers import CArchiveReader
+
+    app = Path(app)
+    archive = CArchiveReader(str(app / "autoortho.exe"))
+    modules = archive.open_embedded_archive("PYZ.pyz")
+    source = Path("autoortho")
+    entry = marshal.loads(archive.extract("__main__"))
+    if entry != compile((source / "__main__.py").read_bytes(), entry.co_filename, "exec"):
+        raise ValueError("Wrong application entry point")
+    count = 0
+    for path in sorted((source / "photogrammetry").rglob("*.py")):
+        parts = path.relative_to(source).with_suffix("").parts
+        name = ".".join(parts[:-1] if path.stem == "__init__" else parts)
+        code = modules.extract(name) if name in modules.toc else None
+        if code is None or code != compile(path.read_bytes(), code.co_filename, "exec"):
+            raise ValueError(f"Missing or stale embedded module: {name}")
+        count += 1
+    print(f"Matched entry point and {count} photogrammetry modules")
+
+    files = app / "ao_files"
+    for forbidden in ("surface-hints-v1.bin", "XPLM_64.dll"):
+        if any(app.rglob(forbidden)):
+            raise ValueError(f"Unexpected file in package: {forbidden}")
+    for name in ("sqlite3.dll", "_sqlite3.pyd", "_zstd.pyd"):
+        if not (files / name).is_file():
+            raise FileNotFoundError(f"Missing packaged dependency: {name}")
+    native = {Path(dest): src for dest, src, kind in collected
+              if kind != "EXECUTABLE" and Path(dest).suffix.lower() in {".exe", ".dll", ".pyd", ".xpl"}}
+    for dest, src in native.items():
+        if not cmp(src, files / dest, shallow=False):
+            raise ValueError(f"Packaged native file changed: {dest}")
+    print(f"Matched {len(native)} native files")
 
 
 def check_dependencies():

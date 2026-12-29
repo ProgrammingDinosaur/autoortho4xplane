@@ -65,6 +65,11 @@ def test_native_transfer_reuses_socket_without_cookies_and_counts_wire_bytes(mon
         assert tx.http_read_s > 0 and tx.http_open_s > 0
         assert tx.client.connections == 1
         assert tx.http1_responses == 3 and tx.http2_responses == 0
+        tx.window, tx.stream_limit = 288, lambda: 288
+        assert tx.width() == tx.depth() == 1
+        with pytest.raises(ValueError):
+            tx.mesh_wave(["NodeData/pb=!1", "NodeData/pb=!2"])
+        assert len(calls) == 3
 
 
 @pytest.mark.parametrize("code", [302, 401, 403, 429, 451])

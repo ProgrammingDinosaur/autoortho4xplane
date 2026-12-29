@@ -9,8 +9,8 @@ from PIL import Image
 from . import native, night
 from .bc1 import DAY_SIDES, LIT_SIZES, dds_bc1
 from .elevation import SIDE, Profile
-from .surfaces import (CLEARANCE, FLOOR, GROUND, RAISE, STAND, clip_walls, excluded, hillside, low_sheets, positions,
-                       quay_feet, repair, waves)
+from .surfaces import (CLEARANCE, FLOOR, GROUND, HILLSIDE, RAISE, STAND, WALLED, clip_walls, excluded, hillside,
+                       hillside_town, low_sheets, positions, quay_feet, repair, waves)
 from .rocktree import Piece, Unavailable, MAX_TRIANGLES, MAX_VERTICES, MAX_PARTS
 
 
@@ -165,6 +165,20 @@ class Asset:
     lit: bytes = b""
     # Admission provenance does not change the rendered asset or its equality.
     lighting_state: str = field(default="unknown", compare=False)
+    occupied: int = 15  # One bit for each quarter in octree order.
+    town_faces: int = 0  # Source triangles when filtering has left a town sparse.
+
+
+def _occupied(parts):
+    """Where a split must replace geometry that survived the final cut."""
+    mask = 0
+    for part in parts:
+        x, _, z = part.xyz.T
+        quarter = (x >= 0).astype(np.uint8) | ((z < 0).astype(np.uint8) << 1)
+        mask |= int(np.bitwise_or.reduce(1 << quarter))
+        if mask == 15:
+            break
+    return mask
 
 
 def _omit_airport_fragments(cell, xyz, above, faces, keep, cut, protected):
@@ -238,9 +252,11 @@ def _omit_airport_fragments(cell, xyz, above, faces, keep, cut, protected):
     keep[keep] = ~omit[groups]
 
 
-def _green(pieces, chosen):
-    """Which of these faces show plants. They are numbers over all pieces."""
+def _green(pieces, chosen, *, town=False):
+    """Which faces show plants, optionally also which have urban texture."""
     result = np.zeros(len(chosen), bool)
+    if town:
+        built = np.zeros(len(chosen), bool)
     start = 0
     for p in pieces:
         own = (chosen >= start) & (chosen < start+len(p.faces))
@@ -252,10 +268,49 @@ def _green(pieces, chosen):
             centre = uv.mean(axis=1, keepdims=True)
             at = np.concatenate((centre, (uv+centre)/2), axis=1)*(rgb.shape[1], rgb.shape[0])
             x, y = np.clip(at.astype(int), 0, (rgb.shape[1]-1, rgb.shape[0]-1)).transpose(2, 0, 1)
-            red, green, blue = rgb[y, x].mean(axis=1).T
+            samples = rgb[y, x]
+            colour = samples.mean(axis=1)
+            red, green, blue = colour.T
             result[own] = 2*green-red-blue > GREEN*(red+green+blue)
+            if town:
+                varied = samples.mean(axis=2).std(axis=1) > 7.
+                built[own] = varied & (colour.mean(axis=1) > 80.) & (np.ptp(colour, axis=1) < 24.)
         start += len(p.faces)
-    return result
+    return (result, built & ~result) if town else result
+
+
+def _town_relief(cell, xyz, above):
+    """House-scale relief about a smooth local offset from the simulator's ground."""
+    xz = xyz[:, (0, 2)]
+    # Roughly 60 m between samples, the width of a block at level 16.
+    width = 11
+    u, v = _grid(xz, cell.size, width)
+    index = np.rint(v).astype(int)*width+np.rint(u).astype(int)
+
+    def smooth(weights):
+        grid = np.bincount(index, weights, minlength=width*width).reshape(width, width)
+        for _ in range(2):
+            a = np.pad(grid.T, ((1, 1), (0, 0)))
+            grid = a[:-2]+2*a[1:-1]+a[2:]
+        return grid
+
+    mean = smooth(above)/np.maximum(smooth(None), 1)
+    return above-_interpolate(mean, u, v)
+
+
+def _lower_rim(cell, xyz, height, blocked):
+    """Pull the four surrounding knots down enough to put the rim below grade.
+
+    One shift per column keeps vertical faces and UV seams together.
+    """
+    width = 97  # About 6 m. Taper the edges over one house.
+    u, v = _grid(xyz[:, (0, 2)], cell.size, width)
+    i = u[blocked].astype(int).clip(max=width-2)
+    j = v[blocked].astype(int).clip(max=width-2)
+    rim = np.zeros((width, width))
+    for x, z in ((i, j), (i+1, j), (i, j+1), (i+1, j+1)):
+        np.maximum.at(rim, (z, x), height[blocked]+GROUND)
+    return height-_interpolate(rim, u, v)
 
 
 def _alignment(cell, pieces, terrain, vertices, delta, wet, profile):
@@ -389,25 +444,54 @@ def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skip
                 cut[span][touched] = excluded(protected, tri[touched])
     extra = None
     keep &= ~cut
-    if keep.any():
+    # At less than one triangle per 100 square metres, even a whole town
+    # may have no standing walls. Leave cliffs and high-rise districts alone.
+    town = (cell.level == 16 and not synthetic and protected is None and all(p.level == 16 for p in pieces)
+            and len(keep)*100 < math.prod(cell.size)
+            and max(np.ptp(terrain.heights), np.ptp(above)) < .2*min(cell.size))
+    if keep.any() or town:
         faces = np.concatenate([p.faces.astype(np.int32, copy=False) + int(offset)
                                 for p, offset in zip(pieces, offsets)])
         stand = np.concatenate([np.full(len(p.faces), STAND.get(p.level, 0.)) for p in pieces])
         ids = positions(vertices)
         if wall is not None:
             quay_feet(faces, ids, above, keep, wall)
+        coarse_hill = None
         if stand.any() and not synthetic:
-            keep &= ~low_sheets(cell, vertices, faces, above, hillside(cell, terrain), stand, ids,
-                                lambda chosen: _green(pieces, chosen), terrain.place)
+            hill = hillside(cell, terrain)
+            # A short embankment in an otherwise level town is not a hillside.
+            if (hill is not None and not terrain.water and cell.level <= 16 and stand.all()
+                    and np.ptp(terrain.heights) >= HILLSIDE*min(cell.size)):
+                coarse_hill = hill
+            town = town and hill is not None and np.mean(hill[0] > WALLED) > .5
+            urban = None
+            if town:
+                def houses():
+                    return hillside_town(cell, vertices, faces, ids, above, _town_relief(cell, vertices, above),
+                                         lambda: _green(pieces, np.arange(len(faces)), town=True), _lower_rim,
+                                         crossing, keep)
+
+                if not terrain.water:
+                    urban = houses()
+            if urban is None:
+                keep &= ~low_sheets(cell, vertices, faces, above, hill, stand, ids,
+                                    lambda chosen: _green(pieces, chosen), terrain.place, rugged=coarse_hill is not None)
+            else:
+                keep = urban
         if terrain.water and not synthetic:
             keep &= ~waves(vertices, faces, above, wet, ids)
         if cut.any():
             _omit_airport_fragments(cell, vertices, above, faces, keep, cut, protected)
         surviving = np.flatnonzero(keep)
         rejected = repair(cell, vertices, faces[surviving], above, water=bool(terrain.water), ids=ids, floor=floor,
-                          crossing=crossing[surviving] if crossing is not None else None)
+                          crossing=crossing[surviving] if crossing is not None else None, hill=coarse_hill)
         if len(rejected):
             keep[surviving[rejected]] = False
+        if town and terrain.water and len(surviving)*3 < len(faces):
+            # The dry additions touch neither the shore nor its surviving spans.
+            urban = houses()
+            if urban is not None:
+                keep |= urban
         if cut.any() and not terrain.water:
             extra = clip_walls(vertices, faces, vertices[:, 1]+origin-ground, keep, cut, protected,
                                (MAX_VERTICES, MAX_TRIANGLES), ids=ids)
@@ -1010,6 +1094,26 @@ def obj8(parts, uv, *, added=0, geometry=None):
     return out.getvalue(), len(indices)
 
 
+def _town_faces(cell, pieces, terrain, protected, kept, removed):
+    """Input count where the coarse cut has left little of a built-up area."""
+    count = kept+removed
+    if (cell.level != 16 or protected is not None or kept >= 500 or removed <= 2*kept
+            or count < 1000 or not all(p.level == 16 for p in pieces)
+            or terrain.water.bit_count() > len(terrain.heights)//4):
+        return 0
+    # Sample by plan area. Counting vertical skirts would hide whole streets.
+    area = []
+    for p in pieces:
+        a, b, c = p.xyz[p.faces].transpose(1, 0, 2)
+        area.append(np.abs((b[:, 0]-a[:, 0])*(c[:, 2]-a[:, 2])-(c[:, 0]-a[:, 0])*(b[:, 2]-a[:, 2])))
+    total = np.cumsum(np.concatenate(area), dtype=float)
+    if total[-1] < math.prod(cell.size):  # Twice the area. Require half a cell.
+        return 0
+    chosen = np.searchsorted(total, (np.arange(128)+.5)*total[-1]/128)
+    green, town = _green(pieces, chosen, town=True)
+    return count if town.mean() >= .3 and green.mean() < .25 else 0
+
+
 def convert(cell, pieces, terrain, texture_size, protected=None, synthetic=False, check=lambda: None,
             *, added=0, base_count=0, deep=0, samples=None, groups=(), camera=None, profile=None,
             neighbours=(), ground=(), lighting=False):
@@ -1094,4 +1198,6 @@ def convert(cell, pieces, terrain, texture_size, protected=None, synthetic=False
         check()
         sampling = (uv, texture.width) if added and parts[-1].level <= 20 else None
         hint = sight(camera, cell, parts, terrain, alt, sampling=sampling)
-    return Asset(obj, dds, alt, triangles, error, removed, raw, starts, base_starts, hint, lit, state)
+    occupied = _occupied(parts) if 16 <= cell.level < 20 else 15
+    town = 0 if synthetic else _town_faces(cell, pieces, terrain, protected, triangles, removed)
+    return Asset(obj, dds, alt, triangles, error, removed, raw, starts, base_starts, hint, lit, state, occupied, town)
