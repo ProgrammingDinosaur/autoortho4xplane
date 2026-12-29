@@ -94,6 +94,11 @@ def test_margins_fit_the_card(total):
     assert m.low <= total/8 and m.step < m.low
 
 
+def test_a_pc_without_its_own_card_never_has_more_free_than_there_is():
+    reading = shared((16379, 13136))
+    assert reading.total == 8189 and 0 < reading.free <= reading.total
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows counters")
 def test_a_real_reading_never_fails():
     reading = graphics_memory.read()

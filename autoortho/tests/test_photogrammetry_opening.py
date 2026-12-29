@@ -1,5 +1,6 @@
 """The position of the next flight, before X-Plane has a camera."""
 import json
+import os
 from types import SimpleNamespace as NS
 
 import pytest
@@ -54,7 +55,8 @@ def test_only_a_running_simulator_counts_and_a_new_flight_wins(tmp_path, monkeyp
     planned.append((40.64, -73.78))
     assert source.place(3.) == ((40.64, -73.78), {})
     path.write_text(saved(20.52, -103.31, {"ramp_start": {"airport_id": "MMGL", "ramp": "A1"}}), encoding="utf-8")
-    source.stamp = -1  # A coarse file clock may not see two writes this close.
+    later = path.stat().st_mtime_ns+10**9  # A coarse file clock may not see two writes this close.
+    os.utime(path, ns=(later, later))
     assert source.place(4.5) == ((20.52, -103.31), {"airport": "MMGL", "ramp": "A1"}) and source.chosen
 
 

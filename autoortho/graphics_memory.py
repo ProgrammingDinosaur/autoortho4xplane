@@ -67,7 +67,8 @@ def shared(ram, size: Optional[int] = None, simulator: Optional[int] = None) -> 
     if not total:
         return None
     keep = RamBrake.thresholds(total << 20)[1] >> 20
-    return Reading(size or total//2, max(0, min(size or total, available-keep)), simulator, True)
+    size = size or total//2
+    return Reading(size, max(0, min(size, available-keep)), simulator, True)
 
 
 def combine(cards, simulator, ram=(0, 0)) -> Optional[Reading]:
