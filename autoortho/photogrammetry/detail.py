@@ -198,7 +198,7 @@ def split(view, picks, options, shown, sharp, dull, crowded, sizes, budget, spee
     opened = {area for key in shown if key >> 32 >= 256 for area in above(key) if not 0 < area >> 32 < 256}
     groups, held = [], set()
 
-    def visit(key, depth, lens):
+    def visit(key, depth, lens, ground=math.inf):
         if depth == len(limits) or key in crowded:
             return
         open_ = key in opened
@@ -216,6 +216,12 @@ def split(view, picks, options, shown, sharp, dull, crowded, sizes, budget, spee
             if zone:
                 value = near*(1 << depth)*max(1., near/PLENTY)
                 rank = value*late(seen)
+                # In a side view the forward ellipse can put nearby streets
+                # behind unseen ones twice over. Use the direct distance to
+                # the parent for ordering its first visible quarters only.
+                if seen and speed > 0 and near > PLENTY and ground < 3000:
+                    direct = max(PLENTY, math.hypot(ground, max(0., view.agl-SKYLINE)))
+                    rank = min(rank, direct*direct/PLENTY)
             else:
                 # Only enlarge the reach for the part actually in the lens.
                 # Preserve all four siblings for a complete exchange.
@@ -246,7 +252,7 @@ def split(view, picks, options, shown, sharp, dull, crowded, sizes, budget, spee
         if pick.cell.level == 16 and (pick.key in opened or (
                 pick.level == 18 and (pick.zone < limits[0]*KEEP or pick.distance < ordinary[0]*KEEP*lens
                                       if zone else pick.distance < limits[0]*KEEP*lens))):
-            visit(pick.key, 0, lens)
+            visit(pick.key, 0, lens, pick.distance)
     # Reserve a chain to a prominent close facade before spending every
     # byte on the first level all around the camera. Parents must still
     # precede their descendants. Give open groups a small retention margin.

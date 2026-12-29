@@ -249,7 +249,8 @@ def test_first_terrain_request_never_overflows_the_shared_list(demand):
 
 
 def test_loads_speed_up_on_even_frames_and_stop_at_one_uneven_frame():
-    s = NS(frames=deque(maxlen=12), guard="", governor=NS(level=0), pace=UPLOAD_PACE[0], pace_after=0.)
+    s = NS(frames=deque(maxlen=12), guard="", governor=NS(level=0), start=0., pace=UPLOAD_PACE[0],
+           pace_after=0.)
     even = [Session._slots(s, NS(frame_ms=33.), 1.+i*.25) for i in range(16)]
     assert even[0] == 2 and even[-1] == wire.MAX_LOADS and even == sorted(even)
     assert s.pace == UPLOAD_PACE[1]
@@ -258,6 +259,19 @@ def test_loads_speed_up_on_even_frames_and_stop_at_one_uneven_frame():
     assert Session._slots(s, NS(frame_ms=33.), 6.1) == 2
     s.governor.level = 1
     assert Session._slots(s, NS(frame_ms=33.), 7.) == 1
+
+
+
+def test_mild_frames_do_not_slow_the_first_loading():
+    """27 frames of 19 to 30 ms cost London half of its first minute."""
+    def loads(start, now, frame):
+        s = NS(frames=deque([10.]*8, maxlen=24), guard="", governor=NS(level=0), start=start,
+               pace=UPLOAD_PACE[1], pace_after=0.)
+        return Session._slots(s, NS(frame_ms=frame), now)
+    assert loads(100., 130., 24.) == wire.MAX_LOADS
+    assert loads(100., 130., 26.) == 1   # Below 40 frames a second people see it.
+    assert loads(100., 191., 24.) == 1   # In flight the strict rule stays.
+    assert loads(0., 30., 24.) == 1      # No valid camera yet.
 
 
 def test_background_group_arrives_while_the_receiver_builds(city):

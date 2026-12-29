@@ -193,6 +193,31 @@ def test_protect_the_view_without_retiring_objects(tmp_path):
     assert h.stub.fake_watchers() == 0
 
 
+def test_camera_plugin_gets_the_short_scenery_pass_after_smooth_seconds(tmp_path):
+    """Camera plugins hold the camera for whole flights. Their cuts are not announced."""
+    with Host(tmp_path / "camera", auto_shift=True) as h:
+        p = Peer(h)
+        h.camera(heading=0)
+        p.until(lambda: p.last and p.last.moving)
+        p.publish([row(2, 1, lat=40.70)])  # far behind
+        p.until(lambda: h.stats["pending"])
+        h.finish()
+        h.stub.fake_view_flags(1)
+        p.wait(1.5)
+        assert h.stats["shown"] == h.stats["instances"] == 1
+        p.until(lambda: not h.stats["shown"], 2.)
+        for _ in range(2):  # A cut shows everything at once, for two more seconds.
+            h.camera(heading=90)
+            p.tick()
+            assert h.stats["shown"] == 1
+            p.wait(1.5)
+            assert h.stats["shown"] == 1
+            h.camera(heading=0)
+            p.tick()
+            p.until(lambda: not h.stats["shown"], 4.)
+        assert h.stats["loads"] == 1 and h.stats["drops"] == 0
+
+
 @pytest.mark.parametrize("missing", [32, 128])
 def test_missing_view_command_keeps_all_visible(tmp_path, missing):
     with Host(tmp_path / "older") as h:

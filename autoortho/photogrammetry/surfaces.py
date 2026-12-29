@@ -149,6 +149,14 @@ def low_sheets(cell, xyz, faces, above, hill, stand, ids, green=None, part=(0., 
     ones. part is its place in the area that hill covers. Only a wholly
     coarse, dry area with sustained relief counts as rugged.
     """
+    if cell.level > 16 and hill is not None:
+        # A split cell can inherit a buried parent octant. With no coarse
+        # surface above grade, the top-down estimate can only cut into
+        # fine geometry, e.g. the underside of an overhanging cliff.
+        coarse = stand > 0
+        if not (above[faces[coarse]] > GROUND).any():
+            return coarse
+
     size = 64
     place = xyz[faces][..., (0, 2)]/cell.size+.5
     height = above[faces]

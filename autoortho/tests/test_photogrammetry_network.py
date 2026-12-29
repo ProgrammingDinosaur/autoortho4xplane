@@ -682,6 +682,85 @@ def test_preparation_refusal_reaches_live_camera_during_disk_veto(tmp_path, code
         assert tx.requests == 1
 
 
+@pytest.mark.parametrize("failure", [r.Retry, r.Missing])
+def test_old_forecast_cannot_retry_a_failed_download(failure):
+    keys = [f"NodeData/pb=!1s{i}" for i in range(4)]
+    busy, failed, plain, neighbour = keys
+    flight = r.Flight(None, keys[:1], {}, None)
+    flight.growing = True
+    src = r.Source(NS(flight=flight))
+    src.split = True
+    src.refreshed = src.clock()  # A second 404 goes back to the scheduler.
+    src.plan = lambda *args, **kw: ()
+    paths = {(1, 19): failed, (1, 18): plain, (2, 19): neighbour}
+    src._outline = lambda cell, level: (paths[cell, level],)
+
+    def fail(*args, **kw):
+        raise failure("transfer failed")
+
+    src._assemble = fail
+    with pytest.raises(failure):
+        src.pieces(1, 19)
+    src.following = tuple(paths)  # From a job queued before the failure.
+    src._send_ahead((), 0, {}, 0, 24)
+    assert flight.paths == {busy, plain, neighbour}
+    src.queued = ((1, 19),)  # The scheduler can still retry the upgrade.
+    src._send_ahead((), 0, {}, 0, 24)
+    assert flight.paths == set(keys)
+
+
+@pytest.mark.parametrize("error", ["Retry", "Missing"])
+def test_forecast_respects_retry_delay_for_a_failed_quarter(tmp_path, error):
+    import time
+    from autoortho.photogrammetry.builder import Job, Outcome
+    from autoortho.photogrammetry.geo import Cell, below
+    from autoortho.photogrammetry.planner import Pick
+    from autoortho.photogrammetry.session import Session
+
+    with closing(Session(tmp_path, ())) as session:
+        area = Cell.at(22.3, 114.2).ident
+        plan = session.demand
+        plan.fitted.add(area)
+        keys = plan.split.children[area] = below(area)
+        for key in keys:
+            plan.picks[key] = Pick(Cell.of(key), key, 19, 2048, 100., 1., 10.)
+        pick = plan.picks[keys[0]]
+        now = time.monotonic()
+        assert (pick.cell, 19) in session._following(-1, now)
+        job = session.job = Job(session.generation, pick, 19, 2048, None, whole=True)
+        session._completed(Outcome(job, error=error))
+        until = plan.retries[pick.key, 19][0]
+        for at in (now+.01, until-.2):
+            following = dict(session._following(-1, at))
+            assert following[pick.cell] == 18
+            assert all(following[Cell.of(k)] == 19 for k in keys[1:])
+        assert (pick.cell, 19) in session._following(-1, until+.1)
+
+
+def test_worker_error_counts_survive_other_completions(tmp_path):
+    from autoortho.photogrammetry.builder import Job, Outcome
+    from autoortho.photogrammetry.geo import Cell, below
+    from autoortho.photogrammetry.planner import Pick
+    from autoortho.photogrammetry.session import Session
+
+    with closing(Session(tmp_path, ())) as session:
+        keys = below(Cell.at(22.3, 114.2).ident)
+        failures = [("ValueError", "Cell exceeds geometry budget"),
+                    ("ValueError", "Too many mesh pieces"),
+                    ("Retry", "Mesh transfer deadline"),
+                    ("Nothing", "No geometry after terrain and airport protection")]
+        for key, (error, why) in zip(keys, failures):
+            pick = Pick(Cell.of(key), key, 19, 2048, 100., 1., 10.)
+            session.demand.picks[key] = pick
+            job = session.job = Job(session.generation, pick, 19, 2048, None, whole=True)
+            session._completed(Outcome(job, error=error, why=why))
+        status = session.status()
+        assert status["last_error"] == failures[-1][1]
+        assert status["skipped"] == 1 and status["errors"] == 3
+        assert status["error_counts"] == {"Cell exceeds geometry budget": 1,
+                                          "Too many mesh pieces": 1, "Retry": 1}
+
+
 def test_initial_metadata_denial_stays_visible_during_simulator_guards(tmp_path):
     from autoortho.photogrammetry.builder import Job, Outcome
     from autoortho.photogrammetry.geo import Cell

@@ -702,6 +702,29 @@ def quarters(view, budget=1 << 31, rounds=6):
     return got
 
 
+def test_near_visible_quarters_go_before_farther_unseen_ones_on_a_side_view():
+    # New York, 245 s. The aircraft flies northeast while the camera looks west.
+    v = replace(HERE, lat=40.744570, lon=-73.962133, aircraft_lat=40.744570, aircraft_lon=-73.962133,
+                agl=513., aircraft_agl=513., heading=298., track=39., speed=64., fov=75., pitch=-13.)
+    visible, unseen = 0x5cfb4b64, 0x5cfb4b6c
+    d = plan(v)
+    picks = [d.picks[k] for k in (visible, unseen)]
+    assert picks[0].seen and not picks[1].seen
+    assert picks[0].distance < picks[1].distance and picks[0].zone > picks[1].zone
+    sharp = {visible, unseen}
+
+    def split(view):
+        return detail.split(view, picks, CITY, set(), sharp, set(), set(), {}, 100*MiB,
+                            view.speed, zone.Zone.of(view))
+
+    side = split(v)
+    forward = split(replace(v, heading=v.track))
+    assert side.children == forward.children and side.sharp == forward.sharp and side.bytes == forward.bytes
+    assert len(side.parts) == 8
+    assert min(side.parts, key=side.parts.get) in below(visible)
+    assert min(forward.parts, key=forward.parts.get) in below(unseen)
+
+
 def test_quarters_surround_the_aircraft_and_nearer_ones_win():
     views = [replace(HERE, heading=h) for h in (0., 180.)]
     plenty = [quarters(v) for v in views]

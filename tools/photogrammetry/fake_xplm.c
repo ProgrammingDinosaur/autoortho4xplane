@@ -344,6 +344,8 @@ float XPLMGetDataf(XPLMDataRef ref) {
         if (strstr(s, "lon_ref")) return origin_lon;
         if (strstr(s, "total_running_time_sec")) return flight[CLOCK];
         if (strstr(s, "field_of_view_deg")) return flight[FOV];
+        /* A shifted view keeps the whole scene for the lab's pictures. */
+        if (strstr(s, "/view/field_of_view_") || strstr(s, "/view/dome_offset_")) return 1.f;
         if (strstr(s, "y_agl")) return flight[A_AGL];
         if (strstr(s, "groundspeed")) return flight[A_SPEED];
         if (strstr(s, "hpath")) return flight[A_TRACK];

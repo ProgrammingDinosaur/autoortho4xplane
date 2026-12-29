@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from autoortho.photogrammetry import protocol as wire
+from autoortho.photogrammetry.geo import above
 from autoortho.photogrammetry.options import MiB
 from autoortho.photogrammetry.session import Session, UPLOAD_PACE
 
@@ -18,7 +19,7 @@ def queue(*textures, slow=True):
     s.state = s.placed = NS(revision=1, active={}, pending={}, warming={}, failed={})
     s.options, s.sent = NS(far_m=12000), []
     s.gate, s.governor = NS(clear=lambda _: True), NS(level=int(slow))
-    s.frames, s.pace_after = deque(maxlen=24), 0.
+    s.frames, s.pace_after, s.start = deque(maxlen=24), 0., 0.
     s.last_budget, s.pace, s.credit = 100., UPLOAD_PACE[0 if slow else 1], 4*MiB
     s.reported, s.allowed, s.slow_until = 100., set(), 0.
     s.for_first = 0.
@@ -98,3 +99,46 @@ def test_fast_upload_retains_the_existing_byte_and_slot_limits():
     s = queue(*([2*MiB]*20), slow=False)
     assert grant(s) == (wire.MAX_LOADS, wire.MAX_GRANT)
     assert grant(s) == (6, 12*MiB)
+
+
+def test_a_ready_block_of_bare_land_gets_a_slot_before_distant_singles():
+    s = queue(TINY, TINY, 2_796_216, TINY, 2_796_216, slow=False)
+    near, first, sharp, second, block = s.offered
+    for row in s.offered:
+        row.level = 16
+    sharp.level = 19
+    block.key = (2 << 32) + 5
+    parts = {(r << 16) + c: bytes([4*r+c])*16 for r in range(4) for c in range(20, 24)}
+    rows = tuple(s.offered)
+    singles = {row.key: row for row in rows[:-1]}
+    singles.update({k: NS(key=k, asset=a, level=16) for k, a in parts.items()})
+    picks = {key: NS(distance=7000, zone=7000) for key in singles}
+    picks[near.key].distance = 2500
+    s.options.near_m = 3000
+    s.store = NS(records={})
+    s.demand = NS(zone=True, picks=picks, under=set(), rows=lambda *args: singles, settled=None, filled=None)
+    s.joins = NS(active={}, begun=set(), assets={block.asset: NS(parts=parts)},
+                 savings=lambda: 0, arrange=lambda *args, **kw: rows)
+    chosen, offered = s._catalog(100.)
+    assert chosen is singles
+    assert offered == (near, block, sharp, first, second)
+
+    # With one load permitted, cover sixteen cells in place of one.
+    s.offered = offered
+    s.governor.level = 1
+    s.state.active[near.key] = near.asset
+    assert grant(s) == (1, block.texture)
+    assert s.allowed == {block.asset}
+
+    # A partly shown group is an exchange, not sixteen new cells.
+    s.state.active[20] = parts[20]
+    assert s._catalog(101.)[1] == rows
+    s.state.active.clear()
+    s.state.active[above(20)[0]] = b"parent"
+    assert s._catalog(102.)[1] == rows
+    s.state.active.clear()
+    s.demand.under.update((first.key, second.key))
+    assert s._catalog(103.)[1] == rows
+    s.demand.under.clear()
+    s.joins.begun.add(block.asset)
+    assert s._catalog(104.)[1] == rows

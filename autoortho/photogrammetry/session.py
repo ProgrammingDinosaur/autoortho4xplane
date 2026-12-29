@@ -1,5 +1,5 @@
 """Control plane for a single simulator. No decoding on this loop."""
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from dataclasses import replace
 from heapq import nsmallest
 import logging
@@ -17,7 +17,7 @@ from .coordination import LOCAL, MAX_PARALLEL as MAX_STREAMS, TTL, Gate, channel
 from .demand import Demand, FILLED, MOST_MODELS, OVERLAP
 from .detail import camera_space, magnified
 from .elevation import bare, patched
-from .geo import Cell, STEP, cell_width, distance, wrap
+from .geo import Cell, STEP, above, cell_width, distance, wrap
 from .joins import Joins
 from .options import MOST_GRAPHICS_MB, MiB, Options
 from .planner import following_track, refinement_targets, surface_projection, visible_blocks, wall_view
@@ -56,6 +56,7 @@ GIVING, URGENT = 20., 5.
 # Slowest and fastest texture upload per second. In recorded flights, frames
 # took as long with 30 new models per second as with none.
 UPLOAD_PACE = 4*MiB, 96*MiB
+STARTING = 90.  # Seconds from the first valid camera.
 
 
 def streams(rate):
@@ -121,6 +122,7 @@ class Session:
         self.building_error = ""
         self.merged_failures = {}
         self.unexpected = {}
+        self.error_counts = Counter()
         self.fill_count, self.fill_at = -1, 0.
         self.offered = ()
         self.denied = self.problem = self.guard = ""
@@ -803,7 +805,10 @@ class Session:
         usual = sorted(self.frames)[len(self.frames)//2] if known else v.frame_ms
         if v.frame_ms > 0:
             self.frames.append(v.frame_ms)
-        if self.guard or self.governor.level or v.frame_ms > max(1.5*usual, usual+8):
+        # Nobody notices a single 20 ms frame while the scenery appears, but
+        # each of them cost a second of loading. Over London 27 in a minute.
+        mild = Reach.SMOOTH if self.start and now-self.start < STARTING else 0.
+        if self.guard or self.governor.level or v.frame_ms > max(1.5*usual, usual+8, mild):
             self.pace, self.pace_after = slow, now+1.
         if now < self.pace_after:
             return 1
@@ -851,7 +856,49 @@ class Session:
             # If selection itself breaks another group, the last pass
             # budgets every single and skips holds on the previous plan.
             demand.saved = max(0, len(chosen)-len(rows)) if not attempt else 0
+        if demand.zone and joins.assets:
+            rows = self._land_order(rows)
         return chosen, rows
+
+    def _land_order(self, rows):
+        """Use a distant base's load slot for several empty cells when possible.
+
+        A ready block can break up as soon as one member gets more detail.
+        Only rearrange new coarse land. Keep close cells, detail and exchanges
+        in their catalog positions, including joins that just save places.
+        """
+        near = max(3000, self.options.near_m)
+        active = self.state.active
+        picks = self.demand.picks
+
+        def distant(key):
+            pick = picks.get(key)
+            # A successor can still be warming under a parent or replacing
+            # quarters. It must keep its place until the exchange finishes.
+            return (pick and pick.zone > near and pick.distance > near and key not in active
+                    and key not in self.demand.under and key not in self.state.warming
+                    and key not in self.state.pending and not any(k in active for k in above(key)))
+
+        slots, blocks, singles = [], [], []
+        for i, row in enumerate(rows):
+            if row.level != 16 or row.asset in self.joins.begun:
+                continue
+            whole = self.joins.assets.get(row.asset)
+            if whole:
+                if len(whole.parts) < 4 or not all(map(distant, whole.parts)):
+                    continue
+                blocks.append(row)
+            elif distant(row.key):
+                singles.append(row)
+            else:
+                continue
+            slots.append(i)
+        if not blocks or not singles:
+            return rows
+        ordered = list(rows)
+        for i, row in zip(slots, blocks + singles):
+            ordered[i] = row
+        return tuple(ordered)
 
     def _publish(self, now):
         if not self.state:
@@ -1068,6 +1115,8 @@ class Session:
                 self.demand.failure(key, job.level, "Deferred")
                 return
             self.demand.failure(key, job.level, outcome.error)
+            if job.level >= 18 and (key, job.level) in self.demand.retries:
+                self.detail_ahead = None, 0., ()  # Discard forecasts made before the failure.
             if job.level < 16 and outcome.error not in ("Deferred", "Denied"):
                 why = f"{outcome.error}: {outcome.why}"[:80]
                 if why in self.merged_failures or len(self.merged_failures) < 8:
@@ -1080,6 +1129,9 @@ class Session:
                 self.skipped += 1
             else:
                 self.errors += 1
+                # A later completion often clears last_error before the next report.
+                limit = outcome.why in ("Cell exceeds geometry budget", "Too many mesh pieces")
+                self.error_counts[outcome.why if limit else outcome.error] += 1
                 if outcome.error == "Invalid" and (outcome.why in self.unexpected or len(self.unexpected) < 8):
                     self.unexpected[outcome.why] = self.unexpected.get(outcome.why, 0)+1
             return
@@ -1477,8 +1529,8 @@ class Session:
         for pick in demand.quarters(now, FOLLOWING):
             if (pick.key not in self.sides and (pick.key, pick.level) not in local
                     and not self._groundless(pick.key, now)):
-                # With its own level. The plain one is only for a slow line.
-                found.append((pick.distance, len(found), demand.picks.get(pick.key, pick)))
+                # During a retry delay only the plain fallback is due.
+                found.append((pick.distance, len(found), pick))
         self.detail_ahead = state, now, [pick for *_, pick in nsmallest(FOLLOWING, found)]
         return self.detail_ahead[2]
 
@@ -2178,7 +2230,7 @@ class Session:
             plan_ms=round(self.last_plan, 3), peak_plan_ms=round(self.slowest_plan, 3),
             graphics_deferred=len(self.demand.no_room), areas_full=self.demand.full,
             merged_areas=sum(0 < key >> 32 < 256 for key in self.demand.ready),
-            merged_failures=self.merged_failures, unexpected=self.unexpected,
+            merged_failures=self.merged_failures, unexpected=self.unexpected, error_counts=dict(self.error_counts),
             building_status=self.buildings.status() if self.buildings else self.building_error,
             building_request=bool(self.buildings and self.buildings.checking and not self.provider_stop
                                   and not self.denied),

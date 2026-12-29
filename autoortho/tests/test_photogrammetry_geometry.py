@@ -552,6 +552,32 @@ def test_empty_cell_rechecks_source_version_before_another_download(monkeypatch)
         builder.close()
 
 
+def test_empty_sharp_packet_does_not_discard_a_visible_plain_quarter(monkeypatch):
+    cell = geo.Cell.of(geo.below(CELL.ident)[0])
+    path = cell.path()+"00"
+    tree = {path[:i]: rocktree.Node(path[:i], 1, 1, 0, 8 if i < 18 else 0)
+            for i in range(1, 20)}
+    monkeypatch.setattr(rocktree, "parse_bulk", lambda *_: tree)
+    plain, _ = _node_packet()
+    calls = []
+
+    def fetch(resource):
+        if resource == "PlanetoidMetadata":
+            return b"\x0a\x02\x28\x01"
+        if resource.startswith("BulkMetadata"):
+            return b"index"
+        calls.append(resource)
+        # The finer node masks the only strip in its parent but has no mesh.
+        return _node_world() if path in resource else plain
+
+    source = rocktree.Source(fetch)
+    source.split = True
+    with pytest.raises(rocktree.NoFiner, match="Empty mesh"):
+        source.pieces(cell, cell.sharpest)
+    part, = source.pieces(cell, cell.base)
+    assert len(part.faces) == 2 and len(calls) == 2
+
+
 def test_clipped_sharp_quarter_still_checks_the_plain_mesh():
     from types import SimpleNamespace as NS
     from autoortho.photogrammetry.builder import Builder, Job, Outcome

@@ -217,6 +217,27 @@ def test_finer_models_keep_every_surface():
         scenery.fit(CELL, [sheet(CELL, hill, level=16, off=5.)], hill, profile=settled)
 
 
+def test_buried_parent_does_not_cut_a_fine_cliff():
+    # Corcovado. A coarse octant far below grade triggered the sheet test
+    # on a fine cliff. The local ground estimate bridged a recess in it.
+    cell = Cell(CELL.row*2+1, CELL.col*2+1, 17)
+    land = scenery.Terrain(slope(CELL, .3).heights, place=cell.place)
+    cliff = sheet(cell, land, level=18, off=0.)
+    cliff.xyz[:, 1] += 35.
+    # Fold the middle strip under the lip. In plan, a higher face
+    # occupies the same pixels as the lower part of the cliff.
+    strip = cliff.xyz.reshape(13, 13, 3)
+    strip[6:8, :, 1] -= 20.
+    strip[6:8, :, 2] -= 50.
+    buried = sheet(cell, land, level=16, off=0.)
+    buried.xyz[:, 1] -= 100.
+    settled = scenery.Profile(prior=LEVEL)
+    fine, = scenery.fit(cell, [cliff], land, profile=settled)[0]
+    mixed, = scenery.fit(cell, [buried, cliff], land, profile=settled)[0]
+    np.testing.assert_array_equal(mixed.faces, fine.faces)
+    np.testing.assert_array_equal(mixed.xyz, fine.xyz)
+
+
 def hillside_houses(land, shift, *, green=False, houses=True):
     # Low houses 40 m apart. The coarse mesh has lost every vertical wall.
     n = 31
