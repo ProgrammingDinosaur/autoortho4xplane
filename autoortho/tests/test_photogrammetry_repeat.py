@@ -836,3 +836,23 @@ def test_another_probe_does_not_displace_an_active_fit(tmp_path, monkeypatch):
         fresh = dispatch(worker, job(terrain=shifted))
         assert not fresh.reused and worker.store.records[fresh.row.asset].lift == active
         worker.store.release(fresh.row.asset)
+
+
+@pytest.mark.parametrize("cluster", [65536, 131072])
+def test_save_reserves_physical_clusters(tmp_path, monkeypatch, cluster):
+    from autoortho.photogrammetry import cache_paths
+
+    # Model a texture which misses the compression threshold. The packer
+    # must fall back to RAW and still fit the physical reservation.
+    monkeypatch.setattr(persistent.fmt.zstd, "ZstdCompressor", lambda **kw: SimpleNamespace(
+        compress=lambda data: data, flush=lambda: b""))
+    monkeypatch.setattr(cache_paths, "allocation_unit", lambda root: cluster)
+    monkeypatch.setattr(ci, "allocation",
+                        lambda path, info=None: ((info or path.stat()).st_size+cluster-1)//cluster*cluster)
+    with engine(tmp_path, "large", monkeypatch, nodes=True) as (worker, cache, *_):
+        commit(worker, dispatch(worker, job()))
+        entry = cache.hits[BASE.ident, 16][0]
+        assert entry.allocated == (entry.stored+cluster-1)//cluster*cluster
+        assert not worker.store.cache_reserved
+    totals = ci.summary(tmp_path)
+    assert not totals.reserved and totals.live == entry.allocated

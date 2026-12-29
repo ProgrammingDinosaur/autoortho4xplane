@@ -287,6 +287,16 @@ static float protect_view(float elapsed, float since_loop, int counter, void *co
     uint64_t stamp=host_ms();
     int steady=camera_steady(&c,dt,stamp);
     enum ViewReason reason=view_mode();
+    /* A camera plugin does not announce its cuts, so trust it only after two
+       smooth seconds. Showing everything all the time costs four frames of
+       80 ms every ten seconds, for as long as it holds the camera. */
+    static int foreign;
+    if (reason==ADDON && !foreign) {
+        no_hide_until=stamp+250;
+        steady=0;
+    }
+    foreign=reason==ADDON;
+    if (reason==ADDON && steady && stamp-no_hide_until>=2000) reason=VIEW_ON;
     if (reason==VIEW_ON) {
         if (!ready || !valid_camera || !fov_ref || !lat_ref || !lon_ref || !elevation_ref)
             reason=UNKNOWN_VIEW;
@@ -303,7 +313,9 @@ static float protect_view(float elapsed, float since_loop, int counter, void *co
         XPLMWorldToLocal(XPLMGetDatad(lat_ref),XPLMGetDatad(lon_ref),
                          XPLMGetDatad(elevation_ref),&x,&y,&z);
         use=isfinite(x+y+z) &&
-            front_view(&view,c.x,c.y,c.z,c.heading,c.pitch,c.roll,fov,c.zoom,width,height,30.) &&
+            /* 15 degrees cover the 12 a camera can turn in the longest
+               frame that still counts as steady (60 a second, .2 s). */
+            front_view(&view,c.x,c.y,c.z,c.heading,c.pitch,c.roll,fov,c.zoom,width,height,15.) &&
             front_view(&light,c.x,c.y,c.z,c.heading,c.pitch,c.roll,fov,c.zoom,width,height,8.) &&
             front_sun(&sun,&light,XPLMGetDataf(optics[SUN_YAW]),XPLMGetDataf(optics[SUN_UP]));
     }

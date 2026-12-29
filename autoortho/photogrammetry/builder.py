@@ -29,7 +29,7 @@ from .zone import GROW, ZONED
 
 
 log = logging.getLogger(__name__)
-CONVERSION_VERSION = 14  # Saved models know which of their quarters have geometry.
+CONVERSION_VERSION = 15  # Rebuild detailed ground on high mountain slopes.
 COARSE_RESERVATION = 6*MiB
 MAX_SIDES = 24  # Coarse models under way next to one detailed job.
 PASSED_S = 4.  # For so long, models that are complete may go before an older one.

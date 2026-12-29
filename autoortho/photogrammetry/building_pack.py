@@ -66,8 +66,8 @@ def entries(raw):
         yield i, match[1] == "SCENERY_PACK", match[2].replace("\\", "/").rstrip("/")
 
 
-def mine(name):
-    return name.casefold() == ENTRY.rstrip("/").casefold()
+def mine(name, layer=NAME):
+    return name.casefold() == f"Custom Scenery/{layer}".casefold()
 
 
 OWNER = install.OWNER + ".buildings"
@@ -83,7 +83,7 @@ def _order(data):
     return _digest("\n".join(name.casefold() for _, on, name in entries(data) if on).encode())
 
 
-def _interrupted(root, raw, indices):
+def _interrupted(root, raw, indices, *, with_buildings=False):
     """Prove ownership of a lone order entry after an interrupted rename.
 
     An arbitrary entry with the same name is never enough. Both the
@@ -94,6 +94,11 @@ def _interrupted(root, raw, indices):
     lines = raw.split(b"\n")
     del lines[indices[0]]
     previous = b"\n".join(lines)
+    orders = {previous}
+    if with_buildings:
+        # The landmark and building entries can be installed in one atomic edit.
+        orders.add(_strip(previous, _line(previous)[0]))
+    sizes = {len(order) for order in orders}
     output = root/"Output"
     backups = output/BACKUPS
     if not plain(output, optional=True) or not plain(backups, optional=True):
@@ -105,7 +110,7 @@ def _interrupted(root, raw, indices):
         if (plain(proof, directory=False, optional=True) and proof.stat().st_size == 64
                 and proof.read_bytes() == _digest(raw).encode()
                 and plain(original, directory=False, optional=True)
-                and original.stat().st_size == len(previous) and original.read_bytes() == previous):
+                and original.stat().st_size in sizes and original.read_bytes() in orders):
             return True
     return False
 
@@ -236,10 +241,11 @@ def _owned(folder):
     return info, active
 
 
-def _line(raw):
-    own = [(i, on) for i, on, name in entries(raw) if mine(name)]
+def _line(raw, layer=NAME):
+    own = [(i, on) for i, on, name in entries(raw) if mine(name, layer)]
     if len(own) > 1:
-        raise SetupError("Duplicate building layer entries. Check the scenery order.")
+        kind = "building" if layer == NAME else "landmark"
+        raise SetupError(f"Duplicate {kind} layer entries. Check the scenery order.")
     return own[0] if own else (None, False)
 
 

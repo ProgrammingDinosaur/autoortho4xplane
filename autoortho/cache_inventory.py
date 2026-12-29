@@ -500,30 +500,40 @@ class ChangeResult:
     cancelled: bool = False
 
 
-def _remove(path: str, result: ChangeResult) -> None:
+def _remove(root: str, path: str, result: ChangeResult) -> None:
     try:
-        size = os.stat(path).st_size
-        os.remove(path)
+        size = tile_stream.remove_mesh_file(root, path)
     except FileNotFoundError:
         return
-    except OSError as exc:
+    except (OSError, tile_stream.SetupError) as exc:
         result.errors.append(f"{path}: {exc}")
         return
     result.bytes += size
     result.files += 1
 
 
-def _delete_mesh(ao_scenery_dir: str, cells: Set[Cell], result: ChangeResult) -> None:
-    for name, marker in tile_stream.stream_packages(ao_scenery_dir).items():
-        root = os.path.join(ao_scenery_dir, name)
-        if marker.get("kind", "ortho") == "ortho":
-            # Tiles of another set take their own terrain files along, so a
-            # tile downloaded there later gets this set's.
+def _prepare_mesh(root, cells, result, ortho=True):
+    try:
+        if ortho:
+            # A switch must also discard terrain specific to the old set.
             files, size = tile_stream.forget_foreign_tiles(root, cells)
             result.files += files
             result.bytes += size
+        else:
+            tile_stream.check_mesh_paths(root, cells)
+    except (OSError, tile_stream.SetupError) as exc:
+        result.errors.append(f"{root}: {exc}")
+        return False
+    return True
+
+
+def _delete_mesh(ao_scenery_dir: str, cells: Set[Cell], result: ChangeResult) -> None:
+    for name, marker in tile_stream.stream_packages(ao_scenery_dir).items():
+        root = os.path.join(ao_scenery_dir, name)
+        if not _prepare_mesh(root, cells, result, marker.get("kind", "ortho") == "ortho"):
+            continue
         for cell in cells:
-            _remove(os.path.join(root, *tile_stream.dsf_rel(*cell).split("/")), result)
+            _remove(root, os.path.join(root, *tile_stream.dsf_rel(*cell).split("/")), result)
         # A mask on a degree line may also serve a neighbouring tile. Only
         # masks the index can download again are removed: a tile moved in
         # from an installed region has masks it can't get back.
@@ -538,7 +548,7 @@ def _delete_mesh(ao_scenery_dir: str, cells: Set[Cell], result: ChangeResult) ->
             if (f.name.endswith(".png") and tile_stream.mask_cell(f.name) in cells
                     and index is not None
                     and index.lookup(f"textures/{f.name}") is not None):
-                _remove(f.path, result)
+                _remove(root, f.path, result)
         pins = tile_stream.read_pins(root)
         if pins & cells:
             tile_stream.write_pins(root, pins - cells)
@@ -639,9 +649,8 @@ def switch_to_current_set(ao_scenery_dir: str, cells: Iterable[Cell]) -> ChangeR
         if marker.get("kind", "ortho") != "ortho":
             continue
         root = os.path.join(ao_scenery_dir, name)
-        files, size = tile_stream.forget_foreign_tiles(root, cells)
-        result.files += files
-        result.bytes += size
+        if not _prepare_mesh(root, cells, result):
+            continue
         pins = tile_stream.read_pins(root)
         if not cells <= pins:
             tile_stream.write_pins(root, pins | cells)

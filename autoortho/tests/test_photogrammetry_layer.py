@@ -413,6 +413,60 @@ def test_streaming_start_registers_the_layer_below_the_airports(xp):
     assert len(list((xp/"Output"/pack.BACKUPS).iterdir())) == 1
 
 
+def test_paris_bare_blocks_keep_only_local_objects_and_facades(xp, monkeypatch):
+    """Keep the inset district open across cell boundaries, including both original blocks."""
+    import shapely
+    from autoortho.photogrammetry.landmark_data import BARE_BLOCKS, TILES
+
+    paris = (48, 2)
+    grids = [grid({**block(Cell.at(48.86, 2.295), 4, 4), **block(MMMX)})]
+    path = folder(xp)/dsf.relative(paris)
+    other = folder(xp)/dsf.relative((19, -100))
+    with monkeypatch.context() as patch:
+        patch.setattr(layer.landmarks, "reservations", lambda root, raw: {})
+        layer.arm(xp, True, grids=grids, hide_roads=True)
+        original = other.read_bytes()
+        whole = boxes(path)
+        assert whole == boxes(path, "fac") == boxes(path, "for") == boxes(path, "net")
+
+    # Same map and options. The changed reservations must invalidate the old layer.
+    layer.arm(xp, True, grids=grids, hide_roads=True)
+    assert other.read_bytes() == original
+    assert boxes(path, "for") == boxes(path, "net") == whole
+    excluded = boxes(path)
+    assert excluded == boxes(path, "fac")
+    opening = shapely.box(*whole[0]).difference(shapely.union_all([shapely.box(*r) for r in excluded]))
+    assert opening.equals(shapely.union_all([shapely.box(*r) for r in BARE_BLOCKS[paris]]))
+    assert opening.covers(shapely.box(2.29760, 48.85952, 2.30068, 48.86033))
+    assert opening.covers(shapely.box(2.29893, 48.85887, 2.30068, 48.85952))
+
+    # The stock landmark pack has its own reservations.
+    for lat, lon, resource, *_ in TILES[paris][2]:
+        assert not opening.covers(shapely.Point(lon, lat)), resource
+
+    # East of the Eiffel Tower, from the quay side to the southern tip.
+    for point in ((48.86193, 2.30422), (48.86126, 2.30617), (48.86072, 2.30640),
+                  (48.86062, 2.29662), (48.86012, 2.30669), (48.85956, 2.30473),
+                  (48.85927, 2.30315), (48.85898, 2.30189), (48.85849, 2.30066),
+                  (48.85816, 2.30005)):
+        assert inside(point, whole) and not inside(point, excluded)
+    # North of the Champs-Elysees, including both sides of the palace.
+    for point in ((48.87380, 2.31888), (48.87340, 2.31787), (48.87293, 2.31707),
+                  (48.87234, 2.31591), (48.87171, 2.31611), (48.87092, 2.31255),
+                  (48.87028, 2.31370), (48.87089, 2.32001), (48.87008, 2.32027),
+                  (48.86954, 2.32088)):
+        assert inside(point, whole) and not inside(point, excluded)
+    # The simHeaven palace, the gardens, Rond-Point and the three built edges.
+    for point in ((48.870387, 2.316604), (48.86944, 2.31620), (48.86903, 2.31289),
+                  (48.86846, 2.31980), (48.86933, 2.31017), (48.87395, 2.31568),
+                  (48.87091, 2.32268), (48.87120, 2.31018)):
+        assert inside(point, excluded)
+    # Quay road, museum mound, green strip, eastern and southern 3D rows.
+    for point in ((48.86259, 2.30363), (48.86158, 2.30002), (48.85833, 2.29846),
+                  (48.86161, 2.30691), (48.85819, 2.30167)):
+        assert inside(point, excluded)
+
+
 def test_roads_follow_the_same_coverage_and_only_change_on_restart(xp, monkeypatch):
     # Two separated strips crossing a tile edge. Never bridge the unmapped gap.
     corner = Cell.at(18.9999, -98.0001)
@@ -688,3 +742,112 @@ def test_supervisor_gives_the_buildings_back_after_streaming(xp, monkeypatch):
     cfg.photogrammetry = Options(enabled=False)
     assert supervisor.prepare(mount) is None
     assert ini(xp) == INI and not folder(xp).exists()
+
+
+def test_lower_hotel_survives_only_with_every_facade_corner_free(tmp_path, monkeypatch):
+    from autoortho.tests.test_photogrammetry_landmarks import (
+        HOTEL, HOTEL_CORNER, HOTEL_FAC, VEGAS, context, install_tower, layer_setup, local)
+    import shapely
+
+    _, _, _, maps = layer_setup(tmp_path, VEGAS, monkeypatch, lower=True)
+    path = folder(tmp_path)/dsf.relative(VEGAS)
+    grids = maps(HOTEL)
+    layer.arm(tmp_path, True, grids=grids)
+    assert inside(HOTEL_CORNER, boxes(path, "fac"))
+    model = install_tower(tmp_path, monkeypatch, HOTEL_FAC)
+    x, z = local(Cell.at(*HOTEL), HOTEL)
+    # Old live exclusions still remove the hotel. Preserve the scan.
+    assert not shapely.intersects_xy(context(tmp_path, HOTEL)[2], x, z)
+    layer.arm(tmp_path, True, grids=grids)
+    rules = boxes(path, "fac")
+    for point in (HOTEL_CORNER, (36.13835975, -115.16432679), (36.13876459, -115.16526665)):
+        assert not inside(point, rules)
+        assert inside(point, boxes(path, "obj"))
+    assert inside(HOTEL, rules)
+    assert shapely.contains_xy(context(tmp_path, HOTEL)[2], x, z)
+    model.unlink()
+    layer.arm(tmp_path, True, grids=grids)
+    assert inside(HOTEL_CORNER, boxes(path, "fac"))
+    assert not shapely.intersects_xy(context(tmp_path, HOTEL)[2], x, z)
+
+
+def test_one_excluded_corner_vetoes_the_tower_even_on_a_rounded_edge(tmp_path):
+    from autoortho.photogrammetry import landmarks
+
+    tile = 36, -116
+    path = folder(tmp_path)/dsf.relative(tile)
+    path.parent.mkdir(parents=True)
+    lon, lat = -115.165, 36.138
+    # A measured corner can be 5 cm either side of the stored decimetre.
+    path.write_bytes(layer.overlay(tile, [(lon+.0000004, lat, lon+.0001, lat+.0001)]))
+    rules = landmarks._live(tmp_path, tile)
+    anchors = landmarks._anchors(lat, lon, "tower.fac", (((-25, 0, 0, 0, 0, 25, -25, 25),),))
+    assert landmarks._excluded(rules, anchors)
+    assert not landmarks._excluded(rules, [dsf.Zone("fac", lon-.00001, lat)])
+    assert not landmarks._excluded(rules, [dsf.Zone("obj", lon, lat)])
+
+
+def test_mixed_landmark_package_keeps_exclusion_kinds_separate(tmp_path, monkeypatch):
+    from autoortho.tests.test_photogrammetry_landmarks import (
+        ANCHOR, ENTRY as TOP_ENTRY, HOTEL, HOTEL_FAC, RIO, ST_LOUIS, ST_MODEL, ST_TOWER, SYDNEY_OBJ, VEGAS,
+        install_pack, install_tower, layer_setup)
+    from autoortho.photogrammetry import landmark_data
+
+    _, ini_path, _, _ = layer_setup(tmp_path, ST_LOUIS, monkeypatch)
+    sydney = -34, 151
+    anchor = -33.859933623, 151.213156615
+    for tile in (sydney, RIO, VEGAS):
+        install_pack(tmp_path, tile, monkeypatch)
+    for model in (ST_MODEL, SYDNEY_OBJ, HOTEL_FAC, "uh_universal01a.fac"):
+        install_tower(tmp_path, monkeypatch, model)
+    rows = {}
+    for at in (ST_TOWER, anchor, ANCHOR, HOTEL):
+        c = Cell.at(*at)
+        rows.update(block(Cell(c.row-1, c.col-1), 3, 3))
+    original = ini_path.read_bytes()
+    assert landmark_data.HIGH_RISE_POLICY["Las Vegas"] == "hide"
+    monkeypatch.setattr(landmark_data, "HIDE_COMPLEXES", False)
+    monkeypatch.setitem(landmark_data.HIGH_RISE_POLICY, "Las Vegas", "cut")
+    layer.arm(tmp_path, True, grids=[grid(rows)])
+    assert TOP_ENTRY in ini_path.read_bytes()
+    top = tmp_path/layer.LANDMARK_ENTRY
+    st, sy, rio, lv = [top/dsf.relative(tile) for tile in (ST_LOUIS, sydney, RIO, VEGAS)]
+    assert not boxes(st) and not boxes(sy, "fac")
+    assert not lv.exists()
+    assert inside(anchor, boxes(sy))
+    fac = boxes(st, "fac")
+    assert inside(ST_TOWER, fac)
+    # Both corners of the nearby six-part building must survive.
+    assert not inside((38.624673362, -90.189313439), fac)
+    assert not inside((38.624858, -90.190111), fac)
+    assert len(fac) == 2
+    assert inside((38.623539425, -90.188990139), fac)
+    assert all(1 < (n-s)*111000 < 2 for w, s, e, n in fac+boxes(sy))
+    assert len(boxes(rio)) == 1 and inside(ANCHOR, boxes(rio)) and not boxes(rio, "fac")
+    assert [item[2] for item in landmark_data.TILES[RIO][2]] == [
+        "objects/Corcovado.obj", "objects/Corcovado_Trees.obj", "objects/Christ_The_Redeemer.obj"]
+    monkeypatch.setitem(landmark_data.HIGH_RISE_POLICY, "Las Vegas", "hide")
+    layer.arm(tmp_path, True, grids=[grid(rows)])
+    assert boxes(lv, "fac") and not boxes(lv)
+    assert boxes(st, "fac") == fac
+    layer.arm(tmp_path, False)
+    assert not top.exists() and ini_path.read_bytes() == original
+
+
+def test_los_angeles_stacked_facades_stay_together_when_outer_cannot_hide(tmp_path, monkeypatch):
+    from autoortho.tests.test_photogrammetry_landmarks import context, install_tower, layer_setup, local
+    import shapely
+
+    tile = 34, -119
+    outer = 34.050954643, -118.259381437  # No isolated vertex.
+    nested = (34.050942245, -118.259366655), (34.050932231, -118.259356641)
+    _, _, _, maps = layer_setup(tmp_path, tile, monkeypatch)
+    install_tower(tmp_path, monkeypatch, "uh_universal01a.fac")
+    layer.arm(tmp_path, True, grids=maps(outer))
+    top = tmp_path/layer.LANDMARK_ENTRY/dsf.relative(tile)
+    rules = boxes(top, "fac")
+    assert rules  # Other nearby towers can hide.
+    mask = context(tmp_path, outer)[2]
+    for at in (outer, *nested):
+        assert not inside(at, rules)
+        assert shapely.contains_xy(mask, *local(Cell.at(*outer), at))

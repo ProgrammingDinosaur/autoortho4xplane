@@ -732,3 +732,178 @@ def test_quota_keeps_close_detail_over_newer_far_models(tmp_path):
         assert index.get(near.id)
         assert index.trim(1, now=near.expires, priority=16).freed == near.allocated
         assert not index.db.execute("SELECT 1 FROM ground").fetchone()
+
+
+def test_copy_reuses_every_model_and_allows_trim_and_clear(tmp_path):
+    import shutil
+
+    copied = tmp_path/"copy"
+    models = {}
+    with workspace(tmp_path/"build") as source, ci.Catalog(tmp_path, write=True, create=True) as index:
+        for lod in (16, 18):
+            meta = model(source, lod=lod)
+            row = save(index, source, meta)
+            rec = source.records[row.asset]
+            files = {name: (source.folder(row.asset)/name).read_bytes() for name in rec.files}
+            models[row.id] = meta, rec.row, files
+        # Include an original v1 dev-ino stamp, even if new saves change.
+        index.db.execute("UPDATE model SET stamp=? WHERE id=?",
+                         (ci.file_id(index.layout.path(row.id).lstat()), row.id))
+    shutil.copytree(index.layout.root, copied/ci.ROOT)
+    with workspace(tmp_path/"read") as target, ci.Catalog(copied, write=True) as moved:
+        for key, (meta, original, files) in models.items():
+            entry, = moved.lookup(LAB, [meta.entry.tag])[meta.entry.tag]
+            assert entry.id == key
+            assert not moved.layout.path(key).samefile(index.layout.path(key))
+            assert restore(target, moved, entry, meta.receipt.identity) == (original, False)
+            assert {name: (target.folder(entry.asset)/name).read_bytes() for name in files} == files
+        assert moved.trim(1, limit=1).freed
+        assert moved.preview(ci.Selection()).count == 1
+    result = ci.purge(copied, ci.review_all(copied))
+    assert result.freed and not result.failed and not result.pending
+    assert not list(moved.layout.objects.glob("*/*/*.aopg"))
+    assert ci.review_all(tmp_path).count == 2
+
+
+@pytest.mark.parametrize("change", ["inplace", "other", "checksum", "inplace_checksum", "trash"])
+def test_foreign_model_never_displayed_or_deleted(tmp_path, change):
+    with workspace(tmp_path/"build") as source, ci.Catalog(tmp_path, write=True, create=True) as index:
+        meta = model(source)
+        entry = save(index, source, meta)
+        path = index.layout.path(entry.id)
+        data = path.read_bytes()
+        if change == "other":
+            other = save(index, source, model(source, lod=18))
+            data = index.layout.path(other.id).read_bytes()
+        elif change.endswith("checksum"):
+            data = data[:64]+bytes(32)+data[96:]
+        else:
+            data = b"x"*len(data)
+    if not change.startswith("inplace"):
+        path.rename(tmp_path/"old")
+    if change == "trash":
+        path = index.layout.trash/path.name
+    path.write_bytes(data)
+    with workspace(tmp_path/"read") as target, ci.Catalog(tmp_path, write=True) as writer:
+        if change != "trash":
+            with pytest.raises(ValueError):
+                restore(target, writer, entry, meta.receipt.identity)
+            assert not target.records
+        assert writer.quarantine(entry.id)
+        result = writer.reclaim()
+        assert result.failed and result.pending == entry.allocated
+        assert path.read_bytes() == data
+
+
+def test_publish_accepts_changed_file_ids_after_pack_and_rename(tmp_path, monkeypatch):
+    with workspace(tmp_path/"build") as source, ci.Catalog(tmp_path, write=True, create=True) as index:
+        meta = model(source)
+        part = index.start(meta.entry.id, meta.reserve+4096)
+        entry = fmt.pack(source.folder(meta.row.asset), meta, part)
+        # Model allocation and cross-directory moves as new directory entries.
+        part.rename(tmp_path/"allocated")
+        part.write_bytes((tmp_path/"allocated").read_bytes())
+        rename = Path.rename
+
+        def relocate(path, dest):
+            if path == part:
+                rename(path, tmp_path/"moved")
+                dest.write_bytes((tmp_path/"moved").read_bytes())
+                return dest
+            return rename(path, dest)
+
+        monkeypatch.setattr(Path, "rename", relocate)
+        saved = index.publish(entry)
+        assert saved.stamp == ci.file_id(index.layout.path(entry.id).lstat())
+        assert index.trim(1).freed
+
+
+@pytest.mark.parametrize("where", ["part", "renamed", "trash"])
+def test_copy_recovers_verified_interrupted_models(tmp_path, where):
+    import shutil
+
+    with workspace(tmp_path/"build") as source, ci.Catalog(tmp_path, write=True, create=True) as index:
+        meta = model(source)
+        part = index.start(meta.entry.id, meta.reserve+4096)
+        row = fmt.pack(source.folder(meta.row.asset), meta, part)
+        if where == "renamed":
+            part.rename(index.layout.path(row.id, create=True))
+        elif where == "trash":
+            index.publish(row)
+            assert index.quarantine(row.id)
+            path = index.layout.path(row.id)
+            path.rename(index.layout.trash/path.name)
+    copied = tmp_path/"copy"
+    shutil.copytree(index.layout.root, copied/ci.ROOT)
+    with ci.Catalog(copied, write=True) as moved:
+        result = moved.recover()
+        assert result.freed and not result.failed
+        assert not moved.totals().reserved and not moved.totals().retiring
+        assert not list(moved.layout.root.rglob(row.id.hex()+".*"))
+
+
+def test_failed_intent_stamp_rolls_back_own_empty_part(tmp_path):
+    key = b"i"*32
+    with ci.Catalog(tmp_path, write=True, create=True) as index:
+        index.db.execute("""CREATE TEMP TRIGGER fail_stamp BEFORE UPDATE OF stamp ON intent
+                            BEGIN SELECT RAISE(ABORT, 'stamp failed'); END""")
+        with pytest.raises(ci.sqlite3.IntegrityError, match="stamp failed"):
+            index.start(key, 8192)
+        assert not index._part(key).exists() and not index.totals().reserved
+
+
+@pytest.mark.parametrize("change", ["none", "replace", "fill"])
+def test_reviewed_clear_of_zero_byte_unstamped_part(tmp_path, change):
+    key = b"i"*32
+    with ci.Catalog(tmp_path, write=True, create=True) as index:
+        index.db.execute("INSERT INTO intent VALUES(?,8192,'')", (key,))
+        part = index._part(key)
+        part.touch()  # Process lost after exclusive creation, before recording the file ID.
+    reviewed = ci.review_all(tmp_path)
+    assert reviewed.reserved == 8192 and reviewed.removable
+    if change == "none":
+        assert ci.purge(tmp_path, reviewed, cancel=lambda: True).cancelled and part.exists()
+        result = ci.purge(tmp_path, reviewed)
+        assert not result.failed and not result.pending and not part.exists()
+        with ci.Catalog(tmp_path, write=True) as index:
+            assert index.start(key, 8192) == part
+            index.abandon(key)
+    else:
+        if change == "replace":
+            part.rename(tmp_path/"original")
+            part.touch()
+        else:
+            part.write_bytes(b"private")
+        with pytest.raises(SetupError, match="changed"):
+            ci.purge(tmp_path, reviewed)
+        assert part.exists() and ci.summary(tmp_path).reserved == 8192
+        if change == "fill":
+            result = ci.purge(tmp_path, ci.review_all(tmp_path))
+            assert result.failed and result.pending == 8192 and part.read_bytes() == b"private"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows opens a handle to query allocation")
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_overhead_tolerates_disappearing_sidecar(tmp_path, monkeypatch, suffix):
+    from autoortho.photogrammetry import cache_paths
+
+    with ci.Catalog(tmp_path, write=True, create=True) as index:
+        layout = index.layout
+    expected = layout.overhead()
+    side = layout.db.with_name(layout.db.name+suffix)
+    side.write_bytes(b"sidecar")
+    original = cache_paths.read_file
+
+    def disappear(path):
+        if path == side:
+            path.unlink()
+        return original(path)
+
+    monkeypatch.setattr(cache_paths, "read_file", disappear)
+    assert layout.overhead() == expected
+    assert not side.exists()
+    foreign = tmp_path/"private"
+    foreign.write_bytes(b"private")
+    side.hardlink_to(foreign)
+    with pytest.raises(SetupError):
+        layout.overhead()

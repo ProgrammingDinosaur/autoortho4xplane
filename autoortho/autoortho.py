@@ -1704,13 +1704,14 @@ class AOMount:
                 # A prior start can have registered a building layer. Check
                 # only physical directories here, never a streamed DSF.
                 if __package__:
-                    from .photogrammetry import BUILDING_BACKUPS, BUILDING_LAYER
+                    from .photogrammetry import BUILDING_BACKUPS, BUILDING_LAYER, LANDMARK_LAYER
                 else:
-                    from photogrammetry import BUILDING_BACKUPS, BUILDING_LAYER
+                    from photogrammetry import BUILDING_BACKUPS, BUILDING_LAYER, LANDMARK_LAYER
                 path = getattr(getattr(self.cfg, "paths", None), "xplane_path", None)
                 if not path:
                     return
-                if (not os.path.lexists(os.path.join(path, "Custom Scenery", BUILDING_LAYER))
+                if (not any(os.path.lexists(os.path.join(path, "Custom Scenery", name))
+                            for name in (BUILDING_LAYER, LANDMARK_LAYER))
                         and (recover or not os.path.lexists(os.path.join(path, "Output", BUILDING_BACKUPS)))):
                     return
             if __package__:

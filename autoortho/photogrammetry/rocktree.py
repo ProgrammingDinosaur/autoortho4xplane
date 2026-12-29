@@ -1131,7 +1131,7 @@ class Source:
         self.deepest = 0    # The finest level with a mesh that any index page listed.
         self.outlines = {}  # Packets of the models after this one, by cell and level.
         self.oversized = OrderedDict()  # Whole models that cannot fit in this source revision.
-        self.supplied = OrderedDict()  # Recently received out of the order of an older prediction.
+        self.supplied = OrderedDict()  # Recently attempted models that older jobs may still predict.
         self.ahead_dropped = self.ahead_dropped_bytes = 0
         self.since, self.shelved, self.roomed = {}, {}, None  # When their last packet came, and what waits.
         self.pages = {}  # Index pages in the group on its way.
@@ -2074,14 +2074,14 @@ class Source:
         work = self.plan(cell, level, refinement, required_epoch=required_epoch)
         if refinement is not None:
             refinement.epoch = self.epoch
-        result = self._assemble(cell, work, check, refinement, level=level)
         if self.split and level >= 18:
-            # Older jobs still predict this one after it has passed them.
-            # The packet cache may already have evicted its first pieces.
+            # Even a failed transfer ends the forecast. Older jobs must not
+            # retry it ahead of the scheduler or refill an evicted success.
             self.supplied[cell, level] = None
             self.supplied.move_to_end((cell, level))
             if len(self.supplied) > SWAP:
                 self.supplied.popitem(last=False)
+        result = self._assemble(cell, work, check, refinement, level=level)
         # Publish only the plan of a successful attempt, after any 404 retry
         # and after nested side jobs have finished changing the receiver state.
         if self.persistent:
@@ -2132,6 +2132,10 @@ class Source:
                     refinement.start, refinement.stop = start, len(result)
             del body
         if not result:
+            # An empty fine node can still have masked a visible parent strip.
+            # Let the plain quarter settle whether the ground is empty.
+            if cell.level > 16 and level == cell.sharpest:
+                raise NoFiner("Empty mesh")
             raise (Nothing if cell.level > 16 else Unavailable)("Empty mesh")
         if refinement is not None:
             # Masked parents that produced no triangles have no span.

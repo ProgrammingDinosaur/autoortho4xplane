@@ -9,13 +9,20 @@ from PIL import Image
 from . import native, night
 from .bc1 import DAY_SIDES, LIT_SIZES, dds_bc1
 from .elevation import SIDE, Profile
-from .surfaces import (CLEARANCE, FLOOR, GROUND, HILLSIDE, RAISE, STAND, WALLED, clip_walls, excluded, hillside,
-                       hillside_town, low_sheets, positions, quay_feet, repair, waves)
+from .surfaces import (CLEARANCE, FLOOR, GROUND, HILLSIDE, RAISE, STAND, WALLED, _normals, clip_walls, excluded,
+                       hillside, hillside_town, low_sheets, positions, quay_feet, repair, waves)
 from .rocktree import Piece, Unavailable, MAX_TRIANGLES, MAX_VERTICES, MAX_PARTS
 
 
 # How much more green than red and blue there is in a tree, as a part of all three.
 GREEN = .05
+
+MOUNTAIN_LEVEL = 18
+MOUNTAIN_ALTITUDE = 2400., 2500.
+MOUNTAIN_GRADE = .10, .25
+GRADE_RADIUS = 200.
+MOUNTAIN_CLEARANCE = 1.88
+MAX_AREA_GROWTH = 3.
 
 
 class NoVisibleGeometry(Unavailable):
@@ -358,6 +365,56 @@ def _shore_walls(xyz, faces, possible):
     return possible
 
 
+def _smoothstep(value, low, high):
+    t = np.clip((value-low)/(high-low), 0., 1.)
+    return t*t*(3.-2.*t)
+
+
+def _mountain_grade(cell, terrain):
+    heights = np.asarray(terrain.heights).reshape(SIDE, SIDE)
+    dx, dz = np.asarray(cell.parent(16).size)/(SIDE-1)
+
+    def grade(rows, step):
+        radius = max(1, min(SIDE//2, round(GRADE_RADIUS/step)))
+        i = np.arange(SIDE)
+        lo, hi = np.maximum(0, i-radius), np.minimum(SIDE-1, i+radius)
+        rise = np.pad(np.abs(np.diff(rows, axis=1)).cumsum(1), ((0, 0), (1, 0)))
+        slope = (rise[:, hi]-rise[:, lo])/((hi-lo)*step)
+        # Only the grade along a shared border is known on both sides.
+        slope[:, [0, -1]] = 0.
+        return slope
+
+    return np.hypot(grade(heights, dx), grade(heights.T, dz).T)
+
+
+def _mountain_lift(cell, pieces, terrain, vertices, ground, above, floor):
+    """Bring buried detail just above the probes and fade the L18 cut to the same floor as L20."""
+    if (cell.level < 16 or len(terrain.heights) != SIDE*SIDE or max(terrain.heights) <= MOUNTAIN_ALTITUDE[0]
+            or not any(p.level >= MOUNTAIN_LEVEL for p in pieces)):
+        return None
+    uv = _grid(vertices[:, (0, 2)], cell.size, SIDE, terrain.place)
+    grade = _interpolate(_mountain_grade(cell, terrain), *uv)
+    gate = _smoothstep(ground, *MOUNTAIN_ALTITUDE)*_smoothstep(grade, *MOUNTAIN_GRADE)
+    gate *= np.repeat([p.level >= MOUNTAIN_LEVEL for p in pieces], [len(p.xyz) for p in pieces])
+    target = MOUNTAIN_CLEARANCE*gate
+    fade = _smoothstep(target, 0., GROUND)
+    floor -= fade*(floor-GROUND)
+    return np.maximum(target-above, 0.)*fade
+
+
+def _check_lift(xyz, faces, motion, keep):
+    changed = keep & (motion[faces] > 0).any(axis=1)
+    if not changed.any():
+        return
+    moved = faces[changed]
+    original = xyz[moved]
+    original[:, :, 1] -= motion[moved]
+    before = _normals(original.astype(float))
+    after = _normals(xyz[moved].round(3).astype(float))
+    keep[changed] = ((np.sum(before*after, axis=1) > 0) &
+                     (np.sum(after*after, axis=1) <= MAX_AREA_GROWTH**2*np.sum(before*before, axis=1)))
+
+
 def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skipped=None, profile=None):
     # An incomplete quarter can inherit one octant of its parent. The mask
     # removes faces, not their vertices. Only fit and check the part in use.
@@ -393,6 +450,12 @@ def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skip
     # Over water there is no street to mistake for the surface.
     floor = GROUND if terrain.water else np.concatenate(
         [np.full(len(p.xyz), FLOOR.get(p.level, GROUND)) for p in pieces])
+    motion = None
+    if not synthetic and protected is None and not terrain.water:
+        motion = _mountain_lift(cell, pieces, terrain, vertices, ground, above, floor)
+        if motion is not None:
+            vertices[:, 1] += motion
+            above += motion
     raised = above > floor
     offsets = np.cumsum([0] + [len(p.xyz) for p in pieces[:-1]])
     keep = np.empty(sum(len(p.faces) for p in pieces), bool)
@@ -410,6 +473,8 @@ def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skip
         span = slice(start, start + len(faces))
         start += len(faces)
         keep[span] = raised[part][faces].any(axis=1)
+        if motion is not None:
+            _check_lift(xyz, faces, motion[part], keep[span])
         if terrain.water:
             crossing[span] = terrain.water_crossing(xyz[:, (0, 2)], faces, cell)
             height = above[part][faces]

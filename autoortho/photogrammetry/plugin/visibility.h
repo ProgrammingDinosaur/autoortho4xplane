@@ -191,7 +191,6 @@ static void count_views(int monitor, int l, int t, int r, int b, void *context) 
 
 static enum ViewReason view_mode(void) {
     if (configured!=VIEW_ON) return configured;
-    if (XPLMIsCameraBeingControlled(NULL)) return ADDON;
     if (XPLMGetDatai(optics[VR])) return VR_ON;
     if (XPLMGetDatai(optics[STRETCH])) return SHIFTED;
     for (int i=V_OFFSET;i<=DOME_P;i++)
@@ -199,7 +198,8 @@ static enum ViewReason view_mode(void) {
     /* Only full-screen windows are counted. A single windowed view reports 0. */
     int windows=0;
     XPLMGetAllMonitorBoundsGlobal(count_views,&windows);
-    return windows>1?MULTIPLE:VIEW_ON;
+    if (windows>1) return MULTIPLE;
+    return XPLMIsCameraBeingControlled(NULL)?ADDON:VIEW_ON;
 }
 
 /* Give quick pans and unannounced position changes the entire scene.

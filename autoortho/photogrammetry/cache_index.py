@@ -15,7 +15,7 @@ import tempfile
 import time
 from typing import NamedTuple
 
-from .cache_paths import DB_FILES, Layout, ROOT, SetupError, allocation, plain, shards
+from .cache_paths import DB_FILES, Layout, ROOT, SetupError, allocation, plain, read_file, shards
 from .cache_policy import policies, policy_for
 
 APP = 0x414f5047
@@ -220,6 +220,7 @@ class Preview:
     eligible: int = 0
     eligible_size: int = 0
     reserved: int = 0  # Unfinished writes. An upper bound, not a model size.
+    empty_parts: tuple = ()  # Unstamped files seen during an explicit all-store review.
 
     @property
     def removable(self):
@@ -240,6 +241,28 @@ class Result:
 
 def file_id(st):
     return f"{st.st_dev:x}-{st.st_ino:x}"
+
+
+def _check_model(path, info, ident, stamp, stored=None):
+    """A file ID can change on allocation, a directory move or a new mount."""
+    with read_file(path) as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise SetupError("Saved model changed while opening it.")
+        if file_id(info) == stamp:
+            # Allow cleanup of the original file with damaged magic or length
+            # only if it still contains the exact 256-bit model ID.
+            head = stream.read(64)
+            if head[32:64] != ident:
+                raise SetupError("Unrecognized saved model.")
+            if head[:4] != b"AOPG" or (stored is not None and info.st_size != stored):
+                return
+            stream.seek(0)
+        # Recompute the checksum and ID even if an inode has been reused.
+        from .cache_format import verify_header
+        try:
+            verify_header(stream, ident, info.st_size if stored is None else stored)
+        except ValueError as exc:
+            raise SetupError("Changed saved model file.") from exc
 
 
 def _initialize(loc):
@@ -484,16 +507,20 @@ class Catalog:
         if plain(path, directory=False, optional=True):
             raise FileExistsError("Unexpected staging file")
         self.db.execute("INSERT INTO intent VALUES(?,?,'')", (ident, reserve))
+        stamp = None
         try:
             with path.open("xb") as stream:
                 stamp = file_id(os.fstat(stream.fileno()))
+            self.db.execute("UPDATE intent SET stamp=? WHERE id=?", (stamp, ident))
         except BaseException:
-            self.db.execute("DELETE FROM intent WHERE id=?", (ident,))
+            if stamp is None:
+                self.db.execute("DELETE FROM intent WHERE id=?", (ident,))
+            else:
+                self.abandon(ident, empty_stamp=stamp)
             raise
-        self.db.execute("UPDATE intent SET stamp=? WHERE id=?", (stamp, ident))
         return path
 
-    def abandon(self, ident):
+    def abandon(self, ident, *, empty_stamp=None):
         """Recover a staged or renamed file, never reconstruct a deleted row."""
         if not self.lease:
             raise SetupError("A writer lease is required.")
@@ -507,9 +534,19 @@ class Catalog:
             path = self.layout.path(ident, create=True)
         if plain(path, directory=False, optional=True):
             info = path.lstat()
-            if file_id(info) != row[0]:
-                raise SetupError("An unrecognized file replaced a pending model.")
+            if not row[0]:
+                # A crash before the stamp write leaves no automatic proof.
+                # Only the creator or a review of this exact empty part can clear it.
+                if info.st_size or file_id(info) != empty_stamp:
+                    raise SetupError("Unidentified pending model.")
+            elif file_id(info) != row[0]:
+                # A matching intent can own even a short, interrupted write.
+                # Across file ID changes only a complete header proves ownership.
+                _check_model(path, info, ident, row[0])
             freed = allocation(path, info)
+            current = path.lstat()
+            if not os.path.samestat(info, current) or (not row[0] and current.st_size):
+                raise SetupError("Changed pending model.")
             path.unlink()
         self.db.execute("DELETE FROM intent WHERE id=?", (ident,))
         return freed
@@ -524,18 +561,21 @@ class Catalog:
         info = source.lstat()
         size = allocation(source, info)
         row = self.db.execute("SELECT reserved,stamp FROM intent WHERE id=?", (entry.id,)).fetchone()
-        if (not row or row[1] != file_id(info) or info.st_size != entry.stored or
+        if (not row or not row[1] or info.st_size != entry.stored or
                 max(info.st_size, size) > row[0] or not entry.current(int(time.time()))):
             raise SetupError("Changed or expired saved 3D reservation.")
+        if row[1] != file_id(info):
+            _check_model(source, info, entry.id, row[1], entry.stored)
         dest = loc.path(entry.id, create=True)
         if plain(dest, directory=False, optional=True):
             raise FileExistsError("An unexpected file occupies this model's path.")
         check()
         source.rename(dest)
         plain(dest, directory=False)
-        if not os.path.samestat(info, dest.lstat()):
-            raise SetupError("Changed model file during publication.")
-        entry = replace(entry, allocated=size, stamp=row[1])
+        published = dest.lstat()
+        if not os.path.samestat(info, published):
+            _check_model(dest, published, entry.id, file_id(info), entry.stored)
+        entry = replace(entry, allocated=size, stamp=file_id(published))
         with self.transaction(write=True):
             check()
             # Only transfer protection to a successfully committed equivalent.
@@ -592,14 +632,24 @@ class Catalog:
         plain(loc.objects)
         parents = (plain(source.parent.parent, optional=True) and plain(source.parent, optional=True))
         if parents and plain(source, directory=False, optional=True):
-            if plain(target, directory=False, optional=True) or file_id(source.lstat()) != entry.stamp:
+            if plain(target, directory=False, optional=True):
                 raise SetupError("Changed saved model file.")
+            info = source.lstat()
+            _check_model(source, info, entry.id, entry.stamp, entry.stored)
             source.rename(target)
-        if not plain(target, directory=False, optional=True):
+            plain(target, directory=False)
+            moved = target.lstat()
+            if not os.path.samestat(info, moved):
+                _check_model(target, moved, entry.id, file_id(info), entry.stored)
+            info = moved
+        elif plain(target, directory=False, optional=True):
+            info = target.lstat()
+            _check_model(target, info, entry.id, entry.stamp, entry.stored)
+        else:
             return 0  # Missing before this pass, no physical bytes reclaimed.
-        if file_id(target.lstat()) != entry.stamp:
+        size = allocation(target, info)
+        if not os.path.samestat(info, target.lstat()):
             raise SetupError("Changed saved model in trash.")
-        size = allocation(target)
         target.unlink()
         return size
 
@@ -640,12 +690,13 @@ class Catalog:
                 self._change((), pending=-sum(e.allocated for e in done))
         return result
 
-    def _unfinished(self, result, *, limit=None, cancel=lambda: False):
+    def _unfinished(self, result, *, limit=None, cancel=lambda: False, empty_parts=()):
         """Release only journaled files with a matching file identity.
 
         Advance past locked or replaced files, leaving their reservations
         intact. In flight one writer can have at most one new intent.
         """
+        reviewed = dict(empty_parts)
         after = b""
         while limit is None or limit > 0:
             if cancel():
@@ -657,7 +708,7 @@ class Catalog:
                 break
             for after, reserved in rows:
                 try:
-                    result.freed += self.abandon(after)
+                    result.freed += self.abandon(after, empty_stamp=reviewed.get(after))
                 except (SetupError, OSError):
                     result.failed += 1
                     result.pending += reserved
@@ -801,12 +852,19 @@ class Catalog:
         digest = hashlib.sha256()
         count = size = kept = protected = outside = remaining = expires = 0
         reserved = 0
+        empty_parts = []
         if selection.cells is None:
             # A crashed writer may have no live rows at all. Bind the exact
             # reviewed reservations to the all-store clear, even if a second
             # writer later creates an equally large file without a commit.
             for ident, amount, stamp in self.db.execute("SELECT id,reserved,stamp FROM intent ORDER BY id"):
                 reserved += amount
+                if not stamp:
+                    part = self._part(ident)
+                    if plain(part, directory=False, optional=True):
+                        info = part.lstat()
+                        if not info.st_size:
+                            empty_parts.append((ident, file_id(info)))
                 digest.update(ident)
                 digest.update(f"{amount}/{stamp}\n".encode())
         others = self._dependents(selection, cancel)
@@ -837,7 +895,7 @@ class Catalog:
                     outside += e.south < y or e.west < x or e.north > top or e.east > right
         return Preview(selection, *self.snapshot(), digest.digest(), count, size, kept, protected, outside,
                        len(others), remaining, expires, self.db.execute("SELECT retiring FROM meta").fetchone()[0],
-                       eligible, eligible_size, reserved)
+                       eligible, eligible_size, reserved, tuple(empty_parts))
 
     def edit(self, preview, action, *, allow_kept=False, cancel=lambda: False):
         if action not in ("keep", "release", "delete") or not self.lease:
@@ -961,7 +1019,7 @@ def purge(parent, reviewed, *, allow_kept=False, cancel=lambda: False):
     with Catalog(parent, write=True) as index:
         result = index.edit(reviewed, "delete", allow_kept=allow_kept, cancel=cancel)
         if reviewed.reserved and not result.cancelled:
-            index._unfinished(result, cancel=cancel)
+            index._unfinished(result, cancel=cancel, empty_parts=reviewed.empty_parts)
         while not result.cancelled and not cancel() and not result.failed and index.totals().retiring:
             step = index.reclaim(limit=BATCH)
             result.freed += step.freed

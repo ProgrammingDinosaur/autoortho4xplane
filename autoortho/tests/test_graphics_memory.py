@@ -382,13 +382,13 @@ def test_the_users_limit_for_textures_holds_on_any_card():
 def test_grows_only_when_nobody_objects_and_it_is_used():
     rows, _ = fly(32187, lambda t: 9000, 100, clear=lambda t: False)
     assert set(rows[:, 0]) == {AUTO_GRAPHICS_MB}
-    rows, _ = fly(32187, lambda t: 9000, 200, wants=1500)
+    rows, _ = fly(32187, lambda t: 9000, 200, wants=1100)
     assert set(rows[:, 0]) == {AUTO_GRAPHICS_MB}
     # The number of areas can be used up long before the memory is.
     spare = Spare(lambda: Reading(32187, 20000, None))
     for t in range(100, 140):
         spare.update(t, True)
-        share = spare.graphics(t, Options(), 3072, 1359, full=t > 110, base=3072)
+        share = spare.graphics(t, Options(), 3072, 1100, full=t > 110, base=3072)
         assert share == 3072 if t < 111 else share > 3072 or t < 114
 
 
@@ -417,6 +417,18 @@ def with_x_plane(seconds, own, before=8192, other=1900, options=Options()):
         held = own(t, free)
         rows.append((share, used, free, spare.urgent))
     return np.array(rows), spare
+
+
+@pytest.mark.parametrize("part", (.42, .47, .49))
+def test_the_share_keeps_growing_where_a_finished_plan_settles(part):
+    """Recorded flights used 47 to 50 % of their share, and stayed there with 20 GB of the card free."""
+    share = 12800
+    spare = Spare(lambda: Reading(32607, 32607-9000-int(part*share), None))
+    spare.share = share
+    for step in range(200):
+        spare.update(step/2, True)
+        share = spare.graphics(step/2, Options(), 32607, int(part*share), base=3072)
+    assert share > 20000
 
 
 def test_x_plane_fills_the_card_and_goes_back_by_itself():
