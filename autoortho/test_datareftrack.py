@@ -706,3 +706,67 @@ def test_singleton_instance():
     # It should be usable
     assert datareftrack.dt.running is False
     assert datareftrack.dt.connected is False
+
+
+def _packet(values):
+    return b"RREF\x00" + b"".join(struct.pack("<if", i, v) for i, v in values)
+
+
+def test_split_answers_are_put_together():
+    """X-Plane reads requests from two frames separately and never joins them."""
+    dt = datareftrack.DatarefTracker()
+    for second in range(4):
+        assert dt._decode_packet(_packet([(0, 48.0 + second), (1, 2.0 + second)])) is None
+        got = dt._decode_packet(_packet([(2, 45.0), (3, 20.0), (4, 60.0), (5, 7.0)]))
+        assert got[:6] == [48.0 + second, 2.0 + second, 45.0, 20.0, 60.0, 7.0]
+    # An old part never completes a new one.
+    assert dt._decode_packet(_packet([(0, 1.0), (1, 1.0)])) is None
+    dt._parts_since -= dt.MAX_PARTS_S + 1
+    assert dt._decode_packet(_packet([(2, 45.0), (3, 20.0), (4, 60.0)])) is None
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_position_stays_valid_with_split_or_lost_requests(monkeypatch, lost):
+    """One late or lost request must not leave the whole flight without a position."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server.settimeout(0.02)
+    monkeypatch.setattr(datareftrack.CFG.flightdata, "xplane_udp_port", server.getsockname()[1])
+    dt = datareftrack.DatarefTracker()
+    monkeypatch.setattr(dt, "UDP_TIMEOUT_SEC", 0.4)
+    values = [48.86, 2.33, 45.0, 20.0, 60.0] + [1.0] * (len(dt.datarefs) - 5)
+    asked, seen, stop = {}, [], threading.Event()
+
+    def simulator():
+        turn = due = 0
+        client = None
+        while not stop.is_set():
+            try:
+                data, client = server.recvfrom(1024)
+                index = struct.unpack_from("<i", data, 9)[0]
+                asked[index] = asked.get(index, 0) + 1
+            except OSError:
+                pass
+            if client and time.monotonic() >= due:
+                due = time.monotonic() + 0.05
+                turn += 1
+                part = range(3) if turn % 2 else range(3, len(values))
+                have = [i for i in part if asked.get(i, 0) > (lost and i == 1)]
+                server.sendto(_packet([(i, values[i]) for i in have]), client)
+                if dt.connected:
+                    seen.append(dt.data_valid)
+
+    thread = threading.Thread(target=simulator)
+    thread.start()
+    try:
+        dt.start()
+        end = time.monotonic() + 8
+        while len(seen) < 12 and time.monotonic() < end:
+            time.sleep(0.02)
+        assert len(seen) >= 12 and all(seen[1:])
+        assert dt.get_flight_data()["lat"] == pytest.approx(48.86, abs=1e-4)
+    finally:
+        dt.stop()
+        stop.set()
+        thread.join()
+        server.close()
