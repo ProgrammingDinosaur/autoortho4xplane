@@ -1,51 +1,38 @@
-"""Explicit, reversible Windows plugin installation. No X-Plane API calls."""
+"""Explicit, reversible plugin installation. No X-Plane API calls."""
 import hashlib
 import json
 import os
 from pathlib import Path
-import stat
 import struct
 import sys
 import uuid
 
+from .cache_paths import SetupError, local_drive, plain
 from .protocol import VERSION, atomic
 
 
 NAME = "AutoOrthoPhoto"
-LIB = Path("win_x64") / (NAME + ".xpl")
+FOLDER, EXECUTABLE = {
+    "win32": ("win_x64", "X-Plane.exe"),
+    "linux": ("lin_x64", "X-Plane-x86_64"),
+    "darwin": ("mac_x64", "X-Plane.app/Contents/MacOS/X-Plane"),
+}[sys.platform]
+LIB = Path(FOLDER) / (NAME + ".xpl")
 OWNER = "org.autoortho4xplane.photogrammetry"
 MARKER = "autoortho-photo.json"
-
-
-class SetupError(RuntimeError):
-    pass
-
-
-def plain(path, directory=True, optional=False):
-    """Reject junctions, symbolic links, special files and linked writable files."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        if optional:
-            return False
-        raise SetupError(f"Missing {path.name}") from None
-    if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-            or (not stat.S_ISDIR(info.st_mode) if directory else
-                (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
-        raise SetupError(f"Expected a regular local {'folder' if directory else 'file'} at {path}")
-    return True
 
 
 def xplane_root(value):
     if not value or not Path(value).is_absolute():
         raise SetupError("Choose the X-Plane 12 folder in Settings first.")
     root = Path(value).resolve(strict=True)
-    if os.name == "nt" and str(root).startswith("\\\\"):
+    if str(root).startswith("\\\\") or not local_drive(root):
         raise SetupError("Photogrammetry needs a local X-Plane folder.")
     plain(root / "Resources")
     plain(root / "Resources" / "plugins")
-    if not (root / "X-Plane.exe").is_file():
-        raise SetupError("Choose the X-Plane 12 folder containing X-Plane.exe.")
+    if not (root / EXECUTABLE).is_file() and not (
+            sys.platform == "linux" and (root/"X-Plane").is_file()):
+        raise SetupError(f"Choose the X-Plane 12 folder containing {EXECUTABLE.split('/')[0]}.")
     return root
 
 
@@ -58,13 +45,36 @@ def source_path():
     return Path(__file__).resolve().parents[2] / "build" / "photogrammetry" / LIB.name
 
 
+def _matches_platform(data, platform):
+    """Check the plugin without loading simulator code into the installer."""
+    if platform == "win32":
+        offset = struct.unpack_from("<I", data, 60)[0]
+        return data.startswith(b"MZ") and data[offset:offset+6] == b"PE\0\0\x64\x86"
+    if platform == "linux":
+        # Little-endian ELF64 shared object for x86-64.
+        return data.startswith(b"\x7fELF\x02\x01") and struct.unpack_from("<HH", data, 16) == (3, 62)
+    # X-Plane uses mac_x64 for both Intel and Apple Silicon. Verify both
+    # Mach-O slices inside the universal binary, including their bounds.
+    if platform != "darwin" or struct.unpack_from(">II", data) != (0xcafebabe, 2):
+        return False
+    cpus = set()
+    for start in (8, 28):
+        cpu, _, offset, size, _ = struct.unpack_from(">5I", data, start)
+        if offset < 48 or size < 32 or offset+size > len(data):
+            return False
+        magic, arch, _, kind = struct.unpack_from("<4I", data, offset)
+        if magic != 0xfeedfacf or arch != cpu or kind not in (6, 8):
+            return False
+        cpus.add(cpu)
+    return cpus == {0x01000007, 0x0100000c}
+
+
 def _binary(path):
     plain(path, directory=False)
     if not 1024 <= path.stat().st_size < 8 << 20:
         raise SetupError("Invalid photogrammetry plugin size.")
     data = path.read_bytes()
-    offset = struct.unpack_from("<I", data, 60)[0]
-    if (not data.startswith(b"MZ") or data[offset:offset+6] != b"PE\0\0\x64\x86"
+    if (not _matches_platform(data, sys.platform)
             or OWNER.encode() not in data or b"XPluginStart" not in data):
         raise SetupError("Expected the 64-bit AutoOrtho Photogrammetry plugin.")
     return data, hashlib.sha256(data).hexdigest()
@@ -101,7 +111,8 @@ def status(value):
 
 def _running():
     import psutil
-    return any((proc.info.get("name") or "").lower() == "x-plane.exe"
+    names = {"x-plane.exe", "x-plane", "x-plane-x86_64", "x-plane-arm64", "x-plane.app"}
+    return any((proc.info.get("name") or "").casefold() in names
                for proc in psutil.process_iter(["name"], ad_value=""))
 
 
@@ -118,9 +129,7 @@ def _remove_known(folder):
 
 
 def change(value, remove=False):
-    """Stage, verify and rename on one volume. The old DLL is never overwritten."""
-    if sys.platform != "win32":
-        raise SetupError("This build supports photogrammetry on Windows only.")
+    """Stage, verify and rename on one volume. The old plugin is never overwritten."""
     root = xplane_root(value)
     if _running():
         raise SetupError("Close X-Plane before changing the plugin.")
@@ -131,8 +140,11 @@ def change(value, remove=False):
     exists = plain(folder, optional=True)
     if exists:
         _owned(folder)
-    if remove and not exists:
-        return
+    if remove:
+        from .exclusion_layer import arm
+        arm(root, False)
+        if not exists:
+            return
     try:
         if not remove:
             data, digest = _binary(source_path())
@@ -140,6 +152,8 @@ def change(value, remove=False):
             staged.mkdir()
             (staged / LIB.parent).mkdir()
             atomic(staged / LIB, data, durable=True)
+            if os.name == "posix":
+                (staged / LIB).chmod(0o755)
             atomic(staged / MARKER, json.dumps(info).encode(), durable=True)
             _owned(staged)
         if exists:
@@ -158,7 +172,7 @@ def change(value, remove=False):
             try:
                 _remove_known(previous)
             except OSError:
-                # A sharing violation on the old DLL must not strand the install.
+                # A sharing violation on the old plugin must not strand the install.
                 if (previous / LIB).is_file():
                     if not remove:
                         folder.rename(staged)

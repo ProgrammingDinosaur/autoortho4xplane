@@ -1,0 +1,328 @@
+"""Local TLS / HTTP/2 fixture for the real native transfer loop."""
+from contextlib import closing
+import os
+import shutil
+import time
+
+import pytest
+
+from tools.photogrammetry.loopback import Fixture, certificate
+
+from autoortho.photogrammetry import rocktree as r
+
+
+@pytest.fixture(scope="module")
+def tls(tmp_path_factory):
+    openssl = shutil.which("openssl")
+    if not openssl:
+        pytest.skip("OpenSSL CLI required for the temporary loopback certificate")
+    root = tmp_path_factory.mktemp("h2")
+    return certificate(root, openssl)
+
+
+@pytest.fixture
+def endpoint(tls, monkeypatch):
+    from curl_cffi import Curl, CurlOpt
+
+    def use_test_ca(handle):
+        handle.setopt(CurlOpt.CAINFO, os.fsencode(tls[0]))
+
+    monkeypatch.setattr(Curl, "_ensure_cacert", use_test_ca)
+    with closing(Fixture(tls)) as server:
+        monkeypatch.setattr(r, "BASE", server.url)
+        yield server
+
+
+def paths(n):
+    return [f"NodeData/pb=!1s{i}" for i in range(n)]
+
+
+@pytest.mark.parametrize("width", [2, 4, 8])
+def test_overlap_on_one_verified_connection(endpoint, width):
+    charged = []
+    with closing(r.Transport(charged.append, lambda n: None)) as tx:
+        assert tx("PlanetoidMetadata") == b"PlanetoidMetadata"
+        assert tx.h2 and tx.width() == 4
+        tx.stream_limit = lambda: width
+        tx.window = width
+        for p in paths(width):
+            endpoint.responses[p] = 200, p.encode()*4300
+        start = time.perf_counter()
+        data = tx.mesh_wave(paths(width))
+        elapsed = time.perf_counter()-start
+        assert data == {k: v[1] for k, v in endpoint.responses.items()}
+        assert endpoint.connections == tx.client.connections == 1
+        assert endpoint.peak == width
+        assert tx.http2_responses == width+1
+        assert tx.bytes == sum(charged) and max(charged) <= r.CHUNK
+        assert tx.http_open_s + tx.http_read_s < elapsed + .2
+        assert max(endpoint.paths.values()) == 1
+
+
+@pytest.mark.parametrize("code", [403, 429])
+def test_wave_refusal_is_terminal(endpoint, code):
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        endpoint.responses[paths(2)[1]] = code, b"denied"
+        with pytest.raises(r.Denied):
+            tx.mesh_wave(paths(2))
+        assert tx.denial["code"] == code and tx.denial["request"] == 3
+        with pytest.raises(r.Denied):
+            tx.mesh_wave(paths(2))
+        with pytest.raises(r.Denied):
+            tx("PlanetoidMetadata")
+        assert tx.requests == sum(endpoint.paths.values()) == 3
+
+
+def test_adaptation_and_fallback(endpoint, monkeypatch):
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        assert tx.width() == 1
+        tx("PlanetoidMetadata")
+        tx.mesh_wave(paths(2))
+        assert tx.width() == 4
+        tx.stream_limit = lambda: 1
+        assert tx.width() == 1
+        with pytest.raises(r.Deferred):
+            tx.mesh_wave(paths(2))
+        assert tx.requests == 3
+        tx.stream_limit = lambda: 4
+        tx.before_read = lambda n: time.sleep(.025) if n else None
+        tx.mesh_wave(paths(4))
+        assert tx.width() == 2
+        tx.until = time.monotonic()+60
+        with pytest.raises(r.Deferred):
+            tx.mesh_wave(paths(2))
+        assert tx.requests == 7
+        tx.until = 0
+        tx.h2 = False
+        assert tx.width() == 1
+
+
+@pytest.mark.parametrize("failure", ["aggregate", "missing", "cancel"])
+def test_group_fault_drains_completions_and_allows_clean_recovery(endpoint, monkeypatch, failure):
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        if failure == "aggregate":
+            monkeypatch.setattr(r, "WAVE_BODY", 20)
+            exc = ValueError
+        elif failure == "missing":
+            endpoint.responses[paths(2)[1]] = 404, b"missing"
+            exc = r.Missing
+        else:
+            tx.cancelled = lambda: True
+            exc = r.Deferred
+        with pytest.raises(exc):
+            tx.mesh_wave(paths(2))
+        tx.cancelled = lambda: False
+        assert tx("PlanetoidMetadata") == b"PlanetoidMetadata"
+        assert not tx.denied
+
+
+def test_real_mesh_packets_and_parent_reuse_over_multiplexed_tls(endpoint):
+    import numpy as np
+    from autoortho.tests.test_photogrammetry_refinement import CELL, District
+
+    data = District()
+    endpoint.delay = .01
+    work = data.plan(CELL, 18)
+    for node, _ in work:
+        endpoint.responses[node.resource()] = 200, data.fetch(node.resource())
+    expected = District().pieces(CELL, 18)
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        data.get = tx
+        data.pieces(CELL, 16)
+        pieces = data.pieces(CELL, 18)
+        assert endpoint.connections == 1 and endpoint.peak == 4
+        assert tx.parallel_requests == 20 and data.packet_hits == 1
+        assert max(endpoint.paths.values()) == 1
+        assert len(pieces) == len(expected)
+        for a, b in zip(pieces, expected):
+            assert a.jpeg == b.jpeg
+            for attr in ("xyz", "faces", "uv"):
+                np.testing.assert_array_equal(getattr(a, attr), getattr(b, attr))
+
+
+@pytest.mark.parametrize("streams", (8, 16, 32, 64, r.MAX_STREAMS))
+def test_streams_refill_as_they_end_without_exceeding_the_limit(endpoint, streams):
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        tx.stream_limit, tx.window, tx.more = (lambda: streams), streams, lambda: True
+        size = 3*streams
+        assert tx.width() == streams and tx.depth() == size <= r.MAX_WAVE
+        for i, p in enumerate(paths(size)):
+            endpoint.responses[p] = 200, p.encode()*(300+900*(i % 5))
+        data = tx.mesh_wave(paths(size))
+        assert list(data) == paths(size)
+        assert data == {p: endpoint.responses[p][1] for p in paths(size)}
+        assert endpoint.peak == tx.peak_streams == streams and tx.waves == 1
+        assert endpoint.connections == tx.client.connections == 1 and len(tx.client.pool) == streams
+        assert max(endpoint.paths.values()) == 1 and tx.request_counts["NodeData"] == size
+        # Fewer streams for any reason ends the long groups as well.
+        tx.window = 4
+        assert tx.depth() == 4
+        with pytest.raises(r.Deferred, match="reduced"):
+            tx.mesh_wave(paths(8))
+
+
+def test_group_ends_early_instead_of_waiting_for_permission(endpoint):
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        left = [5]
+        tx.stream_limit, tx.window = (lambda: 8), 8
+        tx.more = lambda: left.append(left.pop()-1) or left[0] >= 0
+        for p in paths(24):
+            endpoint.responses[p] = 200, p.encode()*400
+        data = tx.mesh_wave(paths(24))
+        assert list(data) == paths(13)          # Eight at the start, five more.
+        assert set(endpoint.paths) == {"PlanetoidMetadata", *paths(13)}
+        assert tx.width() == 8 and not tx.denied
+        # One refusal still ends the session, whichever stream receives it.
+        tx.more = lambda: True
+        endpoint.responses[paths(24)[11]] = 403, b"no"
+        with pytest.raises(r.Denied):
+            tx.mesh_wave(paths(24))
+        before = tx.requests
+        with pytest.raises(r.Denied):
+            tx.mesh_wave(paths(2))
+        assert tx.requests == before and tx.denial["code"] == 403
+
+
+def running(tx, count, first=24):
+    """One group that grows to so many packets, like the receiver fills it."""
+    todo = paths(count)
+    tx.launch(tuple(todo[:first]), {})
+    while not tx.flight.extend(tuple(todo[first:]), {}):
+        assert not tx.flight.done.wait(.001)
+    return tx.flight
+
+
+def test_a_running_group_gets_more_streams_as_long_as_the_line_takes_them(endpoint):
+    """Groups take seconds. The streams of their start would leave the line half empty."""
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        tx.stream_limit, tx.window, tx.more = (lambda: r.MAX_STREAMS), r.BUSY, lambda: True
+        flight = running(tx, 600)
+        assert flight.done.wait(20) and not flight.error and len(flight.collect()) == 600
+        assert tx.waves == 1 and endpoint.peak == tx.peak_streams == tx.window == r.MAX_STREAMS
+        assert endpoint.connections == 1 and max(endpoint.paths.values()) == 1
+
+
+def test_a_running_group_follows_a_lower_limit(endpoint):
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        limit = [r.MAX_STREAMS]
+        tx.stream_limit, tx.window, tx.more = (lambda: limit[0]), r.MAX_STREAMS, lambda: True
+        flight = running(tx, 900, 192)
+        while len(flight.bodies) < 200:
+            assert not flight.done.wait(.001)
+        limit[0] = 16
+        while len(flight.bodies) < 500:  # The round that is on its way ends first.
+            assert not flight.done.wait(.001)
+        endpoint.peak = 0
+        assert flight.done.wait(20) and not flight.error
+        assert 1 <= endpoint.peak <= 16
+
+
+def test_a_running_group_gives_way_and_comes_back(endpoint):
+    """Waiting for permission takes streams away at once, and they return as fast."""
+    wait = [0.]
+    with closing(r.Transport(lambda n: n and time.sleep(wait[0]), lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        tx.stream_limit, tx.window, tx.more = (lambda: 64), 64, lambda: True
+        flight = running(tx, 1200, 192)
+        while len(flight.bodies) < 200:
+            assert not flight.done.wait(.001)
+        wait[0] = .01
+        least = 64
+        until = time.monotonic()+15
+        while least > r.BUSY and time.monotonic() < until:
+            assert not flight.done.wait(.001)
+            least = min(least, tx.window)
+        assert least == r.BUSY
+        wait[0] = 0.
+        assert flight.done.wait(20) and not flight.error
+        assert tx.waves == 1 and tx.window == r.MAX_STREAMS
+
+
+def test_a_running_group_does_not_queue_up_on_a_slow_line(endpoint):
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        endpoint.respond = lambda path: time.sleep(.04) or (200, path.encode())
+        tx.stream_limit, tx.window, tx.more = (lambda: 64), r.BUSY, lambda: True
+        flight = running(tx, 80)
+        assert flight.done.wait(30) and not flight.error
+        assert r.BUSY <= tx.peak_streams <= 32
+
+
+def test_paused_callback_propagates_before_libcurl_reports_done(monkeypatch):
+    """A deferred credit callback can precede the HTTP/2 completion message."""
+    from types import SimpleNamespace as NS
+    from autoortho.photogrammetry import curl_lane as lane
+
+    pending = r.Deferred("Waiting for imagery")
+    response = NS(stamp=None, reading=True)
+    handle = NS(_get_callback_exception=lambda: pending)
+    client = object.__new__(lane.CurlLane)
+    client.multi, client.running, client.left = None, [1], None
+    monkeypatch.setattr(lane, "lib", NS(curl_multi_perform=lambda *a: 0,
+                                        curl_multi_info_read=lambda *a: lane.ffi.NULL))
+    with pytest.raises(r.Deferred) as error:
+        client._drive({1: (handle, response)})
+    assert error.value is pending
+
+
+@pytest.mark.parametrize("fail_at", [1, 4, 7])
+def test_mid_wave_credit_interruption_keeps_the_lane_reusable(endpoint, fail_at):
+    # Abort from a real curl-cffi body or header callback. The same session
+    # must still be able to make an ordinary request after a fresh grant.
+    count = 0
+    def check(n):
+        nonlocal count
+        if n:
+            count += 1
+            if count == fail_at:
+                raise r.Deferred("Imagery is busy")
+
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        for p in paths(4):
+            endpoint.responses[p] = (200, b"a" * (84*1024))
+        tx.window = 4
+        tx.before_read = check
+        with pytest.raises(r.Deferred, match="Imagery is busy"):
+            tx.mesh_wave(paths(4))
+        assert not tx.denied and not tx.until
+        tx.before_read = lambda n: None
+        assert tx("PlanetoidMetadata") == b"PlanetoidMetadata"
+
+
+@pytest.mark.parametrize("code", [200, 403, 429, 404])
+def test_credit_hint_requires_real_mesh_traffic_and_always_ends(endpoint, code):
+    seen, charged = [], []
+    with closing(r.Transport(charged.append, lambda n: None)) as tx:
+        tx.opening = seen.append
+        endpoint.responses["PlanetoidMetadata"] = 200, b"M"*(40*1024)
+        tx("PlanetoidMetadata")
+        assert not seen
+        tx.mesh_wave(paths(2))
+        assert not any(seen)
+        for p in paths(2):
+            endpoint.responses[p] = 200, b"x"*(84*1024)
+        tx.mesh_wave(paths(2))
+        assert not any(seen)
+        seen.clear()
+        tx.stream_limit = lambda: 1
+        with pytest.raises(r.Deferred):
+            tx.mesh_wave(paths(2))
+        assert not seen
+        tx.stream_limit = lambda: 2
+        if code == 200:
+            tx.mesh_wave(paths(2))
+            assert tx.bytes == sum(charged)
+        else:
+            endpoint.responses[paths(2)[0]] = code, b"no"
+            with pytest.raises(r.Missing if code == 404 else r.Denied):
+                tx.mesh_wave(paths(2))
+        assert seen == [True, False]
+        assert tx.denied == (code in (403, 429))

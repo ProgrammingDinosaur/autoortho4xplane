@@ -76,7 +76,9 @@ def _iter_file_entries(root: str, skip_dirs_containing: Optional[str] = None):
                     linked = entry.is_symlink() or entry.is_junction()
                 except OSError:
                     linked = True  # cannot tell: stay out of it
-                if not linked:
+                # A saved model has its own catalog and writer lease. Never
+                # walk that namespace for a legacy JPEG scan or eviction.
+                if not linked and not (dirpath == root and entry.name.casefold() == "photogrammetry"):
                     stack.append(entry.path)
 
 
@@ -147,9 +149,8 @@ class DiskBudgetManager:
                 dds_budget_pct,
                 expected_jpeg_pct,
             )
-        self._dds_budget = int(
-            self._total_budget * dds_budget_pct / 100
-        )
+        # The caller already reserved the persistent 3D share once.
+        self._dds_budget = int(self._total_budget * dds_budget_pct // 100)
         self._jpeg_budget = self._total_budget - self._dds_budget
 
         # Current usage tracking (updated by scan and accounting calls)

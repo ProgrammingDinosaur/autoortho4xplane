@@ -1,26 +1,38 @@
 """Wire format shared with plugin/wire.h. All lengths are in bytes, little endian."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import os
 from pathlib import Path
 import struct
 import tempfile
+from typing import ClassVar
 import zlib
+
+from .geo import FINE_LEVEL, TOP_LEVEL
 
 
 VERSION = 1
 MAX_ROWS = 4096
+MAX_ACTIVE = 3500  # Models that the plugin shows at once.
 MAX_BYTES = 512 << 10
 HOLD, SHOW, CLEAR = range(3)
-ACTIVE, PENDING, FAILED = (1, 2, 3)
+ACTIVE, PENDING, FAILED, WAITING, WARMING = (1, 2, 3, 4, 5)
 # Fixed-size datagrams. No filenames, user configuration or JSON on the flight loop.
 ENDPOINT = struct.Struct("<4s16sHI")
 HEADER = struct.Struct("<4s16sQIIII")
 ROW = struct.Struct("<Q16sddfIIII")
 STATE = struct.Struct("<Q16sI")
-VIEW = struct.Struct("<4s16sQII4d6f2d4f8IQQQ10I")
+VIEW = struct.Struct("<4s16sQII4d6f2d4f8IQQQ12I")
+# An airport visit survives scenery and camera epochs. Only a new aircraft
+# placement opens another refresh window.
+NO_VISIT, SETTLING, PARKED, DEPARTED, REFRESHED = range(5)
+REFRESH = struct.Struct("<4s16sQIII2d")
+REPLACEMENT = struct.Struct("<Q16s")
+MAX_REPLACEMENTS = 48
 GRANT = struct.Struct("<4s16sQIQIIII")
-PROBE = struct.Struct("<4s16sQI4d")
+MAX_LOADS, MAX_GRANT = 8, 16 << 20  # Same as plugin.c
+MAX_GRIDS = 12
+PROBE = struct.Struct("<4s16sII" + "Q4d"*MAX_GRIDS)
 GRID = 15
 HEIGHTS = struct.Struct("<4s16sQI225s225f")
 
@@ -34,22 +46,36 @@ class Row:
     altitude: float
     level: int
     texture: int
-    geometry: int
+    geometry: int  # Bytes on the graphics card, see drawn(). The text file is twice as large.
     triangles: int
+    MOST: ClassVar = 4 << 20, 48 << 20, 240_000  # Texture and geometry in bytes, triangles
 
     @property
     def weight(self):
-        # Account for both the upload and geometry expansion.
-        return self.texture + max(self.geometry, self.triangles * 72)
+        return self.texture + self.geometry
+
+    def _sharp(self, tag, depth):
+        return self.level in ((17+depth, 18+depth) if depth else (16-tag,) if tag else (16, 18))
 
     def pack(self):
-        if (not 0 <= self.key <= 0xffffffff or len(self.asset) != 16 or not any(self.asset)
+        tag = self.key >> 32
+        depth = tag >> 8
+        if (tag >= 256 and (depth > FINE_LEVEL-16 or tag & 255 >= 1 << 2*depth) or 16-TOP_LEVEL < tag < 256 or len(self.asset) != 16 or not any(self.asset)
                 or not valid_position(self.lat, self.lon, self.altitude)
-                or self.level not in (16, 18) or not 0 < self.texture <= 4 << 20
-                or not 0 < self.geometry <= 48 << 20 or not 0 < self.triangles <= 240_000):
+                or not self._sharp(tag, depth)
+                or not all(0 < n <= most for n, most in zip((self.texture, self.geometry, self.triangles), self.MOST))):
             raise ValueError("Bad catalog row")
         return ROW.pack(self.key, self.asset, self.lat, self.lon, self.altitude, self.level,
                         self.texture, self.geometry, self.triangles)
+
+
+@dataclass(slots=True, frozen=True)
+class WholeRow(Row):
+    """Several neighbours in one model, see join.py. Only for the plugin, never for saved scenery."""
+    MOST: ClassVar = 14 << 20, 48 << 20, 400_000
+
+    def _sharp(self, tag, depth):
+        return (17+depth if depth else 16-tag) <= self.level <= FINE_LEVEL+2
 
 
 def valid_position(lat, lon, alt):
@@ -98,14 +124,13 @@ class View:
     placements: int = 0
     last_load_ms: int = 0
     pending_ms: int = 0
+    airport: int = 0
+    parking: int = NO_VISIT
 
     @property
     def moving(self):
-        return bool(self.flags & 1) and not self.flags & 6
-
-    @property
-    def approach(self):
-        return bool(self.flags & 8) and 0 <= self.aircraft_agl < 150 and self.speed > 30
+        """A camera to work for. A pause or a replay is the best time to catch up."""
+        return bool(self.flags & 1)
 
     @classmethod
     def read(cls, data, token):
@@ -115,7 +140,9 @@ class View:
         view = cls(*values)
         if (not view.seq or not view.epoch or not valid_position(view.lat, view.lon, view.altitude)
                 or not 1 <= view.fov <= 179 or not 0 <= view.frame_ms < 1e6
-                or view.pending > 4 or view.active > MAX_ROWS or view.covered > view.frames
+                or (view.flags & 8 and not valid_position(view.aircraft_lat, view.aircraft_lon, view.aircraft_alt))
+                or view.parking > REFRESHED or bool(view.airport) != bool(view.parking)
+                or view.pending > MAX_LOADS or view.active > MAX_ROWS or view.covered > view.frames
                 or view.frame_p95_ms > view.frame_p99_ms or view.loop_p95_us > view.loop_p99_us):
             raise ValueError("Bad camera fields")
         return view
@@ -136,6 +163,24 @@ def atomic(path, data, durable=False):
         Path(tmp).unlink(missing_ok=True)
 
 
+def refresh(token, view, at, replacements):
+    """One view, one actual airport and the exact models required for this refresh."""
+    if (view.parking != PARKED or not view.airport or not view.moving or not view.flags & 8
+            or not 0 < len(replacements) <= MAX_REPLACEMENTS
+            or not valid_position(*at, 0) or any(len(asset) != 16 for asset in replacements.values())):
+        raise ValueError("Invalid airport refresh")
+    return (REFRESH.pack(b"APR1", token, view.seq, view.epoch, view.airport, len(replacements), *at)
+            + b"".join(REPLACEMENT.pack(key, asset) for key, asset in replacements.items()))
+
+
+def probes(token, epoch, areas):
+    """Terrain grids still wanted, most useful first: (id, lat, lon, dlat, dlon)."""
+    if not 0 < len(areas) <= MAX_GRIDS:
+        raise ValueError("Invalid terrain request")
+    values = [x for area in areas for x in area] + [0]*5*(MAX_GRIDS-len(areas))
+    return PROBE.pack(b"APQ2", token, epoch, len(areas), *values)
+
+
 def catalog(token, seq, epoch, mode, rows):
     if (len(token) != 16 or not seq or not epoch or len(rows) > MAX_ROWS
             or mode not in (SHOW, HOLD, CLEAR) or bool(rows) != (mode == SHOW)
@@ -153,10 +198,15 @@ class State:
     active: dict
     pending: dict
     failed: dict
+    waiting: frozenset = frozenset()
+    warming: dict = field(default_factory=dict)  # Loaded successors, not shown yet.
+
+    def displayed(self, key, asset):
+        return key not in self.waiting and self.active.get(key) == asset
 
     @property
     def pinned(self):
-        return set(self.active.values()) | set(self.pending.values())
+        return set(self.active.values()) | set(self.pending.values()) | set(self.warming.values())
 
     @classmethod
     def read(cls, path, token):
@@ -167,9 +217,16 @@ class State:
         if (magic != b"APS1" or token != session or count > MAX_ROWS + 8 or not revision
                 or len(body) != count * STATE.size or zlib.crc32(body) != crc):
             raise ValueError("Invalid plugin state")
-        tables = {ACTIVE: {}, PENDING: {}, FAILED: {}}
+        tables = {ACTIVE: {}, PENDING: {}, FAILED: {}, WARMING: {}}
+        waiting = set()
         for key, asset, status in STATE.iter_unpack(body):
+            if status == WAITING:
+                # A replacement held until its siblings arrive counts towards
+                # ownership and load limits but cannot justify an exclusion.
+                waiting.add(key)
+                status = ACTIVE
             if status not in tables or key in tables[status]:
                 raise ValueError("Invalid plugin reference")
             tables[status][key] = asset
-        return cls(seq, epoch, revision, *tables.values())
+        warming = tables.pop(WARMING)
+        return cls(seq, epoch, revision, *tables.values(), frozenset(waiting), warming)

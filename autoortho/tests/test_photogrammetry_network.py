@@ -1,11 +1,16 @@
 """Shared byte budgets, on-path pressure, bounded decoding and provider faults."""
 import asyncio
+from contextlib import closing
+import gzip
+import math
 import os
 from types import SimpleNamespace as NS
 import threading
 
 import httpx
 import pytest
+
+from autoortho.tests.photo_curl import MockCurl
 
 from autoortho import http2_broker as broker
 from autoortho.photogrammetry import rocktree as r
@@ -31,9 +36,10 @@ def client(code, stream=None, headers=None, check=lambda n: None):
     def handler(request):
         assert request.url.host == "kh.google.com"
         assert "key" not in request.url.params
-        assert request.headers["accept-encoding"] == "identity"
+        encoding = "identity" if "/NodeData/" in request.url.path else "gzip"
+        assert request.headers["accept-encoding"] == encoding
         return httpx.Response(code, headers=headers, stream=stream or Stream([20]))
-    return r.Transport(check, lambda n: None, httpx.MockTransport(handler))
+    return r.Transport(check, lambda n: None, MockCurl(handler))
 
 
 @pytest.mark.parametrize("code", [301, 302, 401, 403, 429, 451])
@@ -51,7 +57,7 @@ def test_denial_is_terminal_and_does_not_follow_redirect(code):
 def test_provider_faults_have_one_retry_owner(status, error):
     tx = client(status)
     with pytest.raises(error):
-        tx("PlanetoidMetadata")
+        tx("BulkMetadata/pb=!1m2")
     assert tx.requests == 1 and not tx.denied
     tx.close()
 
@@ -72,7 +78,9 @@ def test_cancel_before_next_chunk():
     tx.close()
 
 
-@pytest.mark.parametrize("headers", [{"content-encoding": "gzip"},
+@pytest.mark.parametrize("headers", [{"content-encoding": "br"},
+                                      {"content-encoding": "gzip, br"},
+                                      {"content-length": "-1"},
                                       {"content-length": str(r.MAX_BODY+1)}])
 def test_reject_headers_before_body(headers):
     stream = Stream([128])
@@ -93,6 +101,179 @@ def test_limit_body_even_without_declared_size():
     with pytest.raises(ValueError):
         tx("NodeData/pb=../../")
     tx.close()
+
+
+class Payload(httpx.SyncByteStream):
+    def __init__(self, data):
+        self.data = data
+        self.closed = False
+
+    def __iter__(self):
+        yield self.data
+
+    def close(self):
+        self.closed = True
+
+
+def compressed_client(data, declared=True, **options):
+    headers = {"Content-Encoding": "GZip"}
+    if declared:
+        headers["Content-Length"] = str(len(data))
+    stream = Payload(data)
+    grants, received = [], []
+
+    def handler(request):
+        assert request.headers["accept-encoding"] == "gzip"
+        return httpx.Response(200, headers=headers, stream=stream)
+
+    tx = r.Transport(grants.append, received.append, MockCurl(handler), **options)
+    return tx, stream, grants, received
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_gzip_charges_encoded_bytes_and_bounds_each_cpu_slice(monkeypatch, declared):
+    data = os.urandom(40000) + bytes(200000)
+    raw = gzip.compress(data)
+    monkeypatch.setattr(r, "MAX_METADATA", len(data))
+    checks = []
+    tx, stream, grants, received = compressed_client(
+        raw, declared, check_cpu=lambda: checks.append(True))
+    with closing(tx):
+        assert tx("BulkMetadata/pb=!1m2") == data
+    assert stream.closed and len(checks) >= 4
+    assert tx.bytes == sum(received) == len(raw) == tx.bytes_by_kind["BulkMetadata"]
+    assert grants[0] == 0 and max(grants) <= 16384
+    if declared:
+        assert sum(grants) == len(raw)
+    assert tx.gzip_responses == 1
+    assert tx.gzip_wire_bytes == len(raw) and tx.gzip_decoded_bytes == len(data)
+
+
+@pytest.mark.parametrize("bad", ["overflow", "corrupt", "truncated", "trailing", "multiple", "empty"])
+def test_gzip_limits_and_integrity(monkeypatch, bad):
+    monkeypatch.setattr(r, "MAX_METADATA", 65536)
+    encoded = gzip.compress(bytes(65536))
+    raw = dict(overflow=gzip.compress(bytes(65537)), corrupt=encoded[:-8]+b"badCRC!!",
+               truncated=encoded[:-1], trailing=encoded+b"junk",
+               multiple=encoded+gzip.compress(b""), empty=gzip.compress(b""))[bad]
+    tx, stream, _, _ = compressed_client(raw, declared=False)
+    with closing(tx), pytest.raises((r.Retry, ValueError)):
+        tx("PlanetoidMetadata")
+    assert stream.closed and tx.bytes == len(raw)
+    assert tx.gzip_responses == tx.gzip_decoded_bytes == 0
+
+
+def test_gzip_stops_on_pressure_deadline_and_wire_limit(monkeypatch):
+    raw = gzip.compress(bytes(150000))
+    checks = []
+
+    def stop():
+        checks.append(True)
+        if len(checks) == 2:
+            raise r.Deferred("imagery busy")
+
+    tx, stream, _, _ = compressed_client(raw, check_cpu=stop)
+    with closing(tx), pytest.raises(r.Deferred):
+        tx("PlanetoidMetadata")
+    assert len(checks) == 2 and stream.closed and not tx.gzip_responses
+    now = [1.]
+
+    def slow_cpu():
+        now[0] = 14.
+
+    tx, stream, _, _ = compressed_client(raw, clock=lambda: now[0], check_cpu=slow_cpu)
+    with closing(tx), pytest.raises(r.Retry, match="deadline"):
+        tx("PlanetoidMetadata")
+    assert stream.closed and not tx.gzip_responses
+    monkeypatch.setattr(r, "MAX_BODY", len(raw)-1)
+    for declared in (False, True):
+        tx, stream, grants, _ = compressed_client(raw, declared)
+        with closing(tx), pytest.raises(ValueError):
+            tx("PlanetoidMetadata")
+        assert stream.closed and not tx.gzip_responses
+        assert tx.bytes == (0 if declared else len(raw))
+
+
+def test_mesh_stays_identity_and_refusal_precedes_gzip():
+    for code, path, error in ((200, "NodeData/pb=!1m2", ValueError),
+                              (403, "BulkMetadata/pb=!1m2", r.Denied)):
+        stream = Stream([256])
+        tx = client(code, stream, {"Content-Encoding": "gzip"})
+        with closing(tx), pytest.raises(error):
+            tx(path)
+        assert not stream.received and stream.closed and tx.denied == (code == 403)
+
+
+@pytest.mark.parametrize(("code", "headers", "pause"), [(404, {}, 60), (410, {"Retry-After": "90"}, 90)])
+def test_missing_global_metadata_pauses_all_cells_once(code, headers, pause):
+    from autoortho.photogrammetry.geo import Cell
+
+    cell = Cell.at(40.7484, -73.9857)
+    now = [10.]
+    tx = client(code, headers=headers)
+    tx.clock = lambda: now[0]
+    source = r.Source(tx, tx.clock)
+    with closing(tx):
+        with pytest.raises(r.Retry, match="root metadata"):
+            source.pieces(cell, 16)
+        now[0] += pause-1
+        with pytest.raises(r.Deferred):
+            source.pieces(cell, 18)
+        assert tx.requests == 1 and tx.until == 10+pause
+        now[0] += 1
+        with pytest.raises(r.Retry):
+            source.pieces(cell, 16)
+        assert tx.requests == 2
+
+
+def test_wire_accounting_through_session_and_flight_report(tmp_path, monkeypatch):
+    from autoortho.photogrammetry.geo import Cell
+    from autoortho.photogrammetry.session import Session
+    from tools.photogrammetry.flight_report import summarize
+
+    root = b"\x0a\x02\x28\x01"
+    bulk = b"\x0a\x02\x08\x00\x12\x02\x10\x01\x28\x01"
+    mesh = b"private mesh"
+    bodies = dict(PlanetoidMetadata=gzip.compress(root), BulkMetadata=gzip.compress(bulk),
+                  NodeData=mesh)
+    charges = []
+
+    def reply(request):
+        kind = request.url.path.split("/")[3]
+        data = bodies[kind]
+        headers = {"Content-Length": str(len(data))}
+        if kind != "NodeData":
+            headers["Content-Encoding"] = "gzip"
+        return httpx.Response(200, headers=headers, stream=Payload(data))
+
+    monkeypatch.setattr(r, "decode", lambda *_: [])
+    with closing(Session(tmp_path, ())) as session:
+        tx = session.builder.transport = r.Transport(
+            charges.append, session.gate.receive, MockCurl(reply))
+        src = session.builder.source = r.Source(tx)
+        cell = Cell.at(19.43, -99.08)
+        prefix = cell.path()[:-1]
+        assert src.current_epoch() == 1
+        node = src._bulk(prefix, 1)[prefix + "0"]
+        assert src._bulk(prefix, 1)[prefix + "0"] == node
+        for mask in (0, 0, 2):
+            src._decode(node, mask, cell, lambda: None)
+        key = bytes(16)
+        status = unpack(packet(key, "status", status=session.status()), key)["status"]
+        src.clear_geometry()
+        report = summarize([status, session.status()])
+        assert status["requests"] == 3 and session.status()["packet_bytes"] == 0
+        assert report["source_bytes"] == sum(charges) == session.gate.transferred
+        assert report["bytes_by_kind"] == {k: len(v) for k, v in bodies.items()}
+        assert report["source_bytes"] == sum(report["bytes_by_kind"].values())
+        assert report["gzip_wire_bytes"] == report["source_bytes"] - len(mesh)
+        assert report["gzip_decoded_bytes"] == len(root) + len(bulk)
+        assert report["gzip_responses"] == 2
+        assert report["gzip_saved_bytes"] == len(root) + len(bulk) - report["gzip_wire_bytes"] < 0
+        assert report["packet_hits"] == report["decoded_hits"] == report["bulk_hits"] == 1
+        assert report["peak_sampled_packet_bytes"] == report["packet_reused_bytes"] == len(mesh)
+        assert "private" not in str(report) and cell.path() not in str(status)
+        assert summarize([{}])["bytes_by_kind"] == {}
 
 
 def test_idle_credit_keeps_the_imagery_burst_and_never_sleeps():
@@ -123,10 +304,23 @@ def test_idle_rule_includes_live_background_and_deferred_work():
     assert spare(core, 32000) == 0
 
 
+def test_a_share_goes_beside_images_in_flight_but_never_before_a_waiting_one():
+    core = NS(_entries={"a": 1}, _queue=NS(qsize=lambda: 0), _active_requests=9, _backlog={}, _rate=None)
+    spare = broker._BrokerCore.spare_mesh_bytes
+    assert spare(core, 32000) == 0 and spare(core, 32000, True) == 32000
+    core._backlog = {"origin": [1]}
+    assert spare(core, 32000, True) == 0
+    core._backlog, core._queue.qsize = {}, lambda: 1
+    assert spare(core, 32000, True) == 0
+    # A download limit still keeps its reserve for imagery.
+    core._queue.qsize, core._rate = lambda: 0, NS(try_spare_bytes=lambda n: 7)
+    assert spare(core, 32000, True) == 7
+
+
 def test_generation_change_draining_and_no_imagery_reconfiguration():
     class Peer:
         changing = False
-        def mesh_credit(self, n, timeout):
+        def mesh_credit(self, n, share, timeout):
             if self.changing:
                 group._generation += 1
             return n
@@ -150,6 +344,94 @@ def test_real_broker_debits_only_residual_bytes():
         assert server.mesh_credit(256000, timeout=1.) <= 20000
 
 
+@pytest.mark.parametrize("chosen,held,rate", [(0, math.inf, None), (6, math.inf, 6), (0, 20., 20), (6, 20., 6)])
+def test_supervisor_reaches_but_never_exceeds_the_mesh_ceiling(chosen, held, rate):
+    from autoortho.photogrammetry.adaptive import Brake
+    from autoortho.photogrammetry.options import Options
+    from autoortho.photogrammetry.supervisor import Supervisor
+    assert broker.MAX_MESH_CREDIT == MAX_CREDIT
+    with broker.HTTP2Broker(in_process=True) as server:
+        # The real broker has to accept a full grant. It answers 0 or cuts it otherwise.
+        assert server.mesh_credit(MAX_CREDIT, timeout=1.) == MAX_CREDIT
+        server.mesh_credit = lambda n, share: broker.HTTP2Broker.mesh_credit(server, n, share=share, timeout=1.)
+        s = Supervisor.__new__(Supervisor)
+        s.mount, s.brake = NS(_download_broker=server), Brake()
+        s.brake.limit = held
+        s.last_credit = s.budget = s.issued = 0
+        for i in range(1, 101):
+            s._credit(MAX_CREDIT, i*.1, Options(max_mbps=chosen))
+    if rate is None:
+        assert s.issued == 100*MAX_CREDIT  # Everything that was asked for.
+    else:
+        assert rate*125000*10*.98 <= s.issued <= rate*125000*10
+
+
+class Images:
+    """Requests to one host, in made-up time."""
+    def __init__(self):
+        self.now = 100.
+        self.watch = broker._Slowdown(clock=lambda: self.now)
+
+    def load(self, count, seconds, host="a", size=14000):
+        """Eight at a time."""
+        for _ in range(count//8):
+            open_now = [self.watch.begin(host) for _ in range(8)]
+            self.now += seconds
+            for ident in open_now:
+                self.watch.end(ident, size)
+        return self.watch.slow()
+
+
+def test_images_that_take_longer_than_on_a_free_line_count_as_slow():
+    images = Images()
+    assert not images.load(80, .05) and not images.load(80, .08)
+    assert images.load(80, .2) and not images.load(80, .05)
+    images.now += 2.
+    assert not images.watch.slow()  # Nothing is loading.
+    # On a full line nothing even ends.
+    stuck = [images.watch.begin("a") for _ in range(6)]
+    assert not images.watch.slow()
+    images.now += .3
+    assert images.watch.slow()
+    for ident in stuck:
+        images.watch.end(ident)
+    # Another host may be slow by nature, and a placeholder arrives sooner than any image.
+    images.now += 2.
+    assert not images.load(80, .3, host="b")
+    images.load(80, .01, size=1000)
+    images.now += 2.
+    assert not images.load(80, .06)
+
+
+def test_a_host_that_gets_slower_for_good_is_no_competition():
+    images = Images()
+    images.load(80, .05)
+    assert images.load(80, .15)
+    while images.now < 500.:
+        images.load(80, .15)
+    assert not images.load(80, .15) and images.load(80, .5)
+
+
+def test_the_broker_says_with_each_grant_whether_images_are_slow():
+    from concurrent.futures import ThreadPoolExecutor
+    delay = [.02]
+
+    async def answer(request):
+        await asyncio.sleep(delay[0])
+        return httpx.Response(200, content=bytes(14000))
+
+    with broker.HTTP2Broker(in_process=True, transport=httpx.MockTransport(answer)) as server:
+        def load(name):
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(lambda i: server.get(f"https://images.invalid/{name}/{i}"), range(32)))
+            return server.mesh_credit(MAX_CREDIT, share=True, timeout=1.), server.imagery_slow
+        assert load("free") == (MAX_CREDIT, False)
+        delay[0] = .3
+        assert load("full") == (MAX_CREDIT, True)
+        group = broker.BrokerGroup([server])
+        assert group.mesh_credit(MAX_CREDIT, share=True, timeout=1.) == MAX_CREDIT and group.imagery_slow
+
+
 def test_old_late_and_duplicate_credits_and_control_loss():
     t = [1.]
     gate = Gate(clock=lambda: t[0])
@@ -165,6 +447,22 @@ def test_old_late_and_duplicate_credits_and_control_loss():
     with pytest.raises(r.Deferred):
         gate.check(threading.Event(), "network", amount=10, max_wait=0)
     assert gate.apply(5, 1.5, {}, 0) and not gate.credit
+
+
+def test_superseded_read_wakes_and_leaves_credit_for_next_view():
+    from unittest.mock import patch
+
+    gate = Gate(clock=lambda: 1.)
+    gate.allow(True)
+    assert gate.apply(1, 1., {}, 16384)
+    stale = threading.Event()
+    with patch.object(gate.lock, "notify_all", wraps=gate.lock.notify_all) as wake:
+        gate.cancel(stale)
+        wake.assert_called_once_with()
+    with pytest.raises(r.Deferred, match="View superseded"):
+        gate.check(stale, "network", amount=16384, max_wait=0)
+    gate.check(threading.Event(), "network", amount=16384, max_wait=0)
+    assert not gate.credit and gate.issued == 16384
 
 
 def test_separate_worker_tokens_and_bounded_datagrams():
@@ -186,7 +484,7 @@ def test_outage_circuit_is_provider_wide_and_one_success_restores_it():
         return httpx.Response(503 if failing[0] else 200, stream=Stream([100]),
                               headers={"Set-Cookie": "unused=thing"})
 
-    tx = r.Transport(lambda n: None, lambda n: None, httpx.MockTransport(response), lambda: t[0])
+    tx = r.Transport(lambda n: None, lambda n: None, MockCurl(response), lambda: t[0])
     for i in range(20):
         with pytest.raises(r.Retry):
             tx("PlanetoidMetadata")
@@ -218,7 +516,7 @@ def test_retry_after_blocks_other_cells_but_missing_data_does_not():
     tx = client(404)
     for i in range(23):
         with pytest.raises(r.Missing):
-            tx("PlanetoidMetadata")
+            tx("BulkMetadata/pb=!1m2")
     assert tx.until == 0
     tx.close()
 
@@ -291,3 +589,419 @@ def test_process_gauges_must_come_from_the_expected_launcher():
     for invalid in (-1, False, 0, "bad", 1 << 50, os.getpid()):
         with pytest.raises(ValueError):
             _launcher(invalid, ())
+
+
+def test_geometry_trim_keeps_metadata_until_its_original_expiry(monkeypatch):
+    from autoortho.photogrammetry.geo import Cell
+    cell = Cell.at(19.43, -99.087)
+    now, calls = [0.], []
+
+    def get(url):
+        calls.append(url.split("/")[0])
+        return b"\n\x02\x28\x01"
+
+    def tree(raw, prefix):
+        path = cell.path()
+        return {path[:i]: r.Node(path[:i], 1, 1, 0, 8 if i < 16 else 4) for i in range(1, 17)}
+
+    monkeypatch.setattr(r, "parse_bulk", tree)
+    source = r.Source(get, lambda: now[0])
+    first = source.plan(cell, 16)
+    assert calls == ["PlanetoidMetadata"] + ["BulkMetadata"]*4
+    source.decoded = 99
+    source.nodes["dummy"] = ([], 99)
+    now[0] = 92.
+    source.clear_geometry()
+    assert not source.decoded and not source.nodes
+    assert source.plan(cell, 16) == first and len(calls) == 5
+    now[0] = 901.
+    assert source.plan(cell, 16) == first and len(calls) == 6
+    assert calls[-1] == "PlanetoidMetadata"
+    source.reset()
+    source.plan(cell, 16)
+    assert len(calls) == 11
+
+
+@pytest.mark.parametrize("kind", ["PlanetoidMetadata", "BulkMetadata", "NodeData"])
+def test_terminal_status_identifies_request_without_storing_urls_or_headers(kind):
+    from tools.photogrammetry.flight_report import summarize
+    t = [5.]
+
+    def reply(request):
+        if t[0] == 5:
+            return httpx.Response(200, stream=Stream([32]))
+        return httpx.Response(403, headers={"Retry-After": "180", "Set-Cookie": "sensitive=value"},
+                              stream=Stream([100]))
+
+    tx = r.Transport(lambda n: None, lambda n: None, MockCurl(reply), lambda: t[0])
+    tx("PlanetoidMetadata")
+    t[0] += 91.125
+    resource = kind if kind == "PlanetoidMetadata" else kind + "/pb=!1s012321"
+    with pytest.raises(r.Denied, match="HTTP 403"):
+        tx(resource)
+    t[0] += 600.
+    with pytest.raises(r.Denied):
+        tx("PlanetoidMetadata")
+    assert tx.bytes == 32 and tx.requests == 2
+    assert tx.denial == dict(code=403, resource=kind, request=2, previous_gap_s=91.125,
+                             retry_after=True)
+    report = summarize([dict(request_counts=tx.request_counts, provider_stop=tx.denial)])
+    assert report["provider_stop"] == tx.denial
+    assert report["request_counts"] == tx.request_counts and sum(tx.request_counts.values()) == 2
+    tx.close()
+
+
+@pytest.mark.parametrize("code", [403, 429])
+def test_preparation_refusal_reaches_live_camera_during_disk_veto(tmp_path, code):
+    import time
+    from autoortho.photogrammetry.builder import Preparation
+    from autoortho.photogrammetry.session import Session
+    from autoortho.tests.test_photogrammetry_refinement import CELL, CUSTOM, State, VIEW
+
+    with closing(Session(tmp_path, ())) as s:
+        b = s.builder
+        tx = b.transport = client(code)
+        b.source, b.airports = r.Source(tx), NS()
+        s.gate.allow(True)
+        s.gate.apply(1, time.monotonic(), {}, 0)
+        b.preparation = Preparation((CELL,), (CELL.lat, CELL.lon))
+        b._prepare()
+        assert b.preparation.error.startswith("Denied") and tx.denied
+
+        s.view, s.options, s.graphics, s.goal = VIEW, CUSTOM, 512, 512
+        s.state = State(0, VIEW.epoch, 1, {}, {}, {})
+        s.store.reconcile(s.state)
+        s.start = s.last_view = time.monotonic()
+        s.gate.apply(2, s.start, {"disk": ["busy"]}, 0)
+        for _ in range(4):
+            s.poll()
+            status = s.status()
+            assert not s.guard and status["denied"]
+            assert status["provider_stop"]["code"] == code
+            assert f"Google HTTP {code}" in status["message"] and "first" in status["message"]
+        assert tx.requests == 1
+
+
+def test_initial_metadata_denial_stays_visible_during_simulator_guards(tmp_path):
+    from autoortho.photogrammetry.builder import Job, Outcome
+    from autoortho.photogrammetry.geo import Cell
+    from autoortho.photogrammetry.scenery import Terrain
+    from autoortho.photogrammetry.session import Session
+
+    with closing(Session(tmp_path, ())) as session:
+        stream = Stream([256])
+        tx = session.builder.transport = client(403, stream)
+        source = r.Source(tx)
+        cell = Cell.at(19.43544, -99.08530)
+        with pytest.raises(r.Denied) as refused:
+            source.plan(cell, 16)
+        pick = NS(key=cell.ident, cell=cell)
+        session.demand.picks[pick.key] = pick
+        session.job = Job(session.generation, pick, 16, 512, Terrain((0.,)*9))
+        session.builder.results.put(Outcome(session.job, error="Denied", why=str(refused.value)))
+        session._collect()
+        for guard in ("Protecting simulator frame time", "Camera updates interrupted", "Models hidden", ""):
+            session.guard = guard
+            status = session.status()
+            assert status["denied"] and "Google HTTP 403" in status["message"]
+            assert "first" in status["message"] and "3D downloads stopped" in status["message"]
+            assert guard in status["message"]
+            assert status["provider_stop"]["retry_after"] is False
+            assert status["request_counts"] == dict(PlanetoidMetadata=1, BulkMetadata=0, NodeData=0)
+            assert status["requests"] == 1 and status["source_bytes"] == 0
+        assert stream.closed and not stream.received
+        # A later root refresh is not the initial request.
+        session.provider_stop["request"] = 2
+        assert "first" not in session.status()["message"]
+
+
+@pytest.mark.parametrize("saving", [False, True])
+def test_cancelled_job_still_stops_source_and_replacement_worker(saving):
+    from unittest.mock import Mock
+    from queue import Queue
+    from autoortho.photogrammetry.builder import Outcome
+    from autoortho.photogrammetry.session import Session
+    now = 51.
+    builder = NS(damaged=Queue(), results=Queue(), trim_buffers=threading.Event(),
+                 transport=NS(denial={"resource": "NodeData", "code": 403}))
+    job = NS(pick=NS(key=10), cancel=threading.Event(), away=False, restoring=False)
+    job.cancel.set()
+    builder.results.put(Outcome(job, error="Denied", why="Google HTTP 403"))
+    original = NS(builder=builder, job=job, denied="", persistent=Mock() if saving else None, restoring={},
+                  _room=lambda: False)
+    original._completed = lambda outcome: Session._completed(original, outcome)
+    Session._collect(original)
+    assert original.denied == "Google HTTP 403" and builder.trim_buffers.is_set()
+    assert original.provider_stop["code"] == 403
+    replacement = NS(gate=Gate(clock=lambda: now), options=None, graphics=0, goal=0, view=None, store=NS(), builder=NS(),
+                     persistent=Mock() if saving else None,
+                     demand=NS(no_room=set(), regroup=False), stopping=False, denied="", spare_disk=0)
+    Session.configure(replacement, dict(seq=1, at=now, blocks={}, grant=0,
+                                        provider_stop=original.provider_stop,
+                                        options={"enabled": True}, graphics=512, stop=False))
+    assert replacement.denied == original.denied
+    if saving:
+        original.persistent.reset.assert_called_once_with(denied=True)
+        replacement.persistent.reset.assert_called_once_with(denied=True)
+
+
+def test_cache_only_miss_does_not_open_transport():
+    from autoortho.photogrammetry.builder import Builder, Job, Outcome, CacheMiss
+    from autoortho.photogrammetry.geo import Cell
+    from autoortho.photogrammetry.scenery import Terrain
+    # Use the actual revision and protection checks without starting any
+    # worker threads or constructing a provider.
+    ctx = Builder.__new__(Builder)
+    ctx.converter = ctx.transport = None
+    ctx.lanes = []
+    ctx._airports = lambda epoch: NS(mask=lambda cell: None)
+    ctx._check = lambda *a: None
+    ctx.synthetic, ctx.store = False, NS(records={})
+    job = Job(5, NS(cell=Cell.at(19.43, -99.087)), 18, 1024, Terrain((0.,)*9),
+              b"x"*16, cache_only=True)
+    with pytest.raises(CacheMiss):
+        ctx._build(job, Outcome(job))
+    assert ctx.stage == "checking terrain" and ctx.transport is None
+
+
+def test_fresh_credit_request_advances_only_an_eligible_heartbeat():
+    from autoortho.photogrammetry.supervisor import Supervisor
+    s = Supervisor.__new__(Supervisor)
+    s.request, s.last_seq, s.last_credit, s.provider_stop = 16384, 3, 10., {}
+    assert s._control_due(10.11, 10.19, 2)
+    assert not s._control_due(10.11, 10.19, 3)  # no new status
+    assert s._control_due(10.06, 10.15, 2)
+    assert not s._control_due(10.04, 10.15, 2)  # don't ask the broker faster
+    s.request = 0
+    assert not s._control_due(10.11, 10.19, 2)
+    s.request, s.provider_stop = 16384, {"code": 403}
+    assert not s._control_due(10.11, 10.19, 2)
+    assert s._control_due(10.19, 10.19, 3)  # keep sending normal control
+
+
+def test_worker_reports_refusal_before_another_poll_or_disk_write(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from autoortho.photogrammetry import builder, worker
+    from autoortho.photogrammetry.session import Session
+
+    key, reports = bytes(16), []
+    sock = Mock()
+    sock.recvfrom.side_effect = BlockingIOError
+    sock.sendto.side_effect = lambda data, dest: reports.append(unpack(data, key)["status"])
+    monkeypatch.setattr(worker, "channel", lambda: sock)
+    monkeypatch.setenv("AO_PHOTO_PARENT", "13000/"+key.hex())
+    monkeypatch.setenv("AO_PHOTO_XPLANE", str(tmp_path))
+    monkeypatch.setattr(builder, "Transport", lambda *a, **kw: client(429))
+    observed = []
+
+    class Refused(Session):
+        def poll(self, recorder):
+            self.builder._open_source()
+            with pytest.raises(r.Denied):
+                self.builder.transport("PlanetoidMetadata")
+            observed.append(reports[-1])
+            raise OSError("disk full")
+
+    assert worker.main(session_factory=Refused) == 1
+    assert observed[0].get("provider_stop", {}).get("code") == 429
+    assert "Google HTTP 429" in observed[0]["message"]
+
+
+@pytest.mark.parametrize("queued", [0, 130])
+def test_parent_keeps_last_refusal_sent_during_worker_exit(tmp_path, monkeypatch, queued):
+    from unittest.mock import Mock
+    from autoortho.photogrammetry import supervisor
+
+    broker = NS(mesh_credit=Mock(return_value=8192))
+    mount = NS(cfg=NS(paths=NS(xplane_path=str(tmp_path)), photogrammetry={"enabled": True}),
+               _active_mountpoints=[], _download_broker=broker)
+    monkeypatch.setattr(supervisor.install, "xplane_root", lambda _: tmp_path)
+    now = [10.]
+    monkeypatch.setattr(supervisor, "time", NS(monotonic=lambda: now[0]))
+    published = []
+    monkeypatch.setattr(supervisor, "publish", lambda **status: published.append(status))
+    parent = supervisor.Supervisor(mount)
+    parent.sock.close()
+    parent.sock = Mock()
+    parent.sock.getsockname.return_value = ("127.0.0.1", 13000)
+    parent.observer = NS(blockers=lambda now, share=False: {k: set() for k in ("network", "cpu", "disk")})
+    parent.capacity.measure = Mock()
+    parent.capacity.system_free = 4 << 30
+    parent.quit.wait = lambda delay: now.__setitem__(0, now[0]+delay)
+    monkeypatch.setattr(supervisor, "select", NS(select=lambda *args: parent.quit.set()))
+    refusal = dict(reason="Google HTTP 429", code=429, resource="PlanetoidMetadata", request=1)
+    pending = []
+
+    def receive(size):
+        if not pending:
+            raise BlockingIOError
+        return pending.pop(0)
+
+    def send(pid, seq, **status):
+        pending.append((packet(parent.boot, "status", pid=pid, seq=seq, request=8192, at=now[0],
+                               status=status), ("127.0.0.1", 15000+pid)))
+
+    def launch(*args, **kw):
+        pid = 1+parent.restarts
+        send(pid, 1, message="Starting")
+        parent.capacity.last = parent.last_measure = now[0]
+        parent.last_credit = now[0]-.2
+
+        exited = False
+
+        def poll():
+            nonlocal exited
+            if exited:
+                return 1
+            if pid == 1:
+                exited = True
+                for i in range(queued):
+                    send(pid, i+3, message="Working")
+                send(pid, 2, denied=True, provider_stop=refusal, message="Google HTTP 429")
+                return 1
+            if parent.quit.is_set():
+                return 0
+        return NS(pid=pid, poll=poll)
+
+    parent.sock.recvfrom.side_effect = receive
+    monkeypatch.setattr(supervisor.subprocess, "Popen", launch)
+    parent._run()
+    assert parent.restarts == 1 and parent.provider_stop == refusal
+    sent = unpack(parent.sock.sendto.call_args.args[0], parent.boot)
+    assert sent["grant"] == 0 and sent["provider_stop"] == refusal
+    broker.mesh_credit.assert_not_called()
+    assert any("Google HTTP 429" in record["message"] for record in published)
+
+
+def test_surviving_parent_refuses_credit_even_if_replacement_requests_it(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import time
+    from autoortho.photogrammetry import supervisor
+    mount = NS(cfg=NS(paths=NS(xplane_path=str(tmp_path)), photogrammetry={"enabled": True}),
+               _active_mountpoints=[], _download_broker=NS(mesh_credit=Mock(return_value=8192)))
+    monkeypatch.setattr(supervisor.install, "xplane_root", lambda _: tmp_path)
+    monkeypatch.setattr(supervisor.subprocess, "Popen", lambda *a, **kw: NS(pid=os.getpid()))
+    monkeypatch.setattr(supervisor, "publish", lambda **record: None)
+    control = supervisor.Supervisor(mount)
+    control.sock.close()
+    control.sock = Mock()
+    control.sock.getsockname.return_value = ("127.0.0.1", 13000)
+    control.observer = NS(blockers=lambda now, share=False: {k: set() for k in ("network", "cpu", "disk")})
+    denial = dict(reason="Google HTTP 403", code=403, resource="BulkMetadata")
+    for generation, status in enumerate(({"provider_stop": denial}, {}, {"provider_stop": {}})):
+        control._spawn()
+        now = time.monotonic()
+        control.capacity.last = control.last_measure = control.last_report = now
+        control.capacity.system_free = 4 << 30
+        control.last_credit = now-.2
+        control.sock.recvfrom.side_effect = [
+            (packet(control.boot, "status", pid=os.getpid(), request=8192, at=now,
+                    seq=1, status=status), ("127.0.0.1", 15000+generation)), BlockingIOError(),
+        ]
+        control._receive()
+        assert control.request == 8192 and control.provider_stop == denial
+        control._control(time.monotonic(), False)
+        data, _ = control.sock.sendto.call_args.args
+        sent = unpack(data, control.boot)
+        assert sent["provider_stop"] == denial and sent["grant"] == 0
+        assert not any(sent["blocks"].values())
+    mount._download_broker.mesh_credit.assert_not_called()
+
+
+@pytest.mark.parametrize("block", ["guard", "turn", "credit", "stale", "cpu", "network", "disk"])
+def test_wait_buckets_charge_each_sleep_once_even_on_cancel(monkeypatch, block):
+    now = [10.]
+    gate = Gate(clock=lambda: now[0])
+    gate.allow(block != "guard")
+    gate.apply(1, now[0], {block: ["busy"]} if block in ("cpu", "network", "disk") else {}, 0)
+    gate.pause_starts(block in ("turn", "guard"))
+    if block == "stale":
+        now[0] += 1
+    stop = threading.Event()
+
+    def cancel(timeout):
+        now[0] += timeout
+        stop.set()
+
+    monkeypatch.setattr(gate.lock, "wait", cancel)
+    with pytest.raises(r.Deferred):
+        gate.check(stop, "cpu", "disk", "network", amount=0)
+    assert gate.wait_s[block] == pytest.approx(.1)
+    assert sum(gate.wait_s.values()) == pytest.approx(.1)
+
+
+@pytest.mark.parametrize("fault", ["none", "denial", "open", "body"])
+def test_http_timers_exclude_grants_and_include_failed_calls(monkeypatch, fault):
+    t = [10.]
+    monkeypatch.setattr(r.time, "perf_counter", lambda: t[0])
+
+    def wait(n):
+        t[0] += 2.
+
+    class SlowBody(Stream):
+        def __iter__(self):
+            t[0] += .25
+            if fault == "body":
+                raise httpx.ReadTimeout("body")
+            yield b"ok"
+
+    def send(req):
+        t[0] += .125
+        if fault == "open":
+            raise httpx.ConnectTimeout("connect")
+        return httpx.Response(403 if fault == "denial" else 200,
+                              headers={"content-length": "2"}, stream=SlowBody([]))
+
+    with closing(r.Transport(wait, lambda n: None, MockCurl(send))) as tx:
+        if fault == "none":
+            assert tx("PlanetoidMetadata") == b"ok"
+        else:
+            with pytest.raises(r.Denied if fault == "denial" else r.Retry):
+                tx("PlanetoidMetadata")
+        assert tx.http_open_s == .125
+        assert tx.http_read_s == (0 if fault in ("denial", "open") else .25)
+        assert tx.requests == 1
+
+
+def test_failed_receive_charges_only_exclusive_elapsed_time(tmp_path, monkeypatch):
+    from autoortho.photogrammetry.builder import Builder, Job, Outcome
+    from autoortho.photogrammetry.scenery import Terrain
+    from autoortho.photogrammetry.store import Store
+    from autoortho.photogrammetry.geo import Cell
+
+    now = [1.]
+    gate = Gate(clock=lambda: now[0])
+    gate.allow(True)
+    gate.apply(1, now[0], {}, 0)
+    stop = threading.Event()
+    with closing(Store(tmp_path, 1 << 30)) as store, closing(Builder(tmp_path, (), store, gate)) as b:
+        from autoortho.photogrammetry.protocol import State
+        store.reconcile(State(0, 1, 1, {}, {}, {}))
+        b._check = lambda *args: None
+        b._airports = lambda epoch: NS(mask=lambda cell: None)
+        b.transport = tx = client(403)
+
+        def wake(timeout):
+            now[0] += .0625
+            gate.apply(2, now[0], {}, 32768)
+
+        def fail(*args):
+            gate.check(stop, "network", amount=0)
+            now[0] += .125
+            tx.http_open_s += .125
+            now[0] += .25
+            tx.http_read_s += .25
+            now[0] += .5
+            raise r.Denied("Refused")
+
+        monkeypatch.setattr(gate.lock, "wait", wake)
+        monkeypatch.setattr(r.time, "perf_counter", lambda: now[0])
+        monkeypatch.setattr(b, "_receive", fail)
+        j = Job(1, NS(cell=Cell.at(20, 30)), 16, 512, Terrain((0.,)*9))
+        out = Outcome(j)
+        with pytest.raises(r.Denied):
+            b._build(j, out)
+        assert out.http_s == .375
+        assert out.local_s == b.receive_local_s == .5
+        assert out.wait_s == b.receive_wait_s == gate.wait_s["credit"] == .0625
+        assert b.receiving_s == out.transfer_s == .9375

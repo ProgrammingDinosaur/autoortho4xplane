@@ -12,6 +12,11 @@ import shutil
 import ctypes.util
 from typing import Any, Iterable
 
+if __package__ and __package__.startswith("autoortho."):
+    from autoortho.aopipeline.disk_usage import allocated_size
+else:
+    from aopipeline.disk_usage import allocated_size
+
 
 if __package__ and __package__.startswith("autoortho."):
     from autoortho.ui.config_validation import ConfigurationInput, has_installed_scenery, validate_configuration
@@ -107,6 +112,7 @@ def free_space_bytes(path: str | os.PathLike[str]) -> int:
 def recursive_directory_usage_bytes(
     path: str | os.PathLike[str],
     cancel_callback=None,
+    *, exclude_root=(), physical=False, categories=None,
 ) -> int:
     root = Path(path).expanduser()
     if not root.exists():
@@ -122,7 +128,13 @@ def recursive_directory_usage_bytes(
     for dirpath, dirnames, filenames in os.walk(root):
         if cancel_callback is not None and cancel_callback():
             return total
-        dirnames[:] = [name for name in dirnames if not Path(dirpath, name).is_symlink()]
+        directory = Path(dirpath)
+        top = directory == root
+        first = "" if top else directory.parts[len(root.parts)].casefold()
+        dirnames[:] = [name for name in dirnames
+                       if not (top and os.path.normcase(name) in exclude_root)
+                       and not (item := Path(dirpath, name)).is_symlink()
+                       and not (getattr(item, "is_junction", lambda: False)())]
         for filename in filenames:
             if cancel_callback is not None and cancel_callback():
                 return total
@@ -130,7 +142,18 @@ def recursive_directory_usage_bytes(
             if file_path.is_symlink():
                 continue
             try:
-                total += file_path.stat().st_size
+                info = file_path.stat()
+                amount = allocated_size(str(file_path), info) if physical else info.st_size
+                total += amount
+                if categories is not None:
+                    name = filename.casefold()
+                    if first == "dds_cache" and name.endswith((".dds", ".ddm", ".ddm.rows")):
+                        kind = "dds"
+                    elif first == "chunks" or (top and name.endswith((".jpg", ".jpeg"))):
+                        kind = "jpeg"
+                    else:
+                        kind = "other"
+                    categories[kind] = categories.get(kind, 0) + amount
             except OSError:
                 continue
     return total

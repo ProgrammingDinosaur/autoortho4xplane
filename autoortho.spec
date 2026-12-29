@@ -191,15 +191,21 @@ else:  # Linux
 # Data files
 # =============================================================================
 datas = []
-if sys.platform == "win32":
-    plugin = os.path.join(aopipeline_lib_path, "AutoOrthoPhoto.xpl")
-    if not os.path.isfile(plugin):
-        plugin = os.path.join(SPECPATH, "build", "photogrammetry", "AutoOrthoPhoto.xpl")
-    if not os.path.isfile(plugin):
-        raise FileNotFoundError("Build the photogrammetry plugin with tools/photogrammetry/build_plugin.py")
-    # The plugin loads in X-Plane, never in the Python process. Treat it as
-    # opaque data. In particular, do not search for or bundle XPLM_64.dll.
-    datas.append((plugin, "photogrammetry"))
+# Keep the simulator plugin out of dependency analysis (X-Plane supplies
+# XPLM). Add all three files after Analysis so PyInstaller cannot reclassify
+# them, strip a universal slice, or compress them with UPX.
+photo_build = runpy.run_path(os.path.join(SPECPATH, "build_pyinstaller.py"))
+photo_dir = aopipeline_lib_path
+if not os.path.isfile(os.path.join(photo_dir, "AutoOrthoPhoto.xpl")):
+    photo_dir = os.path.join(SPECPATH, "build", "photogrammetry")
+photo_inputs = photo_build["photo_files"](photo_dir)
+photo_payload = [(os.path.join("photogrammetry", p.name), str(p), "DATA") for p in photo_inputs]
+for name in ("night-brightness-v1.bin", "night-landmarks-v1.bin", "night-sources.txt"):
+    datas.append((os.path.join(autoortho_path, "photogrammetry", name), "photogrammetry"))
+# Ship only the approved built-in hints, never local downloaded revisions.
+hints = os.path.join(autoortho_path, "photogrammetry", "surface-hints-v1.bin")
+if os.path.isfile(hints):
+    datas.append((hints, "photogrammetry"))
 datas.append((os.path.join(aopipeline_lib_path, 'native-build.json'),
               'autoortho/aopipeline/lib/' + platform_name))
 
@@ -333,6 +339,23 @@ hiddenimports = [
     'autoortho.aopipeline.fallback_resolver',
     # Cache path utilities
     'autoortho.utils.cache_paths',
+    # The frozen entry point runs with autoortho/ on sys.path.
+    'cache_budget',
+    'photogrammetry.cache_index',
+    'photogrammetry.cache_repair',
+    'photogrammetry.worker',
+    'photogrammetry.persistent',
+    'photogrammetry.cache_format',
+    'compression.zstd', '_zstd',
+    'photogrammetry.fixtures',
+    'PIL.DdsImagePlugin',
+    'PIL.JpegImagePlugin',
+    'shapely',
+    'shapely.affinity',
+    'shapely.geometry',
+    'ui.cache_actions',
+    'ui.widgets.saved_3d',
+    'sqlite3', '_sqlite3',
     # Removes mount points Dokan leaves behind without admin rights
     'autoortho.utils.win_mountpoint',
     # 7-Zip wrapper (replaces py7zr)
@@ -368,13 +391,6 @@ if sys.platform == 'darwin':
 elif sys.platform == 'win32':
     hiddenimports.extend([
         'winsetup',
-        'photogrammetry.worker',
-        'photogrammetry.fixtures',
-        'PIL.DdsImagePlugin',
-        'PIL.JpegImagePlugin',
-        'shapely',
-        'shapely.affinity',
-        'shapely.geometry',
         'winfspy',
         'winfspy.plumbing',
     ])
@@ -463,6 +479,7 @@ coll = COLLECT(
     a.binaries,
     a.zipfiles,
     a.datas,
+    photo_payload,
     strip=False,
     upx=True,
     # Compression would change the native artifact hashes in its manifest.
@@ -489,3 +506,9 @@ if sys.platform == 'darwin':
             'LSMinimumSystemVersion': '10.15',
         },
     )
+
+# The release make targets invoke PyInstaller directly on every platform.
+check_photo = photo_build["verify_photo_bundle"]
+check_photo(os.path.join(DISTPATH, "autoortho", "ao_files", "photogrammetry"), photo_inputs)
+if sys.platform == "darwin":
+    check_photo(os.path.join(DISTPATH, "AutoOrtho.app", "Contents", "Frameworks", "photogrammetry"), photo_inputs)

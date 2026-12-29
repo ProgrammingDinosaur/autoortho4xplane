@@ -8,11 +8,71 @@ directory pointed at a shared location never loses unrelated user files.
 import os
 import re
 import shutil
+from enum import Enum
 from typing import Callable, Optional, Tuple
 
 # Folders AutoOrtho creates directly under the cache directory ("chunks" is
 # the packed chunk store, autoortho/chunk_store.py).
+# Saved 3D has a separate lease and checked catalog. It must never be
+# recursively removed along with imagery, even for Delete all.
 CACHE_SUBDIRS = ("dds_cache", "terrain_index", "chunks")
+
+
+class Scope(str, Enum):
+    JPEG = "jpeg"
+    TRIM = "trim"
+    IMAGERY = "delete-imagery"
+    PHOTO = "delete-photo"
+    ALL = "delete-all"
+
+
+def require_stopped():
+    if __package__.startswith("autoortho."):
+        from autoortho.photogrammetry.install import _running
+    else:
+        from photogrammetry.install import _running
+    if _running():
+        raise RuntimeError("Close X-Plane before changing saved 3D scenery.")
+
+
+def maintain(controller, cache_dir, scope, budget, *, cancel_event, progress,
+             reviewed=None, allow_kept=False):
+    """An explicit operation, path and allocation captured before dispatch."""
+    if __package__.startswith("autoortho."):
+        from autoortho.photogrammetry import cache_index as photo
+    else:
+        from photogrammetry import cache_index as photo
+    scope = Scope(scope)
+    if scope == Scope.JPEG:
+        return controller.clean_jpegs_only(cache_dir, cancel_event=cancel_event, progress_callback=progress)
+    messages = []
+    if scope in (Scope.ALL, Scope.PHOTO):
+        require_stopped()
+        if reviewed is None:
+            raise ValueError("Review the saved models first.")
+        progress("Removing the selected saved 3D models…")
+        report = photo.purge(cache_dir, reviewed, allow_kept=allow_kept, cancel=cancel_event.is_set)
+        messages.append(f"Saved 3D freed {report.freed:,} bytes.")
+        if report.failed or report.pending:
+            return False, " ".join(messages)+f" {report.pending:,} bytes still pending removal.", False
+    if scope in (Scope.TRIM, Scope.IMAGERY, Scope.ALL) and not cancel_event.is_set():
+        ok, message, stopped = controller.clean_cache(
+            cache_dir, budget.imagery >> 30, delete_imagery=scope != Scope.TRIM,
+            cancel_event=cancel_event, progress_callback=progress)
+        messages.append(message)
+        if not ok or stopped:
+            return ok, " ".join(messages), stopped
+    if scope == Scope.TRIM and budget.photo and not cancel_event.is_set():
+        try:
+            require_stopped()
+            progress("Checking saved 3D space and expiry…")
+            report = photo.clean(cache_dir, budget.photo, cancel=cancel_event.is_set)
+            messages.append(f"Saved 3D freed {report.freed:,} bytes.")
+            if report.failed:
+                return False, " ".join(messages)+f" {report.failed} files could not be removed.", False
+        except (OSError, RuntimeError) as exc:
+            return False, " ".join(messages)+f" Saved 3D cleanup skipped. {exc}", False
+    return True, " ".join(messages), cancel_event.is_set()
 
 # Interrupted atomic writes: ".{name}.{uuid}.tmp" (chunk downloads) and
 # "{name}.tmp.{pid}" (DDS cache writes).
@@ -65,7 +125,7 @@ def delete_all_cache_contents(
     cache_dir: str,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> Tuple[int, int]:
-    """Delete every AutoOrtho artifact in ``cache_dir``.
+    """Remove the imagery artifacts and ancillary files in ``cache_dir``.
 
     Returns ``(files_removed, failures)``. Files that cannot be removed
     (for example because another process holds them open) are counted as

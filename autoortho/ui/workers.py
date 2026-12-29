@@ -8,6 +8,8 @@ import traceback
 from PySide6.QtCore import QThread, Signal
 
 if __package__ and __package__.startswith("autoortho."):
+    from autoortho.cache_budget import from_config as cache_budget
+    from autoortho.utils.cache_cleanup import Scope, maintain
     from autoortho.ui.services import (
         MountService,
         SimBriefService,
@@ -15,6 +17,8 @@ if __package__ and __package__.startswith("autoortho."):
     )
     from autoortho.utils.dsf_utils import dsf_utils
 else:
+    from cache_budget import from_config as cache_budget
+    from utils.cache_cleanup import Scope, maintain
     from ui.services import (
         MountService,
         SimBriefService,
@@ -345,6 +349,7 @@ class StorageScanWorker(QThread):
     def __init__(self, cache_path):
         super().__init__()
         self.cache_path = str(cache_path)
+        self.summary = None
         self.service = StorageService()
 
     def run(self):
@@ -353,7 +358,7 @@ class StorageScanWorker(QThread):
             cancel_event=_InterruptionEvent(self),
         )
         if result.success:
-            summary = result.value
+            self.summary = summary = result.value
             self.completed.emit(
                 summary.path,
                 summary.used_bytes,
@@ -365,11 +370,13 @@ class CacheCleanupWorker(QThread):
     progress = Signal(str)
     completed = Signal(bool, str, bool)
 
-    def __init__(self, controller, mode, target_size_gb=0):
+    def __init__(self, controller, mode, *, reviewed=None, allow_kept=False):
         super().__init__(controller)
         self.controller = controller
-        self.mode = mode
-        self.target_size_gb = target_size_gb
+        self.mode = Scope(mode)
+        self.cache_path = str(controller.cfg.paths.cache_dir)
+        self.budget = cache_budget(controller.cfg)
+        self.reviewed, self.allow_kept = reviewed, allow_kept
         self._cancel_event = threading.Event()
 
     def cancel(self):
@@ -377,19 +384,10 @@ class CacheCleanupWorker(QThread):
 
     def run(self):
         try:
-            if self.mode == "jpeg":
-                result = self.controller.clean_jpegs_only(
-                    self.controller.cfg.paths.cache_dir,
-                    cancel_event=self._cancel_event,
-                    progress_callback=self.progress.emit,
-                )
-            else:
-                result = self.controller.clean_cache(
-                    self.controller.cfg.paths.cache_dir,
-                    self.target_size_gb,
-                    cancel_event=self._cancel_event,
-                    progress_callback=self.progress.emit,
-                )
+            result = maintain(
+                self.controller, self.cache_path, self.mode, self.budget, cancel_event=self._cancel_event,
+                progress=self.progress.emit, reviewed=self.reviewed, allow_kept=self.allow_kept,
+            )
             self.completed.emit(*result)
         except Exception as exc:
             log.error(traceback.format_exc())

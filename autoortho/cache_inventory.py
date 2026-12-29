@@ -1,6 +1,6 @@
 """What AutoOrtho has stored on disk, per 1x1 degree tile.
 
-Two kinds of data are kept per tile:
+Three kinds of data are kept per tile.
 
 - streamed base mesh: DSFs and water masks in the streaming packages under
   ``z_autoortho/scenery`` (see :mod:`tile_stream`), plus the overlay DSF when
@@ -8,8 +8,9 @@ Two kinds of data are kept per tile:
 - imagery: the chunk JPEGs in the cache folder, named
   ``<col>_<row>_<zoom>_<maptype>.jpg`` in web-mercator tile coordinates, and
   the built textures under ``dds_cache/<10 degree band>/<1 degree tile>/``.
+- saved 3D models by centre, counted once from the catalog's area summaries.
 
-:func:`scan` builds a :class:`CacheInventory` with ``os.scandir`` only (the
+:func:`scan` uses ``os.scandir`` for scenery and imagery (the
 directory entries carry size and mtime on Windows, so ~150k chunk files take
 well under a second). :func:`delete_cells`, :func:`pin_cells` and
 :func:`keep_offline` change what is stored; callers must only use them while
@@ -26,14 +27,18 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from enum import IntFlag
+import sqlite3
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 if __package__:
     from . import chunk_store, tile_stream
+    from .photogrammetry import cache_index as photo
     from .aopipeline.disk_usage import allocated_size
 else:  # running from inside the autoortho folder
     import chunk_store
     import tile_stream
+    from photogrammetry import cache_index as photo
     from aopipeline.disk_usage import allocated_size
 
 log = logging.getLogger(__name__)
@@ -63,6 +68,18 @@ def band_name(cell: Cell) -> str:
     return f"{lat // 10 * 10:+03d}{lon // 10 * 10:+04d}"
 
 
+class Kind(IntFlag):
+    MESH = 1
+    IMAGERY = 2
+    PHOTO = 4
+    BOTH = MESH | IMAGERY  # Legacy "both" must never acquire a third deletion scope.
+    ALL = BOTH | PHOTO
+
+    @classmethod
+    def read(cls, name):
+        return cls[name.upper()] if isinstance(name, str) else cls(name)
+
+
 @dataclass
 class CellUsage:
     """Bytes stored for one 1x1 degree tile."""
@@ -83,6 +100,29 @@ class CellUsage:
     imagery_kept: int = 0       # highest zoom of imagery kept (0: none)
     mesh_set: str = ""          # scenery set of the stored base mesh
 
+    photo_bytes: int = 0
+    photo_models: int = 0
+    photo_protected_bytes: int = 0
+    photo_used: int = 0
+    photo_minimum: int = 0
+    photo_maximum: int = 0
+    photo_expired: int = 0
+    photo_expires: int = 0
+
+    def set_photo(self, value: photo.Usage):
+        self.photo_bytes, self.photo_models = value.size, value.count
+        self.photo_protected_bytes, self.photo_used = value.kept, value.used
+        self.photo_minimum, self.photo_maximum = value.minimum, value.maximum
+        self.photo_expired, self.photo_expires = value.expired, value.expires
+
+    @property
+    def has_photo(self) -> bool:
+        return self.photo_models > 0
+
+    @property
+    def kinds(self) -> Kind:
+        return Kind(self.has_mesh | self.has_imagery << 1 | self.has_photo << 2)
+
     @property
     def mesh_bytes(self) -> int:
         return self.dsf_bytes + self.overlay_bytes + self.mask_bytes
@@ -93,7 +133,7 @@ class CellUsage:
 
     @property
     def total(self) -> int:
-        return self.mesh_bytes + self.imagery_bytes
+        return self.mesh_bytes + self.imagery_bytes + self.photo_bytes
 
     @property
     def has_mesh(self) -> bool:
@@ -105,23 +145,49 @@ class CellUsage:
 
     @property
     def last_used(self) -> float:
-        return max(self.mesh_used, self.imagery_used)
+        return max(self.mesh_used, self.imagery_used, self.photo_used)
 
     @property
     def state(self) -> str:
-        """'both', 'mesh', 'imagery', or 'none' (pinned but not stored)."""
+        """Base map fill. Mixed saved 3D is drawn as a separate pattern."""
         if self.has_mesh and self.has_imagery:
             return "both"
         if self.has_mesh:
             return "mesh"
         if self.has_imagery:
             return "imagery"
-        return "none"
+        return "photo" if self.has_photo else "none"
+
+
+class PhotoCell(photo.Usage):
+    """A catalog-only cell. Share this immutable value with the early map.
+
+    An ordinary CellUsage, including its two mutable sets, is allocated on
+    first write through CacheInventory.cell. Map readers use common fields.
+    """
+
+    __slots__ = ()
+    photo_bytes = total = photo.Usage.size
+    photo_models = photo.Usage.count
+    photo_protected_bytes = photo.Usage.kept
+    photo_used = last_used = photo.Usage.used
+    photo_minimum = photo.Usage.minimum
+    photo_maximum = photo.Usage.maximum
+    photo_expired = photo.Usage.expired
+    photo_expires = photo.Usage.expires
+    has_photo = True
+    state = "photo"
+    kinds = Kind.PHOTO
+    pinned = has_mesh = has_imagery = False
+    mesh_bytes = dsf_bytes = overlay_bytes = mask_bytes = mask_files = mesh_used = 0
+    imagery_bytes = chunk_bytes = chunk_files = dds_bytes = dds_files = imagery_kept = imagery_used = 0
+    mesh_set = ""
+    zooms = maptypes = frozenset()
 
 
 @dataclass
 class CacheInventory:
-    cells: Dict[Cell, CellUsage] = field(default_factory=dict)
+    cells: Dict[Cell, CellUsage | PhotoCell] = field(default_factory=dict)
     packages: List[Tuple[str, str]] = field(default_factory=list)  # (name, kind)
     cache_dir: str = ""
     files: int = 0
@@ -130,10 +196,34 @@ class CacheInventory:
     chunk_zooms: Dict[int, List[int]] = field(default_factory=dict)
     ortho_source: str = ""      # the scenery set in use
 
+    photo_totals: photo.Totals = field(default_factory=photo.Totals)
+    photo_error: str = ""
+    photo_checked: float = 0.
+
+    @property
+    def photo_bytes(self):
+        return sum(u.photo_bytes for u in self.cells.values())
+
+    @property
+    def photo_models(self):
+        return sum(u.photo_models for u in self.cells.values())
+
+    @property
+    def photo_protected_bytes(self):
+        return sum(u.photo_protected_bytes for u in self.cells.values())
+
+    @property
+    def photo_cells(self):
+        return sum(u.has_photo for u in self.cells.values())
+
     def cell(self, cell: Cell) -> CellUsage:
         usage = self.cells.get(cell)
         if usage is None:
             usage = self.cells[cell] = CellUsage()
+        elif isinstance(usage, PhotoCell):
+            copy = CellUsage()
+            copy.set_photo(usage)
+            usage = self.cells[cell] = copy
         return usage
 
     @property
@@ -378,15 +468,34 @@ def _scan_dds(inv: CacheInventory, cache_dir: str,
                     inv.files += 1
 
 
+def scan_photo(cache_dir, cancelled=None, *, on_photo=None):
+    """An overview opens only the catalog, including when streaming is off."""
+    inv = CacheInventory(cache_dir=cache_dir or "")
+    try:
+        inv.photo_totals, inv.cells, _ = photo.inspect(cache_dir, cancel=cancelled, usage_type=PhotoCell)
+        inv.photo_checked = time.time()
+    except (OSError, ValueError, TypeError, OverflowError, photo.SetupError, sqlite3.Error):
+        if not (cancelled and cancelled()):
+            log.warning("Saved 3D catalog unavailable", exc_info=True)
+            inv.photo_error = "3D cache unavailable"
+
+    if on_photo and (inv.photo_totals.root or inv.photo_error) and not (cancelled and cancelled()):
+        on_photo(CacheInventory(cells=inv.cells.copy(), cache_dir=inv.cache_dir, photo_totals=inv.photo_totals,
+                                photo_checked=inv.photo_checked, photo_error=inv.photo_error))
+    return inv
+
+
 def scan(ao_scenery_dir: str, cache_dir: str,
-         cancelled: Optional[Callable[[], bool]] = None) -> CacheInventory:
+         cancelled: Optional[Callable[[], bool]] = None, *, on_photo=None) -> CacheInventory:
     """Everything stored per tile. Missing folders count as empty."""
     cancelled = cancelled or (lambda: False)
     started = time.monotonic()
-    inv = CacheInventory(cache_dir=cache_dir or "")
+    inv = scan_photo(cache_dir, cancelled, on_photo=on_photo)
+    if cancelled():
+        return inv
     if ao_scenery_dir and os.path.isdir(ao_scenery_dir):
         _scan_packages(inv, ao_scenery_dir)
-    if cache_dir and os.path.isdir(cache_dir):
+    if cache_dir and not cancelled() and os.path.isdir(cache_dir):
         _scan_chunks(inv, cache_dir, cancelled)
         _scan_dds(inv, cache_dir, cancelled)
         for cell, zoom in _kept_imagery().read_kept(cache_dir).items():

@@ -219,6 +219,7 @@ MAX_PENDING_LIMIT = 4096
 # and may draw on the reserved slice of `max_pending`. getortho uses
 # PRIORITY_LIVE=0..~20 for live mipmaps and >=100 for prefetch/healing.
 DEFAULT_LIVE_PRIORITY_THRESHOLD = 100
+MAX_MESH_CREDIT = 8 * 1024 * 1024  # Largest single grant for 3D scenery. See photogrammetry/coordination.py.
 # Fraction of `max_pending` that only live requests may occupy.
 DEFAULT_RESERVED_LIVE_FRACTION = 0.25
 # Extra wall time granted on top of the per-request timeout before the client
@@ -2370,6 +2371,66 @@ class _ByteRateLimiter:
         return n
 
 
+class _Slowdown:
+    """Whether images take longer to arrive than on a free line.
+
+    3D scenery uses the same line and may fill it. Only this shows that the
+    two compete, whatever the line can carry. Each host is compared with its
+    own best time, which slowly gives way when the host itself gets slower.
+    """
+    FACTOR, MARGIN = 1.5, 0.03  # Slow: this many times the best, plus seconds.
+    LEAST = 4  # Requests within SPAN seconds before they say anything.
+    SPAN = 1.0
+    DRIFT = 300.0  # The best time grows by a factor of e in this many seconds.
+    SMALL = 4096  # Bytes. The placeholder for a missing image arrives sooner.
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._running: Dict[int, tuple] = {}
+        self._ended: collections.deque = collections.deque(maxlen=512)
+        self._hosts: Dict[str, list] = {}  # [best seconds, since, times being collected]
+        self._ids = itertools.count()
+
+    def begin(self, origin: str) -> int:
+        ident = next(self._ids)
+        self._running[ident] = (origin, self._clock())
+        return ident
+
+    def end(self, ident: int, size: int = 0) -> None:
+        origin, started = self._running.pop(ident)
+        if size < self.SMALL:
+            return
+        now = self._clock()
+        seconds = now - started
+        allowed = self._allowed(origin, now)
+        if allowed is not None:
+            self._ended.append((now, seconds > allowed))
+        host = self._hosts.setdefault(origin, [None, now, []])
+        host[2].append(seconds)
+        if len(host[2]) >= 8:
+            typical = sorted(host[2])[len(host[2]) // 2]
+            host[2].clear()
+            if host[0] is not None:
+                typical = min(typical, host[0] * math.exp((now - host[1]) / self.DRIFT))
+            host[0], host[1] = typical, now
+
+    def _allowed(self, origin: str, now: float) -> Optional[float]:
+        best, since, _ = self._hosts.get(origin) or (None, now, None)
+        if best is None:
+            return None
+        return self.FACTOR * best * math.exp((now - since) / self.DRIFT) + self.MARGIN
+
+    def slow(self) -> bool:
+        now = self._clock()
+        votes = [late for at, late in self._ended if now - at <= self.SPAN]
+        # On a full line the ends themselves come late.
+        for origin, started in self._running.values():
+            allowed = self._allowed(origin, now)
+            if allowed is not None and now - started > allowed:
+                votes.append(True)
+        return len(votes) >= self.LEAST and 2 * sum(votes) > len(votes)
+
+
 class _BrokerCore:
     """Owns the httpx client, priority queue and coalescing/cancellation state."""
 
@@ -2430,6 +2491,7 @@ class _BrokerCore:
         self._workers: list = []
         self._stopping = False
         self._active_requests = 0
+        self.slowdown = _Slowdown()
         self._transport_metrics = _TransportLifecycleMetrics(
             transport_trace
         )
@@ -2796,11 +2858,14 @@ class _BrokerCore:
             for entry in self._entries.values()
         )
 
-    def spare_mesh_bytes(self, requested: int) -> int:
+    def spare_mesh_bytes(self, requested: int, share: bool = False) -> int:
         # This is a local credit only. No mesh URL or transfer ever enters
         # the imagery queue, retry logic, origin windows or alternate routes.
-        if (self._entries or self._active_requests or self._queue.qsize() or
-                self._backlog or not 0 < requested <= 256 * 1024):
+        # Images that queue get all of the line. share: images in flight are
+        # fine, and the parent lowers the speed when they get slower.
+        if self._queue.qsize() or self._backlog or not 0 < requested <= MAX_MESH_CREDIT:
+            return 0
+        if not share and (self._entries or self._active_requests):
             return 0
         return self._rate.try_spare_bytes(requested) if self._rate else requested
 
@@ -2902,6 +2967,8 @@ class _BrokerCore:
         request_started = time.monotonic()
         outcome = "ok"
         requeue_delay: Optional[float] = None
+        arrived = 0
+        timing = self.slowdown.begin(entry.origin)
         self._active_requests += 1
         profile_gauge("broker.active_requests", self._active_requests)
         try:
@@ -2988,6 +3055,7 @@ class _BrokerCore:
                         },
                     )
                     body = b"".join(chunks)
+                    arrived = total if resp.status_code == 200 else 0
                     self._limiter.on_outcome(
                         entry.origin,
                         status_code=resp.status_code,
@@ -3081,6 +3149,7 @@ class _BrokerCore:
         finally:
             if requeue_delay is None:
                 self._entries.pop(entry.key, None)
+            self.slowdown.end(timing, arrived)
             self._active_requests = max(0, self._active_requests - 1)
             profile_gauge("broker.active_requests", self._active_requests)
             profile_gauge("broker.queue_depth", self._queue.qsize())
@@ -3232,8 +3301,9 @@ class _RouterServer:
             await self._handle_stats(identity, msg)
         elif mtype == "MESH_CREDIT":
             requested = msg.get("bytes")
-            credit = self._core.spare_mesh_bytes(requested) if type(requested) is int else 0
-            payload = _encode({"credit": credit})
+            credit = (self._core.spare_mesh_bytes(requested, msg.get("share") is True)
+                      if type(requested) is int else 0)
+            payload = _encode({"credit": credit, "slow": self._core.slowdown.slow()})
             await self._send(identity, {
                 "type": "RESPONSE", "id": msg.get("id"), "status_code": 200,
                 "headers": {"content-type": "application/msgpack"},
@@ -3860,6 +3930,7 @@ class HTTP2Broker:
             raise ValueError("transport injection is only supported with in_process=True")
 
         self._in_process = in_process
+        self.imagery_slow = False  # As of the last mesh_credit.
         self._transport = transport
         self._server_factory = server_factory
         self._max_concurrency = max_concurrency
@@ -4273,21 +4344,23 @@ class HTTP2Broker:
         dispatcher.send_control(message)
         return True
 
-    def mesh_credit(self, requested: int, *, timeout: float = .075) -> int:
+    def mesh_credit(self, requested: int, *, share: bool = False, timeout: float = .075) -> int:
         """Bounded control request from the parent. Workers use separate clients."""
         dispatcher = self._dispatcher
         if not self._started or self._stopped or dispatcher is None or requested <= 0:
             return 0
         envelope = {
             "type": "MESH_CREDIT", "token": self._token, "id": uuid.uuid4().hex,
-            "bytes": min(requested, 256 * 1024),
+            "bytes": min(requested, MAX_MESH_CREDIT), "share": bool(share),
         }
         future = dispatcher.submit(
             envelope, priority=DEFAULT_LIVE_PRIORITY_THRESHOLD + 1,
             deadline=time.monotonic()+timeout, network_timeout=timeout,
         )
         try:
-            n = _decode(future.result(timeout=timeout).content)["credit"]
+            answer = _decode(future.result(timeout=timeout).content)
+            self.imagery_slow = answer.get("slow") is True
+            n = answer["credit"]
             return n if type(n) is int and 0 <= n <= requested else 0
         except Exception:
             return 0
@@ -4506,6 +4579,11 @@ class BrokerGroup:
         self._stop_event = threading.Event()
 
     @property
+    def imagery_slow(self) -> bool:
+        """Images take longer to arrive than on a free line, as of the last mesh_credit."""
+        return any(broker.imagery_slow for broker in tuple(self._brokers))
+
+    @property
     def scalable(self) -> bool:
         return self._factory is not None and self.max_brokers > 1
 
@@ -4681,21 +4759,21 @@ class BrokerGroup:
             kwargs["max_bytes_per_second"] = rate / parts if rate > 0 else 0.0
         return [broker.configure(**kwargs) for broker in self._brokers]
 
-    def mesh_credit(self, requested: int, *, timeout: float = .075) -> int:
+    def mesh_credit(self, requested: int, *, share: bool = False, timeout: float = .075) -> int:
         """Check every route, including generation changes during the exchange."""
         if self._stopped or self._draining or self._scale_lock.locked():
             return 0
         generation = self._generation
         brokers = tuple(self._brokers)
         deadline = time.monotonic() + timeout
-        share = requested // max(1, len(brokers))
+        part = requested // max(1, len(brokers))
         total = 0
         for broker in brokers:
             left = deadline - time.monotonic()
             if left <= 0 or self._scale_lock.locked():
                 return 0
-            n = broker.mesh_credit(share, timeout=left)
-            if not 0 < n <= share:
+            n = broker.mesh_credit(part, share=share, timeout=left)
+            if not 0 < n <= part:
                 return 0
             total += n
         if (generation != self._generation or self._stopped or self._draining

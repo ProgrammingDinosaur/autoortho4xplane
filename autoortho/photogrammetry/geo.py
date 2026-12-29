@@ -1,5 +1,6 @@
 """Geographic cells and local east/up/south coordinates, independent of XPLM."""
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 
 import numpy as np
@@ -30,10 +31,73 @@ def axes(lat):
     return n*math.cos(phi), n*(1-ecc)/w
 
 
+# Coarsest merged area, 4 x 4 ordinary cells, and the finest split one,
+# 1/16 of a cell along each side. Same limits as wire.h.
+TOP_LEVEL = 14
+FINE_LEVEL = 20
+
+
+@lru_cache(maxsize=1 << 15)
+def above(key):
+    """Catalog keys of the areas that contain this one, nearest first. Not to be changed."""
+    tag, row, col = key >> 32, key >> 16 & 65535, key & 65535
+    result = []
+    if tag >= 256:
+        place = key & 0xffffffff
+        for depth in range((tag >> 8)-1, -1, -1):
+            tag = depth << 8 | (tag & 255) >> 2 if depth else 0
+            result.append(tag << 32 | place)
+    result += [tag+i << 32 | row >> i << 16 | col >> i for i in range(1, 17-TOP_LEVEL-tag)]
+    return result
+
+
+def below(key):
+    """Catalog keys of the four quarters of an ordinary or split cell."""
+    tag, place = key >> 32, key & 0xffffffff
+    if 0 < tag < 256 or tag >> 8 >= FINE_LEVEL-16:
+        raise ValueError("Cannot split this cell")
+    return tuple((((tag >> 8)+1) << 8 | (tag & 63) << 2 | i) << 32 | place for i in range(4))
+
+
+# Each plan looks at the same few thousand cells as the one before.
+@lru_cache(maxsize=1 << 16)
+def _cell(ident):
+    row, col, tag = ident >> 16 & 0x7fff, ident & 65535, ident >> 32
+    if tag < 256:
+        return Cell(row, col, 16-tag)
+    for i in range((tag >> 8)-1, -1, -1):
+        digit = tag >> 2*i & 3
+        row, col = row << 1 | digit >> 1, col << 1 | digit & 1
+    return Cell(row, col, 16+(tag >> 8))
+
+
+@lru_cache(maxsize=1 << 16)
+def _parent(row, col, up, level):
+    return Cell(row >> up, col >> up, level)
+
+
+@lru_cache(maxsize=1 << 16)
+def _frame(row, col, level):
+    cell = Cell(row, col, level)
+    return cell.lat, cell.lon, cell.width, cell.height
+
+
+def level_of(key):
+    tag = key >> 32
+    return 16+(tag >> 8) if tag >= 256 else 16-tag
+
+
 @dataclass(frozen=True, slots=True)
 class Cell:
+    """One octree footprint. Level 16 is the ordinary cell of 600 m or so.
+
+    Levels 15 and 14 merge 2 x 2 and 4 x 4 of them for the distance. All
+    of them share one longitude width except in the row next to each pole.
+    Levels 17 to 20 are quarters of quarters for the closest buildings.
+    """
     row: int
     col: int
+    level: int = 16
 
     @classmethod
     def at(cls, lat, lon):
@@ -42,22 +106,79 @@ class Cell:
         row = min(NROWS - 1, int((lat + 90) / STEP))
         return cls(row, int((wrap(lon) + 180) / cell_width(row)))
 
+    @staticmethod
+    def of(ident):
+        """From a catalog key. Ignore the flag of a generated fixture."""
+        return _cell(ident)
+
+    def parent(self, level):
+        return _parent(self.row, self.col, self.level-level, level)
+
+    @property
+    def frame(self):
+        """Latitude, longitude, width and height, for plans that ask for them all the time."""
+        return _frame(self.row, self.col, self.level)
+
+    @property
+    def ident(self):
+        """The catalog key.
+
+        Bits 32 and up count the merged levels, or hold the depth of a split
+        cell times 256 plus two bits per depth: 1 is east and 2 is north.
+        """
+        depth = self.level-16
+        if depth <= 0:
+            return -depth << 32 | self.row << 16 | self.col
+        tag = depth
+        for i in range(depth-1, -1, -1):
+            tag = tag << 2 | (self.row >> i & 1) << 1 | self.col >> i & 1
+        tag = depth << 8 | tag & (1 << 2*depth)-1
+        return tag << 32 | (self.row >> depth) << 16 | self.col >> depth
+
     @property
     def key(self):
-        return f"{self.row:04x}{self.col:04x}"
+        return f"{self.ident:08x}"
+
+    @property
+    def base(self):
+        """Source level of the first model of this cell, as sharp as its area."""
+        return self.level if self.level <= 16 else self.level+1
+
+    @property
+    def sharpest(self):
+        return self.level+2 if self.level > 16 else 18 if self.level == 16 else self.level
+
+    @property
+    def span(self):
+        """Ordinary cells along each side."""
+        return 1 << 16-self.level if self.level <= 16 else 1/(1 << self.level-16)
+
+    @property
+    def height(self):
+        return STEP * self.span
+
+    @property
+    def width(self):
+        return cell_width(int(self.row * self.span)) * self.span
+
+    @property
+    def place(self):
+        """Northwest corner and side, as fractions of its ordinary cell."""
+        n = 1 << max(0, self.level-16)
+        return (self.col % n)/n, (n-1-self.row % n)/n, 1/n
 
     @property
     def lat(self):
-        return -90 + (self.row + 0.5) * STEP
+        return -90 + (self.row + 0.5) * self.height
 
     @property
     def lon(self):
-        return -180 + (self.col + 0.5) * cell_width(self.row)
+        return -180 + (self.col + 0.5) * self.width
 
     @property
     def size(self):
         east, north = axes(self.lat)
-        return east * cell_width(self.row), north * STEP
+        return east * self.width, north * self.height
 
     def path(self):
         lat, lon = self.lat, self.lon
@@ -66,7 +187,7 @@ class Cell:
         span = width = 90
         roots = ("20", "21", "30", "31") if lat >= 0 else ("02", "03", "12", "13")
         path = roots[(west + 180) // 90]
-        for _ in range(14):
+        for _ in range(self.level-2):
             span /= 2
             digit = 0
             if lat >= south + span:

@@ -103,11 +103,13 @@ class _DirectoryUsageWorker(QThread):
         self.path = path
         self.free_paths = dict(free_paths)
 
+    def is_set(self):
+        return self.isInterruptionRequested()
+
     def run(self) -> None:
-        usage = recursive_directory_usage_bytes(
-            self.path,
-            cancel_callback=self.isInterruptionRequested,
-        )
+        from ..services.storage_service import StorageService
+        result = StorageService().inspect(self.path, cancel_event=self)
+        usage = result.value.used_bytes if result.success else 0
         free = {}
         for name, path in self.free_paths.items():
             if self.isInterruptionRequested():

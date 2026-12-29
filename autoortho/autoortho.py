@@ -1195,6 +1195,19 @@ class AOMount:
             from ram_brake import RamBrake
         return governor, hardware, connection_test, get_stat, set_stat, RamBrake
 
+    def _graphics_card(self):
+        """Total and free bytes, whether 3D scenery can give some back, and whether it is the RAM."""
+        try:
+            from autoortho import graphics_memory
+        except ImportError:
+            import graphics_memory
+        reading = graphics_memory.read()
+        if reading is None:
+            return None
+        photo = getattr(self, "_photo_supervisor", None)
+        return (reading.total << 20, reading.free << 20,
+                photo is not None and photo.spare.can_give(time.monotonic()), reading.shared)
+
     def _vram_budget_bytes(self, hardware_module, active):
         """The graphics memory budget the photo textures should stay under."""
         try:
@@ -1299,6 +1312,7 @@ class AOMount:
                                            "protect_sim_fps", True)).lower()
             in ("true", "1", "yes", "on"),
             "vram_budget_bytes": self._vram_budget_bytes(hardware_module, active),
+            "vram_limit_set": bool(active is not None and active.is_custom("vram_gb")),
             # The share of the PC the CPU-core limit gives AutoOrtho.
             "ao_cpu_budget_percent": (
                 min(100.0, 100.0 * threads / logical) if threads and logical else None
@@ -1424,6 +1438,7 @@ class AOMount:
                 sum_stat=self._summed_stat,
                 max_stat=self._largest_stat,
                 collect_stat=self._collected_stat,
+                card=self._graphics_card,
             )
             service.start()
             self.governor_service = service
@@ -1681,11 +1696,18 @@ class AOMount:
 
     def _prepare_photogrammetry(self):
         section = getattr(self.cfg, "photogrammetry", None)
-        if system_type != "windows" or str(getattr(section, "enabled", False)).lower() not in (
-            "true", "1", "on", "yes"
-        ):
-            return
         try:
+            if str(getattr(section, "enabled", False)).lower() not in ("true", "1", "on", "yes"):
+                # A prior start can have registered a building layer. Check
+                # only physical directories here, never a streamed DSF.
+                if __package__:
+                    from .photogrammetry import BUILDING_BACKUPS, BUILDING_LAYER
+                else:
+                    from photogrammetry import BUILDING_BACKUPS, BUILDING_LAYER
+                path = getattr(getattr(self.cfg, "paths", None), "xplane_path", None)
+                if not path or not (os.path.lexists(os.path.join(path, "Custom Scenery", BUILDING_LAYER))
+                                    or os.path.lexists(os.path.join(path, "Output", BUILDING_BACKUPS))):
+                    return
             if __package__:
                 from .photogrammetry.supervisor import prepare
             else:

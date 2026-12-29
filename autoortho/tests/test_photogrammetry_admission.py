@@ -38,7 +38,7 @@ def test_waits_for_every_worker_and_continuous_quiet_even_when_parked():
     ("probe_due", {"network"}), ("stage_unknown", {"network"}),
     ("timeout_cluster", {"network"}), ("live_deferred", {"network"}),
     ("native_peak", {"cpu"}), ("native_waiters", {"cpu"}),
-    ("row_writing", {"disk"}), ("disk_brake", {"disk"}),
+    ("row_queue_bytes", {"disk"}), ("row_writing", {"disk"}), ("disk_brake", {"disk"}),
     ("warm_images", set(RESOURCES)), ("warm_jobs", set(RESOURCES)),
     ("early_rows", set(RESOURCES)), ("ram_brake", set(RESOURCES)),
     ("stopping", set(RESOURCES)), ("exact_rows", {"cpu", "disk"}),
@@ -92,3 +92,27 @@ def test_missing_or_malformed_pressure_is_never_assumed_quiet():
         reading(float("nan"), 1)
     with pytest.raises(ValueError):
         reading(0, 1, live_outstanding=-1)
+
+
+def test_grace_only_releases_the_queue_veto_on_its_own_mount():
+    observer = settled(workers=2)
+    queued = replace(reading(2.25, 4, row_queue_bytes=22 << 20), row_queue_in_grace=True)
+    observer.observe(0, queued)
+    assert not observer.blockers(2.25)["disk"]
+    observer.observe(1, reading(2.25, 4, row_queue_bytes=1))
+    assert observer.blockers(2.25)["disk"] == {"row_queue_bytes"}
+    observer.observe(1, replace(queued, sequence=5, at=2.5, recorded=2.5))
+    assert observer.blockers(2.5)["disk"] == {"settling"}
+    for key in ("ram_brake", "disk_brake", "exact_rows", "deferred_repairs", "live_build"):
+        observer = settled()
+        observer.observe(0, replace(queued, values={**queued.values, key: 1}))
+        assert observer.blockers(2.25)["disk"] == {key}
+    assert observer.blockers(3.5)["disk"] == {"stale_worker"}
+
+
+def test_invalid_grace_evidence_cannot_clear_disk_pressure():
+    with pytest.raises(ValueError):
+        replace(reading(0, 1, row_queue_bytes=100), row_queue_in_grace=1)
+    for values in ({}, {"row_queue_bytes": 1, "row_writing": 1}):
+        with pytest.raises(ValueError):
+            replace(reading(0, 1, **values), row_queue_in_grace=True)

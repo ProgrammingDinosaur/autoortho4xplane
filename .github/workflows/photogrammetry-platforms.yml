@@ -1,0 +1,84 @@
+name: Photogrammetry platform tests
+
+on:
+  push:
+    branches: [test/photogrammetry-platforms]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      AO_PHOTO_INDEX_OFF: '1'
+      AO_TEST_PHOTO_STRESS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out X-Plane SDK 4.4.0-r2
+        uses: actions/checkout@v4
+        with:
+          repository: X-Plane/xpsdk
+          ref: ed88aed734106466436ba9efd9a87332fbd9808e
+          path: build/xpsdk
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1
+      - name: Install test dependencies
+        shell: bash
+        run: |
+          grep -E '^(curl-cffi|h2|httpx|msgpack|numpy|pillow|psutil|pyside6-essentials|pytest|pyzmq|shapely|zstandard)==' requirements.txt > build/photo-tests.txt
+          python -m pip install -r build/photo-tests.txt
+      - name: Build the plugin, worker helpers and private SDK host
+        shell: bash
+        run: |
+          python tools/photogrammetry/build_plugin.py --sdk build/xpsdk --fake
+          python tools/photogrammetry/coverage_native.py
+      - name: Verify universal builds on Apple Silicon
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          cd build/photogrammetry
+          for file in AutoOrthoPhoto.xpl aophotomesh.dylib aophotonight.dylib fake/XPLM_64.dylib; do
+            lipo "$file" -verify_arch arm64 x86_64
+          done
+      - name: Load the plugin and run the offline photogrammetry tests
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          from build_pyinstaller import photo_files
+          from tools.photogrammetry.host import Host
+
+          plugin, night, _ = photo_files(Path("build/photogrammetry").resolve())
+          os.environ["AO_TEST_PHOTO_PLUGIN"] = str(plugin)
+          os.environ["AO_TEST_PHOTO_CACHE_HELPER"] = str(night)
+          with tempfile.TemporaryDirectory() as scratch:
+              os.environ.update(HOME=scratch, USERPROFILE=scratch)
+              with Host(Path(scratch)/"Sim"):
+                  pass
+              suites = sorted(Path("autoortho/tests").glob("test_photogrammetry*.py"))
+              assert suites
+              for suite in suites:
+                  print(suite, flush=True)
+                  subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", str(suite)], check=True)
+          PY

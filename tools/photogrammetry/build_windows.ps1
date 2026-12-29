@@ -68,10 +68,20 @@ try {
     $app = "$build/dist/autoortho"
     & $Python autoortho/native_build.py verify --source-root . --directory "$app/ao_files/autoortho/aopipeline/lib/windows"
     Confirm-PhotoBuildStep "verifying packaged binaries"
-    $plugin = "$app/ao_files/photogrammetry/AutoOrthoPhoto.xpl"
-    if ((Get-FileHash -LiteralPath $plugin).Hash -ne
-        (Get-FileHash -LiteralPath "build/photogrammetry/AutoOrthoPhoto.xpl").Hash) {
-        throw "Plugin checksum changed"
+    $photoFiles = @(
+        "build/photogrammetry/AutoOrthoPhoto.xpl"
+        "build/photogrammetry/aophotonight.dll"
+        "autoortho/photogrammetry/night-brightness-v1.bin"
+        "autoortho/photogrammetry/night-landmarks-v1.bin"
+        "autoortho/photogrammetry/night-sources.txt"
+    )
+    foreach ($inputPath in $photoFiles) {
+        $name = Split-Path -Path $inputPath -Leaf
+        $packaged = Join-Path "$app/ao_files/photogrammetry" $name
+        if ((Get-FileHash -LiteralPath $packaged -ErrorAction Stop).Hash -ne
+            (Get-FileHash -LiteralPath $inputPath -ErrorAction Stop).Hash) {
+            throw "Photogrammetry checksum changed for $name"
+        }
     }
     if (Get-ChildItem -LiteralPath $app -Recurse -Filter 'XPLM_64.dll') {
         throw "The SDK test host must not be distributed"

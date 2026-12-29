@@ -196,3 +196,49 @@ def test_opt_in_worker_lifetime_and_bad_destination(tmp_path, monkeypatch):
     monkeypatch.setenv("AO_PHOTOGRAMMETRY_TRACE", str(trace))  # a file, not a directory
     mount_worker._start_pressure_trace().stop()
     assert g._imagery_observer is None
+
+
+def test_real_row_grace_and_short_writes(sampler, tmp_path, monkeypatch):
+    from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
+    from autoortho.tests.test_dynamic_dds_cache_row_grace import _Tile, _row
+
+    cache = DynamicDDSCache(str(tmp_path), max_size_mb=100, partial_row_grace_s=60)
+    monkeypatch.setattr(g, "dynamic_dds_cache", cache)
+    now = 1000.
+    cache._partial_row_clock = lambda: now
+    try:
+        tile = _Tile()
+        data, manifest = _row(tile, 0, 7)
+        assert cache.enqueue_partial_row(tile.id, tile.max_zoom, tile, 0, data, 4,
+                                         manifest=manifest)
+        sample = sampler.sample()
+        assert sample.row_queue_in_grace
+        assert sample.values["row_queue_bytes"] == len(data)
+        now += 57.9
+        assert sampler.sample().row_queue_in_grace
+        now += .1
+        assert not sampler.sample().row_queue_in_grace
+        assert cache._partial_row_queue_bytes == len(data)
+        # Even a write which finishes entirely between samples must veto.
+        cache.flush_partial_rows()
+        sample = sampler.sample()
+        assert not sample.row_queue_in_grace and not sample.values["row_queue_bytes"]
+        assert sample.values["row_writing"] == 1
+        assert not sampler.sample().values["row_writing"]
+    finally:
+        cache.close()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("active", True), ("stop", True), ("flushers", 1), ("released", {1: None}),
+    ("queue_soft", 42), ("hold_bytes", 41),
+])
+def test_row_grace_excludes_urgent_and_high_pressure_queues(sampler, monkeypatch, field, value):
+    cache = NS(_partial_row_condition=threading.Condition(), _partial_row_queue_bytes=42,
+               _partial_row_active=False, _partial_row_stop=False, _partial_row_flushers=0,
+               _partial_row_released={}, _partial_row_queue_soft=128, _partial_row_hold_bytes=64,
+               _grace_left_locked=lambda: 5.)
+    monkeypatch.setattr(g, "dynamic_dds_cache", cache)
+    assert sampler.sample().row_queue_in_grace
+    setattr(cache, "_partial_row_" + field, value)
+    assert not sampler.sample().row_queue_in_grace

@@ -12,6 +12,16 @@ INTERVAL_S = 0.25
 MAX_AGE_S = 1.0
 QUIET_S = 2.0
 RESOURCES = ("network", "cpu", "disk")
+# Imagery is at work here, or waits for its own turn. The parent can let 3D
+# scenery go on beside it, and slows it down when the line or the processor is
+# too small for both. Every other gauge is still a veto.
+SHARED = {"live_network", "live_outstanding", "live_queued", "live_deferred", "native_peak",
+          "exact_rows", "row_queue_bytes", "row_writing"}
+# Over new land, images are saved every few seconds. As a veto, that stopped
+# 3D scenery for half of a recorded flight although nothing was short. A disk
+# that is too slow for both shows in what waits to be saved. This many bytes
+# are a quarter of what the cache takes before it drops images.
+ROWS_BEHIND = 128 << 20
 
 # This is also the required trace schema. Missing observations must never
 # silently turn into zeroes. A held image alone occupies no resource.
@@ -59,6 +69,8 @@ class Sample:
     at: float        # monotonic, before reading any gauges
     recorded: float  # when the complete observation became available
     values: dict[str, int]
+    # Older recordings have only a byte count. Keep their disk veto.
+    row_queue_in_grace: bool = False
 
     def __post_init__(self):
         if (type(self.sequence) is not int or self.sequence < 1
@@ -69,6 +81,10 @@ class Sample:
         if (not isinstance(self.values, dict) or self.values.keys() != VETOES.keys()
                 or any(type(v) is not int or v < 0 for v in self.values.values())):
             raise ValueError("Incomplete or invalid imagery gauges")
+        if (type(self.row_queue_in_grace) is not bool or
+                (self.row_queue_in_grace and (not self.values["row_queue_bytes"]
+                                              or self.values["row_writing"]))):
+            raise ValueError("Inconsistent partial row grace")
         if self.values["native_threads"] > self.values["native_peak"]:
             raise ValueError("Native reservations exceed the observed peak")
 
@@ -87,6 +103,7 @@ class Observer:
         self._last = {}
         self._quiet_since = {}
         self._reasons = {}
+        self._waiting_since = {}  # As _quiet_since, for vetoes alone.
 
     def observe(self, worker: int, sample: Sample):
         if not 0 <= worker < self._workers:
@@ -102,23 +119,30 @@ class Observer:
                 or sample.sequence != previous.sequence + 1
                 or sample.recorded - previous.at > MAX_AGE_S):
             self._quiet_since[worker] = {}
+            self._waiting_since[worker] = {}
 
         reasons = {key: set() for key in RESOURCES}
         for gauge, resources in VETOES.items():
+            if gauge == "row_queue_bytes" and sample.row_queue_in_grace:
+                continue
             if sample.values[gauge]:
                 for key in resources:
                     reasons[key].add(gauge)
-        quiet = self._quiet_since[worker]
-        for key in RESOURCES:
-            if reasons[key]:
-                quiet.pop(key, None)
-            else:
-                quiet.setdefault(key, sample.recorded)
+        shared = SHARED if sample.values["row_queue_bytes"] < ROWS_BEHIND else SHARED-{"row_queue_bytes"}
+        for since, ignored in ((self._quiet_since[worker], set()), (self._waiting_since[worker], shared)):
+            for key in RESOURCES:
+                if reasons[key]-ignored:
+                    since.pop(key, None)
+                else:
+                    since.setdefault(key, sample.recorded)
         self._last[worker] = sample
         self._reasons[worker] = reasons
 
-    def blockers(self, now: float) -> dict[str, set[str]]:
-        """Reasons to defer each resource at this simulated request time."""
+    def blockers(self, now: float, share: bool = False) -> dict[str, set[str]]:
+        """Reasons to defer each resource at this simulated request time.
+
+        With share, SHARED gauges do not count.
+        """
         if not isfinite(now) or any(s.recorded > now for s in self._last.values()):
             raise ValueError("Cannot use future samples")
         result = {key: set() for key in RESOURCES}
@@ -126,7 +150,7 @@ class Observer:
             for reasons in result.values():
                 reasons.add("missing_worker")
         for worker, sample in self._last.items():
-            quiet = self._quiet_since[worker]
+            quiet = (self._waiting_since if share else self._quiet_since)[worker]
             for key, reasons in result.items():
                 if now - sample.at > MAX_AGE_S:
                     reasons.add("stale_worker")

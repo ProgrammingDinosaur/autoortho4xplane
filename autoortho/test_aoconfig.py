@@ -1,28 +1,15 @@
+"""Configuration and migration checks. UI round trips live in test_qt_ui.py."""
 import os
-import time
+
 import pytest
-import threading
 
 import aoconfig
-import config_ui
+from cache_budget import GIB, from_config
+
 
 @pytest.fixture
 def cfg(tmpdir):
     return aoconfig.AOConfig(os.path.join(tmpdir, '.aocfg'))
-
-
-
-@pytest.fixture
-def cfgui(tmpdir):
-    cfg = aoconfig.AOConfig(os.path.join(tmpdir, '.aocfg'))
-    cfgui = config_ui.ConfigUI(cfg)
-    t = threading.Thread(daemon=True, target=cfgui.ui_loop)
-    t.start()
-    cfgui.ready.wait()
-
-    yield cfgui
-    cfgui.stop()
-    t.join()
 
 
 def test_cfg_init(cfg):
@@ -65,7 +52,7 @@ def find_in_file(filename, line):
         if l == line:
             found = True
 
-    return found    
+    return found
 
 
 def test_save(cfg):
@@ -78,23 +65,25 @@ def test_save(cfg):
     assert find_in_file(cfg.conf_file, "gui = False\n")
 
 
-def test_ui(cfgui, tmpdir):
-    cachedir = os.path.join(tmpdir, 'cache')
-    downloaddir = os.path.join(tmpdir, 'downloads')
-    scenerydir = os.path.join(tmpdir, 'scenery')
+def test_legacy_config_keeps_roads_and_street_lamps(tmp_path):
+    path = tmp_path / ".autoortho"
+    path.write_text("[photogrammetry]\nenabled = True\nauto_buildings = False\nquality = high\n", encoding="utf-8")
+    cfg = aoconfig.AOConfig(str(path))
+    assert cfg.photogrammetry.hide_roads is False
+    spec = aoconfig.settings_registry().get("photogrammetry", "hide_roads")
+    assert spec.kind == "bool" and spec.default is False and spec.owner == "user" and not spec.live
+    cfg.save()
+    saved = aoconfig.AOConfig(str(path)).photogrammetry
+    assert saved.enabled and saved.quality == "high" and saved.auto_buildings is False
+    assert saved.hide_roads is False
 
-    # Update config
-    cfgui.window["maptype_override"].update("USGS")
-    cfgui.window["cache_dir"].update(cachedir)
-    cfgui.window["download_dir"].update(downloaddir)
-    cfgui.window["scenery_path"].update(scenerydir)
-    # Save
-    cfgui.window["Save"].click()
-    time.sleep(0.1)
-    cfgui.ready.wait()
-    # Verify
-    assert find_in_file(cfgui.cfg.conf_file, "maptype_override = USGS\n")
-    assert find_in_file(cfgui.cfg.conf_file, f"cache_dir = {cachedir}\n")
-    assert find_in_file(cfgui.cfg.conf_file, f"download_dir = {downloaddir}\n")
-    assert find_in_file(cfgui.cfg.conf_file, f"scenery_path = {scenerydir}\n")
-    assert cfgui.cfg.autoortho.maptype_override == "USGS"
+
+def test_legacy_config_keeps_the_full_imagery_budget(tmp_path):
+    path = tmp_path / ".autoortho"
+    path.write_text("[cache]\nfile_cache_size = 30\n[photogrammetry]\nstorage_gb = 9\n", encoding="utf-8")
+    for _ in range(2):
+        cfg = aoconfig.AOConfig(str(path))
+        assert int(cfg.photogrammetry.storage_gb) == 9
+        budget = from_config(cfg)
+        assert not budget.problem and budget.photo == 0 and budget.imagery == 30 * GIB
+        cfg.save()
