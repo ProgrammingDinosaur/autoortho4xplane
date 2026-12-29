@@ -3,7 +3,7 @@ import time
 
 from curl_cffi import Curl, CurlError, CurlInfo, CurlMOpt, CurlOpt, CurlHttpVersion, ffi, lib
 
-from .coordination import CHUNK, MAX_STREAMS
+from .coordination import CHUNK, FAST_FEED, MAX_STREAMS
 
 
 READ_TIMEOUT = 2.5
@@ -196,11 +196,17 @@ class CurlLane:
                     response.check_status()
                     raise CurlError("Mesh callback stopped without a completion")
                 response.check_cancelled()
-                elapsed = 0. if response.reading else curl.getinfo(CurlInfo.PRETRANSFER_TIME)
-                if response.reading or elapsed:
-                    left = READ_TIMEOUT - (time.perf_counter() - response.stamp - elapsed)
-                    if left <= 0:
-                        raise CurlError("Mesh read timed out", 28)
-                    timeout = min(timeout, max(1, int(left * 1000)))
+                # Before the headers, connection setup only extends the
+                # deadline. Query curl once it could affect this poll. Doing
+                # it for every young stream gives up the GIL on each call.
+                left = READ_TIMEOUT - (time.perf_counter() - response.stamp)
+                if not response.reading and (not FAST_FEED or left <= POLL_MS / 1000):
+                    elapsed = curl.getinfo(CurlInfo.PRETRANSFER_TIME)
+                    if not elapsed:
+                        continue
+                    left += elapsed
+                if left <= 0:
+                    raise CurlError("Mesh read timed out", 28)
+                timeout = min(timeout, max(1, int(left * 1000)))
             if lib.curl_multi_poll(self.multi, ffi.NULL, 0, timeout, ffi.NULL):
                 raise CurlError("Mesh socket poll failed")

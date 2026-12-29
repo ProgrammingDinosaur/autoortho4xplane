@@ -2,6 +2,7 @@
 from collections import deque
 import json
 import math
+import os
 import secrets
 import socket
 import threading
@@ -9,6 +10,7 @@ import time
 
 
 LOCAL = "127.0.0.1"
+FAST_FEED = os.environ.get("AO_PHOTO_FEED") != "0"  # Flight comparison only.
 MAX_PACKET = 8192
 TTL = .4
 CHUNK = 16384
@@ -81,6 +83,7 @@ class Gate:
         self.starts_paused = False
         self.held_starts = 0
         self.conversion_wait_s = 0.
+        self._waits = threading.local()
         self.wait_s = dict.fromkeys(("guard", "stale", "turn", "network", "cpu", "disk", "credit"), 0.)
 
     def apply(self, seq, stamp, blocks, grant):
@@ -221,6 +224,11 @@ class Gate:
             n -= min(n, size)
         return True
 
+    @property
+    def waited_s(self):
+        """Gate sleeps on this thread. Other lanes may be waiting at the same time."""
+        return getattr(self._waits, "seconds", 0.)
+
     def check(self, stop, *resources, amount=None, max_wait=20, conversion=False):
         from .rocktree import Deferred
         deadline = self.clock()+max_wait
@@ -257,6 +265,7 @@ class Gate:
                     self.lock.wait(min(.1, left))
                     elapsed = max(0., self.clock()-start)
                     self.wait_s[reason] += elapsed
+                    self._waits.seconds = self.waited_s + elapsed
                     if conversion:
                         self.conversion_wait_s += elapsed
             finally:

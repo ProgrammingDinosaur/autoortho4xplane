@@ -50,49 +50,86 @@ class Broken(Exception):
 class _Helper:
     def __init__(self):
         self.link = self.child = None
+        self.starting = threading.Lock()
+        self.retired = threading.Event()
+        self.deadline = 0.
         self.late = False  # It still works on something that nobody waits for.
+
+    def connect(self):
         key = secrets.token_bytes(32)
         env = os.environ.copy()
         with Listener(("127.0.0.1", 0), authkey=key) as door:
             env[ADDRESS], env[SECRET] = str(door.address[1]), key.hex()
             door._listener._socket.settimeout(START_S)
-            self.child = launch(env)
-            try:
-                self.link = door.accept()
-            except Exception:
-                self.close()
-                raise
+            with self.starting:
+                if self.retired.is_set():
+                    return
+                self.child = launch(env)
+            # The listener timeout covers accept, but not the handshake.
+            self.deadline = time.monotonic()+START_S
+            link = door.accept()
+            self.deadline = 0.
+            with self.starting:
+                if self.retired.is_set():
+                    link.close()
+                else:
+                    self.link = link
+
+    def watch(self):
+        # A stopped child can block send() or stop halfway through a
+        # reply, where poll() cannot help us.
+        delay = min(START_S, STUCK_S)
+        while not self.retired.wait(delay):
+            deadline = self.deadline
+            delay = deadline-time.monotonic() if deadline else STUCK_S
+            if delay <= 0:
+                self.child.kill()  # The blocked caller sees EOF and reaps it.
+                return
+
+    def _transfer(self, action, *args):
+        self.deadline = time.monotonic()+STUCK_S
+        try:
+            return action(*args)
+        finally:
+            self.deadline = 0.
 
     def build(self, check, job):
         try:
-            self.link.send(job)
-            until = time.monotonic()+STUCK_S
+            if self.late:
+                # Drain the cancelled reply here, outside the pool lock.
+                self._transfer(self.link.recv)
+                self.late = False
+            self._transfer(self.link.send, job)
+            self.until = time.monotonic()+STUCK_S
             while not self.link.poll(.05):
                 self.late = True
                 check()
                 self.late = False
-                if time.monotonic() > until:
+                if time.monotonic() > self.until:
                     raise Broken("No answer")
-            return self.link.recv()
+            return self._transfer(self.link.recv)
         except (OSError, EOFError) as exc:
             raise Broken(str(exc)) from exc
 
     def ready(self):
         """False while it is busy with a model that was given up."""
         try:
-            if self.late and self.link.poll():
-                self.link.recv()
-                self.late = False
+            if not self.late or self.link.poll():
+                return True
+            if time.monotonic() > self.until:
+                raise Broken("No answer to cancelled job")
+            return False
         except (OSError, EOFError) as exc:
             raise Broken(str(exc)) from exc
-        return not self.late
 
     def close(self):
-        if self.link:
-            self.link.close()
-        if self.child:
-            self.child.kill()  # It has no files or settings of its own.
-            self.child.wait(2)
+        with self.starting:
+            self.retired.set()
+            if self.child:
+                self.child.kill()  # It has no files or settings of its own.
+                self.child.wait(2)
+            if self.link:
+                self.link.close()
 
 
 class Workshop:
@@ -108,7 +145,7 @@ class Workshop:
     @property
     def pids(self):
         with self.lock:
-            return [h.child.pid for h in self.all if h]
+            return [h.child.pid for h in self.all if h and h.link]
 
     def open(self):
         """Start them beside the loading screen, before the first model."""
@@ -119,21 +156,26 @@ class Workshop:
             threading.Thread(target=self._start, name="PhotoHelper", daemon=True).start()
 
     def _start(self):
+        helper = None
         try:
             helper = _Helper()
+            with self.lock:
+                if self.closed:
+                    helper.close()
+                    return
+                # close() must see even a child that never connects.
+                self.all[self.all.index(None)] = helper
+            threading.Thread(target=helper.watch, name="PhotoWatch", daemon=True).start()
+            helper.connect()
         except Exception as exc:
-            log.warning("A 3D scenery helper did not start: %s", exc)
-            helper = None
+            if not self.closed:
+                log.warning("A 3D scenery helper did not start: %s", exc)
+            self._discard(helper)
+            return
         with self.lock:
-            self.all.remove(None)
-            if helper is None:
-                self._failed()
-            elif self.closed:
-                helper.close()
-            else:
-                self.all.append(helper)
+            if not self.closed:
                 self.free.append(helper)
-            self.lock.notify_all()
+                self.lock.notify_all()
 
     def _failed(self):
         self.failures += 1
@@ -144,7 +186,7 @@ class Workshop:
         """A free one, or None to build here because there are none (yet)."""
         while True:
             with self.lock:
-                if self.closed or not any(self.all):
+                if self.closed or not any(h and h.link for h in self.all):
                     return None
                 for helper in reversed(self.free):
                     try:
@@ -160,12 +202,15 @@ class Workshop:
 
     def _discard(self, helper):
         with self.lock:
+            if helper not in self.all:
+                return  # close() already took it.
             self._failed()
             self.all.remove(helper)
             if helper in self.free:
                 self.free.remove(helper)
             self.lock.notify_all()
-        helper.close()
+        if helper:
+            helper.close()
 
     def convert(self, build, check, *args, samples=None, profile=None, **options):
         """As scenery.convert, which is given as build. It may raise the same errors."""

@@ -61,6 +61,13 @@ def main(*, session_factory=None):
                           message=refusal["reason"]+". 3D downloads stopped for this session.")
         else:
             status = session.status() if session and not fatal else {"message": fatal or "Starting"}
+            if session and not fatal and not session_factory:
+                source = session.builder.source
+                if source and getattr(source.get, "seen_nodes", None) is not None:
+                    status.update(repeat_node_bytes=source.get.repeat_bytes,
+                                  repeat_limit=source.get.repeat_limit,
+                                  ahead_dropped_bytes=source.ahead_dropped_bytes,
+                                  receive_http_s=round(session.builder.receive_http_s, 4))
         msg = _status_packet(key, status, seq=next(seq), at=time.monotonic(), pid=pid,
                              request=request, fatal=fatal)
         try:

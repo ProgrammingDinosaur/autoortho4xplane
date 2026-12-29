@@ -350,6 +350,83 @@ def test_the_rest_of_a_model_arrives_while_its_first_packets_are_built(city):
         assert not src.ahead and not src.ahead_bytes
 
 
+def test_repeated_packet_in_two_plans_occupies_one_slot():
+    """After eviction a later quarter can request the same packet in the same group."""
+    src = r.Source(None)
+    neighbour = Cell(CELL.row+1, CELL.col)
+    src._keep_ahead({CELL: ("parent",), neighbour: ("parent",)}, {"parent": b"body"})
+    assert src.ahead_bytes == 4
+    assert src._take_ahead("parent") == b"body"
+    assert not src.ahead and not src.ahead_bytes
+
+
+def test_split_layer_summary_requires_every_mesh_and_octant():
+    from tools.photogrammetry.packet_fixture import field, var
+
+    def mesh(*runs):
+        return field(2, field(8, var(len(runs))+b"".join(map(var, runs))))
+
+    low = mesh(0, 130)
+    high = mesh(*([0]*23), 7)
+    assert r._occupied(low+high) == 0x82
+    assert r._occupied(low+mesh()) == 255
+    assert r._occupied(low+field(2, b"")) == 255
+
+
+def test_split_keeps_partial_parents_and_forgets_old_layers(city, monkeypatch):
+    src = source(16)
+    with closing(src.get):
+        src.split = True
+        monkeypatch.setattr(r, "SPLIT_PACKETS", 0)
+        monkeypatch.setattr(r, "MAX_OCTANTS", 1)
+        node, _ = src.plan(CELL, 16)[0]
+        key = node.resource()
+        src._decode(node, 0, CELL, lambda: None)
+        assert src._replaced(key, 15)
+        assert not src._replaced(key, 7)
+        assert not src._replaced(replace(node, epoch=node.epoch+1).resource(), 255)
+        assert not src.packets
+        assert not list(src._stream([(node, 15)], CELL, lambda: None))
+        [(part, mask, body)] = src._stream([(node, 7)], CELL, lambda: None)
+        assert part == node and mask == 7
+        assert src._decode(part, mask, CELL, lambda: None, body=body)
+        assert city.server.paths[key] == 2
+        other, _ = src.plan(CELL, 18)[0]
+        src._decode(other, 0, CELL, lambda: None)
+        assert len(src.octants) == 1
+        assert not src._replaced(key, 15)
+        src.clear_geometry()
+        assert not src.octants
+
+
+def test_split_does_not_refetch_a_fully_replaced_parent_after_eviction(city, monkeypatch):
+    """Every child is present. No triangle of a previous level can contribute."""
+    from autoortho.photogrammetry.geo import below
+
+    quarters = [Cell.of(k) for k in below(CELL.ident)]
+    reference = source(16)
+    with closing(reference.get):
+        reference.split = True
+        reference.pieces(CELL, 18)
+        wanted = [reference.pieces(c, 19) for c in quarters]
+    once = mesh(city)
+    city.server.paths.clear()
+    monkeypatch.setattr(r, "SPLIT_PACKETS", 1)
+    src = source(16)
+    with closing(src.get) as tx:
+        src.split = src.overlap = True
+        tx.more = lambda: True
+        src.pieces(CELL, 18)
+        for i, cell in enumerate(quarters):
+            src.following = tuple((c, 19) for c in quarters[i+1:])
+            equal(src.pieces(cell, 19), wanted[i])
+        src._land(True)
+        assert not src.ahead and src.ahead_bytes == 0
+        assert len(src.packets) <= 1
+        assert mesh(city) == once
+        assert set(once.values()) == {1}
+
+
 def test_a_model_uses_its_packets_before_the_group_has_ended(city):
     near, _ = family(3)
     src = source(16)
@@ -501,6 +578,7 @@ def test_land_that_nobody_wants_any_more_makes_room():
         # Only as much as needed, and the oldest of what nobody waits for.
         assert src.ahead_dropped == 1 and src.staged == {*near, *far}-{near[5]}
         assert src.ahead_bytes == (count-1)*size == sum(len(b) for b, _ in src.ahead.values())
+        assert src.ahead_dropped_bytes == size
         src.companions = near
         src.expected = frozenset(far)
         fill(size)

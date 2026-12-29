@@ -19,7 +19,10 @@ def certificate(root, openssl):
 
 class Fixture:
     """Complete simultaneous streams in reverse order without blocking the reader."""
-    def __init__(self, files, respond=None):
+    def __init__(self, files, respond=None, *, rate=0, trace=None):
+        # Optional shared body bytes/s. Keep the original reverse-order
+        # completion test independent of the paced, first-in-first-out line.
+        self.rate, self.trace = rate, trace
         self.respond = respond
         self.ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ssl.load_cert_chain(*files)
@@ -66,8 +69,12 @@ class Fixture:
         h = H2Connection(config=H2Configuration(client_side=False, header_encoding="ascii"))
         h.initiate_connection()
         conn.sendall(h.data_to_send())
-        conn.settimeout(.004)
+        interval = .001 if self.rate else .004
+        if self.rate:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.settimeout(interval)
         pending = {}
+        available = 0.
         while not self.done.is_set():
             try:
                 data = conn.recv(65536)
@@ -77,6 +84,8 @@ class Fixture:
                     if isinstance(ev, RequestReceived):
                         path = dict(ev.headers)[":path"][1:]
                         self.paths[path] += 1
+                        if self.trace is not None:
+                            self.trace.append((time.monotonic(), ev.stream_id, path))
                         if self.respond:
                             code, body = self.respond(path)
                         else:
@@ -89,10 +98,19 @@ class Fixture:
                         return
             except (socket.timeout, ssl.SSLWantReadError):
                 pass
-            for sid in reversed(list(pending)):
+            ended = []
+            for sid in (list(pending) if self.rate else reversed(list(pending))):
                 due, code, payload, pos = pending[sid]
-                if time.monotonic() < due:
+                now = time.monotonic()
+                if now < due:
+                    if self.rate:
+                        break
                     continue
+                if self.rate:
+                    # Never accumulate credit during a gap between groups.
+                    available = max(due, available)
+                    if available > now:
+                        break
                 if code:
                     headers = [(":status", str(code)), ("content-length", str(len(payload)))]
                     if payload.startswith(b"\x1f\x8b"):
@@ -105,12 +123,23 @@ class Fixture:
                         break
                     h.send_data(sid, payload[pos:pos+count], end_stream=pos+count == len(payload))
                     pos += count
+                    if self.rate:
+                        available += count / self.rate
+                        if available > now:
+                            break
                 if pos == len(payload):
                     del pending[sid]
+                    if self.trace is not None:
+                        ended.append(sid)
                 else:
                     pending[sid][3] = pos
+                    if self.rate and available > now:
+                        break
             data = h.data_to_send()
             if data:
                 conn.settimeout(2.)
                 conn.sendall(data)
-                conn.settimeout(.004)
+                conn.settimeout(interval)
+                if ended:
+                    sent = time.monotonic()
+                    self.trace.extend((sent, sid, None) for sid in ended)

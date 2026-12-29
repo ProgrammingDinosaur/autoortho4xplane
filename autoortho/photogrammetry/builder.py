@@ -250,7 +250,7 @@ class Builder:
         self.alignment = History()
         self.filtered = OrderedDict()
         self.filtered_hits = 0
-        self.receiving_s = self.receive_wait_s = self.receive_local_s = 0.
+        self.receiving_s = self.receive_http_s = self.receive_wait_s = self.receive_local_s = 0.
         # Regular jobs in their order, and MAX_SIDES coarse ones next to them.
         self.jobs, self.results = Queue(), Queue()
         self.queued = []  # Regular jobs that the receiver has seen but not begun.
@@ -928,7 +928,7 @@ class Builder:
 
     def _http_time(self):
         tx = self.transport
-        return tx.http_open_s + tx.http_read_s if tx else 0.
+        return tx.receiver_time() if tx else 0.
 
     def _protection(self, db, job):
         cell = job.pick.cell
@@ -1037,9 +1037,10 @@ class Builder:
         self.stage = "receiving"
         # A failed, superseded or refused job still consumed time. The
         # receiver is the only writer of these cumulative totals.
-        waits = getattr(self.gate, "wait_s", {})
-        before_wait = sum(waits.values()) - getattr(self.gate, "conversion_wait_s", 0.)
-        before_http = self._http_time()
+        # Subtract what nested side jobs have already booked on this thread.
+        before_wait = getattr(self.gate, "waited_s", 0.) - self.receive_wait_s
+        before_http = self._http_time() - self.receive_http_s
+        before_receive = self.receiving_s
         start = time.perf_counter()
         stream = ((job.level >= 18 or job.companions) and self.stream_cap > 1 and not self.synthetic
                   and threading.current_thread() is self.thread)
@@ -1052,12 +1053,13 @@ class Builder:
         finally:
             if stream:
                 self.gate.stream(False)
-            outcome.transfer_s = time.perf_counter() - start
-            outcome.http_s = self._http_time() - before_http
-            outcome.wait_s = max(0., sum(waits.values()) - before_wait -
-                                 getattr(self.gate, "conversion_wait_s", 0.))
+            nested = self.receiving_s - before_receive
+            outcome.transfer_s = time.perf_counter() - start - nested
+            outcome.http_s = max(0., self._http_time() - self.receive_http_s - before_http)
+            outcome.wait_s = max(0., getattr(self.gate, "waited_s", 0.) - self.receive_wait_s - before_wait)
             outcome.local_s = max(0., outcome.transfer_s - outcome.http_s - outcome.wait_s)
             self.receiving_s += outcome.transfer_s
+            self.receive_http_s += outcome.http_s
             self.receive_wait_s += outcome.wait_s
             self.receive_local_s += outcome.local_s
         # The network owner never writes files for a freshly decoded cell.

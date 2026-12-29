@@ -7,6 +7,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 from email.utils import parsedate_to_datetime
 import hashlib
+import os
 import re
 import struct
 import threading
@@ -15,7 +16,7 @@ import zlib
 
 import numpy as np
 
-from .coordination import CHUNK, MAX_STREAMS
+from .coordination import CHUNK, FAST_FEED, MAX_STREAMS
 from . import native
 from .geo import RADIUS, tangent
 
@@ -31,6 +32,7 @@ MAX_PACKETS = 128
 # packets that its parent was built from, to find what they still cover.
 SPLIT_BUDGET = 64 << 20
 SPLIT_PACKETS = 1024
+MAX_OCTANTS = 16384  # One small layer summary per recently decoded split packet.
 # About four seconds of packets on a fast line, so that a change of order does
 # not push out what comes right after it. Outside GEOMETRY_BUDGET.
 AHEAD_BUDGET, MAX_AHEAD = 256 << 20, 4096
@@ -241,7 +243,13 @@ class Transport:
         self.bytes_by_kind = self.request_counts.copy()
         self.last_request = None
         self.requests = self.bytes = 0
+        # The comparison records only totals. Bound even a multi-city run.
+        self.seen_nodes = set() if os.environ.get("AO_PHOTO_FEED") in ("0", "1") else None
+        self.repeat_bytes = 0
+        self.repeat_limit = False
         self.http_open_s = self.http_read_s = 0.
+        self._timing = threading.Lock()
+        self._background_s = self._awaited_s = 0.
         self.http1_responses = self.http2_responses = 0
         self.flight = None
         self.flights = 0
@@ -286,6 +294,16 @@ class Transport:
         except (TypeError, ValueError, OverflowError, OSError):
             pass
 
+    def receiver_time(self):
+        """Synchronous HTTP plus only the time this thread waited for background packets."""
+        with self._timing:
+            return self.http_open_s + self.http_read_s - self._background_s + self._awaited_s
+
+    def wait_for(self, flight, paths):
+        start = time.perf_counter()
+        flight.wait(paths)
+        self._awaited_s += time.perf_counter() - start
+
     def _join(self, paths):
         """Let the running group bring these next. None if they need one of their own."""
         flight = self.flight
@@ -297,7 +315,7 @@ class Transport:
         while not flight.paths.isdisjoint(paths):
             if self.cancelled():
                 raise Deferred("View superseded")
-            flight.wait(paths)
+            self.wait_for(flight, paths)
         # After a failure keep what did come. It is asked for again otherwise.
         return None if flight.absent(paths) else flight.collect(paths)
 
@@ -338,9 +356,14 @@ class Transport:
     def settle(self):
         """Wait until nothing else uses the connection. Keep the result for land()."""
         flight = self.flight
-        while flight and not flight.done.wait(.03):
-            if self.cancelled():
-                raise Deferred("View superseded")
+        if flight and not flight.done.is_set():
+            start = time.perf_counter()
+            try:
+                while not flight.done.wait(.03):
+                    if self.cancelled():
+                        raise Deferred("View superseded")
+            finally:
+                self._awaited_s += time.perf_counter() - start
 
     def launch(self, paths, plans):
         self.settle()
@@ -523,6 +546,7 @@ class Transport:
         gap = round(now - self.last_request, 3) if self.last_request is not None else None
         self.last_request = now
         response = _Response(self, kind, now, gap)
+        response.path = path
         self.peak_streams = max(1, self.peak_streams)
         headers = self.headers_identity if kind == "NodeData" else self.headers_gzip
         try:
@@ -578,8 +602,13 @@ class _Wave:
         self.responses.clear()
         active = max(0., self.elapsed - self.blocked)
         opening = active if self.first_body is None else min(active, self.first_body)
-        self.tx.http_open_s += opening
-        self.tx.http_read_s += active - opening
+        # Publish a background group's totals together. A job ending during
+        # that group has already counted its own waits as they happened.
+        with self.tx._timing:
+            self.tx.http_open_s += opening
+            self.tx.http_read_s += active - opening
+            if self.deliver is not None:
+                self.tx._background_s += active
 
 
 class _Response:
@@ -767,6 +796,14 @@ class _Response:
             self.tx.gzip_responses += 1
             self.tx.gzip_wire_bytes += self.received
             self.tx.gzip_decoded_bytes += len(self.result)
+        if self.kind == "NodeData" and self.tx.seen_nodes is not None:
+            seen = self.tx.seen_nodes
+            if self.path in seen:
+                self.tx.repeat_bytes += self.received
+            elif len(seen) < 100_000:
+                seen.add(self.path)
+            else:
+                self.tx.repeat_limit = True
         return self.result
 
 
@@ -1015,6 +1052,7 @@ class Source:
         # Only the validated source packet can be shared between masks.
         self.packets = OrderedDict()
         self.packet_bytes = self.packet_hits = self.packet_reused_bytes = 0
+        self.octants = OrderedDict()
         # Unvalidated bodies of the next coarse cells. They came in the
         # spare slots of another wave and are parsed only by their own job.
         self.ahead = OrderedDict()
@@ -1033,7 +1071,7 @@ class Source:
         self.refill_at = 0.
         self.deepest = 0    # The finest level with a mesh that any index page listed.
         self.outlines = {}  # Packets of the models after this one, by cell and level.
-        self.ahead_dropped = 0
+        self.ahead_dropped = self.ahead_dropped_bytes = 0
         self.since, self.shelved, self.roomed = {}, {}, None  # When their last packet came, and what waits.
         self.pages = {}  # Index pages in the group on its way.
         self.overlap = False  # Fetch the next cells while building these.
@@ -1060,6 +1098,7 @@ class Source:
         try:
             result = parse(data)
         except (struct.error, ValueError, TypeError, OverflowError) as exc:
+            self.octants.pop(resource, None)
             if cached is not None:
                 self.packet_bytes -= len(self.packets.pop(resource))
             now = self.clock()
@@ -1097,10 +1136,12 @@ class Source:
         self.decoded = self.packet_bytes = 0
         self.nodes.clear()
         self.packets.clear()
+        self.octants.clear()
         if self.clock() >= self.keep_until:
             self.clear_ahead()
 
     def clear_ahead(self):
+        self.ahead_dropped_bytes += self.ahead_bytes
         self.ahead.clear()
         self.stock.clear()
         self.ahead_bytes = self.stock_bytes = 0
@@ -1134,6 +1175,12 @@ class Source:
             if held:
                 self.since[cell] = self.clock()
             for key in held:
+                # Several quarters can name the same parent again after it
+                # was used and evicted. Only one copy occupies the store.
+                if key in self.ahead:
+                    previous, owner = self.ahead[key]
+                    self.ahead_bytes -= len(previous)
+                    ready.discard(owner)
                 self.ahead[key] = bodies[key], cell
                 self.ahead_bytes += len(bodies[key])
             if held and all(key in self.ahead for key in resources):
@@ -1141,6 +1188,7 @@ class Source:
         while self.ahead and (self.ahead_bytes > AHEAD_BUDGET or len(self.ahead) > MAX_AHEAD):
             body, cell = self.ahead.popitem(last=False)[1]
             self.ahead_bytes -= len(body)
+            self.ahead_dropped_bytes += len(body)
             ready.discard(cell)
         self.staged = frozenset(ready)
 
@@ -1185,7 +1233,9 @@ class Source:
             if owner in stuck and (owner in keep or owner in place):
                 self.shelved[owner] = now+STUCK_S
             for key in keys:
-                self.ahead_bytes -= len(self.ahead.pop(key)[0])
+                size = len(self.ahead.pop(key)[0])
+                self.ahead_bytes -= size
+                self.ahead_dropped_bytes += size
             self.ahead_dropped += len(keys)
             gone.add(owner)
             if not full():
@@ -1602,8 +1652,16 @@ class Source:
         found = self.outlines.get((cell, level))
         if found is None or found[0] != self.epoch:
             work = self.plan(cell, level, required_epoch=self.epoch, resident=True)
-            found = self.outlines[cell, level] = self.epoch, tuple(dict.fromkeys(n.resource() for n, _ in work))
-        return found[1]
+            keys = dict.fromkeys((n.resource(), mask) for n, mask in work)
+            found = self.outlines[cell, level] = self.epoch, tuple(keys)
+        # A parent may have been decoded since this outline was made.
+        return (key for key, mask in found[1] if not mask or not self._replaced(key, mask))
+
+    def _replaced(self, key, mask):
+        """All strip runs of this revision are hidden by children in this model."""
+        occupied = self.octants.get(key, 255)
+        return (occupied != 255 and not occupied & ~mask
+                and key not in self.quarantine and not self.suspended)
 
     def _send_ahead(self, work, start, skip, cell, width, lead=()):
         """Keep the line busy while this thread decodes what is here already.
@@ -1688,6 +1746,12 @@ class Source:
 
     def _stream(self, work, cell, check):
         """Packets of one complete model, with the line busy all the time."""
+        if self.octants:
+            # Keep the complete source plan for cache identity. Consume any
+            # body already on its way or in prefetch in the usual order.
+            work = [(node, mask) for node, mask in work
+                    if not mask or not self._replaced(key := node.resource(), mask)
+                    or key in self.ahead or key in self.stock or self._coming(key)]
         cursor = lost = 0
         while cursor < len(work):
             self._land()
@@ -1746,7 +1810,7 @@ class Source:
             if flight is None or flight.absent((resource,)):
                 return False
             self._refill(work, start, cell, width)
-            flight.wait((resource,))
+            self.get.wait_for(flight, (resource,))
             if self.get.cancelled():
                 raise Deferred("View superseded")
             self._land()
@@ -1851,12 +1915,18 @@ class Source:
                     raise ValueError("Decoded node too large")
                 parts.append(piece)
                 check()
+            if self.split and FAST_FEED and (resource not in self.packets or resource not in self.octants):
+                # Only a complete, validated decode can establish this.
+                self.octants[resource] = _occupied(packet)
+                if len(self.octants) > MAX_OCTANTS:
+                    self.octants.popitem(last=False)
             return parts, size
         # A follow-up walk may apply a different mask to exactly the same
         # L16 or first-pass L17 packet. Do not cache unrelated intermediates.
         parent = self.split or not (node.flags & 4) and (
             len(node.path) == 16 or (len(node.path) == 17 and (preview or node.resource() in self.packets)))
-        parts, size = self._read_packet(node.resource(), read, keep_parent=parent, body=body)
+        resource = node.resource()
+        parts, size = self._read_packet(resource, read, keep_parent=parent, body=body)
         if self.split:
             return parts
         self.nodes[key] = parts, size
@@ -2086,6 +2156,27 @@ def _strip(data, n):
     if indices.min() < 0 or indices.max() >= n:
         raise ValueError("Index outside vertex buffer")
     return indices
+
+
+def _occupied(packet):
+    """Conservative octant bits of every mesh, before masking. See _triangles.
+
+    Count even degenerate runs as occupied. Without a layer table a new
+    mask must still go through the decoder and its normal validation.
+    """
+    bits = 0
+    for field, mesh in fields(packet):
+        if field != 2:
+            continue
+        counts = payload(dict(fields(mesh)), 8, b"")
+        size, pos = varint(counts, 0) if counts else (0, 0)
+        if not size:
+            return 255
+        for layer in range(min(24, size)):
+            length, pos = varint(counts, pos)
+            if length:
+                bits |= 1 << (layer % 8)
+    return bits
 
 
 def _triangles(indices, counts, mask, *, retain_octants=False):

@@ -74,6 +74,24 @@ def test_wave_refusal_is_terminal(endpoint, code):
         assert tx.requests == sum(endpoint.paths.values()) == 3
 
 
+def test_paced_loopback_measures_streams_on_one_shared_line(endpoint):
+    trace = []
+    endpoint.trace, endpoint.rate = trace, 1_000_000
+    group = paths(4)
+    with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
+        tx("PlanetoidMetadata")
+        for path in group:
+            endpoint.responses[path] = 200, b"x"*100_000
+        assert tx.mesh_wave(group) == {p: endpoint.responses[p][1] for p in group}
+    assert endpoint.connections == 1
+    starts = {sid: (at, path) for at, sid, path in trace if path in group}
+    ends = {sid: at for at, sid, path in trace if path is None and sid in starts}
+    assert starts.keys() == ends.keys()
+    assert {path for _, path in starts.values()} == set(group)
+    # The last frame can be handed to the socket at the beginning of its slot.
+    assert max(ends.values())-min(starts.values())[0] >= .38
+
+
 def test_adaptation_and_fallback(endpoint, monkeypatch):
     with closing(r.Transport(lambda n: None, lambda n: None)) as tx:
         assert tx.width() == 1
@@ -254,6 +272,37 @@ def test_a_running_group_does_not_queue_up_on_a_slow_line(endpoint):
         flight = running(tx, 80)
         assert flight.done.wait(30) and not flight.error
         assert r.BUSY <= tx.peak_streams <= 32
+
+
+def test_poll_skips_pretransfer_queries_until_a_timeout_is_possible(monkeypatch):
+    """A new stream cannot be late yet, even on an already open connection."""
+    from types import SimpleNamespace as NS
+    from autoortho.photogrammetry import curl_lane as lane
+
+    asked = []
+    response = NS(stamp=10., reading=False, check_cancelled=lambda: None)
+    handle = NS(getinfo=lambda info: asked.append(info) or .25)
+    client = object.__new__(lane.CurlLane)
+    client.multi, client.running, client.left = None, [1], None
+    active = {1: (handle, response)}
+    now = [10.1]
+
+    def poll(multi, extra, n, timeout, ready):
+        assert timeout == lane.POLL_MS
+        active.clear()
+
+    monkeypatch.setattr(lane.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(lane, "lib", NS(curl_multi_perform=lambda *a: 0, curl_multi_poll=poll,
+                                        curl_multi_info_read=lambda *a: lane.ffi.NULL))
+    client._drive(active)
+    assert not asked
+    now[0] = 10. + lane.READ_TIMEOUT + .125
+    active[1] = handle, response
+    client._drive(active)
+    assert asked == [lane.CurlInfo.PRETRANSFER_TIME]
+    now[0] += .25
+    with pytest.raises(lane.CurlError, match="timed out"):
+        client._drive({1: (handle, response)})
 
 
 def test_paused_callback_propagates_before_libcurl_reports_done(monkeypatch):

@@ -963,6 +963,93 @@ def test_http_timers_exclude_grants_and_include_failed_calls(monkeypatch, fault)
         assert tx.requests == 1
 
 
+def test_receive_counts_only_time_waiting_for_the_background_group(tmp_path, monkeypatch):
+    """A group spans two jobs. Both wait for it, only the second sees it finish."""
+    from autoortho.photogrammetry.builder import Builder, Job, Outcome
+    from autoortho.photogrammetry.scenery import Terrain
+    from autoortho.photogrammetry.store import Store
+    from autoortho.photogrammetry.geo import Cell
+    from autoortho.photogrammetry.protocol import State
+
+    now = [1.]
+    gate = Gate(clock=lambda: now[0])
+    with closing(Store(tmp_path, 1 << 30)) as store, closing(Builder(tmp_path, (), store, gate)) as b:
+        store.reconcile(State(0, 1, 1, {}, {}, {}))
+        b._check = lambda *args: None
+        b._airports = lambda epoch: NS(mask=lambda cell: None)
+        b.transport = tx = client(200)
+        a, z = "NodeData/pb=!1", "NodeData/pb=!2"
+        flight = tx.flight = r.Flight(tx._wave, (a, z), {}, tx.receiving)
+        monkeypatch.setattr(r.time, "perf_counter", lambda: now[0])
+        wave = r._Wave(tx)
+        wave.deliver = lambda response: None
+
+        def arrive(timeout):
+            now[0] += .25
+            flight.arrive(flight.take(), b"body")
+
+        monkeypatch.setattr(flight.lock, "wait", arrive)
+
+        def receive(*args):
+            path = a if a in flight.paths else z
+            assert tx(path) == b"body"
+            now[0] += .125  # Decode while the connection is still in use.
+            if path == z:
+                wave.finish()
+            raise r.Unavailable()
+
+        monkeypatch.setattr(b, "_receive", receive)
+        try:
+            for _ in range(2):
+                j = Job(1, NS(cell=Cell.at(20, 30)), 16, 512, Terrain((0.,)*9))
+                out = Outcome(j)
+                with pytest.raises(r.Unavailable):
+                    b._build(j, out)
+                assert out.http_s == .25
+                assert out.local_s == .125
+        finally:
+            tx.flight = None
+        assert tx.http_open_s + tx.http_read_s == b.receiving_s == .75
+        assert b.receive_local_s == .25
+        tx.close()
+
+
+def test_comparison_counts_repeated_wire_bytes_without_paths_in_reports(monkeypatch):
+    monkeypatch.setenv("AO_PHOTO_FEED", "0")
+    with closing(client(200)) as tx:
+        for path in ("!1", "!2", "!1"):
+            tx("NodeData/pb="+path)
+        assert tx.bytes == 60 and tx.repeat_bytes == 20 and not tx.repeat_limit
+    monkeypatch.delenv("AO_PHOTO_FEED")
+    with closing(client(200)) as tx:
+        tx("NodeData/pb=!1")
+        assert tx.seen_nodes is None and not tx.repeat_bytes
+
+
+def test_gate_reports_wait_time_of_the_caller_only(monkeypatch):
+    now = [0.]
+    gate = Gate(clock=lambda: now[0])
+    stop = threading.Event()
+    waits = []
+
+    def wake(timeout):
+        now[0] += .0625
+        stop.set()
+
+    def other_lane():
+        with pytest.raises(r.Deferred):
+            gate.check(stop, "network")
+        waits.append(gate.waited_s)
+
+    monkeypatch.setattr(gate.lock, "wait", wake)
+    lane = threading.Thread(target=other_lane)
+    lane.start()
+    lane.join(2)
+    assert waits == [.0625]
+    assert gate.waited_s == 0.
+    assert gate.wait_s["guard"] == .0625
+
+
 def test_failed_receive_charges_only_exclusive_elapsed_time(tmp_path, monkeypatch):
     from autoortho.photogrammetry.builder import Builder, Job, Outcome
     from autoortho.photogrammetry.scenery import Terrain
