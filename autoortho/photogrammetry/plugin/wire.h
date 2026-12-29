@@ -1,10 +1,11 @@
-/* AOP1, paired with protocol.py. All files live under Output/AutoOrthoPhoto. */
+/* AOP2, paired with protocol.py. All files live under Output/AutoOrthoPhoto. */
 #pragma once
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
 #include <stddef.h>
 
+#define AOP_VERSION "2"
 #define MAX_ROWS 4096
 #define MAX_LOADS 8
 #define MAX_REFERENCES (MAX_ROWS + MAX_LOADS)
@@ -44,6 +45,7 @@ typedef struct {
     double lat, lon;
     float altitude;
     uint32_t level, texture, geometry, triangles;
+    float low, high; /* metres over the origin, both 0 when unknown */
 } Row;
 typedef struct {
     uint64_t key;
@@ -160,7 +162,7 @@ typedef struct {
 /* Match protocol.py, including unaligned fields and the file prefixes of
    the two in-memory tables. A reorder can preserve the total size. */
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error AOP1 requires little-endian storage
+#error AOP2 requires little-endian storage
 #endif
 #define AT(type, member, offset) (offsetof(type, member) == (offset))
 _Static_assert(sizeof(Endpoint) == 26 && AT(Endpoint, magic, 0) && AT(Endpoint, token, 4) &&
@@ -169,9 +171,9 @@ _Static_assert(sizeof(Endpoint) == 26 && AT(Endpoint, magic, 0) && AT(Endpoint, 
 _Static_assert(sizeof(Header) == 44 && AT(Header, magic, 0) && AT(Header, token, 4) && AT(Header, seq, 20) &&
                AT(Header, epoch, 28) && AT(Header, mode, 32) && AT(Header, count, 36) && AT(Header, crc, 40),
                "Header layout");
-_Static_assert(sizeof(Row) == 60 && AT(Row, key, 0) && AT(Row, asset, 8) && AT(Row, lat, 24) && AT(Row, lon, 32) &&
+_Static_assert(sizeof(Row) == 68 && AT(Row, key, 0) && AT(Row, asset, 8) && AT(Row, lat, 24) && AT(Row, lon, 32) &&
                AT(Row, altitude, 40) && AT(Row, level, 44) && AT(Row, texture, 48) && AT(Row, geometry, 52) &&
-               AT(Row, triangles, 56),
+               AT(Row, triangles, 56) && AT(Row, low, 60) && AT(Row, high, 64),
                "Row layout");
 _Static_assert(sizeof(Reference) == 28 && AT(Reference, key, 0) && AT(Reference, asset, 8) &&
                AT(Reference, status, 24),
@@ -212,8 +214,8 @@ _Static_assert(sizeof(Heights) == 1157 && AT(Heights, magic, 0) && AT(Heights, t
                "Heights layout");
 _Static_assert(sizeof(Place) == 12 && AT(Place, row, 0) && AT(Place, col, 4) && AT(Place, level, 8),
                "Place layout");
-_Static_assert(sizeof(Catalog) == 327724 && AT(Catalog, head, 0) && AT(Catalog, rows, 44) &&
-               AT(Catalog, by_key, 245804) && AT(Catalog, places, 278572),
+_Static_assert(sizeof(Catalog) == 360492 && AT(Catalog, head, 0) && AT(Catalog, rows, 44) &&
+               AT(Catalog, by_key, 278572) && AT(Catalog, places, 311340),
                "Catalog layout");
 _Static_assert(sizeof(Snapshot) == 114956 && AT(Snapshot, head, 0) && AT(Snapshot, rows, 44),
                "Snapshot layout");

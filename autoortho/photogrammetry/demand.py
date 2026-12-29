@@ -155,6 +155,7 @@ class Demand:
         self.crowded = set()  # Areas whose quarters did not fit.
         self.fitted = set()   # Areas whose close model gave its ground fit.
         self.blocked = set()  # Areas that cannot have a close model as a whole, only quarters.
+        self._coverage_inputs = self._land_inputs = self._quarter_inputs = None
         self.under = frozenset()  # Ordinary cells shown by their quarters.
         self.torn = frozenset()   # Those with a quarter missing that nothing else asks for.
         self.held = {}  # Merged areas with some of their parts: when the last one came, how many lack.
@@ -512,7 +513,30 @@ class Demand:
                                rank, ranks[key & 0xffffffff], float("inf"), zone=places[key & 0xffffffff]))
         return result
 
+    def _landscape(self):
+        """Land and projected shares in plan order. Picks are immutable.
+
+        Ranking, look-ahead and hole checks all revisit this plan while
+        models arrive. Recheck availability and coverage on each pass.
+        """
+        picks = tuple(self.picks.values())
+        inputs = self.planner.merging, picks
+        if inputs != self._land_inputs:
+            land = tuple(p for p in picks if p.cell.level <= 16)
+            projected = tuple((p, p.share) for p in picks if p.share)
+            if self.planner.merging and not projected:
+                projected = tuple((p, .04/(1+p.distance/500)**2) for p in land if p.seen)
+            self._land_plan = land, projected
+            self._land_inputs = inputs
+        return self._land_plan
+
     def _refresh(self):
+        # Look-ahead and rank ask the same coverage question. Only keys
+        # matter in ready. A changed void or split can close a hole too.
+        inputs = tuple(self.ready), self.void.copy(), self.split.children.copy()
+        if inputs == self._coverage_inputs:
+            return
+        self._coverage_inputs = inputs
         self.under = frozenset(key & 0xffffffff for key in self.ready if key >> 32 >= 256)
         done = self._complete(self.ready)
         self.torn = frozenset(key for key in self.under
@@ -529,7 +553,7 @@ class Demand:
                 return True
             if key not in children:
                 if opened is None:
-                    opened = {area for key in keys if key >> 32 >= 256 for area in above(key) if level_of(area) >= 16}
+                    opened = {area for key in keys if key >> 32 >= 256 for area in above(key)[:key >> 40]}
                 if key not in opened:
                     return False
             return all(map(done, children.get(key) or below(key)))
@@ -549,6 +573,41 @@ class Demand:
         row = self.ready.get(key)
         return bool(row and row.level >= level and key in self.validated)
 
+    def _usable(self, key):
+        return key in self.void or (key in self.ready and key in self.validated)
+
+    def _quarter_candidates(self):
+        # Terrain look-ahead and dispatch use the same priority order. Keep
+        # placement, retry times and disk availability out of this part.
+        inputs = (tuple(self.picks.values()), tuple(self.split.children.items()), self.split.sharp,
+                  self.fitted, self.dull, self.void, self.validated, self.ready)
+        if inputs == self._quarter_inputs:
+            return self._candidates
+        choices = []
+        for area, quarters in self.split.children.items():
+            if area & 0xffffffff not in self.fitted:
+                continue
+            missing, upgrades = [], []
+            for key in quarters:
+                if key not in self.picks:
+                    continue
+                if not self._usable(key) and key not in self.split.children:
+                    missing.append(self.picks[key])
+                elif (key in self.split.sharp and key not in self.dull and not self.sharp(key)):
+                    upgrades.append(self.picks[key])
+            if missing:
+                # The best quarter may already be split further itself.
+                started = any(k in self.split.children or self.sharp(k) for k in quarters)
+                # Nothing shows before the last one. The session orders by this
+                # distance too, so all of them get that of the best one.
+                rank = 0. if started else min(p.distance for p in missing)
+                choices.extend((rank, i, p, area, False) for i, p in enumerate(missing))
+                continue
+            choices.extend((p.distance, 0, p, area, True) for p in upgrades)
+        self._candidates = sorted(choices, key=itemgetter(0, 1))
+        self._quarter_inputs = inputs[:2] + tuple(value.copy() for value in inputs[2:])
+        return self._candidates
+
     def quarters(self, now, count=4, local=None, *, display=None):
         """The next quarters to build, most useful first.
 
@@ -564,9 +623,6 @@ class Demand:
             if answer is not None:
                 return [pick for pick in answer if not self._done(pick.key, pick.level)]
 
-        def usable(key):
-            return key in self.void or (key in self.ready and key in self.validated)
-
         def unplaced(key):
             # Waiting children are already owned by X-Plane. Replacing one
             # now restarts the wait for *all* its siblings. A failed asset,
@@ -577,34 +633,16 @@ class Demand:
             return (row is not None and not display.displayed(key, row.asset)
                     and display.failed.get(key) != row.asset)
 
-        choices = []
-        for area, quarters in self.split.children.items():
-            if area & 0xffffffff not in self.fitted:
-                continue
-            if area >> 32 >= 256 and unplaced(area):
-                continue  # Open other areas while this quarter is still hidden.
-            # The best quarter may already be split further itself.
-            started = any(k in self.split.children or self.sharp(k) for k in quarters)
-            quarters = [self.picks[k] for k in quarters if k in self.picks]
-            missing = [p for p in quarters if not usable(p.key) and p.key not in self.split.children]
-            if missing:
-                # Nothing shows before the last one. The session orders by this
-                # distance too, so all of them get that of the best one.
-                rank = 0. if started else min(p.distance for p in missing)
-                choices.extend((rank, i, p) for i, p in enumerate(missing))
-                continue
-            for p in quarters:
-                if (p.key in self.split.sharp and p.key not in self.dull
-                        and not self.sharp(p.key) and not unplaced(p.key)):
-                    choices.append((p.distance, 0, p))
         result = []
-        for rank, _, pick in sorted(choices, key=itemgetter(0, 1)):
+        for rank, _, pick, area, upgrade in self._quarter_candidates():
+            if area >> 32 >= 256 and unplaced(area) or upgrade and unplaced(pick.key):
+                continue
             tag = pick.key, pick.level
             retry = self.retries.get(tag)
             if pick.level > pick.cell.base:
                 if pick.key in self.dull:
                     continue  # The split plan predates a failed conversion.
-                if retry and retry[1] and retry[0] > now and not usable(pick.key):
+                if retry and retry[1] and retry[0] > now and not self._usable(pick.key):
                     # Finish the exchange with the parent's detail while the upgrade waits.
                     pick = replace(pick, level=pick.cell.base, texture=1024)
                     tag = pick.key, pick.level
@@ -928,9 +966,9 @@ class Demand:
             if answer is not None:
                 return self._first(answer, started, several)
         self._refresh()
-        for pick in self.picks.values():
+        for pick in self._landscape()[0]:
             key = pick.key
-            if key >> 32 >= 256 or (key in self.split.children and key in self.fitted):
+            if key in self.split.children and key in self.fitted:
                 continue  # See quarters().
             if key in started:
                 continue
@@ -1153,9 +1191,9 @@ class Demand:
             return [pick for pick in answer if pick.key not in self.ready and (pick.key, pick.cell.level) not in local]
         self._refresh()
         found = []
-        for pick in self.picks.values():
+        for pick in self._landscape()[0]:
             key, level = pick.key, pick.cell.level
-            if (level > 16 or key in self.ready or key in self.empty or (key, level) in self.no_room
+            if (key in self.ready or key in self.empty or (key, level) in self.no_room
                     or (key, level) in local or pick.keep >= self.edge or pick.remaining_s < self.cost[16]
                     or (key in self.under and key not in self.torn and pick.level == 18)
                     or (self.direct(pick) and (key, 18) not in self.no_room)
@@ -1196,14 +1234,8 @@ class Demand:
         total = hole = 0.
         checks = 0
         self._refresh()
-        flat = self.planner.merging and not any(pick.share for pick in self.picks.values())
-        for pick in self.picks.values():
+        for pick, share in self._landscape()[1]:
             key, level = pick.key, pick.cell.level
-            share = pick.share
-            if flat and pick.seen and level <= 16:
-                share = .04/(1+pick.distance/500)**2
-            if not share:
-                continue
             if key in self.ready or key in coming or self.shown_otherwise(pick):
                 total += share
                 continue
@@ -1503,10 +1535,11 @@ class Demand:
 
     def _near(self, key):
         """Metres from the camera to the edge of an area."""
-        cell, view = Cell.of(key), self.view
+        lat, lon, width, height = Cell.of(key).frame
+        view = self.view
         metres = DEG*math.cos(math.radians(view.lat))
-        return math.hypot(max(0., abs(wrap(cell.lon-view.lon))*metres - cell.width*metres/2),
-                          max(0., abs(cell.lat-view.lat)*DEG - cell.height*DEG/2))
+        return math.hypot(max(0., abs(wrap(lon-view.lon))*metres - width*metres/2),
+                          max(0., abs(lat-view.lat)*DEG - height*DEG/2))
 
     def rows(self, graphics, active, records):
         """Preserve displayed coverage, then add eligible replacements by priority."""
@@ -1579,7 +1612,7 @@ class Demand:
                 rank -= 450.
             candidates.append((rank, key, row))
         # Rather all of the land without its best detail than a part of it.
-        self.pressed = crowded = bool(self.zone) and sum(row.weight for *_, row in candidates) > remaining
+        self.pressed = crowded = bool(self.zone) and sum(row.weight for _, _, row in candidates) > remaining
         present = []
         if crowded:
             # Detail on display stays until its coarse model can replace it.

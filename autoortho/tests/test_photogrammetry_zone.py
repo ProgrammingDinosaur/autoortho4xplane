@@ -65,6 +65,24 @@ def records(rows):
 # The shape
 
 
+def test_repeated_ground_keeps_only_the_immutable_cells():
+    before = {p.key: p for p in outward(HERE, CITY, zone.Zone.of(HERE))[0]}
+    turned = replace(HERE, heading=180.)
+    after = {p.key: p for p in outward(turned, CITY, zone.Zone.of(turned))[0]}
+    common = before.keys() & after.keys()
+    assert any(before[k].seen != after[k].seen for k in common)
+    assert all(before[k].cell is after[k].cell is Cell.of(k) for k in common)
+
+
+def test_quarter_keys_reuse_only_the_same_parent_and_depth():
+    parent = Cell.at(LAT, LON).ident
+    a, b, *_ = below(parent)
+    for key in (parent, a, b, below(a)[2]):
+        children = below(key)
+        assert all(above(child)[0] == key for child in children)
+        assert children is below(key)
+
+
 def test_circle_at_rest_and_equal_area_in_motion():
     x, y = np.meshgrid(np.arange(-6000., 6000., 50.), np.arange(-6000., 6000., 50.))
     for speed in (0., 20., 55., 250.):

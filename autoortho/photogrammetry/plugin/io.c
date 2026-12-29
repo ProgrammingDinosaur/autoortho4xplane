@@ -88,7 +88,7 @@ static void index_row(Catalog *c, unsigned i) {
 static int load_catalog(Catalog *c, const Endpoint *ep, uint64_t seq) {
     Header *h = &c->head;
     size_t bytes = host_read(directory, "catalog.bin", c, sizeof(Header)+sizeof(c->rows));
-    if (bytes < sizeof(Header) || memcmp(h->magic, "APC1", 4) ||
+    if (bytes < sizeof(Header) || memcmp(h->magic, "APC" AOP_VERSION, 4) ||
         memcmp(ep->token, h->token, 16) || h->seq != seq || h->count > MAX_ROWS ||
         !h->epoch || h->mode > CLEAR || ((h->mode == SHOW) != (h->count != 0)) ||
         bytes != sizeof(Header)+sizeof(Row)*h->count ||
@@ -100,7 +100,8 @@ static int load_catalog(Catalog *c, const Endpoint *ep, uint64_t seq) {
         unsigned tag = (unsigned)(r->key >> 32), depth = tag >> 8;
         if ((depth ? depth > FINE_LEVEL-16 || (tag & 255) >= 1u << 2*depth : tag > 16-TOP_LEVEL) || !memcmp(r->asset, empty, 16) ||
             !(fabs(r->lat) <= 90 && fabs(r->lon) <= 180 &&
-              r->altitude > -2000 && r->altitude < 100000) ||
+              r->altitude > -2000 && r->altitude < 100000 &&
+              r->low > -20000 && r->low <= r->high && r->high < 20000) ||
             r->level < (depth ? 17+depth : 16-tag) || r->level > FINE_LEVEL+2 || !r->texture || r->texture > (14u<<20) ||
             !r->geometry || r->geometry > (48u<<20) || !r->triangles || r->triangles > 400000 ||
             lookup(c, r->key)) return 0;
@@ -111,7 +112,7 @@ static int load_catalog(Catalog *c, const Endpoint *ep, uint64_t seq) {
 }
 
 static int worker_alive(const Endpoint *ep) {
-    if (!ep->pid || !ep->port || memcmp(ep->magic, "APE1", 4)) return 0;
+    if (!ep->pid || !ep->port || memcmp(ep->magic, "APE" AOP_VERSION, 4)) return 0;
     return host_alive(ep->pid);
 }
 

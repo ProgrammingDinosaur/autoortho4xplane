@@ -195,7 +195,7 @@ def split(view, picks, options, shown, sharp, dull, crowded, sizes, budget, spee
     ordinary, limits = limits, widened(limits, grow, spare) if zone else limits
     places = {}
     # Ancestors of everything on display. A split area is already open.
-    opened = {area for key in shown if key >> 32 >= 256 for area in above(key) if not 0 < area >> 32 < 256}
+    opened = {area for key in shown if key >> 32 >= 256 for area in above(key)[:key >> 40]}
     groups, held = [], set()
 
     def visit(key, depth, lens, ground=math.inf):

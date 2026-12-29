@@ -152,6 +152,55 @@ static void view_summary(void) {
     XPLMDebugString(line);
 }
 static XPLMFlightLoopID view_loop;
+static XPLMProbeRef shadow_probe;
+static struct {
+    unsigned next;
+    double x, z, low;          /* current pass */
+    double last_x, last_z, floor;
+    int complete;
+} terrain;
+
+static void reset_terrain(void) {
+    terrain.next=terrain.complete=0;
+}
+
+/* A 350 m drop carries a shadow 4 km at 5 degrees. Cover a 12 km
+   district plus that reach and 2 km of camera travel in any direction.
+   Keep 1 km spacing near the eye, up to 4 km on the outskirts. This
+   samples broad valleys, not every ravine or distant receiver. */
+static double shadow_floor(const XPLMCameraPosition_t *c, double bottom) {
+    static const int km[]={-18,-14,-10,-6,-3,-1,0,1,3,6,10,14,18};
+    enum { side=sizeof km/sizeof km[0] };
+    if (!shadow_probe || !isfinite(bottom)) return -INFINITY;
+    if (!terrain.next) {
+        terrain.x=c->x;
+        terrain.z=c->z;
+        terrain.low=INFINITY;
+    }
+    unsigned i=terrain.next++;
+    float x=(float)(terrain.x+1000*km[i%side]);
+    float z=(float)(terrain.z+1000*km[i/side]);
+    XPLMProbeInfo_t hit={0};
+    hit.structSize=sizeof hit;
+    if (XPLMProbeTerrainXYZ(shadow_probe,x,12000.f,z,&hit)!=xplm_ProbeHitTerrain ||
+        !isfinite(hit.locationY)) {
+        reset_terrain();
+        return -INFINITY;
+    }
+    /* Boxes and hits already share local Y. Lower the estimate immediately,
+       but never raise it on the evidence of an incomplete pass. */
+    terrain.low=fmin(terrain.low,hit.locationY);
+    if (terrain.next==side*side) {
+        terrain.next=0;
+        terrain.complete=1;
+        terrain.floor=terrain.low;
+        terrain.last_x=terrain.x;
+        terrain.last_z=terrain.z;
+    }
+    if (!terrain.complete || fabs(c->x-terrain.last_x)>2000. || fabs(c->z-terrain.last_z)>2000.)
+        return -INFINITY;
+    return fmin(bottom,fmin(terrain.floor,terrain.low))-100.;
+}
 
 static void view_guard(int enable) {
     static const char *const names[VIEW_REFS]={
@@ -169,9 +218,12 @@ static void view_guard(int enable) {
     };
     configured=watch_camera(enable)?VIEW_ON:NO_COMMAND;
     if (!enable) {
+        if (shadow_probe) XPLMDestroyProbe(shadow_probe);
+        shadow_probe=NULL;
         view_summary();
         return;
     }
+    shadow_probe=XPLMCreateProbe(xplm_ProbeY);
     memset(&observation,0,sizeof observation);
     for (int i=0;i<VIEW_REFS;i++) {
         optics[i]=XPLMFindDataRef(names[i]);
@@ -206,12 +258,13 @@ static enum ViewReason view_mode(void) {
    Stop comparing consecutive frames after a long pause. */
 static int camera_steady(const XPLMCameraPosition_t *c, double dt, uint64_t now) {
     static XPLMCameraPosition_t previous;
-    if (!(dt>0. && dt<=.2) ||
+    int jump=fabs(c->y-previous.y)>100. || hypot(c->x-previous.x,c->z-previous.z)>100.;
+    if (jump) reset_terrain();
+    if (jump || !(dt>0. && dt<=.2) ||
         fabs(remainder(c->heading-previous.heading,360.))>=60.*dt ||
         fabs(c->pitch-previous.pitch)>=60.*dt ||
         fabs(remainder(c->roll-previous.roll,360.))>=60.*dt ||
-        fabs(c->zoom-previous.zoom)>.1 || fabs(c->y-previous.y)>100. ||
-        hypot(c->x-previous.x,c->z-previous.z)>100.) {
+        fabs(c->zoom-previous.zoom)>.1) {
         no_hide_until=now+250;
     }
     previous=*c;

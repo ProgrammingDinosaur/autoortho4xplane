@@ -261,7 +261,7 @@ static void remember_view(Slot *s, XPLMDrawInfo_t draw) {
     FrontBox box;
     s->hidden=0;
     s->draw=draw;
-    s->bounded=front_cell(&box,s->place.level,s->row.lat);
+    s->bounded=front_cell(&box,s->place.level,s->row.lat,s->row.low,s->row.high);
     if (s->bounded)
         s->box=front_place(&box,draw.x,draw.y,draw.z,draw.heading,draw.pitch,draw.roll);
 }
@@ -329,7 +329,7 @@ static float protect_view(float elapsed, float since_loop, int counter, void *co
             double low=s->box.center[1]-s->box.extent[1];
             if (low<bottom) bottom=low;
         }
-        front_ground(&sun,bottom-100.);
+        front_ground(&sun,shadow_floor(&c,bottom));
     }
     unsigned moved=0, hidden=0;
     for (unsigned i=0; i<count; ++i) {
@@ -723,6 +723,7 @@ static void admit(uint64_t now) {
 }
 
 static void new_epoch(void) {
+    reset_terrain();
     no_hide_until=host_ms()+500;
     if (++epoch == 0) epoch = 1;
     allow = 0;
@@ -1198,6 +1199,7 @@ static void camera_state(void) {
     if (origin_lat && origin_lon) {
         float a = XPLMGetDataf(origin_lat), b = XPLMGetDataf(origin_lon);
         if (last_origin_lat != a || last_origin_lon != b) {
+            reset_terrain();
             last_origin_lat = a;
             last_origin_lon = b;
             recent_count = 0;
@@ -1342,7 +1344,7 @@ static const char identity[] __attribute__((used)) = "org.autoortho4xplane.photo
 PLUGIN_API int XPluginStart(char *name, char *signature, char *description) {
     strcpy(name, "AutoOrtho Photogrammetry");
     strcpy(signature, identity);
-    strcpy(description, "Camera-driven scenery for AutoOrtho4XPlane (protocol 1).");
+    strcpy(description, "Camera-driven scenery for AutoOrtho4XPlane (protocol " AOP_VERSION ").");
     int sim_version, sdk_version;
     XPLMHostApplicationID host;
     XPLMGetVersions(&sim_version, &sdk_version, &host);

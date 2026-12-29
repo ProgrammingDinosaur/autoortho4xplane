@@ -11,7 +11,9 @@ import zlib
 from .geo import FINE_LEVEL, TOP_LEVEL
 
 
-VERSION = 1
+VERSION = 2
+ENDPOINT_MAGIC = f"APE{VERSION}".encode("ascii")
+CATALOG_MAGIC = f"APC{VERSION}".encode("ascii")
 MAX_ROWS = 4096
 MAX_ACTIVE = 3500  # Models that the plugin shows at once.
 MAX_BYTES = 512 << 10
@@ -20,7 +22,7 @@ ACTIVE, PENDING, FAILED, WAITING, WARMING = (1, 2, 3, 4, 5)
 # Fixed-size datagrams. No filenames, user configuration or JSON on the flight loop.
 ENDPOINT = struct.Struct("<4s16sHI")
 HEADER = struct.Struct("<4s16sQIIII")
-ROW = struct.Struct("<Q16sddfIIII")
+ROW = struct.Struct("<Q16sddfIIII2f")
 STATE = struct.Struct("<Q16sI")
 VIEW = struct.Struct("<4s16sQII4d6f2d4f8IQQQ12I")
 # An airport visit survives scenery and camera epochs. Only a new aircraft
@@ -49,6 +51,9 @@ class Row:
     texture: int
     geometry: int  # Bytes on the graphics card, see drawn(). The text file is twice as large.
     triangles: int
+    # Lowest and highest point over the origin in metres. The plugin needs them for shadows. Both 0 when unknown.
+    low: float = field(default=0., compare=False)
+    high: float = field(default=0., compare=False)
     town_faces: int = field(default=0, compare=False)  # Scheduling hint in the manifest only.
     quarters: int = field(default=15, compare=False)  # Those with geometry, one bit each. In the manifest only.
     MOST: ClassVar = 4 << 20, 48 << 20, 240_000  # Texture and geometry in bytes, triangles
@@ -65,11 +70,11 @@ class Row:
         depth = tag >> 8
         if (tag >= 256 and (depth > FINE_LEVEL-16 or tag & 255 >= 1 << 2*depth) or 16-TOP_LEVEL < tag < 256 or len(self.asset) != 16 or not any(self.asset)
                 or not valid_position(self.lat, self.lon, self.altitude)
-                or not self._sharp(tag, depth)
+                or not self._sharp(tag, depth) or not -20000. < self.low <= self.high < 20000.
                 or not all(0 < n <= most for n, most in zip((self.texture, self.geometry, self.triangles), self.MOST))):
             raise ValueError("Bad catalog row")
         return ROW.pack(self.key, self.asset, self.lat, self.lon, self.altitude, self.level,
-                        self.texture, self.geometry, self.triangles)
+                        self.texture, self.geometry, self.triangles, self.low, self.high)
 
 
 @dataclass(slots=True, frozen=True)
@@ -190,7 +195,7 @@ def catalog(token, seq, epoch, mode, rows):
             or len({row.key for row in rows}) != len(rows)):
         raise ValueError("Invalid catalog")
     payload = b"".join(row.pack() for row in rows)
-    return HEADER.pack(b"APC1", token, seq, epoch, mode, len(rows), zlib.crc32(payload)) + payload
+    return HEADER.pack(CATALOG_MAGIC, token, seq, epoch, mode, len(rows), zlib.crc32(payload)) + payload
 
 
 @dataclass(slots=True)

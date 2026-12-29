@@ -95,17 +95,35 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1],"footprint")) {
         FrontBox box;
-        CHECK(front_cell(&box,16,19.43));
+        CHECK(front_cell(&box,16,19.43,0.,0.));
         CHECK(box.extent[0]>=297. && box.extent[2]>=315.);
         CHECK(box.center[1]-box.extent[1]<=-400 && box.center[1]+box.extent[1]>=1200);
-        CHECK(front_cell(&box,14,0.) && box.extent[2]>=1240.);
-        CHECK(front_cell(&box,17,51.) && box.extent[0]>=191.);
-        CHECK(front_cell(&box,18,19.) && box.extent[2]>=77.);
-        CHECK(front_cell(&box,20,44.) && box.extent[2]>=20.);
-        CHECK(!front_cell(&box,13,0.) && !front_cell(&box,21,0.));
-        CHECK(!front_cell(&box,16,NAN) && !front_cell(&box,16,90.));
-        CHECK(!front_cell(&box,16,44.9999));
-        CHECK(!front_cell(&box,15,-67.5));
+        CHECK(front_cell(&box,14,0.,0.,0.) && box.extent[2]>=1240.);
+        CHECK(front_cell(&box,17,51.,0.,0.) && box.extent[0]>=191.);
+        CHECK(front_cell(&box,18,19.,0.,0.) && box.extent[2]>=77.);
+        CHECK(front_cell(&box,20,44.,0.,0.) && box.extent[2]>=20.);
+        CHECK(!front_cell(&box,13,0.,0.,0.) && !front_cell(&box,21,0.,0.,0.));
+        CHECK(!front_cell(&box,16,NAN,0.,0.) && !front_cell(&box,16,90.,0.,0.));
+        CHECK(!front_cell(&box,16,44.9999,0.,0.));
+        CHECK(!front_cell(&box,15,-67.5,0.,0.));
+        /* A house behind the pilot at low sun. Its shadow ends long before
+           the picture, but only its real height can tell. */
+        FrontShadow sun;
+        FrontBox house;
+        CHECK(front_view(&view,0.,300.,0.,0.,-10.,0.,80.,1.,2560,1421,8.));
+        CHECK(front_sun(&sun,&view,180.,8.));
+        front_ground(&sun,-100.);
+        CHECK(front_cell(&box,18,19.,0.,0.));
+        house=front_place(&box,0.,0.,4000.,0.,0.,0.);
+        CHECK(front_casts(&sun,&view,&house));
+        CHECK(front_cell(&box,18,19.,-2.,12.));
+        CHECK(box.center[1]-box.extent[1]<=-2. && box.center[1]+box.extent[1]>=12.);
+        house=front_place(&box,0.,0.,4000.,0.,0.,0.);
+        CHECK(!front_casts(&sun,&view,&house));
+        /* A mountain at the same place does reach it. */
+        CHECK(front_cell(&box,18,19.,-2.,900.));
+        house=front_place(&box,0.,0.,4000.,0.,0.,0.);
+        CHECK(front_casts(&sun,&view,&house));
         return 0;
     }
     if (!strcmp(argv[1],"vertices")) {

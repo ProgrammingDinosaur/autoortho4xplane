@@ -51,6 +51,7 @@ def above(key):
     return result
 
 
+@lru_cache(maxsize=4096)
 def below(key):
     """Catalog keys of the four quarters of an ordinary or split cell."""
     tag, place = key >> 32, key & 0xffffffff

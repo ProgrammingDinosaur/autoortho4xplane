@@ -36,7 +36,7 @@ def test_plugin_gives_only_one_early_window_isolated_from_late_or_foreign_worker
     assert buildings.phase(token, tmp_path) == buildings.OFF
     with Host(tmp_path, menu=True) as host:
         endpoint = host.base/"endpoint.bin"
-        wire.atomic(endpoint, wire.ENDPOINT.pack(b"APE1", token, 27000, os.getpid()))
+        wire.atomic(endpoint, wire.ENDPOINT.pack(wire.ENDPOINT_MAGIC, token, 27000, os.getpid()))
         wait_for(tmp_path, token, buildings.STARTING)
         assert buildings.phase(os.urandom(16), tmp_path) == buildings.OFF
         host.plugin.XPluginReceiveMessage(0, 102, None)
@@ -46,7 +46,7 @@ def test_plugin_gives_only_one_early_window_isolated_from_late_or_foreign_worker
         assert host.plugin.XPluginEnable()
         wait_for(tmp_path, token, buildings.LOCKED)
         other = os.urandom(16)
-        wire.atomic(endpoint, wire.ENDPOINT.pack(b"APE1", other, 27000, os.getpid()))
+        wire.atomic(endpoint, wire.ENDPOINT.pack(wire.ENDPOINT_MAGIC, other, 27000, os.getpid()))
         wait_for(tmp_path, other, buildings.LOCKED)
         assert buildings.phase(token, tmp_path) == buildings.OFF
     assert buildings.phase(other, tmp_path) == buildings.OFF
@@ -555,7 +555,7 @@ def test_async_scenery_load_permanently_locks_the_layer(tmp_path, initial):
     from tools.photogrammetry.host import Host
     token = os.urandom(16)
     with Host(tmp_path, menu=True, scenery_loading=initial) as host:
-        wire.atomic(host.base/"endpoint.bin", wire.ENDPOINT.pack(b"APE1", token, 27000, os.getpid()))
+        wire.atomic(host.base/"endpoint.bin", wire.ENDPOINT.pack(wire.ENDPOINT_MAGIC, token, 27000, os.getpid()))
         if not initial:
             wait_for(tmp_path, token, buildings.STARTING)
             host.plugin.XPluginReceiveMessage(77, 104, None)  # Foreign message.

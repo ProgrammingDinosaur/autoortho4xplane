@@ -88,6 +88,9 @@ def _launcher(pid, expected):
     raise ValueError("Unknown worker process")
 
 
+PAUSE_S = 4.  # Long enough to finish a few models in between.
+
+
 class Capacity:
     """Slow process-level checks. Reservations cover the next converter peak."""
     def __init__(self):
@@ -99,6 +102,7 @@ class Capacity:
         self.exhausted = False
         self.threads = 1
         self.ram_limit = 0
+        self.full_since = None  # Since when the processor is full.
 
     def measure(self, now, handles, broker, child, limits, worker_pid=None, senders=(), helpers=()):
         worker_pid = worker_pid or child.pid
@@ -169,6 +173,11 @@ class Capacity:
 
     def guard(self, now, reasons, converting=False):
         required = (128 if converting else 384)*MiB
+        full = self.cpu >= 90 or self.used_cores > max(.5, self.threads-.9)
+        if not full:
+            self.full_since = None
+        elif self.full_since is None:
+            self.full_since = now
         if not self.last or now-self.last > 2.5:
             for r in reasons.values():
                 r.add("monitor unavailable")
@@ -176,8 +185,14 @@ class Capacity:
               or (self.ram_limit and self.rss+required > self.ram_limit)):
             for r in reasons.values():
                 r.add("memory reserve")
-        elif self.cpu >= 90 or self.used_cores > max(.5, self.threads-.9):
-            reasons["cpu"].add("CPU reserve")
+        elif full:
+            # When the processor stays full without 3D scenery and without
+            # much work on imagery, another program fills it. Waiting would not
+            # help, so go on half of the time, at the low priority of our
+            # programs. Else the ground below stays coarse for as long as it runs.
+            waited = now-self.full_since
+            if waited < PAUSE_S or waited % (2*PAUSE_S) < PAUSE_S or self.used_cores > .5*self.threads:
+                reasons["cpu"].add("CPU reserve")
 
 
 class Supervisor:

@@ -64,6 +64,23 @@ def test_day_mips_match_box_rounding_and_share_the_opaque_top_level(monkeypatch)
     assert len(seen) == 10
 
 
+def test_day_mips_reuse_packed_pixels_without_changing_any_level(monkeypatch):
+    from autoortho.photogrammetry import bc1, native
+    if not hasattr(native.engine(), "ao_mesh_half_v1") or bc1._encoder() is None:
+        pytest.skip("Build the mesh helper and BC1 encoder")
+    # Nonopaque padding in an RGB image must never leak into the lighting pass.
+    image = Image.new("RGB", (256, 256), (15, 31, 254, 0))
+    pixels = np.random.default_rng(5).bytes(245*253*3)
+    image.paste(Image.frombytes("RGB", (245, 253), pixels), (3, 1))
+    with monkeypatch.context() as m:
+        m.setattr(native, "engine", lambda: None)
+        expected = bc1.dds_bc1(image)
+    shared = []
+    monkeypatch.setattr(Image.Image, "reduce", lambda *a: pytest.fail("Rebuilt a packed mip"))
+    assert bc1.dds_bc1(image, rgba_out=shared) == expected
+    assert shared == [image.convert("RGBA").tobytes()]
+
+
 def test_cropped_materials_keep_their_coordinates_and_native_detail():
     # Two quarter-width charts fit at native resolution. A square grid
     # would have shrunk each full source to 240 px before sampling.

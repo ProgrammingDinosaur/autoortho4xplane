@@ -634,7 +634,7 @@ def outward(view, options, zone, retained=(), room=math.inf, still=False, previo
             ordinary |= np.isin(blocks, blocks[ahead], kind="sort")
         order = order[ordinary[order]]
     columns = (keys, detail, texture, d, score, remaining, share, seen, zoom, metres)
-    return tuple(Pick(Cell(key >> 16, key & 65535), key, 18 if high else 16, size, gap, rank, seconds,
+    return tuple(Pick(Cell.of(key), key, 18 if high else 16, size, gap, rank, seconds,
                       part, False, view_, lens, count)
                  for key, high, size, gap, rank, seconds, part, view_, lens, count
                  in zip(*(column[order].tolist() for column in columns))), whole

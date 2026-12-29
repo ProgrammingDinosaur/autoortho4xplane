@@ -190,7 +190,7 @@ class Session:
 
     def _announce(self):
         wire.atomic(self.store.root / "endpoint.bin",
-                    wire.ENDPOINT.pack(b"APE1", self.token, self.sock.getsockname()[1], os.getpid()))
+                    wire.ENDPOINT.pack(wire.ENDPOINT_MAGIC, self.token, self.sock.getsockname()[1], os.getpid()))
 
     @property
     def cleared(self):
@@ -1727,6 +1727,7 @@ class Session:
                            and (h.advanced or h.next_try <= now+.75)
                            for h in self.demand.detail_history.values())
             self.rank_after = now + (.25 if waiting_for_network else .15 if settling else .75)
+        grants = None
         for pick, level in choices:
             key = pick.key
             cached = self.cache.get((key, level))
@@ -1747,9 +1748,17 @@ class Session:
                     continue
                 cache_only |= not (self.demand.zone and (bare or self.demand.covered(key)))
             candidate = not cached and (key, level) in available
-            if candidate and self.persistent and len(self.restoring) >= (4 if level >= 18 else 3):
-                # Keep one grant for detail and let a real miss run in parallel.
-                continue
+            if candidate and self.persistent:
+                # Whole models can queue before the first restore starts.
+                # Count those promises too, or a full reader falls through
+                # to downloading a model we already have.
+                if grants is None:
+                    grants = len(self.restoring) + sum(j.persistent_hint or j.restoring
+                                                       for j in self.sides.values())
+                    if self.job and (self.job.persistent_hint or self.job.restoring):
+                        grants += 1
+                if grants >= (4 if level >= 18 else 3):
+                    continue  # Keep one grant for detail and let real misses through.
             if not cached and not candidate and cache_only:
                 if not (staging and level <= 16 and pick.share >= .04 and key not in self.terrain):
                     continue
@@ -1901,6 +1910,8 @@ class Session:
                     self.gate.cancel(self.builder.preparation.cancel)
                 self.builder.wanted = tuple(c for c in self.builder.wanted if c != job.pick.cell)
                 self.builder.jobs.put_nowait(job)
+                if candidate and self.persistent:
+                    grants += 1
                 if self.start and not self.first_job:
                     self.first_job = max(.001, now-self.start)
                 if self._room():

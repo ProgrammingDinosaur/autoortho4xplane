@@ -583,6 +583,31 @@ def test_capacity_unknown_and_reservations_block_new_work():
     assert all("memory reserve" in r for r in reasons(100, True).values())
 
 
+def test_another_busy_program_slows_3d_scenery_but_does_not_stop_it():
+    """A full processor once stopped all building for 80 seconds over New York."""
+    from autoortho.photogrammetry.options import MiB
+    from autoortho.photogrammetry.supervisor import Capacity, PAUSE_S
+    cap = Capacity()
+    cap.system_free, cap.threads = 8192*MiB, 16
+
+    def free(start, seconds):
+        count = 0
+        for i in range(int(4*seconds)):
+            blocks = {k: set() for k in ("network", "cpu", "disk")}
+            cap.last = start+i/4
+            cap.guard(cap.last, blocks)
+            count += not blocks["cpu"]
+        return count/(4*seconds)
+
+    cap.cpu, cap.used_cores = 100., 1.
+    assert free(100., PAUSE_S) == 0  # First see whether a pause helps.
+    assert free(100+PAUSE_S, 60) == pytest.approx(.5, abs=.05)
+    cap.cpu = 50.
+    assert free(200., 5) == 1
+    cap.cpu, cap.used_cores = 100., 12.  # Imagery needs it, and that ends.
+    assert free(300., 60) == 0
+
+
 def test_process_gauges_must_come_from_the_expected_launcher():
     from autoortho.photogrammetry.supervisor import _launcher
     assert _launcher(os.getpid(), {os.getpid()}) == (os.getpid(), None)

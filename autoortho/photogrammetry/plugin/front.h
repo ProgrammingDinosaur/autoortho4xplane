@@ -77,9 +77,11 @@ typedef struct { double center[3], extent[3]; } FrontBox;
 typedef struct { double eye[3], plane[4][3]; } FrontView;
 
 /* Same angular footprint as geo.Cell. Each degree is at most 111,700 m
-   before longitude scaling. Allow for overlap at edges, tall buildings
-   and slope. A cell across a change of longitude scale stays visible. */
-static inline int front_cell(FrontBox *b, unsigned level, double lat) {
+   before longitude scaling. Allow for overlap at edges. Without the heights
+   of a model allow for tall buildings and slope too, which gives every house
+   a shadow of several kilometres at low sun. A cell across a change of
+   longitude scale stays visible. */
+static inline int front_cell(FrontBox *b, unsigned level, double lat, double low, double high) {
     if (level<14 || level>20 || !(fabs(lat)<89.)) return 0;
     double half=ldexp(45.,2-(int)level);
     double scale=1.;
@@ -91,6 +93,10 @@ static inline int front_cell(FrontBox *b, unsigned level, double lat) {
     double extent=half*111700.*1.05;
     double dx=extent*scale*cos(fmax(0.,fabs(lat)-half)*.017453292519943295);
     *b=(FrontBox){{0.,400.,0.},{dx+15.,800.+extent,extent+15.}};
+    if (high>low) {
+        b->center[1]=(low+high)*.5;
+        b->extent[1]=(high-low)*.5+15.;
+    }
     return 1;
 }
 

@@ -535,6 +535,8 @@ class Store:
             raise ValueError("Unexpected night texture size")
         fields = dict(key=key, lat=cell.lat, lon=cell.lon, altitude=result.altitude, level=level,
                       texture=len(result.dds)+len(lit), geometry=len(result.obj), triangles=result.triangles)
+        if getattr(result, "high", 0.) > getattr(result, "low", 0.):
+            fields["low"], fields["high"] = result.low, result.high
         if getattr(result, "town_faces", 0):
             fields["town_faces"] = result.town_faces
         if getattr(result, "occupied", 15) != 15:

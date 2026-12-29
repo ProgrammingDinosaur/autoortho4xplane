@@ -180,6 +180,30 @@ API int ao_mesh_decode_v1(const uint8_t *planes, int n, const uint8_t *strip, in
     return found;
 }
 
+/* Rounded-up mean of each byte independently. Mask the low bits before
+ * shifting so no colour channel borrows from another. */
+static uint32_t average(uint32_t a, uint32_t b)
+{
+    return (a | b) - (((a ^ b) & 0xfefefefeu) >> 1);
+}
+
+/* Pillow BOX rounds first horizontally, then vertically. Read two
+ * packed RGBA rows at once instead of building the intermediate image. */
+API void ao_mesh_half_v1(const uint8_t *src, int side, uint8_t *dst)
+{
+    for (int y = 0; y < side; y += 2) {
+        const uint8_t *row = src + 4*y*side;
+        for (int x = 0; x < side; x += 2) {
+            uint32_t a[2], b[2];
+            memcpy(a, row + 4*x, sizeof(a));
+            memcpy(b, row + 4*(x+side), sizeof(b));
+            const uint32_t pixel = average(average(a[0], a[1]), average(b[0], b[1]));
+            memcpy(dst, &pixel, sizeof(pixel));
+            dst += 4;
+        }
+    }
+}
+
 /* Match NumPy's unique(..., return_inverse=True) on 12-byte positions.
  * Stable byte passes from right to left preserve the exact order of the
  * records, including negative coordinates. Both buffers have n entries.

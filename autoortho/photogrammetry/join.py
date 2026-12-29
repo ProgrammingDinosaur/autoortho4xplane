@@ -28,6 +28,8 @@ class Joined:
     lit: bytes
     altitude: float
     triangles: int
+    low: float = 0.
+    high: float = 0.
 
 
 def frame(lat, lon, height):
@@ -165,7 +167,7 @@ def join(area, models, *, pool=None):
     altitude = round(sum(model.altitude for _, model in models)/len(models), 3)
     home, axes = frame(area.lat, area.lon, altitude)
     lib = native.engine()
-    parts, total, indices = [], 0, 0
+    parts, total, indices, heights = [], 0, 0, []
     for (cell, model), (x, y), day in zip(models, corners, days):
         head = _HEADER.match(model.obj)
         if not head:
@@ -179,6 +181,12 @@ def join(area, models, *, pool=None):
         place = np.array([day/width, day/height, x/width, 1-(y+day)/height])
         move = np.column_stack((axes @ own.T, axes @ (at-home)))
         parts.append((lib, model.obj, head, move, place, total))
+        # Heights of the corners of its box, tilted like the model.
+        heights.append((model.low, model.high) if model.high > model.low else None)
+        if heights[-1]:
+            east, south = .75*cell.width*111700.*math.cos(math.radians(cell.lat)), .75*cell.height*111700.
+            lean = abs(move[1, 0])*east + abs(move[1, 2])*south
+            heights[-1] = (move[1, 1]*model.low+move[1, 3]-lean, move[1, 1]*model.high+move[1, 3]+lean)
         total += int(head[1])
     if pool is not None and lib is not None and total >= 1000:
         # The native transforms release the GIL. Reuse the source readers.
@@ -200,7 +208,9 @@ def join(area, models, *, pool=None):
     head = (b"I\n800\nOBJ\n\nTEXTURE texture.dds\n"+(LIT_DIRECTIVE if lit else b"")
             + b"POINT_COUNTS %d 0 0 %d\n" % (total, len(order)))
     return Joined(b"".join((head, *points, _indices(lib, order), b"TRIS 0 %d\n" % len(order))),
-                  dds, lit, altitude, len(order)//3)
+                  dds, lit, altitude, len(order)//3,
+                  *((math.floor(10*min(h[0] for h in heights))/10, math.ceil(10*max(h[1] for h in heights))/10)
+                    if all(heights) else ()))
 
 
 def _indices(lib, order):

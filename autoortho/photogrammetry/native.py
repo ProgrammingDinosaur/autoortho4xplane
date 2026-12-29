@@ -28,6 +28,9 @@ def engine():
         lib.ao_mesh_decode_v1.argtypes = [ptr, num, ptr, num, ptr, num, ptr, ptr, ptr, ptr, num, num,
                                           ptr, ptr, ptr, ptr, ptr]
         lib.ao_mesh_decode_v1.restype = num
+        if hasattr(lib, "ao_mesh_half_v1"):
+            lib.ao_mesh_half_v1.argtypes = [ptr, num, ptr]
+            lib.ao_mesh_half_v1.restype = None
         if hasattr(lib, "ao_mesh_positions_v1"):
             lib.ao_mesh_positions_v1.argtypes = [ptr, num, ptr, ptr]
             lib.ao_mesh_positions_v1.restype = None

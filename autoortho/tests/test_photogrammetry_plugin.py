@@ -40,7 +40,7 @@ class Peer:
         self.token = os.urandom(16)
         self.seq = 0
         wire.atomic(self.host.base / "endpoint.bin",
-                    wire.ENDPOINT.pack(b"APE1", self.token, self.sock.getsockname()[1], os.getpid()))
+                    wire.ENDPOINT.pack(wire.ENDPOINT_MAGIC, self.token, self.sock.getsockname()[1], os.getpid()))
 
     def tick(self):
         self.host.step()
@@ -141,6 +141,28 @@ def test_start_signal_follows_the_endpoint_without_flight_callbacks(tmp_path):
     assert not second.exists()
 
 
+def test_plugin_ignores_old_endpoint_and_catalog(tmp_path):
+    from autoortho.photogrammetry import buildings
+
+    with Host(tmp_path/"versions") as h:
+        old = os.urandom(16)
+        wire.atomic(h.base/"endpoint.bin", wire.ENDPOINT.pack(b"APE1", old, 27000, os.getpid()))
+        time.sleep(1.25)  # The I/O thread checks the endpoint once per second.
+        assert buildings.phase(old, h.root) == buildings.OFF
+        peer = Peer(h)
+        try:
+            peer.until(lambda: peer.last)
+            peer.seq = 1
+            data = wire.catalog(peer.token, 1, peer.last.epoch, wire.HOLD, ())
+            wire.atomic(h.base/"catalog.bin", b"APC1"+data[4:])
+            peer.wait(1.)
+            assert not peer.last.applied
+            peer.publish([], wire.HOLD)
+            peer.until(lambda: peer.last.applied == 2)
+        finally:
+            peer.sock.close()
+
+
 def test_plugin_reload_keeps_view_numbers_increasing_on_a_reused_port(tmp_path):
     views = []
     for i in range(2):
@@ -156,6 +178,93 @@ def test_plugin_reload_keeps_view_numbers_increasing_on_a_reused_port(tmp_path):
     # The same loopback address has to clear both worker checks.
     assert views[1].epoch != views[0].epoch
     assert views[1].seq > views[0].seq
+
+
+def test_low_sun_over_a_bare_valley(tmp_path):
+    import ctypes as ct
+
+    with Host(tmp_path/"ridge", auto_shift=True) as h:
+        p = Peer(h)
+        lat, lon = 19.43, -99.08
+        frames = 13*13
+
+        def camera(alt=2540, flags=0):
+            h.camera(lat, lon, alt-15, heading=0, flags=flags)
+
+        def terrain(height, valley=None):
+            dem = [height]*225
+            if valley is not None:
+                dem[6*15+7] = valley  # One low sample 3 km north of the camera.
+            h.stub.fake_dem.argtypes = [ct.c_double]*4+[ct.POINTER(ct.c_float)]
+            h.stub.fake_dem(lat, lon, 42000/111195, 42000/84000, (ct.c_float*225)(*dem))
+
+        try:
+            camera()
+            terrain(2240)
+            h.stub.fake_sun(180, 5)
+            p.until(lambda: p.last and p.last.moving)
+            # The nearest roof shades the bare valley ahead of the camera.
+            # Seven identical houses farther south cannot reach the view.
+            rows = [replace(row(i, 1), lat=lat-d/111195, lon=lon, altitude=2470, low=-2, high=12)
+                    for i, d in enumerate((2000, 5000, 6000, 7000, 8000, 9000, 10000, 11000), 1)]
+            p.publish(rows)
+            for _ in rows:
+                p.until(lambda: h.stats["pending"])
+                h.finish()
+            p.wait(.55)
+            h.stub.fake_view_flags(0)
+            h.stub.fake_protect(frames-1)
+            assert h.stats["shown"] == len(rows)
+            assert h.stub.fake_protect(1) == 1
+            assert h.stats["shown"] == 1
+            assert h.stub.fake_held(1) == 0
+            for angle in (10, 15):
+                h.stub.fake_sun(180, angle)
+                assert h.stub.fake_protect(1) == 1
+                assert h.stats["shown"] < len(rows)/2
+            h.stub.fake_sun(180, 5)
+            camera(flags=8)  # A single failed probe invalidates the pass.
+            assert h.stub.fake_protect(1) == 1
+            assert h.stats["shown"] == len(rows)
+            camera()
+            assert h.stub.fake_protect(frames-1) == frames-1
+            assert h.stats["shown"] == len(rows)
+            assert h.stub.fake_protect(1) == 1 and h.stats["shown"] == 1
+
+            camera(2750)
+            p.tick()
+            assert h.stats["shown"] == len(rows)
+            p.wait(.35)
+            assert h.stats["shown"] == len(rows)
+            h.stub.fake_protect(frames)
+            assert h.stats["shown"] == 1
+            h.stub.fake_axes((ct.c_double*9)(1, 0, 0, 0, 1, 0, 0, 0, 1))
+            p.tick()
+            assert h.stats["shown"] == len(rows)
+            h.stub.fake_protect(frames)
+            assert h.stats["shown"] == 1
+            terrain(2470)
+            h.stub.fake_protect(2*frames)
+            assert h.stats["shown"] == 0
+            terrain(2470, valley=2240)
+            h.stub.fake_protect(frames)
+            assert h.stats["shown"] == 1
+
+            # Include the full callback with a simulated 5 us terrain query.
+            samples = []
+            h.stub.fake_probe_cost(ct.c_double(5.))
+            try:
+                for _ in range(10000):
+                    start = time.perf_counter_ns()
+                    calls = h.stub.fake_protect(1)
+                    samples.append(time.perf_counter_ns()-start)
+                    assert calls == 1
+            finally:
+                h.stub.fake_probe_cost(ct.c_double(0.))
+            print("Shadow callback, 10000 frames and probes, mean/p99 us",
+                  sum(samples)/len(samples)/1000, quantiles(samples, n=100)[98]/1000)
+        finally:
+            p.sock.close()
 
 
 def test_protect_the_view_without_retiring_objects(tmp_path):

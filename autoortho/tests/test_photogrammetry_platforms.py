@@ -113,6 +113,44 @@ def test_running_simulator_blocks_changes(tmp_path, monkeypatch, name):
     assert not list((root/"Resources/plugins").iterdir())
 
 
+def test_catalog_endpoint_and_installer_advance_together(tmp_path, monkeypatch):
+    from autoortho.photogrammetry import protocol, supervisor
+
+    root = tmp_path/"sim"
+    (root/"Resources/plugins").mkdir(parents=True)
+    executable = root/install.EXECUTABLE
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    executable.touch()
+    source = tmp_path/"plugin.xpl"
+    monkeypatch.setenv("AO_PHOTO_PLUGIN", str(source))
+    monkeypatch.setattr(install, "_running", lambda: False)
+    source.write_bytes(_image(sys.platform))
+    with monkeypatch.context() as old:
+        old.setattr(install, "VERSION", 1)
+        install.change(root)
+    assert install.status(root) == "update"  # Same hash, incompatible marker.
+    assert protocol.VERSION == install.VERSION == 2
+    assert protocol.ENDPOINT_MAGIC == b"APE2"
+    assert protocol.catalog(bytes(16), 1, 1, protocol.HOLD, ())[:4] == b"APC2"
+
+    cfg = SimpleNamespace(paths=SimpleNamespace(xplane_path=str(root)),
+                          photogrammetry=supervisor.Options(enabled=True))
+    mount = SimpleNamespace(cfg=cfg, mount_workers=())
+
+    def refused():
+        assert supervisor.prepare(mount) is None
+        assert supervisor.status()["message"] == "Install or update the X-Plane plugin in Settings."
+
+    refused()
+    source.write_bytes(_image(sys.platform)+b"new")
+    install.change(root)
+    assert (root/"Resources/plugins"/install.NAME/install.LIB).read_bytes() == source.read_bytes()
+    assert install.status(root) == "ready"
+    with monkeypatch.context() as old:
+        old.setattr(install, "VERSION", 1)
+        refused()
+
+
 def test_native_install_rejects_wrong_plugin_and_modified_contents(tmp_path, monkeypatch):
     root = tmp_path/"Sim ü"
     plugins = root/"Resources/plugins"
@@ -200,7 +238,7 @@ def test_installed_plugin_and_reader_agree_on_startup(tmp_path, monkeypatch):
             time.sleep(.01)
 
     with Host(root, menu=True) as host:
-        protocol.atomic(host.base/"endpoint.bin", protocol.ENDPOINT.pack(b"APE1", token, 27000, os.getpid()))
+        protocol.atomic(host.base/"endpoint.bin", protocol.ENDPOINT.pack(protocol.ENDPOINT_MAGIC, token, 27000, os.getpid()))
         expect(buildings.STARTING)
         host.plugin.XPluginReceiveMessage(0, 102, None)
         expect(buildings.LOCKED)

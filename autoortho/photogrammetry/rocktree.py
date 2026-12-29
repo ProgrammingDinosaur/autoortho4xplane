@@ -1820,10 +1820,14 @@ class Source:
                     continue  # Only a real job can request this model again.
             if other == cell or other in plans or other in self.shelved:
                 continue
-            if self.persistent and self.persistent.hold(other, level):
+            saved = self.persistent and self.persistent.hold(other, level)
+            if saved and (other, level) not in self.queued:
                 continue
             try:
-                add(other, self._outline(other, level))
+                # Queued restores need the live index but never the mesh.
+                keys = self._outline(other, level)
+                if not saved:
+                    add(other, keys)
             except NoPage as absent:
                 self._ask_pages(absent.pages[:width-len(need)], need, pages)
             except (Unavailable, ValueError):
@@ -1844,7 +1848,7 @@ class Source:
             if pages and flight.extend(tuple(pages), first=first):
                 self.pages.update(pages)
             if rush:
-                flight.extend(rush, early, first=first)
+                flight.extend(rush, early, first=first, after=self.pages)
             if rest:
                 rested = set(rest)
                 flight.extend(rest, {c: own for c, keys in plans.items()

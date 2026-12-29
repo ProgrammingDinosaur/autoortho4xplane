@@ -75,11 +75,17 @@ def _header(size, height=0):
     return result, levels
 
 
+def _address(data):
+    if isinstance(data, bytearray):
+        return ctypes.addressof(ctypes.c_ubyte.from_buffer(data))
+    return data
+
+
 def _compress(encode, address, side, result, offset, expected):
     # Both paths only pass full 32-pixel groups to ISPC.
     if side < 32 or side % 32 or expected != side*side//2:
         raise ValueError("Invalid atlas stride")
-    src = _Surface(address, side, side, 4*side)
+    src = _Surface(_address(address), side, side, 4*side)
     dst = (ctypes.c_ubyte * expected).from_buffer(result, offset)
     encode(ctypes.byref(src), dst)
 
@@ -91,23 +97,32 @@ def dds_bc1(image, *, rgba_out=None):
         raise ValueError("Expected square power-of-two atlas")
     result, levels = _header(size)
     encode = _encoder() if image.mode == "RGB" and size >= 32 else None
+    half = raw = None
+    if encode is not None:
+        from . import native
+        half = getattr(native.engine(), "ao_mesh_half_v1", None)
     offset = 128
-    for expected in levels:
-        n = image.width
-        rgba = image.convert("RGBA")
+    for i, expected in enumerate(levels):
+        n = size >> i
         if encode is not None and n >= 32:
-            raw = rgba.tobytes()
+            if raw is None:
+                raw = image.convert("RGBA").tobytes()
             if len(raw) != 4*n*n:
                 raise ValueError("Invalid atlas stride")
             _compress(encode, raw, n, result, offset, expected)
             if n == size and rgba_out is not None:
                 rgba_out.append(raw)
-            del raw
         else:
+            rgba = Image.frombytes("RGBA", (n, n), raw) if half else image.convert("RGBA")
             result[offset:offset+expected] = _portable(rgba, expected)
-        del rgba
         offset += expected
-        if n >= 32 and image.mode == "RGB":
+        if half and n > 1:
+            # The top level is shared with night lighting. Never overwrite it.
+            smaller = bytearray(n*n)
+            half(_address(raw), n, _address(smaller))
+            raw = smaller
+        elif n >= 32 and image.mode == "RGB":
+            raw = None
             # BOX rounds each axis independently. Preserve that order while
             # using Pillow's integer half-scale kernels for the large mips.
             image = image.reduce((2, 1)).reduce((1, 2))

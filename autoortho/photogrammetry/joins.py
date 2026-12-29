@@ -13,6 +13,7 @@ time than reading one from a disk.
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import logging
 import os
 import threading
@@ -57,6 +58,24 @@ class Area:
     made: int = -1      # Joins.version when these were chosen.
     late: float = 0.    # When what it shows stopped to be what is wanted.
     pending: bool = True  # New groups are not planned yet, or not ready.
+
+
+@lru_cache(maxsize=1024)
+def _families(keys):
+    """Possible joins in catalog order. Only their footprints survive a change of models."""
+    inside = {}
+    for key in keys:
+        for area in above(key):
+            inside.setdefault(area, []).append(key)
+    most = {}
+    for area, members in inside.items():
+        for home in above(area)[:1]:
+            most[home] = max(most.get(home, 0), len(members))
+    leaves = tuple(key for key in keys if key not in inside)
+    # Skip groups all in one quarter. The next neighbour would only break them up.
+    groups = tuple((area, tuple(inside[area])) for area in sorted(inside, key=lambda k: Cell.of(k).level)
+                   if len(inside[area]) != most.get(area))
+    return leaves, groups
 
 
 class Joins:
@@ -415,20 +434,11 @@ class Joins:
 
     def _groups(self, top, rows, settled):
         """The largest areas in which all models can be one and are not yet."""
-        inside = {}
-        for key in rows:
-            for area in above(key):
-                inside.setdefault(area, []).append(key)
-        fine = {key for key in rows if key not in inside and settled(key, rows[key])}
+        leaves, groups = _families(tuple(rows))
+        fine = {key for key in leaves if settled(key, rows[key])}
         have = {frozenset(w.parts.items()) for w in self.made.get(top, ())}
-        used, most = set(), {}
-        for area, keys in inside.items():
-            for home in above(area)[:1]:
-                most[home] = max(most.get(home, 0), len(keys))
-        for area in sorted(inside, key=lambda key: Cell.of(key).level):
-            keys = inside[area]
-            if len(keys) == most.get(area):
-                continue  # All in one quarter. The next neighbour would only break it up.
+        used = set()
+        for area, keys in groups:
             if len(keys) < 2 or area in rows or used.intersection(keys) or not fine.issuperset(keys):
                 continue
             items = frozenset((key, rows[key].asset) for key in keys)
@@ -496,7 +506,8 @@ class Joins:
         if (_digest(obj) != rec.obj_hash or _digest(dds) != rec.dds_hash
                 or rec.lit_hash and _digest(lit) != rec.lit_hash):
             raise ValueError("Join source checksum mismatch")
-        return SimpleNamespace(obj=obj, dds=dds, lit=lit, altitude=row.altitude, triangles=row.triangles)
+        return SimpleNamespace(obj=obj, dds=dds, lit=lit, altitude=row.altitude, triangles=row.triangles,
+                               low=row.low, high=row.high)
 
     def _run(self):
         # Overlap reads and SHA-256 on independent parts. Keep the planner's order.

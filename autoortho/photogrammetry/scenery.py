@@ -174,6 +174,8 @@ class Asset:
     lighting_state: str = field(default="unknown", compare=False)
     occupied: int = 15  # One bit for each quarter in octree order.
     town_faces: int = 0  # Source triangles when filtering has left a town sparse.
+    low: float = 0.  # Height of the vertices over the origin, rounded outwards.
+    high: float = 0.
 
 
 def _occupied(parts):
@@ -415,6 +417,16 @@ def _check_lift(xyz, faces, motion, keep):
                      (np.sum(after*after, axis=1) <= MAX_AREA_GROWTH**2*np.sum(before*before, axis=1)))
 
 
+def _compact(faces, vertices):
+    """Number referenced vertices in source order without sorting every corner."""
+    used = np.zeros(vertices, bool)
+    used[faces] = True
+    indices = np.flatnonzero(used)
+    remap = np.empty(vertices, np.intp)
+    remap[indices] = np.arange(len(indices))
+    return indices, remap[faces]
+
+
 def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skipped=None, profile=None):
     # An incomplete quarter can inherit one octant of its parent. The mask
     # removes faces, not their vertices. Only fit and check the part in use.
@@ -422,8 +434,8 @@ def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skip
         pieces = list(pieces)
         for i, p in enumerate(pieces):
             if 0 < p.level < cell.level:
-                used, remap = np.unique(p.faces.ravel(), return_inverse=True)
-                pieces[i] = replace(p, xyz=p.xyz[used], uv=p.uv[used], faces=remap.reshape(-1, 3))
+                used, remap = _compact(p.faces, len(p.xyz))
+                pieces[i] = replace(p, xyz=p.xyz[used], uv=p.uv[used], faces=remap)
     origin = terrain.centre
     vertices = np.concatenate([p.xyz for p in pieces])
     ground, wet = terrain.sample(vertices[:, (0, 2)], cell)
@@ -579,9 +591,9 @@ def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skip
             if added and i >= len(pieces) - added:
                 clipped.append(i - (len(pieces) - added))
             continue
-        indices, remap = np.unique(p.faces[selected].reshape(-1), return_inverse=True)
+        indices, indices_out = _compact(p.faces[selected], len(p.xyz))
         xyz = vertices[offset:offset+len(p.xyz)]
-        points, uv, indices_out = xyz[indices], p.uv[indices], remap.reshape(-1, 3)
+        points, uv = xyz[indices], p.uv[indices]
         if more is not None:
             source, coeff = more
             tail = len(points) + np.arange(len(source)*3).reshape(-1, 3)
@@ -1265,4 +1277,7 @@ def convert(cell, pieces, terrain, texture_size, protected=None, synthetic=False
         hint = sight(camera, cell, parts, terrain, alt, sampling=sampling)
     occupied = _occupied(parts) if 16 <= cell.level < 20 else 15
     town = 0 if synthetic else _town_faces(cell, pieces, terrain, protected, triangles, removed)
-    return Asset(obj, dds, alt, triangles, error, removed, raw, starts, base_starts, hint, lit, state, occupied, town)
+    low = math.floor(10*min(p.xyz[:, 1].min() for p in parts))/10
+    high = math.ceil(10*max(p.xyz[:, 1].max() for p in parts))/10
+    return Asset(obj, dds, alt, triangles, error, removed, raw, starts, base_starts, hint, lit, state, occupied, town,
+                 low, high)

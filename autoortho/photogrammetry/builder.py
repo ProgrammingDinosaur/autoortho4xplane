@@ -21,7 +21,8 @@ from .options import MiB
 from .planner import land, Pick, visible_blocks
 from .replacement import Replacements
 from .protocol import Row
-from .rocktree import BUSY, Deferred, Denied, matching, NoFiner, Nothing, Refinement, Retry, Source, Transport, Unavailable
+from .rocktree import (BUSY, Deferred, Denied, matching, NoFiner, NoPage, Nothing, Refinement, Retry,
+                       Source, Transport, Unavailable)
 from .scenery import BC1_SIDES, convert, NoVisibleGeometry, raised_area, Terrain
 from .store import Full
 from .workshop import Workshop
@@ -1397,18 +1398,35 @@ class Builder:
         self.source.land()
         if len(self.queued) < 2 or now-self.queued[0].created >= PASSED_S:
             return 0
+        pending = None
         for i, job in enumerate(self.queued):
-            if (job.cancel.is_set() or job.cached
-                    or job.persistent_hint and self.persistent and self.persistent.can_overlap((job.pick.key, job.level))
-                    or self.source.complete(job.pick.cell, job.level)):
+            if job.cancel.is_set() or job.cached:
                 return i
+            if job.persistent_hint and self.persistent and self.persistent.can_overlap((job.pick.key, job.level)):
+                # A disk hit still needs live pages. Let a complete job
+                # pass it, but never wait on an unrelated wave to start it.
+                try:
+                    self.source.plan(job.pick.cell, job.level, required_epoch=self.source.epoch, resident=True)
+                except NoPage:
+                    if pending is None:
+                        pending = i
+                    continue
+                except (Unavailable, ValueError):
+                    pass  # Let the job report the fault.
+                return i
+            if self.source.complete(job.pick.cell, job.level):
+                return i
+        if pending is not None:
+            return pending
         # Begun now, a model would hold up all that are complete before it.
         self._announce()
         return None if self.source.feed() and self.gate.clear("cpu", "disk", "network") else 0
 
-    def _announce(self):
+    def _announce(self, restoring=None):
         """Their packets come before those of any other coming model."""
-        self.source.queued = tuple((j.pick.cell, j.level) for j in self.queued if not j.cached and not j.side)
+        jobs = (restoring, *self.queued) if restoring else self.queued
+        self.source.queued = tuple((j.pick.cell, j.level) for j in jobs
+                                   if not j.cached and not j.side and not j.cache_only and not j.cancel.is_set())
 
     def _run(self):
         try:

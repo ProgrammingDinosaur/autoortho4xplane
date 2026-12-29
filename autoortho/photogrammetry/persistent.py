@@ -25,7 +25,7 @@ from .cache_index import Catalog
 from .cache_paths import SetupError, read_file
 from .cache_policy import policy_for
 from .elevation import SIDE, bare, decode
-from .rocktree import Missing, NoPage, Unavailable
+from .rocktree import Deferred, Missing, NoPage, Unavailable
 from .store import DISK_FLOOR, Full, WorkspaceBusy, _serialize
 
 log = logging.getLogger(__name__)
@@ -34,6 +34,10 @@ LOOKUP = 64
 SAVE_QUEUE = 512  # Receipts only. Only the active writer may pin a workspace folder.
 META_RESERVE = 512 << 10
 KNOTS = np.arange(SIDE*SIDE).reshape(SIDE, SIDE)
+
+
+class PersistentMiss(Deferred):
+    """Return to normal ranking without invalidating a matching saved model."""
 
 
 @lru_cache(maxsize=4)
@@ -510,6 +514,14 @@ class PersistentCache:
             if not any(e.epoch == epoch for e in choices):
                 self._forget(tag, "stale")
                 return False
+            if (network and job.whole and not job.cache_only and builder.transport
+                    and builder.transport.width() > 1 and not job.cancel.is_set()):
+                # A hit skips Source.pieces, normally responsible for feeding
+                # the line. Ask for live pages and queued misses together.
+                source.split = source.overlap = True
+                source.following = source.companions = ()
+                builder._announce(job)
+                source._refill((), 0, None, builder.transport.depth())
             work = source.plan(job.pick.cell, job.level, required_epoch=epoch, resident=not network)
         except NoPage:
             # A network veto or a between-wave job cannot open another page.
@@ -555,9 +567,12 @@ class PersistentCache:
             self._forget(tag, "mismatch")
             return False
         with self.condition:
-            if (not self.enabled() or entry.id in self.bad or entry.id in self._invalid
-                    or entry.id in self.leased or len(self.leased) >= 4):
+            if not self.enabled() or entry.id in self.bad or entry.id in self._invalid:
                 return False
+            if entry.id in self.leased or len(self.leased) >= 4:
+                # A lookup can hit after admission. Leave the hint intact.
+                # Each reader releases its lease and wakes the scheduler in finally.
+                raise PersistentMiss("Waiting for a restore grant")
             self.leased.add(entry.id)
             self.stats["attempted"] += 1
             job.restoring = True
@@ -898,6 +913,11 @@ class PersistentCache:
                             self.store.give_back(asset)
                         self._release_save(asset)
                         self.save.task_done()
+                    # A brief settling veto can otherwise discard the entire
+                    # backlog. Wait without borrowing the next workspace.
+                    while (generation == self.generation and self.enabled()
+                           and not self.builder.gate.clear("cpu", "disk")):
+                        self.stop.wait(.1)
                 self._maintain(index, final=True)
         except Exception as exc:
             self._error(exc)

@@ -95,6 +95,11 @@ static void check(void) {
 /* The lab supplies a controlled camera. Native views can be exercised by
    a test without the lab overriding the displayed instance set. */
 static int view_flags, watchers, view_messages;
+static int sun_heading, sun_pitch, probe_calls;
+XPLM_API void fake_sun(int heading, int pitch) {
+    sun_heading=heading;
+    sun_pitch=pitch;
+}
 XPLM_API int fake_view_messages(void) { return view_messages; }
 void XPLMDebugString(const char *text) {
     check();
@@ -189,6 +194,8 @@ XPLM_API void fake_init(const char *directory) {
     flying = frame_no = placed_count = patches_used = fallback_count = 0;
     parked = refreshes = 0;
     view_flags=1;
+    fake_sun(0,75);
+    probe_calls=0;
     view_messages=0;
     main_thread = host_self();
     if (strlen(directory) >= 512) { errors = 1; return; }
@@ -235,6 +242,17 @@ XPLM_API void fake_step(float delta) {
     }
     if (after) after(delta,delta,frame_no,NULL);
     if (paint) paint(xplm_Phase_Window, 0, NULL);
+}
+/* Isolate the after-flight callback from camera AGL and worker grid probes. */
+XPLM_API int fake_protect(int frames) {
+    int start=probe_calls;
+    if (!after) return -1;
+    for (int i=0; i<frames; ++i) {
+        int before=probe_calls;
+        after(1.f/60,1.f/60,++frame_no,NULL);
+        if (probe_calls-before>1) ++errors;
+    }
+    return probe_calls-start;
 }
 XPLM_API const char *fake_path(void) { return path; }
 XPLM_API int fake_read(int key) {
@@ -360,7 +378,8 @@ float XPLMGetDataf(XPLMDataRef ref) {
     if (!strcmp(s,"sim/graphics/view/field_of_view_deg")) return 70;
     if (!strcmp(s,"sim/graphics/view/vertical_field_of_view_deg")) return 43.;
     if (!strcmp(s,"sim/graphics/view/field_of_view_horizontal_ratio")) return (view_flags&16)?1.f:0.f;
-    if (!strcmp(s,"sim/graphics/scenery/sun_pitch_degrees")) return 75.;
+    if (!strcmp(s,"sim/graphics/scenery/sun_pitch_degrees")) return sun_pitch;
+    if (!strcmp(s,"sim/graphics/scenery/sun_heading_degrees")) return sun_heading;
     if (strstr(s, "y_agl")) return agl;
     if (strstr(s, "groundspeed")) return speed;
     if (strstr(s, "hpath")) return yaw;
@@ -448,6 +467,7 @@ XPLMProbeRef XPLMCreateProbe(XPLMProbeType type) { check(); return (XPLMProbeRef
 void XPLMDestroyProbe(XPLMProbeRef p) { check(); }
 XPLMProbeResult XPLMProbeTerrainXYZ(XPLMProbeRef p, float x, float y, float z, XPLMProbeInfo_t *info) {
     check();
+    ++probe_calls;
     if (probe_cost) {
         int64_t from = host_counter();
         while (host_counter()-from < probe_cost) {}

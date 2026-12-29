@@ -45,7 +45,8 @@ def model(seed=0, side=512, lit=128, altitude=2240., points=40):
     text += "".join("IDX10 "+" ".join(map(str, row))+"\n" for row in index[:whole].reshape(-1, 10))
     text += "".join(f"IDX {i}\n" for i in index[whole:])+f"TRIS 0 {len(index)}\n"
     return NS(obj=text.encode("ascii"), dds=dds_bc1(picture(side, seed)),
-              lit=dds_bc1(picture(lit, seed+1000)) if lit else b"", altitude=altitude, triangles=len(index)//3)
+              lit=dds_bc1(picture(lit, seed+1000)) if lit else b"", altitude=altitude, triangles=len(index)//3,
+              low=float(np.floor(10*v[:, 1].min())/10), high=float(np.ceil(10*v[:, 1].max())/10))
 
 
 def world(cell, altitude, obj, triangles):
@@ -64,6 +65,10 @@ def test_a_joined_model_has_the_same_triangles_and_picture(engine, sides, monkey
     parts = [(cell, model(i, side, side//4, 2200.+3*i)) for i, (cell, side) in enumerate(zip(cells(), sides))]
     result = join(AREA, parts)
     where, normals, uv, index = world(AREA, result.altitude, result.obj, result.triangles)
+    # The plugin hides a model by these heights, so no point may lie outside.
+    v, _ = obj8(result.obj, result.triangles)
+    assert result.low <= v[:, 1].min() and v[:, 1].max() <= result.high
+    assert result.high-result.low < np.ptp(v[:, 1])+40
     width, height = sheet(sides)
     assert result.triangles == sum(m.triangles for _, m in parts) and result.dds[:4] == b"DDS "
     with Image.open(io.BytesIO(result.dds)) as image:
@@ -226,15 +231,24 @@ def test_join_checks_each_source_checksum(store, member):
         joins.Joins._files(NS(store=store), row)
 
 
+def test_a_part_without_heights_leaves_the_joined_model_without():
+    parts = [(cell, model(i)) for i, cell in enumerate(cells()[:4])]
+    parts[2][1].low = parts[2][1].high = 0.
+    whole = join(AREA, parts)
+    assert whole.low == whole.high == 0.
+
+
 def test_a_joined_model_survives_verification_and_a_restart(store, tmp_path):
     rows = written(store, cells())
     parts = [(Cell.of(k), joins.Joins._files(NS(store=store), r)) for k, r in rows.items()]
     whole = store.write(AREA, AREA.ident, 16, join(AREA, parts), "joined", {"joined": [r.asset.hex() for r in rows.values()]})
     assert type(whole) is wire.WholeRow and whole.pack() and store.verify(whole.asset)
     assert type(store.records[next(iter(rows.values())).asset].row) is wire.Row
+    assert whole.low < -200 and whole.high > 200
     store.close()
     with Store(tmp_path, 1 << 30, free_space=0) as again:
-        assert again.records[whole.asset].row == whole and again.verify(whole.asset)
+        kept = again.records[whole.asset].row
+        assert kept == whole and (kept.low, kept.high) == (whole.low, whole.high) and again.verify(whole.asset)
         assert all(again.records[r.asset].row == r for r in rows.values())
 
 

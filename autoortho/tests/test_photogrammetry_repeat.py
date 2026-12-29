@@ -1,5 +1,6 @@
 """Run the actual receiver, converter, saved-model lanes and workspace with generated packets."""
 from contextlib import contextmanager
+from copy import copy
 import gzip
 import time
 from types import SimpleNamespace
@@ -624,6 +625,155 @@ def test_saved_model_does_not_wait_for_an_unrelated_packet_wave(tmp_path, monkey
         monkeypatch.setattr(worker.source, "feed", lambda: pytest.fail("waited on a wave"))
         assert worker._turn(time.monotonic()) == 1
         worker.queued.clear()
+
+
+def test_missing_live_pages_do_not_pass_a_ready_build(tmp_path, monkeypatch):
+    with engine(tmp_path, "seed", monkeypatch, nodes=True) as (worker, cache, *_):
+        commit(worker, dispatch(worker, job(18)))
+        saved = job(18)
+        saved.persistent_hint = True
+        fresh = job(16, Cell(BASE.row, BASE.col+1))
+        worker = copy(worker)  # The idle receiver cannot take our test queue.
+        worker.source.bulks.clear()
+        worker.queued = [saved, fresh]
+        monkeypatch.setattr(worker.source, "complete", lambda cell, level: cell == fresh.pick.cell)
+        assert worker._turn(time.monotonic()) == 1
+
+
+def test_repeat_batches_live_pages_with_an_unsaved_neighbour(tmp_path, monkeypatch):
+    from autoortho.photogrammetry.rocktree import Transport
+
+    # The night helper rejects the walls of this artificial city, and an unlit model is not saved.
+    monkeypatch.setattr(persistent.night, "available", lambda: False)
+    deep = Cell.of(below(below(below(BASE.ident)[0])[0])[0])
+    east = Cell(BASE.row, BASE.col+1)
+    with engine(tmp_path, "seed", monkeypatch, nodes=True) as (worker, cache, city, calls):
+        city.blocks = city.closeup = True
+        commit(worker, dispatch(worker, job(18)))
+        sharp = dispatch(worker, job(21, deep))
+        commit(worker, sharp)
+
+    with engine(tmp_path, "again", monkeypatch, nodes=True) as (worker, cache, city, calls):
+        city.blocks = city.closeup = True
+        assert cache.accept(dispatch(worker, job(18)))
+        # Only L20 index pages are missing. A cold neighbour needs its mesh.
+        worker.source.plan(east, 16)
+        serve = worker.source.get
+        calls.clear()
+        waves = []
+
+        def wave(paths, flight):
+            waves.append(paths)
+            for path in paths:
+                flight.arrive(path, serve(path))
+
+        client = SimpleNamespace(get_many=None, close=lambda: None)
+        tx = Transport(None, None, transport=client)
+        tx.h2 = True
+        worker.stream_cap = tx.window = 16
+        tx.stream_limit = worker._streams
+        tx._request, tx._wave = serve, wave
+        worker.source.get = worker.transport = tx
+        saved = job(21, deep)
+        saved.persistent_hint = True
+        fresh = job(16, east)
+        worker = cache.builder = copy(worker)
+        worker.queued = [fresh]
+        hit = dispatch(worker, saved)
+        assert hit.row == sharp.row and cache.accept(hit)
+        tx.settle()
+        worker.source.land()
+        assert len(waves) == 1
+        assert sum(p.startswith("BulkMetadata/") for p in waves[0]) == 4
+        assert city.nodes == 1 and worker.source.complete(east, 16)
+        assert len(calls) == len(set(calls)) == 5
+
+
+def test_queued_restores_leave_room_for_a_miss(monkeypatch):
+    from autoortho.photogrammetry import session
+
+    # Simulate a receiver that has not picked up this scheduling pass yet.
+    offered = []
+    builder = SimpleNamespace(transport=None, source=None, stream_cap=16, backlog=0,
+                              jobs=SimpleNamespace(put_nowait=offered.append), preparation=None, wanted=())
+    monkeypatch.setattr(session, "Builder", lambda *args: builder)
+    monkeypatch.setattr(session, "Store", lambda *args: None)
+    monkeypatch.setattr(session, "channel", lambda: None)
+    monkeypatch.setattr(session, "Joins", lambda *args: None)
+    monkeypatch.setattr(session.Session, "_announce", lambda self: None)
+    s = session.Session(None, [])
+    s.gate, s.graphics, s.view = Gate(), 4096, SimpleNamespace(used_mb=0)
+    s.governor.state = "normal"
+    s.demand.options, s.demand.planner.zone = s.options, True
+    s._land = lambda now: None
+    s._following = lambda key, now: ()
+    s._order = lambda choices, *_: choices
+    s.demand.missing = lambda *_: 0.
+    s.demand.quarters = lambda *args, **kwargs: []
+    jobs = [job(16, Cell(BASE.row+i, BASE.col)) for i in range(5)]
+    s.demand.rank = lambda *args, **kwargs: [(j.pick, j.level) for j in jobs]
+    s.terrain.update((j.pick.key, j.terrain) for j in jobs)
+    hits = {(j.pick.key, 16) for j in jobs[:-1]}
+    s.persistent = SimpleNamespace(paused=set(), hint=lambda tags: None, available=lambda *a, **kw: hits)
+    s._schedule(1.)
+    assert [j.pick for j in offered] == [j.pick for j in (*jobs[:3], jobs[-1])]
+    s._schedule(2.)
+    assert len(offered) == 4
+
+    # The lookup can finish after dispatch. Only the receiver knows it hit.
+    for active in offered[:3]:
+        active.persistent_hint, active.restoring = False, True
+    s._schedule(3.)
+    assert len(offered) == 4
+    s._completed(builds.Outcome(offered[0], error="PersistentMiss"))
+    hits.remove((jobs[0].pick.key, 16))
+    jobs.pop(0)
+    s._schedule(4.)
+    assert len(offered) == 5 and offered[-1].pick == jobs[-2].pick
+
+
+@pytest.mark.parametrize("cache_only", (False, True))
+def test_late_hit_retries_after_a_restore_grant_returns(tmp_path, monkeypatch, cache_only):
+    with engine(tmp_path, "seed", monkeypatch, nodes=True) as (worker, cache, *_):
+        commit(worker, dispatch(worker, job()))
+    with engine(tmp_path, "fresh", monkeypatch) as (worker, cache, city, calls):
+        tag = BASE.ident, 16
+        cache.hint([tag])
+        with cache.condition:
+            assert cache.condition.wait_for(lambda: cache.probable(tag), 2)
+            cache.leased.update(range(4))
+        request = job()
+        request.cache_only = request.persistent_hint = cache_only
+        worker.current = request
+        worker._process(worker._build, request, builds.Outcome(request))
+        assert worker.results.get(timeout=1).error == "PersistentMiss"
+        assert cache.probable(tag) and tag not in cache.paused and not city.nodes
+        with cache.condition:
+            cache.leased.clear()
+        calls.clear()
+        hit = dispatch(worker, job())
+        assert hit.reused and cache.accept(hit) and not calls
+        worker.store.release(hit.row.asset)
+
+
+def test_settling_does_not_discard_the_whole_save_queue(tmp_path, monkeypatch):
+    with engine(tmp_path, "seed", monkeypatch, nodes=True) as (worker, cache, *_):
+        models = [dispatch(worker, job(cell=Cell(BASE.row+i, BASE.col))) for i in range(3)]
+        worker.gate.disk = False
+        try:
+            with cache.condition:
+                for item in models:
+                    cache.offer(item)
+                    worker.store.release(item.row.asset)
+            with cache.save.all_tasks_done:
+                assert not cache.save.all_tasks_done.wait_for(lambda: not cache.save.unfinished_tasks, .3)
+            assert not worker.store.readers and not worker.store.cache_reserved
+        finally:
+            worker.gate.disk = True
+        with cache.save.all_tasks_done:
+            assert cache.save.all_tasks_done.wait_for(lambda: not cache.save.unfinished_tasks, 3)
+        assert cache.stats["saved"] == 2 and cache.stats["interrupted"] == 1
+        assert not cache.reading and not worker.store.readers
 
 
 def test_save_queue_spends_its_last_slot_on_near_detail(tmp_path, monkeypatch):

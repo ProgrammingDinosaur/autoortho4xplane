@@ -27,6 +27,17 @@ def sphere(lat, lon, altitude):
                      math.sin(phi)]) * r
 
 
+def test_vertex_compaction_preserves_source_order_across_clipped_faces():
+    # First use need not be in vertex order. Gaps include both ends and
+    # several whole runs where neighbouring triangles have been removed.
+    faces = np.array([[9000, 12, 99], [99, 12, 10], [12, 10, 11]], dtype="i4")
+    for selected in (faces, faces[::-1], faces[:1], faces[:0]):
+        used, remap = scenery._compact(selected, 10000)
+        indices, expected = np.unique(selected.ravel(), return_inverse=True)
+        np.testing.assert_array_equal(used, indices)
+        np.testing.assert_array_equal(remap, expected.reshape(-1, 3))
+
+
 def test_quarter_checks_only_the_surviving_octant_of_its_parent():
     cell = geo.Cell.of(geo.below(geo.below(CELL.ident)[0])[0])
     # The decoder masks triangles and leaves the full parent vertex buffer.
@@ -248,6 +259,8 @@ def test_strip_backreferences_and_limits():
 def test_obj_winding_uv_normals_and_complete_bc1_chain(level, size, count):
     pieces = boxes(CELL, level)
     result = scenery.convert(CELL, pieces, FLAT, size, synthetic=True)
+    heights = [float(line.split()[2]) for line in result.obj.splitlines() if line.startswith(b"VT ")]
+    assert result.low <= min(heights) <= result.low+.2 and result.high-.2 <= max(heights) <= result.high
     assert result.triangles == count and result.altitude == 15
     lines = result.obj.decode("ascii").splitlines()
     assert lines[:5] == ["I", "800", "OBJ", "", "TEXTURE texture.dds"]

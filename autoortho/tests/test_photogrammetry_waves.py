@@ -515,6 +515,27 @@ def test_a_slow_builder_keeps_the_group_running(city):
         assert src.staged >= set(near) and set(mesh(city).values()) == {1}
 
 
+def test_restore_page_precedes_queued_meshes_in_a_growing_group():
+    flight = r.Flight(None, ("NodeData/pb=!1s0",), {}, None)
+    flight.growing, flight.width = True, 8
+    flight.take()
+    src = r.Source(NS(flight=flight))
+    src.overlap = src.split = True
+    src.queued = (("warm", 21), ("cold", 18))
+    src.persistent = NS(hold=lambda cell, level: cell == "warm")
+    missing = r.NoPage("1234", 1)
+
+    def outline(cell, level):
+        if cell == "warm":
+            raise missing
+        return tuple(f"NodeData/pb=!1s{i}" for i in range(1, 24))
+
+    src._outline = outline
+    src._refill((), 0, None, 24)
+    assert len(flight.waiting) == 24
+    assert flight.take() == missing.pages[0].resource
+
+
 def test_refilling_cannot_push_the_current_model_behind_later_ones():
     """A continuous supply of queued cells used to strand the first model."""
     def key(i):
