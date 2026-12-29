@@ -48,6 +48,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+if __package__ and __package__.startswith("autoortho."):
+    from autoortho.photogrammetry.cache_index import area as photo_area, bounds as photo_bounds
+else:
+    from photogrammetry.cache_index import area as photo_area, bounds as photo_bounds
+
 log = logging.getLogger(__name__)
 
 WORLD = 256.0  # Web Mercator world width/height in map units at zoom 0.
@@ -134,6 +139,70 @@ def cell_rect(lat: int, lon: int) -> QRectF:
     y0 = lat_to_y(lat + 1)
     y1 = lat_to_y(lat)
     return QRectF(x0, y0, x1 - x0, y1 - y0)
+
+
+def photo_rects(south, west, north, east):
+    """Split areas crossing the antimeridian before projecting the edges."""
+    if not all(map(math.isfinite, (south, west, north, east))) or not -91 <= south <= north <= 91:
+        return
+    span = east - west if east >= west else east - west + 360
+    if not 0 < span <= 360:
+        return
+    west = (west + 180) % 360 - 180
+    east = west + span
+    y = lat_to_y(north)
+    height = lat_to_y(south)-y
+    if east > 180:
+        yield QRectF(0, y, lon_to_x(east-360), height)
+        east = 180
+    x = lon_to_x(west)
+    yield QRectF(x, y, lon_to_x(east)-x, height)
+
+
+def cache_rect(key):
+    if len(key) == 2:
+        return cell_rect(*key)
+    return next(photo_rects(*photo_bounds(key)))
+
+
+def cache_fills(cells):
+    """Build fill rectangles without changing cell identity or any outlines.
+
+    Adjacent degrees with the same brush can share a rectangle. Keep each
+    small-area rectangle separate because the fine view draws their edges.
+    """
+    if len(cells) < 512 or len(cells[0]) != 2:
+        return [cache_rect(c) for c in cells]
+    result = []
+    # The catalog already orders most cells by (latitude, longitude).
+    sequence = iter(sorted(cells))
+    lat, first = next(sequence)
+    last = first
+    for row, col in sequence:
+        if row == lat and col == last + 1:
+            last = col
+            continue
+        rect = cell_rect(lat, first)
+        rect.setRight(lon_to_x(last + 1))
+        result.append(rect)
+        lat, first, last = row, col, col
+    rect = cell_rect(lat, first)
+    rect.setRight(lon_to_x(last + 1))
+    result.append(rect)
+    return result
+
+
+def photo_box(keys, lat_a, lat_b, lon_a, lon_b):
+    """Intersect the small visible set, even across a wrapped world copy."""
+    south, north = sorted((lat_a, lat_b))
+    west, east = sorted((lon_a, lon_b))
+    result = []
+    for key in keys:
+        y, x, top, right = photo_bounds(key)
+        shift = 360 * math.floor((east-x)/360)
+        if y <= north and top > south and x+shift <= east and right+shift > west:
+            result.append(key)
+    return result
 
 
 def cells_in_box(lat_a: float, lat_b: float,
@@ -267,6 +336,11 @@ class MapCanvas(QWidget):
         self.view = SOURCES_VIEW
         self._cache_rects: list[tuple[QColor, list[QRectF]]] = []
         self._cache_legend: list[tuple[str, str]] = []
+        self.photo_fine = False
+        self.photo_keys = frozenset()
+        self._photo_mixed = []
+        self._photo_kept = []
+        self._photo_outlines = []
         self.pinned: set[tuple[int, int]] = set()
         self._pinned_rects: list[QRectF] = []
         self.selection: set[tuple[int, int]] = set()
@@ -292,18 +366,38 @@ class MapCanvas(QWidget):
         self._update_cursor()
 
     def set_view(self, view: str):
+        self._reset_hover()
         self.view = view
         self.update()
 
-    def set_cache_layer(self, groups: list[tuple[str, Iterable[tuple[int, int]]]],
-                        pinned: Iterable[tuple[int, int]],
-                        legend: list[tuple[str, str]]):
-        """Cells to fill per colour in the cache view, and its legend."""
+    def _reset_hover(self):
+        if self._hover is not None:
+            self._hover = None
+            self.hoverChanged.emit(None)
+
+    @property
+    def photo_selectable(self):
+        return WORLD * self.scale / (360 * 32) >= 10
+
+    def set_photo_layer(self, *, mixed=(), kept=(), fine=False, keys=(), outlines=()):
+        if fine != self.photo_fine:
+            self._reset_hover()
+            self._drag_start = self._drag_now = None
+        self.photo_fine = fine
+        self.photo_keys = frozenset(keys)
+        self._photo_mixed = [cache_rect(c) for c in mixed]
+        self._photo_kept = [cache_rect(c) for c in kept]
+        self._photo_outlines = [rect for item in outlines for rect in photo_rects(*item[3:])]
+        self.update()
+
+    def set_cache_layer(self, groups, pinned: Iterable[tuple[int, int]],
+                        legend: list[tuple[str, str]], *, prepared=False):
+        """Use precomputed fills from the scan or a small list of raw cells."""
         layer = []
         for color, cells in groups:
             fill = QColor(color)
             fill.setAlpha(130)
-            layer.append((fill, [cell_rect(*c) for c in cells]))
+            layer.append((fill, cells if prepared else cache_fills(list(cells))))
         self._cache_rects = layer
         self.pinned = set(pinned)
         self._pinned_rects = [cell_rect(*c) for c in self.pinned]
@@ -312,7 +406,7 @@ class MapCanvas(QWidget):
 
     def set_selection(self, cells: Iterable[tuple[int, int]]):
         self.selection = set(cells)
-        self._selection_rects = [cell_rect(*c) for c in self.selection]
+        self._selection_rects = [cache_rect(c) for c in self.selection]
         self.update()
 
     # -- view -------------------------------------------------------------
@@ -334,11 +428,13 @@ class MapCanvas(QWidget):
         w = self.to_world(sx, sy)
         return x_to_lon(w.x()), y_to_lat(min(max(w.y(), 0.0), WORLD))
 
-    def cell_at(self, sx: float, sy: float) -> Optional[tuple[int, int]]:
+    def cell_at(self, sx: float, sy: float) -> Optional[tuple[int, ...]]:
         w = self.to_world(sx, sy)
         if not 0.0 <= w.y() <= WORLD:
             return None
         lon, lat = x_to_lon(w.x()), y_to_lat(w.y())
+        if self.view == CACHE_VIEW and self.photo_fine:
+            return photo_area(lat, lon)
         return math.floor(lat), wrap_lon(math.floor(lon))
 
     def _clamp(self):
@@ -376,8 +472,14 @@ class MapCanvas(QWidget):
             self.update()
             return
         lats = [c[0] for c in cells]
-        lons = [c[1] for c in cells]
-        x0, x1 = lon_to_x(min(lons)), lon_to_x(max(lons) + 1)
+        lons = sorted({c[1] for c in cells})
+        west, east = lons[0], lons[-1]+1
+        if self.view == CACHE_VIEW and len(lons) > 1:
+            # Fit the short arc by leaving out the largest empty longitude gap.
+            a, b = max(zip(lons, lons[1:]), key=lambda pair: pair[1]-pair[0])
+            if b-a > 360+lons[0]-lons[-1]:
+                west, east = b, a+361
+        x0, x1 = lon_to_x(west), lon_to_x(east)
         y0, y1 = lat_to_y(max(lats) + 1), lat_to_y(min(lats))
         w = max(self.width(), 360) * 0.9
         h = max(self.height(), 260) * 0.9
@@ -386,6 +488,8 @@ class MapCanvas(QWidget):
         self.center = QPointF((x0 + x1) / 2, (y0 + y1) / 2)
         self._clamp()
         self.update()
+        if self.view == CACHE_VIEW:
+            self.viewChanged.emit()
 
     def visible_bounds(self) -> tuple[float, float, float, float]:
         """(south, north, west, east); west/east are unwrapped."""
@@ -474,6 +578,33 @@ class MapCanvas(QWidget):
     def _paint_cache_marks(self, painter):
         """Pinned outlines and the selection, in map units (current transform)."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        if self._photo_mixed:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor("#c6a1ff"), Qt.BrushStyle.BDiagPattern))
+            painter.drawRects(self._photo_mixed)
+        if self.photo_fine:
+            # Equal-size buckets can have the same fill. Show which parts of
+            # a continuous patch are selected independently.
+            edge = QPen(QColor(38, 29, 57, 130), 1.)
+            edge.setCosmetic(True)
+            painter.setPen(edge)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for _, rects in self._cache_rects:
+                painter.drawRects(rects)
+        if self._photo_outlines:
+            pen = QPen(QColor(236, 221, 255, 170), 1.)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRects(self._photo_outlines)
+        if self._photo_kept:
+            pen = QPen(QColor("#f5b9ff"), 2., Qt.PenStyle.DashLine)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            inset = 2.5 / self.scale
+            painter.drawRects([r.adjusted(inset, inset, -inset, -inset) if r.width() > 3*inset else r
+                               for r in self._photo_kept])
         if self._selection_rects:
             fill = QColor(SELECTION_COLOR)
             fill.setAlpha(70)
@@ -567,7 +698,11 @@ class MapCanvas(QWidget):
         y = box.top() + 4
         for color, text in items:
             swatch = QRectF(box.left() + 8, y + (row - 10) / 2, 10, 10)
-            if color.startswith("outline:"):  # an outline, not a fill
+            if color.startswith("pattern:"):
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(color.split(":", 1)[1]), Qt.BrushStyle.BDiagPattern))
+                painter.drawRect(swatch)
+            elif color.startswith("outline:"):  # an outline, not a fill
                 painter.setPen(QPen(QColor(color.split(":", 1)[1]), 2.0))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRect(swatch.adjusted(1, 1, -1, -1))
@@ -584,13 +719,19 @@ class MapCanvas(QWidget):
     def _paint_hover(self, painter):
         if self._hover is None or self._drag_start is not None:
             return
-        lat, lon = self._hover
+        lat, lon = self._hover[:2]
         w = self.to_world(self.width() / 2, 0).x()
         # Choose the copy of the cell nearest the view centre.
         base_lon = lon + 360 * round((x_to_lon(w) - lon) / 360)
         painter.setPen(QPen(QColor(255, 255, 255, 200), 1.5))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(self._screen_rect(lat, base_lon))
+        if len(self._hover) == 3:
+            rect = cache_rect(self._hover)
+            rect.translate((base_lon-lon)*WORLD/360, 0.)
+            painter.drawRect(QRectF(self.to_screen(rect.left(), rect.top()),
+                                    self.to_screen(rect.right(), rect.bottom())))
+        else:
+            painter.drawRect(self._screen_rect(lat, base_lon))
 
     def _paint_selection(self, painter):
         if self._drag_start is None or self._drag_now is None:
@@ -663,8 +804,11 @@ class MapCanvas(QWidget):
         b = self.to_world(end.x(), end.y())
         ya = min(max(a.y(), 0.0), WORLD)
         yb = min(max(b.y(), 0.0), WORLD)
-        cells = cells_in_box(y_to_lat(ya), y_to_lat(yb),
-                             x_to_lon(a.x()), x_to_lon(b.x()))
+        bounds = y_to_lat(ya), y_to_lat(yb), x_to_lon(a.x()), x_to_lon(b.x())
+        if self.mode == SELECT and self.view == CACHE_VIEW and self.photo_fine:
+            cells = photo_box(self.photo_keys, *bounds)
+        else:
+            cells = cells_in_box(*bounds)
         self.update()
         if self.mode == SELECT:
             additive = bool(event.modifiers() & (
@@ -725,6 +869,7 @@ class MapCanvas(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._clamp()
+        self.viewChanged.emit()
 
     def sizeHint(self):
         return QSize(720, 480)
@@ -1148,7 +1293,7 @@ class CustomMapEditor(QWidget):
 
     # -- status -----------------------------------------------------------
     def _on_hover(self, cell):
-        self._hover = cell
+        self._hover = cell if self.view == CACHE_VIEW or not cell else cell[:2]
         if self.view == CACHE_VIEW:
             if cell is None or self.canvas._drag_start is not None:
                 QToolTip.hideText()

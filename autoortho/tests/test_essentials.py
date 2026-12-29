@@ -106,6 +106,10 @@ def test_notice_bar_orders_and_limits(qt_app):
     assert dismissed
     bar.set_notices([])
     assert bar.isHidden()
+    # No parent owns this stand-alone bar. Drain its old frames while the
+    # bar is still alive, before a later modal dialog starts the Qt loop.
+    from PySide6.QtCore import QEvent
+    qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 # -- config: kept values, owners, warm start, ceilings ------------------------
@@ -298,10 +302,285 @@ def config_ui(qt_app, monkeypatch, tmp_path):
 def test_simple_view_shows_essentials_and_limits(qt_app, config_ui):
     page = config_ui.categorized_settings_page
     assert page.show_all is False
-    assert page.visible_category_names() == ["Essentials", "Limits"]
+    expected = ["Essentials", "Limits", "Photogrammetry"]
+    assert page.visible_category_names() == expected
     page.set_show_all(True)
     assert config_ui.cfg.general.show_all_settings is True
     assert "Advanced" in page.visible_category_names()
+
+
+def test_photogrammetry_recovery_is_searchable_only_in_advanced(qt_app, config_ui):
+    ui = config_ui
+    page = ui.categorized_settings_page
+    photo = ui.photo_settings
+    check = photo.keep_original_buildings
+    assert check.text() == "Keep original buildings"
+    assert not photo.isAncestorOf(check)
+    assert "Advanced" not in page.visible_category_names()
+    page.search_edit.setText(check.text())
+    assert page.visible_category_names() == ["Advanced"]
+    assert page.stack.currentWidget().isAncestorOf(check)
+    page.search_edit.clear()
+    page.set_show_all(True)
+    page.select_category("Advanced")
+    assert page.stack.currentWidget().isAncestorOf(check)
+    photo.enabled.setChecked(True)
+    check.setChecked(True)
+    page.restore_defaults_requested.emit("Advanced")
+    assert not check.isChecked() and dict(photo.snapshot())["auto_buildings"]
+    assert photo.enabled.isChecked()
+    page.select_category("Photogrammetry")
+    assert not page.stack.currentWidget().isAncestorOf(check)
+
+
+def test_photogrammetry_index_details_do_not_imply_coverage_or_approval(config_ui):
+    details = config_ui.photo_settings._index_details
+    assert not details(None) and not details({})
+    assert not details({"revision": 1, "update": "unavailable"})
+    counts = dict(revision=1, reused=2, shared=3, decoded=4, area="unknown")
+    text = details(counts)
+    assert all(label in text for label in ("2 cached", "3 downloaded", "4 scanned"))
+    assert "Index 1" not in text and "exclusion" not in text.lower()
+    assert "Index 1" in details(dict(counts, area="interior"))
+    offline = details({"built_in": True, "area": "unknown", "revision": 1})
+    assert "Built-in 3D map" in offline and "checked locally" in offline and "Index 1" not in offline
+    staged = details(dict(counts, staged=2))
+    assert "next start" in staged
+    assert "Close X-Plane and restart AutoOrtho" in staged
+    for kind, label in [("unknown", "Coverage unknown"), ("mixed", "Partial coverage"),
+                        ("interior", "Coverage nearby")]:
+        live = details(dict(counts, map_source="github", revision=2, area=kind, staged=3))
+        assert all(t in live for t in ("GitHub index 2", label, "checked locally", "Google Maps", "next start"))
+        assert "Built-in" not in live and "index 3" not in live.lower()
+    local = details(dict(counts, map_source="bundled", update="unavailable"))
+    assert "Built-in 3D map" in local and "unknown" in local and "GitHub" not in local
+
+
+def test_photogrammetry_live_building_notice_clears_and_respects_worker_warnings(config_ui, monkeypatch):
+    from ui.runtime_state import RuntimeState
+    from photogrammetry import supervisor
+
+    ui = config_ui
+    page = ui.photo_settings
+    live = {"building_status": "Outside the area checked at departure."}
+    monkeypatch.setattr(supervisor, "status", lambda: live)
+    page._plugin = "ready"
+    page.enabled.setChecked(True)
+    assert "before X-Plane" in page.building_status.text()
+    assert "coverage map" in page.building_status.text() and "overlap" in page.building_status.text()
+    ui.runtime_state = RuntimeState.RUNNING
+    page._status()
+    assert not page.building_status.isHidden()
+    assert page.building_status.text() == live["building_status"]
+    page.keep_original_buildings.setChecked(True)
+    assert page.building_status.text() == live["building_status"]
+    page.enabled.setChecked(False)
+    live["building_status"] = "Could not empty building exclusions."
+    page._status()
+    assert page.building_status.text() == live["building_status"]
+    ui.runtime_state = RuntimeState.STOPPED
+    page._status()
+    assert page.building_status.isHidden() and not page.building_status.text()
+
+
+def test_photogrammetry_apply_revert_and_live_changes(qt_app, config_ui, tmp_path):
+    ui = config_ui
+    page = ui.photo_settings
+    original = page.snapshot()
+    assert not page.enabled.isChecked() and page.show_models.isChecked()
+    assert not page.show_models.isEnabled()
+    assert page.building_status.isHidden()
+    assert not page.keep_original_buildings.isChecked() and not page.keep_original_buildings.isEnabled()
+    page.enabled.setChecked(True)
+    assert page.keep_original_buildings.isEnabled()
+    page.keep_original_buildings.setChecked(True)
+    page.quality.setCurrentIndex(page.quality.findData("custom"))
+    page.near.setValue(5000)
+    page.far.setValue(2000)
+    page.speed.setValue(7)
+    qt_app.processEvents()
+    assert page.far.value() == 5000 and page.show_models.isEnabled()
+    assert ui.settings_session.dirty and ui.settings_session.restart_required
+    ui.on_revert()
+    assert page.snapshot() == original
+    page.enabled.setChecked(True)
+    page.quality.setCurrentIndex(page.quality.findData("high"))
+    page.speed.setValue(6)
+    ui.save_config(persist=True, refresh_scenery=False)
+    saved = AOConfig(str(tmp_path / ".autoortho")).photogrammetry
+    assert saved.enabled and saved.quality == "high" and saved.max_mbps == 6
+    assert saved.auto_buildings
+    ui.settings_session.mark_applied(ui._snapshot_settings())
+    page.keep_original_buildings.setChecked(True)
+    qt_app.processEvents()
+    assert ui.settings_session.dirty and ui.settings_session.restart_required
+    assert "overlap" in page.building_status.text()
+    page.quality.setCurrentIndex(page.quality.findData("custom"))
+    page.level.setCurrentText("22")
+    ui.save_config(persist=True, refresh_scenery=False)
+    saved = AOConfig(str(tmp_path / ".autoortho")).photogrammetry
+    assert saved.quality == "custom" and saved.max_level == 22
+    assert not saved.auto_buildings
+    page.restore(saved)
+    assert page.keep_original_buildings.isChecked()
+    ui.settings_session.mark_applied(ui._snapshot_settings())
+    page.show_models.setChecked(False)
+    qt_app.processEvents()
+    assert ui.settings_session.dirty and not ui.settings_session.restart_required
+    ui.save_config(persist=True, refresh_scenery=False)
+    assert not ui.cfg.photogrammetry.show_models
+
+
+def test_saved_models_apply_revert_and_stop(config_ui, qt_app, tmp_path, monkeypatch):
+    from ui import main_window, cache_actions
+    from ui.widgets.photogrammetry import install
+    from photogrammetry.cache_policy import LAB
+    from time import time
+
+    ui = config_ui
+    page = ui.photo_settings
+    folder = tmp_path / "cache"
+    path = str(tmp_path / ".autoortho")
+    refreshed = []
+    monkeypatch.setattr(install, "_running", lambda: False)
+    monkeypatch.setattr(main_window, "validate_configuration", lambda *a, **kw: [])
+    monkeypatch.setattr(ui, "_prepare_runtime_directories", lambda: [])
+    monkeypatch.setattr(cache_actions, "updated", lambda *a: refreshed.append(True))
+    monkeypatch.setattr(cache_actions, "require_stopped", lambda: None)
+    monkeypatch.setattr(cache_actions.QMessageBox, "warning", lambda _, title, message, *a: pytest.fail(message))
+    initial = ui.file_cache_slider.value()
+    assert initial >= 6 and page.cache_gb == 0 and not page.cache_size.isEnabled()
+    page.save_models.setChecked(True)
+    page.cache_size.setValue(5)
+    qt_app.processEvents()
+    assert ui.settings_session.dirty and ui.settings_session.restart_required
+    assert f"{initial - 5} GiB imagery" in page.cache_split.text()
+    assert ui.on_revert() and page.cache_gb == 0
+
+    choice = "Cancel"
+
+    def answer(box):
+        next(button for button in box.buttons() if button.text().startswith(choice)).click()
+
+    monkeypatch.setattr(cache_actions.QMessageBox, "exec", answer)
+    page.save_models.setChecked(True)
+    page.cache_size.setValue(5)
+    assert not ui.on_save() and not refreshed
+    assert int(AOConfig(path).photogrammetry.cache_gb) == 0
+    choice = "Keep imagery space"
+    assert ui.on_save() and refreshed
+    saved = AOConfig(path)
+    assert int(saved.photogrammetry.cache_gb) == 5
+    assert int(saved.cache.file_cache_size) == initial + 5
+    assert not (folder / cache_actions.photo.ROOT).exists()
+
+    photo = cache_actions.photo
+    key, now = b"x" * 32, int(time())
+    entry = photo.Entry(key, key, LAB.provider, LAB.dataset, LAB.generation, 7, 1, 18, 1,
+                        key, key, 512, 0, *photo.area(19.41, -99.12),
+                        19.409, -99.121, 19.411, -99.119, 8192, 0, 18000, now, now+1800)
+    with photo.Catalog(folder, write=True, create=True) as writer:
+        with writer.start(key, 65536).open("r+b") as f:
+            f.write(key * 256)
+        writer.publish(entry)
+    page.save_models.setChecked(False)
+    choice = "Cancel"
+    assert not ui.on_save()
+    assert cache_actions.photo.review_all(folder).count == 1
+    assert int(AOConfig(path).photogrammetry.cache_gb) == 5
+    choice = "Delete saved 3D"
+    assert ui.on_save() and not ui.settings_session.dirty
+    assert int(AOConfig(path).photogrammetry.cache_gb) == 0
+    assert cache_actions.photo.summary(folder).live == 0
+
+
+@pytest.mark.skipif(not os.getenv("AO_TEST_PHOTO_PLUGIN"),
+                    reason="Requires the plugin build")
+def test_photogrammetry_plugin_actions_in_settings(config_ui, tmp_path, monkeypatch):
+    from ui.runtime_state import RuntimeState
+    from ui.widgets.photogrammetry import install
+
+    monkeypatch.setenv("AO_PHOTO_PLUGIN", os.environ["AO_TEST_PHOTO_PLUGIN"])
+    monkeypatch.setattr(install, "_running", lambda: False)
+    ui = config_ui
+    page = ui.photo_settings
+    root = tmp_path / "X-Plane"
+    (root / "Resources/plugins").mkdir(parents=True)
+    (root / install.EXECUTABLE).parent.mkdir(exist_ok=True, parents=True)
+    (root / install.EXECUTABLE).touch()
+    page.refresh_path()
+    assert page.install_button.isEnabled() and not page.remove_button.isEnabled()
+    page.install_button.click()
+    assert install.status(root) == "ready" and page.remove_button.isEnabled()
+    for state in (RuntimeState.STARTING, RuntimeState.RUNNING, RuntimeState.STOPPING):
+        ui.runtime_state = state
+        page._status()
+        assert not page.remove_button.isEnabled() and not page.install_button.isEnabled()
+    ui.runtime_state = RuntimeState.STOPPED
+    page._status()
+    page.enabled.setChecked(True)
+    page.remove_button.click()
+    assert install.status(root) == "missing" and not page.enabled.isChecked()
+
+
+@pytest.mark.skipif(not os.getenv("AO_TEST_PHOTO_PLUGIN"),
+                    reason="Requires the plugin build")
+def test_apply_registers_an_inert_layer_and_advanced_restores_order(config_ui, tmp_path, monkeypatch):
+    from ui.widgets.photogrammetry import install
+    from photogrammetry import building_pack as pack, exclusion_layer
+    from photogrammetry.surface_index import SurfaceIndex
+    from ui import main_window
+    if SurfaceIndex.bundled() is None:
+        pytest.skip("Needs the coverage map")
+    ui, root = config_ui, tmp_path / "X-Plane"
+    page = ui.photo_settings
+    monkeypatch.setenv("AO_PHOTO_PLUGIN", os.environ["AO_TEST_PHOTO_PLUGIN"])
+    monkeypatch.setattr(install, "_running", lambda: False)
+    monkeypatch.setattr(main_window, "validate_configuration", lambda *a, **kw: [])
+    monkeypatch.setattr(ui, "_prepare_runtime_directories", lambda: [])
+    for name in ("Resources/plugins", "Custom Scenery", "Output"):
+        (root/name).mkdir(parents=True)
+    (root/install.EXECUTABLE).parent.mkdir(exist_ok=True, parents=True)
+    (root/install.EXECUTABLE).touch()
+    ini = root/"Custom Scenery/scenery_packs.ini"
+    original = b"I\n1000 Version\nSCENERY\nSCENERY_PACK *GLOBAL_AIRPORTS*\n"
+    ini.write_bytes(original)
+    page.refresh_path()
+    page.install_button.click()
+    assert install.status(root) == "ready"
+    page.enabled.setChecked(True)
+    assert ini.read_bytes() == original
+    ui.on_revert()
+    assert ini.read_bytes() == original
+    page.enabled.setChecked(True)
+    assert ui.on_save()
+    assert pack.ENTRY.encode() in ini.read_bytes()
+    assert "Start streaming before X-Plane" in page.building_status.text()
+    # Settings alone must not hide anything. Only streaming brings the models.
+    assert (root/"Custom Scenery"/pack.NAME/exclusion_layer.OFF).is_dir()
+    assert not (root/"Custom Scenery"/pack.NAME/exclusion_layer.NAV).exists()
+    # On reopening a saved profile there is nothing to Apply.
+    page._layer_path = None
+    page._status()
+    assert "Apply" not in page.building_status.text() and "hidden" in page.building_status.text()
+    page.keep_original_buildings.setChecked(True)
+    assert pack.ENTRY.encode() in ini.read_bytes()
+    assert ui.on_save()
+    assert ini.read_bytes() == original
+    assert not (root/"Custom Scenery"/pack.NAME).exists()
+
+    # A failed cleanup must not be hidden by the more general opt-out notice.
+    page.keep_original_buildings.setChecked(False)
+    assert ui.on_save()
+    foreign = root/"Custom Scenery"/pack.NAME/"other.txt"
+    foreign.write_bytes(b"do not edit")
+    page.keep_original_buildings.setChecked(True)
+    assert ui.on_save()
+    assert "Could not remove the building layer" in page.building_status.text()
+    assert foreign.read_bytes() == b"do not edit" and pack.ENTRY.encode() in ini.read_bytes()
+    monkeypatch.setattr(page, "_path", lambda: str(tmp_path / "Other X-Plane"))
+    page._status()
+    assert "Could not remove" not in page.building_status.text()
 
 
 def test_essentials_edits_drive_the_full_controls(qt_app, config_ui):

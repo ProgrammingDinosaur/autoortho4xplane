@@ -292,7 +292,7 @@ _GOVERNED = {
 _MEASURED = {"streaming.paging_k"}
 _USER_SECTIONS = (
     "paths", "seasons", "terrain", "time_exclusion", "simbrief", "guards",
-    "tuning", "governor", "windows",
+    "tuning", "governor", "windows", "photogrammetry",
 )
 _USER = {
     "streaming.texture_wait_policy",
@@ -306,6 +306,15 @@ _USER = {
 # write buffer, per-tile image cache for new tiles) or resized through
 # live_settings (phase 4 of the settings refactor).
 _LIVE = {
+    "photogrammetry.show_models",
+    "photogrammetry.quality",
+    "photogrammetry.near_m",
+    "photogrammetry.far_m",
+    "photogrammetry.max_level",
+    "photogrammetry.max_cells",
+    "photogrammetry.graphics_budget_mb",
+    "photogrammetry.storage_gb",
+    "photogrammetry.max_mbps",
     "streaming.texture_wait_policy",
     "streaming.near_wait_seconds",
     "streaming.band_max_wait_seconds",
@@ -381,6 +390,8 @@ _RANGES = {
     "autoortho.streaming_builder_pool_size": (2, 64),
     "autoortho.tile_queue_max_size": (10, 500),
     "autoortho.dds_budget_pct": (10, 90),
+    # Restart-bound. Every imagery mount and the photo worker must agree.
+    "photogrammetry.cache_gb": (0, 100_000),
     "autoortho.fallback_timeout": (10, 120),
     "pydds.dds_compression_level": (1, 19),
     "scenery.max_download_workers": (1, 8),

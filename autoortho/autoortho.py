@@ -440,6 +440,10 @@ class AOMount:
         self._performance_profiler_env = {}
         self._download_broker = None
         self._download_broker_env = {}
+        self._photo_supervisor = None
+        # A killed parent cannot withdraw its layer. Recover even if this
+        # launch opens Settings and never gets as far as starting a mount.
+        self._prepare_photogrammetry(recover=True)
 
         # Start shared stats manager and reporter/log servers
         self.start_stats_manager()
@@ -554,6 +558,9 @@ class AOMount:
         loglevel = getattr(self.cfg.general, 'file_log_level', 'INFO').upper()
         worker_env = dict(self._performance_profiler_env)
         worker_env.update(self._download_broker_env)
+        photo = getattr(self, "_photo_supervisor", None)
+        if photo is not None:
+            worker_env["AO_PHOTO_PRESSURE"] = photo.target
         worker_env["AO_MOUNT_WORKER_COUNT"] = str(getattr(
             self, "_worker_cpu_share_count",
             max(1, len(getattr(self.cfg, "scenery_mounts", []))),
@@ -1191,6 +1198,19 @@ class AOMount:
             from ram_brake import RamBrake
         return governor, hardware, connection_test, get_stat, set_stat, RamBrake
 
+    def _graphics_card(self):
+        """Total and free bytes, whether 3D scenery can give some back, and whether it is the RAM."""
+        try:
+            from autoortho import graphics_memory
+        except ImportError:
+            import graphics_memory
+        reading = graphics_memory.read()
+        if reading is None:
+            return None
+        photo = getattr(self, "_photo_supervisor", None)
+        return (reading.total << 20, reading.free << 20,
+                photo is not None and photo.spare.can_give(time.monotonic()), reading.shared)
+
     def _vram_budget_bytes(self, hardware_module, active):
         """The graphics memory budget the photo textures should stay under."""
         try:
@@ -1265,6 +1285,10 @@ class AOMount:
             getattr(self.cfg.autoortho, "dynamic_zoom_steps", []),
         )
         target = {"mode": mode, "zoom": zoom, "airport": airport, "steps": str(steps)}
+        if getattr(self, "_photo_supervisor", None) is not None:
+            # Never overwrite the learned imagery-only starting point with
+            # samples from a mixed flight, even after a mid-flight hide.
+            target["photogrammetry"] = True
         provider = connection_module.provider_for(
             getattr(self.cfg.autoortho, "maptype_override", "")
         )
@@ -1291,6 +1315,7 @@ class AOMount:
                                            "protect_sim_fps", True)).lower()
             in ("true", "1", "yes", "on"),
             "vram_budget_bytes": self._vram_budget_bytes(hardware_module, active),
+            "vram_limit_set": bool(active is not None and active.is_custom("vram_gb")),
             # The share of the PC the CPU-core limit gives AutoOrtho.
             "ao_cpu_budget_percent": (
                 min(100.0, 100.0 * threads / logical) if threads and logical else None
@@ -1416,6 +1441,7 @@ class AOMount:
                 sum_stat=self._summed_stat,
                 max_stat=self._largest_stat,
                 collect_stat=self._collected_stat,
+                card=self._graphics_card,
             )
             service.start()
             self.governor_service = service
@@ -1537,6 +1563,9 @@ class AOMount:
         """
         changed = self.cfg.recompute_automatic()
         active = self._resource_limits()
+        photo = getattr(self, "_photo_supervisor", None)
+        if photo is not None:
+            photo.limits = active
         levers = dict(changed)
         if active is not None:
             levers["limits.cpu_threads"] = active.cpu_threads or 0
@@ -1668,6 +1697,51 @@ class AOMount:
                     ret,
                 )
 
+    def _prepare_photogrammetry(self, *, recover=False):
+        section = getattr(self.cfg, "photogrammetry", None)
+        try:
+            if recover or str(getattr(section, "enabled", False)).lower() not in ("true", "1", "on", "yes"):
+                # A prior start can have registered a building layer. Check
+                # only physical directories here, never a streamed DSF.
+                if __package__:
+                    from .photogrammetry import BUILDING_BACKUPS, BUILDING_LAYER
+                else:
+                    from photogrammetry import BUILDING_BACKUPS, BUILDING_LAYER
+                path = getattr(getattr(self.cfg, "paths", None), "xplane_path", None)
+                if not path:
+                    return
+                if (not os.path.lexists(os.path.join(path, "Custom Scenery", BUILDING_LAYER))
+                        and (recover or not os.path.lexists(os.path.join(path, "Output", BUILDING_BACKUPS)))):
+                    return
+            if __package__:
+                from .photogrammetry import supervisor
+            else:
+                from photogrammetry import supervisor
+            if recover:
+                supervisor.publish(building_status=supervisor.recover(path))
+            else:
+                self._photo_supervisor = supervisor.prepare(self)
+        except Exception:
+            log.exception("Photogrammetry is unavailable. Continuing with satellite imagery.")
+
+    def _start_photogrammetry(self):
+        photo = getattr(self, "_photo_supervisor", None)
+        if photo is not None:
+            try:
+                photo.start()
+            except Exception:
+                log.exception("Could not start photogrammetry. Satellite imagery continues.")
+                self._stop_photogrammetry()
+
+    def _stop_photogrammetry(self):
+        photo = getattr(self, "_photo_supervisor", None)
+        self._photo_supervisor = None
+        if photo is not None:
+            try:
+                photo.stop()
+            except Exception:
+                log.exception("Error stopping photogrammetry")
+
     def mount_single(self, root, mountpoint, threading_enabled=True, blocking=True):
         if self.mount_workers or self._active_mountpoints:
             raise MountError("Previous mount workers have not stopped")
@@ -1678,7 +1752,13 @@ class AOMount:
         self.mount_workers = []
         self.mac_os_procs = []
         self._worker_cpu_share_count = 1
-        handle = self._launch_scenery_worker(root, mountpoint, threading_enabled)
+        self._prepare_photogrammetry()
+        try:
+            handle = self._launch_scenery_worker(root, mountpoint, threading_enabled)
+        except BaseException:
+            self._stop_photogrammetry()
+            raise
+        self._start_photogrammetry()
         if not blocking:
             return handle
 
@@ -1787,6 +1867,7 @@ class AOMount:
         self._worker_cpu_share_count = (
             1 if shared else max(1, len(self.cfg.scenery_mounts))
         )
+        self._prepare_photogrammetry()
         try:
             if shared:
                 self._launch_shared_worker(
@@ -1803,22 +1884,29 @@ class AOMount:
             log.exception("Failed to launch scenery mount workers")
             self.unmount_sceneries(force=True)
             return False
+        except BaseException:
+            self._stop_photogrammetry()
+            raise
 
-        if not blocking:
-            log.info("Running mounts in non-blocking mode.")
-            time.sleep(1)
-            workers_alive = self.mount_workers_alive()
-            if not workers_alive:
-                self._log_dead_startup_workers()
-            healthy = workers_alive and diagnose(self.cfg)
-            if not healthy:
-                log.error("Mount startup diagnostics failed")
-                self.unmount_sceneries(force=True)
-                return False
+        try:
+            if not blocking:
+                log.info("Running mounts in non-blocking mode.")
+                time.sleep(1)
+                workers_alive = self.mount_workers_alive()
+                if not workers_alive:
+                    self._log_dead_startup_workers()
+                healthy = workers_alive and diagnose(self.cfg)
+                if not healthy:
+                    log.error("Mount startup diagnostics failed")
+                    self.unmount_sceneries(force=True)
+                    return False
             self.start_governor()
+            self._start_photogrammetry()
+        except BaseException:
+            self._stop_photogrammetry()
+            raise
+        if not blocking:
             return True
-
-        self.start_governor()
 
         healthy = True
         try:
@@ -1844,6 +1932,7 @@ class AOMount:
     def unmount_sceneries(self, force=False):
         log.info("Unmounting ...")
         self.mounts_running = False
+        self._stop_photogrammetry()
         self.stop_governor()
         try:
             self._live_settings().clear()

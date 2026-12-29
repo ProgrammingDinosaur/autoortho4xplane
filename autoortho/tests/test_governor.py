@@ -17,6 +17,26 @@ from governor import Governor, LeverSpec, Sample  # noqa: E402
 GB = 1024 ** 3
 
 
+@pytest.mark.parametrize("free, cap, expected", [
+    (1250, 0, [(152, 4096)]),     # Low below 1536 MiB on a 24 GiB card.
+    (1536, 0, []),
+    (4500, 4096, []),
+    (6144, 4096, [(182, 0)]),     # Room again at four times the low mark.
+])
+def test_imagery_cap_and_timing_on_a_large_card(free, cap, expected):
+    lever = gv.TEXTURE_CAP_LEVER
+    spec = LeverSpec(lever, "Texture size cap", 4096, 0, 4096, unit="px", group="memory")
+    gov = Governor({lever: spec}, {lever: cap}, mode="auto", vram_budget_bytes=20 * GB)
+    changes = []
+    for t in range(100, 306, 2):
+        sample = Sample(t=t, card_total_bytes=24 * GB, card_free_bytes=free << 20,
+                        graphics_memory_bytes=4 * GB, scenery_3d_can_give=False)
+        decision = gov.observe(sample, starting=False)
+        if decision:
+            changes.append((decision.t - 100, decision.new))
+    assert changes == expected
+
+
 def _levers():
     return {
         "autoortho.provider_origin_max_concurrency": LeverSpec(

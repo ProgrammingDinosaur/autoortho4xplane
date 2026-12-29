@@ -108,7 +108,14 @@ FRAME_SLOWER = 1.2
 FRAME_SLOW_MS = 25.0
 # Graphics memory: the photo textures X-Plane holds (texture_plan.HeldTextures)
 # against the budget; at this share the texture cap engages (when allowed).
+# Where the card itself can be read (graphics_memory), only that counts: it is
+# full when 3D scenery has given back what it can and it is still short, for
+# VRAM_SHORT_S, and has room again after VRAM_ROOM_S of four times that much free.
+# X-Plane itself fills a card that has room, with more detail in its textures,
+# and takes about a minute to go back once nothing is left. That is no shortage.
 VRAM_FULL = 0.95
+VRAM_SHORT_S = 150.0
+VRAM_ROOM_S = 180.0
 TEXTURE_CAP_LEVER = "governor.texture_cap_px"
 # Waits are raised only on evidence (OrthoStreamXP's tuner): enough reads
 # that stopped waiting, and their imagery arriving within reach of the
@@ -350,6 +357,12 @@ class Sample:
     paused: bool = False
     frame_time_ms: Optional[float] = None
     graphics_memory_bytes: int = 0
+    # The whole graphics card, whoever uses it (0: unknown), and whether 3D
+    # scenery is on and could still give some of its memory back.
+    card_total_bytes: int = 0
+    card_free_bytes: int = 0
+    scenery_3d_can_give: bool = False
+    card_shared: bool = False      # Graphics use the RAM, as on Apple processors.
     # Cumulative counts per wait_bands.LATE_BUCKETS_S bucket (plus overflow):
     # how long imagery took after a near or middle read stopped waiting.
     late_flight: tuple = ()
@@ -411,6 +424,10 @@ class Window:
     time_to_sharp_s: Optional[float]
     frame_time_ms: Optional[float] = None
     graphics_memory_bytes: int = 0
+    card_total_bytes: int = 0
+    card_free_bytes: int = 0
+    scenery_3d_can_give: bool = False
+    card_shared: bool = False
     late_flight: tuple = ()
     late_start: tuple = ()
     miss_counts: Dict[str, int] = field(default_factory=dict)
@@ -470,6 +487,10 @@ def window_of(samples: List[Sample]) -> Optional[Window]:
         time_to_sharp_s=(tts_ms / tts_n / 1000.0) if tts_n > 0 else None,
         frame_time_ms=(sum(frames) / len(frames)) if len(frames) >= 3 else None,
         graphics_memory_bytes=last.graphics_memory_bytes,
+        card_total_bytes=last.card_total_bytes,
+        card_free_bytes=last.card_free_bytes,
+        scenery_3d_can_give=last.scenery_3d_can_give,
+        card_shared=last.card_shared,
         late_flight=tuple(last.late_flight or ()),
         late_start=tuple(last.late_start or ()),
         miss_counts=_delta(last.misses(), first.misses()),
@@ -553,6 +574,7 @@ STATE_TEXT = {
     "unexplained": "Blurry, cause unclear",
     "sim_fps": "X-Plane's frame rate dropped",
     "vram": "Graphics memory nearly full",
+    "vram_room": "Graphics memory has room again",
     "unreachable": "Target out of reach",
     "paused": "Paused",
 }
@@ -576,6 +598,7 @@ class Governor:
         brake_free_bytes: Optional[int] = None,
         protect_sim_fps: bool = False,
         vram_budget_bytes: Optional[int] = None,
+        vram_limit_set: bool = False,
         ao_cpu_budget_percent: Optional[float] = None,
     ):
         self.levers = dict(levers)
@@ -594,6 +617,11 @@ class Governor:
         self.protect_sim_fps = bool(protect_sim_fps)
         self.frame_best_ms: Optional[float] = None
         self.vram_budget_bytes = vram_budget_bytes
+        # The budget is the user's own limit, not one assumed for the card.
+        self.vram_limit_set = bool(vram_limit_set)
+        self._card_short_since: Optional[float] = None
+        self._card_room_since: Optional[float] = None
+        self._card_room_s = VRAM_ROOM_S
         self.peak_graphics_memory = 0
         self.samples: Deque[Sample] = deque()
         self.history: List[Decision] = []
@@ -641,6 +669,7 @@ class Governor:
             self.peak_mbps = max(self.peak_mbps, self.window.mbps)
             self.peak_graphics_memory = max(self.peak_graphics_memory,
                                             self.window.graphics_memory_bytes)
+            self._watch_card(sample.t, self.window)
             self._note_vram(self.window)
             frame = self.window.frame_time_ms
             # The best 30-second average once flying (loading frames are slow).
@@ -681,6 +710,8 @@ class Governor:
             return "memory"
         if self.vram_full(w) and self._can_cap():
             return "vram"
+        if self._card_has_room() and self.values.get(TEXTURE_CAP_LEVER):
+            return "vram_room"
         if w.error_share > 0.03:
             return "network_pushback"
         frames_slow = self.frames_slow(w)
@@ -808,10 +839,38 @@ class Governor:
         return "enough", need
 
     def vram_full(self, w: Optional[Window]) -> bool:
-        """The photo textures X-Plane holds are near the graphics memory budget."""
+        """The graphics card, or the user's limit for it, has no room left.
+
+        Without a reading of the card, the photo textures X-Plane holds count
+        against the budget for them.
+        """
+        if w is not None and w.card_total_bytes:
+            if self._card_short_since is not None and (
+                    self.samples[-1].t - self._card_short_since >= VRAM_SHORT_S):
+                return True
+            if not self.vram_limit_set:
+                return False
         if w is None or not self.vram_budget_bytes or not w.graphics_memory_bytes:
             return False
         return w.graphics_memory_bytes >= VRAM_FULL * self.vram_budget_bytes
+
+    def _watch_card(self, now: float, w: Window) -> None:
+        """Since when the card has been short of memory, or has had plenty."""
+        if not w.card_total_bytes:
+            self._card_short_since = self._card_room_since = None
+            return
+        # Keep the imagery thresholds independent of the smaller 3D cushion.
+        low = min(2048, max(512, (w.card_total_bytes >> 20) // 16))
+        free = w.card_free_bytes >> 20
+        # 3D scenery gives way within seconds, so it goes first.
+        short = free < low and not w.scenery_3d_can_give
+        self._card_short_since = (self._card_short_since or now) if short else None
+        room = free >= 4 * low
+        self._card_room_since = (self._card_room_since or now) if room else None
+
+    def _card_has_room(self) -> bool:
+        return (self._card_room_since is not None and not self.vram_limit_set
+                and self.samples[-1].t - self._card_room_since >= self._card_room_s)
 
     def _can_cap(self) -> bool:
         spec = self.levers.get(TEXTURE_CAP_LEVER)
@@ -824,6 +883,14 @@ class Governor:
             return
         if self.values.get(TEXTURE_CAP_LEVER):
             return   # already capped: nothing more the governor can do
+        if w.card_total_bytes and self._card_short_since is not None:
+            what = "memory for graphics" if w.card_shared else "graphics card"
+            self.notice = (
+                f"The {what} is nearly full ({w.card_free_bytes / 1024 ** 3:.1f} of "
+                f"{w.card_total_bytes / 1024 ** 3:.1f} GB free). Lower the zoom target or "
+                "X-Plane's texture quality, or allow auto-tuning to cap texture size."
+            )
+            return
         used = w.graphics_memory_bytes / 1024 ** 3
         budget = self.vram_budget_bytes / 1024 ** 3
         self.notice = (
@@ -875,6 +942,7 @@ class Governor:
             ("cache.cache_mem_limit", -1),
         ],
         "vram": [(TEXTURE_CAP_LEVER, +1)],
+        "vram_room": [(TEXTURE_CAP_LEVER, -1)],
         "sim_fps": [
             ("autoortho.background_builder_workers", -1),
             ("autoortho.predictive_dds_build_interval_ms", +1),
@@ -907,6 +975,10 @@ class Governor:
                 moves.append((name, +1 if base > value else -1))
             return moves
         w = self.window
+        if state == "memory" and w is not None and w.card_shared and self._can_cap():
+            # The textures of X-Plane take the same memory. After the caches,
+            # smaller ones are what is left to do.
+            return [*self._PLAN[state], (TEXTURE_CAP_LEVER, +1)]
         if state == "prefetch_late" and w is not None and w.broker_saturated:
             return []     # more prefetch would only queue behind a full line
         if state == "memory_evicted" and w is not None and self.ram_limit_bytes and (
@@ -951,6 +1023,8 @@ class Governor:
             decision = Decision(now, name, spec.label, old, new, state, reason)
             self._cooldown_until[name] = now + COOLDOWN_S * (0.5 if self.starting else 1)
             self._limited_since = None
+            if state == "vram_room":
+                self._card_room_s *= 2   # Full again after that means it was too early.
             if self.mode == "auto":
                 decision = replace(decision, applied=True)
                 self.values[name] = new
@@ -1034,6 +1108,7 @@ class Governor:
             "memory_evicted": "memory",
             "sim_fps": "X-Plane's frame rate",
             "vram": "graphics memory",
+            "vram_room": "graphics memory",
         }.get(state, "this PC")
         self.notice = (
             f"The target reached {self.window.fidelity * 100:.0f} % sharp; the "
@@ -1087,6 +1162,9 @@ class Governor:
             parts.append(f"CPU {w.cpu_percent:.0f} %")
         elif state == "memory":
             parts.append(f"{w.free_ram_bytes / 1024 ** 3:.1f} GB free")
+        elif state in ("vram", "vram_room") and w.card_total_bytes:
+            parts.append(f"{w.card_free_bytes / 1024 ** 3:.1f} of "
+                         f"{w.card_total_bytes / 1024 ** 3:.1f} GB free")
         elif state == "vram" and self.vram_budget_bytes:
             parts.append(f"{w.graphics_memory_bytes / 1024 ** 3:.1f} of "
                          f"{self.vram_budget_bytes / 1024 ** 3:.1f} GB")
@@ -1169,7 +1247,7 @@ class Governor:
         if self._pending is None:
             return None
         decision, before, phase = self._pending
-        if decision.state == "vram":
+        if decision.lever == TEXTURE_CAP_LEVER:
             # The estimate covers 20 minutes of textures, so it falls slowly:
             # the cap stays for the session rather than being judged.
             self._pending = None
@@ -1275,7 +1353,7 @@ class Governor:
         self.degraded = [name for name in self.degraded if name not in pinned]
         for key, value in bounds.items():
             if key in ("line_mbps", "bandwidth_mbps", "ram_limit_bytes",
-                       "brake_free_bytes", "vram_budget_bytes",
+                       "brake_free_bytes", "vram_budget_bytes", "vram_limit_set",
                        "ao_cpu_budget_percent"):
                 setattr(self, key, value)
             elif key == "cpu_limit_percent" and value:
@@ -1604,6 +1682,7 @@ class GovernorService:
         max_stat: Optional[Callable[[str], float]] = None,
         collect_stat: Optional[Callable[[str], list]] = None,
         ao_cpu: Optional[Callable[[], Optional[float]]] = None,
+        card: Optional[Callable[[], Optional[tuple]]] = None,
     ):
         self.governor = governor
         self._ao_cpu = ao_cpu if ao_cpu is not None else ProcessTreeCpu(clock=clock)
@@ -1611,6 +1690,7 @@ class GovernorService:
         self._sum = sum_stat
         self._max = max_stat
         self._collect = collect_stat
+        self._card = card   # Total and free bytes, whether 3D scenery can give some, and whether it is the RAM.
         # Session totals for Home and the last-flight card.
         self._session_start: Optional[float] = None
         self._first_counts: Optional[dict] = None
@@ -1661,6 +1741,10 @@ class GovernorService:
             ao_cpu = self._ao_cpu()
         except Exception:
             ao_cpu = None
+        try:
+            card = (self._card() if self._card is not None else None) or (0, 0, False, False)
+        except Exception:
+            card = 0, 0, False, False
         active = limit = waiting = ceiling = 0
         if self._broker_stats is not None:
             try:
@@ -1723,6 +1807,10 @@ class GovernorService:
             paused=paused,
             frame_time_ms=frame_ms,
             graphics_memory_bytes=self._summed("graphics_memory_bytes"),
+            card_total_bytes=int(card[0]),
+            card_free_bytes=int(card[1]),
+            scenery_3d_can_give=bool(card[2]),
+            card_shared=bool(card[3]),
             late_flight=self._late_counts(starting=False),
             late_start=self._late_counts(starting=True),
             **{f"near_miss_{kind}": self._counter(f"near_miss_{kind}")
@@ -1991,6 +2079,9 @@ class GovernorService:
                 "protect_sim_fps": governor.protect_sim_fps,
                 "graphics_memory_bytes": window.graphics_memory_bytes if window else 0,
                 "vram_budget_bytes": governor.vram_budget_bytes,
+                "card_total_bytes": window.card_total_bytes if window else 0,
+                "card_free_bytes": window.card_free_bytes if window else 0,
+                "card_shared": bool(window and window.card_shared),
                 "line_mbps": governor.line_mbps,
                 "bandwidth_mbps": governor.bandwidth_mbps,
                 "ram_limit_bytes": governor.ram_limit_bytes,

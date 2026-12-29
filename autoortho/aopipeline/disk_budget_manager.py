@@ -16,6 +16,11 @@ import threading
 import time
 from typing import Optional
 
+try:
+    from autoortho import cache_files
+except ImportError:
+    import cache_files
+
 from .disk_usage import allocated_size
 
 log = logging.getLogger(__name__)
@@ -76,7 +81,9 @@ def _iter_file_entries(root: str, skip_dirs_containing: Optional[str] = None):
                     linked = entry.is_symlink() or entry.is_junction()
                 except OSError:
                     linked = True  # cannot tell: stay out of it
-                if not linked:
+                # A saved model has its own catalog and writer lease. Never
+                # walk that namespace for a legacy JPEG scan or eviction.
+                if not linked and not (dirpath == root and entry.name.casefold() == "photogrammetry"):
                     stack.append(entry.path)
 
 
@@ -128,7 +135,9 @@ class DiskBudgetManager:
                 authoritative and JPEGs receive the remaining percentage.
             dds_cache: Optional DynamicDDSCache instance for DDS eviction.
         """
-        self._cache_dir = cache_dir
+        self._store_dir = cache_dir
+        self._cache_dir = cache_files.resolve_root(cache_dir)
+        self._dds_root = cache_files.dds_root(self._cache_dir)
         self._total_budget = total_budget_mb * 1024 * 1024  # bytes
 
         # dds_budget_pct is a literal percentage of the total cache. Older
@@ -147,9 +156,8 @@ class DiskBudgetManager:
                 dds_budget_pct,
                 expected_jpeg_pct,
             )
-        self._dds_budget = int(
-            self._total_budget * dds_budget_pct / 100
-        )
+        # The caller already reserved the persistent 3D share once.
+        self._dds_budget = int(self._total_budget * dds_budget_pct // 100)
         self._jpeg_budget = self._total_budget - self._dds_budget
 
         # Current usage tracking (updated by scan and accounting calls)
@@ -261,12 +269,12 @@ class DiskBudgetManager:
 
         try:
             # Include compiled DDS data, metadata, and partial-row sidecars.
-            dds_dir = os.path.join(self._cache_dir, "dds_cache")
-            if os.path.isdir(dds_dir):
-                report.dds_bytes = self._scan_dir_size(
-                    dds_dir,
-                    (".dds", ".ddm", ".ddm.rows"),
-                )
+            for _, files in cache_files.dds_directories(self._dds_root):
+                for entry in files.values():
+                    try:
+                        report.dds_bytes += allocated_size(entry.path, entry.stat(follow_symlinks=False))
+                    except OSError:
+                        pass
 
             # Scan JPEG files
             report.jpeg_bytes = self._scan_jpegs_size()
@@ -359,7 +367,11 @@ class DiskBudgetManager:
                 import chunk_store
         except ImportError:
             return None
-        return chunk_store.store_for(self._cache_dir)
+        try:
+            return chunk_store.store_for(self._store_dir)
+        except OSError as exc:
+            log.debug("Packed cache unavailable, checking legacy tiles only: %s", exc)
+            return None
 
     def _protect_chunk(self, col: int, row: int, zoom: int, maptype: str) -> bool:
         if self.protect_jpeg is None:
@@ -380,22 +392,13 @@ class DiskBudgetManager:
             return total
         return self._scan_jpeg_files_size()
 
+    def _jpeg_files(self):
+        for entry, info in cache_files.legacy_files(self._cache_dir):
+            if self.protect_jpeg is None or not self.protect_jpeg(entry.name):
+                yield entry, info
+
     def _scan_jpeg_files_size(self) -> int:
-        """Estimate total size of JPEG files in the cache."""
-        total = 0
-        try:
-            for entry in _iter_file_entries(self._cache_dir, "dds_cache"):
-                fname = entry.name
-                if fname.endswith((".jpg", ".jpeg")):
-                    if self.protect_jpeg is not None and self.protect_jpeg(fname):
-                        continue
-                    try:
-                        total += entry.stat().st_size
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-        return total
+        return sum(info.st_size for _, info in self._jpeg_files())
 
     def _evict_oldest_jpegs(self, bytes_to_free: int) -> int:
         store = self._chunk_store()
@@ -416,38 +419,16 @@ class DiskBudgetManager:
         return freed
 
     def _evict_oldest_jpeg_files(self, bytes_to_free: int) -> int:
-        candidates = []
-        try:
-            for entry in _iter_file_entries(self._cache_dir, "dds_cache"):
-                filename = entry.name
-                if not filename.lower().endswith((".jpg", ".jpeg")):
-                    continue
-                if self.protect_jpeg is not None and self.protect_jpeg(filename):
-                    continue
-                try:
-                    stat = entry.stat()
-                except OSError:
-                    continue
-                candidates.append((stat.st_mtime, entry.path, stat.st_size))
-        except OSError as exc:
-            log.warning("JPEG cache eviction scan failed: %s", exc)
-            return 0
-
+        candidates = [(info.st_mtime, entry.path, info) for entry, info in self._jpeg_files()]
         freed = 0
-        for _mtime, path, size in sorted(candidates):
+        for _, path, info in sorted(candidates):
             if freed >= bytes_to_free:
                 break
+            if self.protect_jpeg is not None and self.protect_jpeg(os.path.basename(path)):
+                continue
             try:
-                os.remove(path)
-                freed += size
+                if cache_files.remove_legacy(self._cache_dir, path, info):
+                    freed += info.st_size
             except OSError:
                 continue
         return freed
-
-    @staticmethod
-    def _safe_remove(path: str) -> None:
-        """Remove a file, ignoring errors."""
-        try:
-            os.remove(path)
-        except OSError:
-            pass

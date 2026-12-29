@@ -54,6 +54,17 @@ jobs:
         sudo apt-get update && sudo apt-get install -y gcc make ca-certificates libomp-dev libturbojpeg0-dev libcurl4-openssl-dev
         sudo update-ca-certificates
     
+    - name: Check out X-Plane SDK 4.4.0-r2
+      uses: actions/checkout@v4
+      with:
+        repository: X-Plane/xpsdk
+        ref: ed88aed734106466436ba9efd9a87332fbd9808e
+        path: build/xpsdk
+        persist-credentials: false
+
+    - name: Build the X-Plane plugin and both 3D helpers
+      run: python3 tools/photogrammetry/build_plugin.py --sdk build/xpsdk --output autoortho/aopipeline/lib/linux
+
     - name: Build native pipeline (aopipeline)
       run: |
         make -B -C autoortho/aopipeline -f Makefile.linux release-bundle
@@ -106,6 +117,17 @@ jobs:
         brew install libomp jpeg-turbo curl
         python3 -m pip install -U -r requirements.txt
         python3 -m pip install -U -r requirements-build.txt
+
+    - name: Check out X-Plane SDK 4.4.0-r2
+      uses: actions/checkout@v4
+      with:
+        repository: X-Plane/xpsdk
+        ref: ed88aed734106466436ba9efd9a87332fbd9808e
+        path: build/xpsdk
+        persist-credentials: false
+
+    - name: Build the X-Plane plugin and both 3D helpers
+      run: python3 tools/photogrammetry/build_plugin.py --sdk build/xpsdk --output autoortho/aopipeline/lib/macos
 
     - name: Build native pipeline (aopipeline)
       run: |
