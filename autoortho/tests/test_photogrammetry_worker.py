@@ -79,7 +79,7 @@ def test_confirmed_hide_then_simulator_exit_keeps_release_ack(rig):
     latest = rig.control.latest
     assert 0 < latest["first_job_s"] <= latest["first_ready_s"]
     assert latest["first_ready_s"] <= latest["first_detail_s"] <= latest["first_level18_s"]
-    placements = rig.host.stats["loads"]
+    placements = rig.host.stats["instances"]+rig.host.stats["drops"]
     rig.settings.update(show_models=False)
     rig.wait(lambda: rig.host.stats["instances"] == 0 and
              rig.control.latest.get("pinned") == 0 and rig.control.latest.get("active") == 0)

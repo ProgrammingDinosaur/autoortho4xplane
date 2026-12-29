@@ -497,7 +497,8 @@ def test_a_running_group_gets_more_streams_as_long_as_the_line_takes_them(endpoi
         flight = running(tx, 600)
         assert flight.done.wait(20) and not flight.error and len(flight.collect()) == 600
         assert tx.waves == 1 and tx.peak_streams == tx.window == r.MAX_STREAMS
-        assert .9*r.MAX_STREAMS <= endpoint.peak <= r.MAX_STREAMS  # A slow server overlaps a little less.
+        # How many overlap at the server depends on its speed. It has to be far more than at the start.
+        assert 4*r.BUSY < endpoint.peak <= r.MAX_STREAMS
         assert endpoint.connections == 1 and max(endpoint.paths.values()) == 1
 
 

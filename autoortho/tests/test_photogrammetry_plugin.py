@@ -66,8 +66,8 @@ class Peer:
             try:
                 if check():
                     return
-            except PermissionError:
-                pass  # The plugin is replacing state.bin. The worker reads again too.
+            except (PermissionError, FileNotFoundError):
+                pass  # The plugin is replacing state.bin, or has not written it yet. The worker reads again too.
             time.sleep(.004)
         pytest.fail(f"timed out {self.last} {self.host.stats}")
 

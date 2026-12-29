@@ -108,11 +108,13 @@ class Rig:
         self.wait(lambda: time.monotonic() >= until, seconds+1)
 
     def detailed(self, count):
-        """Require a confirmed L18 instance per cell, even if a coarse offer was superseded."""
+        """Require a confirmed L18 instance per cell, even if a coarse offer was superseded.
+
+        A coarse model whose finer one is ready first is loaded and never placed."""
         s, stats = self.control.latest, self.host.stats
         if (stats["instances"] != count or stats["pending"] or s.get("active") != count or
                 s.get("loading") or s.get("completed", 0) < count*2 or
-                s.get("placements", 0) != stats["loads"]):
+                s.get("placements", 0) != stats["instances"]+stats["drops"] or stats["objects"]):
             return False
         base = self.host.base
         try:
