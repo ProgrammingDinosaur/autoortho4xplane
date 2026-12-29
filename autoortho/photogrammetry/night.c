@@ -694,7 +694,7 @@ static void analyse(Tower *p) {
  * narrow continuation. Work in the common height bins. The sum of band
  * divided by 16 is wall area (eight samples of twice the triangle area).
  * Accept a half section at a cut, but never a lone flat spire panel. */
-static void find_aerial(Tower *t, const float *marks, int count) {
+static void find_aerial(Tower *t, const float *marks, int count, int cut) {
     if (t->tip_faces<6 || t->tip<90 || t->tip>=SLICES*.25f ||
         t->right-t->left>5 || t->back-t->front>5 ||
         higher(t->right-t->left,t->back-t->front)<.5f) return;
@@ -705,6 +705,9 @@ static void find_aerial(Tower *t, const float *marks, int count) {
         if (marks[2]==5) tower=lower(tower,d);
     }
     if (tower<46*46 && (point>=20*20 || tower<=point)) return;
+    /* At a cut the missing half of an office may be in the next model.
+     * Only a closely registered high-rise can support an edge mast. */
+    if (cut && point>=12*12) return;
     float above=0;
     int gap=0;
     for (int i=(int)(4*t->tip);i>t->tip*2.f;i--) {
@@ -715,7 +718,8 @@ static void find_aerial(Tower *t, const float *marks, int count) {
         float length=t->tip-.25f*i;
         if (above>16*16*length+640) break;
         if (length>=10 && t->ledge[i]>26) {
-            if (length<18 || above<=16*length || above>16*12*length) return;
+            if (length<18 || (cut && length>.4f*t->tip) ||
+                above<=16*length || above>16*12*length) return;
             float below=0;
             for (int j=i-48;j<i;j++) below+=t->band[j];
             if (below>16*12*12 && below*length>24*above) {
@@ -730,16 +734,22 @@ static void find_aerial(Tower *t, const float *marks, int count) {
 
 /* Check above the shelf, including geometry in neighbouring blocks.
  * A roof edge pinched to a point can look like a pole from the tip alone. */
-static int isolated_aerial(const Tower *t, const float *xyz, int vertices, float bias) {
-    int samples=0;
-    float base=t->mast+4-bias, top=t->tip+1-bias;
+static int isolated_aerial(const Tower *t, const float *xyz, int vertices, float bias, int cut) {
+    int samples=0, tapered=0;
+    float base=t->mast+4-bias, tip=t->tip-bias;
     for (int i=0;i<vertices;i++,xyz+=3) {
-        if (xyz[1]<=base || xyz[1]>top) continue;
+        if (xyz[1]<=base || xyz[1]>tip+1) continue;
         float dx=xyz[0]-t->tx, dz=xyz[2]-t->tz, d=dx*dx+dz*dz;
-        if (d<=16) samples++;
-        else if (d<81) return 0;
+        if (d<=16) {
+            samples++;
+            /* A cut corner keeps the same section down to the podium.
+             * Look for a wider foot below the top eight metres. */
+            if (cut && xyz[1]<tip-8 && (xyz[0]<t->left-.5f || xyz[0]>t->right+.5f ||
+                                        xyz[2]<t->front-.5f || xyz[2]>t->back+.5f))
+                tapered=1;
+        } else if (d<81) return 0;
     }
-    return samples>=24;
+    return samples>=24 && (!cut || tapered);
 }
 
 static void sample_rows(Area *a, const float *xyz, const float *uv, const int *indices,
@@ -814,8 +824,10 @@ static void sample_rows(Area *a, const float *xyz, const float *uv, const int *i
         Tower *t=a->towers+i;
         t->tx=.5f*(t->left+t->right);
         t->tz=.5f*(t->front+t->back);
-        find_aerial(t,marks,markers);
-        if (t->mast && !isolated_aerial(t,xyz,vertices,a->bias)) {
+        /* The whole six-metre shading radius needs neighbouring geometry. */
+        int cut=(fabsf(t->tx)+6)*a->dx>=.5f || (fabsf(t->tz)+6)*a->dz>=.5f;
+        find_aerial(t,marks,markers,cut);
+        if (t->mast && !isolated_aerial(t,xyz,vertices,a->bias,cut)) {
             t->mast=0;
             t->uplight=0;
         }

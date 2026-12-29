@@ -233,6 +233,21 @@ def test_low_sun_over_a_bare_valley(tmp_path):
             assert h.stub.fake_protect(frames) == frames
             assert h.stats["shown"] == 1
 
+            # Two rows of points without ground must not hold up the others.
+            # The pass that has begun still knows two samples of the valley.
+            terrain(2470)
+            for left in (117, 119):
+                camera(flags=8)
+                h.stub.fake_protect(60+50)
+                camera()
+                h.stub.fake_protect(left-1)
+                assert h.stats["shown"] == 1
+                h.stub.fake_protect(1)
+            assert h.stats["shown"] == 0
+            terrain(2240)
+            h.stub.fake_protect(2*frames)
+            assert h.stats["shown"] == 1
+
             camera(2750)
             p.tick()
             assert h.stats["shown"] == len(rows)

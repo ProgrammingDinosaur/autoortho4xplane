@@ -711,6 +711,67 @@ def test_mast_above_offices_has_points_and_only_a_faint_base(monkeypatch, half):
 
 
 @native
+@pytest.mark.parametrize("axis", [0, 2])
+@pytest.mark.parametrize("hint", [False, True])
+def test_cut_office_corner_keeps_windows_and_has_no_warning_lights(monkeypatch, axis, hint):
+    # Two narrow returns of a much wider office survive on a podium at
+    # the cut. Even a nearby high-rise hint cannot make a flat corner a mast.
+    edge = CELL.size[axis // 2] / 2
+
+    def place(x, y, z):
+        return (edge+x, y, z) if axis == 0 else (z, y, edge+x)
+
+    x, _, z = place(-6, 0, 9)
+    hints = [(x, z, 2, 124, 1)] if hint else []
+    mark(monkeypatch, *hints)
+    data = [], [], []
+    for i in range(30):
+        y = i*5
+        panel(*data, [place(-30, y, 0), place(0, y, 0),
+                      place(0, y+5, 0), place(-30, y+5, 0)],
+              (.04, i*.021, .96, (i+1)*.021))
+    for i in range(12):
+        y = 150+i*4
+        for u, (x0, z0), (x1, z1) in ((.10, (0, 7), (-2, 8)), (.55, (-2, 8), (0, 11))):
+            panel(*data, [place(x0, y, z0), place(x1, y, z1),
+                          place(x1, y+4, z1), place(x0, y+4, z0)],
+                  (u, .72+i*.02, u+.35, .74+i*.02))
+    panel(*data, [place(-30, 150, 0), place(0, 150, 0),
+                  place(0, 150, 20), place(-30, 150, 20)], (.04, .65, .96, .70))
+    result = render(*data, size=1024)
+    # Keep the same cornice. A wider upper floor beyond the cut provides
+    # the ordinary wall control, with its own disjoint texture rectangle.
+    panel(*data, [place(-8, 181, 7), place(-5, 181, 7),
+                  place(-5, 181, 11), place(-8, 181, 11)], (.97, .02, .99, .03))
+    control = render(*data, size=1024)
+    corner = result[:int(.28*len(result))]
+    assert not ((corner[:, :, 0] > 200) & (corner[:, :, 1] < 55)).any()
+    assert control[:len(corner)].max() > 90
+    np.testing.assert_array_equal(corner, control[:len(corner)])
+
+
+@native
+def test_tapered_mast_on_a_mapped_roof_at_the_cut(monkeypatch):
+    # A half mast near the border like Latinoamericana. Keep its tip and
+    # uplight only when the high-rise point belongs to this roof.
+    edge = -CELL.size[0]/2
+    points, uv, faces = rooftop_mast(half=True)
+    points = [(edge+max(0, x), y, 9+(z-9)*(1.6-(y-150)/40) if z in (8, 10) else z)
+              for x, y, z in points]
+
+    def tip(offset):
+        mark(monkeypatch, (edge+offset, 9, 2, 124, 1))
+        pixels = render(points, uv, faces, size=1024)
+        return pixels[20:140, 122].astype(int)
+
+    known = tip(7)
+    assert known[:6, 0].max() > 200
+    assert 15 < np.median(known[-12:, 2]) < 110
+    distant = tip(32)
+    assert not ((distant[:, 0] > 200) & (distant[:, 1] < 55)).any()
+
+
+@native
 def test_nearby_roof_edge_is_not_a_clear_aerial(monkeypatch):
     mark(monkeypatch, (0, 8, 2, 124, 1))
     points, uv, faces = rooftop_mast()

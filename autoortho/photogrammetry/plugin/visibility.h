@@ -154,7 +154,8 @@ static void view_summary(void) {
 static XPLMFlightLoopID view_loop;
 static XPLMProbeRef shadow_probe;
 static struct {
-    unsigned next;
+    unsigned next, misses;
+    int begun;
     double x, z, low;          /* current pass */
     double last_x, last_z, floor; /* last complete pass */
     double lat, lon, alt;         /* the same in the world */
@@ -162,13 +163,13 @@ static struct {
 } terrain;
 
 static void reset_terrain(void) {
-    terrain.next=terrain.complete=0;
+    terrain.begun=terrain.complete=0;
 }
 
 /* The last floor still holds in the new local axes, but they can tilt by
    300 m over 18 km. Allow for that until the next pass is complete. */
 static void shift_terrain(void) {
-    terrain.next=0;
+    terrain.begun=0;
     if (!terrain.complete) return;
     XPLMWorldToLocal(terrain.lat,terrain.lon,terrain.alt,
                      &terrain.last_x,&terrain.floor,&terrain.last_z);
@@ -187,8 +188,9 @@ static double shadow_floor(const XPLMCameraPosition_t *c, double bottom) {
     static const int km[]={-18,-14,-10,-6,-3,-1,0,1,3,6,10,14,18};
     enum { side=sizeof km/sizeof km[0] };
     if (!shadow_probe || !isfinite(bottom)) return -INFINITY;
-    if (terrain.next && far_from(c,terrain.x,terrain.z)) terrain.next=0;
-    if (!terrain.next) {
+    if (!terrain.begun || far_from(c,terrain.x,terrain.z)) {
+        terrain.begun=1;
+        terrain.next=terrain.misses=0;
         terrain.x=c->x;
         terrain.z=c->z;
         terrain.low=INFINITY;
@@ -198,17 +200,18 @@ static double shadow_floor(const XPLMCameraPosition_t *c, double bottom) {
     float z=(float)(terrain.z+1000*km[i/side]);
     XPLMProbeInfo_t hit={0};
     hit.structSize=sizeof hit;
-    /* Ask again in the next frame after a miss. The last pass stays valid:
-       showing every model for a moment costs X-Plane a visible stutter. */
+    /* Ask again in the next frame after a miss, but not for ever. Some points
+       never have ground, and nothing receives a shadow there. The last pass
+       stays valid: showing every model for a moment costs a visible stutter. */
     if (XPLMProbeTerrainXYZ(shadow_probe,x,12000.f,z,&hit)==xplm_ProbeHitTerrain &&
         isfinite(hit.locationY)) {
         /* Boxes and hits already share local Y. Lower the estimate immediately,
            but never raise it on the evidence of an incomplete pass. */
         terrain.low=fmin(terrain.low,hit.locationY);
         ++terrain.next;
-    }
-    if (terrain.next==side*side) {
-        terrain.next=0;
+    } else if (++terrain.misses>60) ++terrain.next;
+    if (terrain.next==side*side) terrain.begun=0;
+    if (!terrain.begun && isfinite(terrain.low)) {
         terrain.complete=1;
         terrain.floor=terrain.low;
         terrain.last_x=terrain.x;
