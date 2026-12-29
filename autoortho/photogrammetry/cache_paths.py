@@ -4,6 +4,7 @@ Keep this module independent of Qt, PIL, numpy, the simulator and configuration.
 File names in the persistent store are derived only from binary identifiers.
 """
 from contextlib import contextmanager
+from functools import cached_property
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,10 @@ class SetupError(RuntimeError):
     pass
 
 
+class _Missing(SetupError):
+    """A required path disappeared during validation."""
+
+
 def plain(path, directory=True, optional=False):
     """Reject junctions, symbolic links, special files and linked writable files."""
     try:
@@ -23,7 +28,7 @@ def plain(path, directory=True, optional=False):
     except FileNotFoundError:
         if optional:
             return False
-        raise SetupError(f"Missing {path.name}") from None
+        raise _Missing(f"Missing {path.name}") from None
     if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
             or (not stat.S_ISDIR(info.st_mode) if directory else
                 (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
@@ -139,6 +144,23 @@ def shards(folder):
         yield path
 
 
+def allocation_unit(path):
+    """Round reservations to at least one cluster on the cache volume."""
+    if os.name == "nt":
+        import ctypes
+        sectors, size, free, total = (ctypes.c_ulong() for _ in range(4))
+        if ctypes.windll.kernel32.GetDiskFreeSpaceW(
+                path.anchor, ctypes.byref(sectors), ctypes.byref(size), ctypes.byref(free), ctypes.byref(total)):
+            return max(4096, sectors.value * size.value)
+    else:
+        try:
+            volume = os.statvfs(path)
+            return max(4096, volume.f_frsize, volume.f_bsize)
+        except OSError:
+            pass
+    return 4096  # Publication still checks the actual allocation.
+
+
 def allocation(path, info=None):
     """Physical bytes including cluster rounding for privately owned files."""
     info = info or path.stat()
@@ -154,7 +176,8 @@ def allocation(path, info=None):
             handle = ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
             if ctypes.windll.kernel32.GetFileInformationByHandleEx(handle, 1, data, len(data)):
                 return int.from_bytes(data.raw[:8], "little")
-    return (info.st_size + 4095) & ~4095
+    unit = allocation_unit(path)
+    return (info.st_size + unit - 1) // unit * unit
 
 
 ROOT = "photogrammetry"
@@ -219,14 +242,21 @@ class Layout:
         self.check_root()
         return lock_file(self.lock, create=create, resource="saved 3D cache")
 
+    @cached_property
+    def cluster(self):
+        return allocation_unit(self.root)
+
     def overhead(self):
         total = 0
         for path in (self.marker, self.lock, *(self.version/name for name in DB_FILES)):
             try:
                 if plain(path, directory=False, optional=True):
                     total += allocation(path)
-            except FileNotFoundError:
-                continue  # A checkpoint can remove a sidecar.
+            except (FileNotFoundError, _Missing):
+                # A checkpoint can remove a sidecar even during read_file's
+                # handle checks on Windows. Other validation errors still fail.
+                if path.name not in DB_FILES[1:]:
+                    raise
         return total
 
     def path(self, ident, *, create=False):

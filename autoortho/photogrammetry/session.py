@@ -56,7 +56,7 @@ GIVING, URGENT = 20., 5.
 # Slowest and fastest texture upload per second. In recorded flights, frames
 # took as long with 30 new models per second as with none.
 UPLOAD_PACE = 4*MiB, 96*MiB
-STARTING = 90.  # Seconds from the first valid camera.
+STARTING = 90.  # Seconds from the first valid camera of each scene.
 
 
 def streams(rate):
@@ -108,7 +108,7 @@ class Session:
         self.frames = deque(maxlen=24)
         self.last_view = self.last_state = self.last_publish = self.last_poll = 0.
         self.last_probe = self.last_trim = self.last_budget = self.last_action = 0.
-        self.start = self.first_visible = self.slow_until = self.slow_since = self.began_busy = 0.
+        self.start = self.scene_start = self.first_visible = self.slow_until = self.slow_since = self.began_busy = 0.
         self.first_job = self.first_ready = self.first_level18 = 0.
         self.credit = 4*MiB
         self.for_first = 0.  # Part of that credit protected from smaller uploads.
@@ -505,14 +505,15 @@ class Session:
             self.began_busy = 0.
             self.governor = Governor(resumed_at=now)
             self.reach = Reach()
-            self.rank_after = 0.
+            self.rank_after = self.scene_start = 0.
             self.test_keys.clear()
         if v.frame_ms > 50:
             if now >= self.slow_until:
                 self.slow_since = now
             self.slow_until = now + (2. if v.frame_ms > 100 else .6)
-        if v.moving and not self.start:
-            self.start = now
+        if v.moving and not self.scene_start:
+            self.scene_start = now
+            self.start = self.start or now
         self.view, self.peer, self.last_view = v, addr, now
         return True
 
@@ -807,7 +808,7 @@ class Session:
             self.frames.append(v.frame_ms)
         # Nobody notices a single 20 ms frame while the scenery appears, but
         # each of them cost a second of loading. Over London 27 in a minute.
-        mild = Reach.SMOOTH if self.start and now-self.start < STARTING else 0.
+        mild = Reach.SMOOTH if self.scene_start and now-self.scene_start < STARTING else 0.
         if self.guard or self.governor.level or v.frame_ms > max(1.5*usual, usual+8, mild):
             self.pace, self.pace_after = slow, now+1.
         if now < self.pace_after:

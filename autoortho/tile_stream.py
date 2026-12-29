@@ -39,10 +39,16 @@ import zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import requests
+
+if __package__:
+    from .photogrammetry.cache_paths import SetupError, plain
+else:
+    from photogrammetry.cache_paths import SetupError, plain
 
 log = logging.getLogger(__name__)
 
@@ -276,6 +282,39 @@ def tile_set(root: str, marker: dict, cell, sources=None) -> str:
     return sources.get(cell) or marker.get("source", "")
 
 
+def check_mesh_paths(root, cells):
+    """Check the package before changing any files, including pins and sources.
+
+    The package, or Custom Scenery above it, may be a link to another drive.
+    Its marker says that it is ours. Links inside it lead somewhere else.
+    """
+    root = Path(root).resolve(strict=True)
+    for name in (SOURCES_NAME, SOURCES_NAME+".tmp", PIN_NAME, PIN_NAME+".part"):
+        plain(root/name, directory=False, optional=True)
+    for name in ("terrain", "textures"):
+        plain(root/name, optional=True)
+    if plain(root/DSF_DIR, optional=True):
+        for folder in {dsf_rel(*cell).split("/")[1] for cell in cells}:
+            plain(root/DSF_DIR/folder, optional=True)
+
+
+def remove_mesh_file(root, path):
+    """Never count or remove the target of a link inside the package, including a junction."""
+    inside = Path(path).relative_to(root)
+    if ".." in inside.parts:
+        raise SetupError(f"Outside the package: {path}")
+    root = Path(root).resolve(strict=True)
+    path = root/inside
+    for parent in reversed(inside.parents[:-1]):
+        if not plain(root/parent, optional=True):
+            raise FileNotFoundError(root/parent)
+    if not plain(path, directory=False, optional=True):
+        raise FileNotFoundError(path)
+    size = path.lstat().st_size
+    path.unlink()
+    return size
+
+
 def forget_foreign_tiles(root: str, cells: Iterable[Tuple[int, int]],
                          index: Optional["TileIndex"] = None) -> Tuple[int, int]:
     """Delete the DSFs of ``cells`` that came from another set, with the
@@ -288,6 +327,8 @@ def forget_foreign_tiles(root: str, cells: Iterable[Tuple[int, int]],
     generated terrain again, not the old set's. Textures the index has are
     left (it can fetch them again).
     """
+    cells = set(cells)
+    check_mesh_paths(root, cells)
     sources = read_tile_sources(root)
     gone = {c for c in cells if c in sources}
     if not gone:
@@ -298,9 +339,8 @@ def forget_foreign_tiles(root: str, cells: Iterable[Tuple[int, int]],
     def remove(path):
         nonlocal files, size
         try:
-            n = os.path.getsize(path)
-            os.remove(path)
-        except OSError:
+            n = remove_mesh_file(root, path)
+        except FileNotFoundError:
             return
         files += 1
         size += n

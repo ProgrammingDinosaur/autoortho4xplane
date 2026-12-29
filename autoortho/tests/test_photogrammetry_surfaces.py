@@ -854,3 +854,49 @@ def test_a_single_low_tip_does_not_make_a_quay_footing():
     tip = scenery.Piece(xyz, np.zeros((3, 2)), np.array([[0, 1, 2]], np.int32), b"", level=20)
     (part,), *_ = scenery.fit(CELL, [upper, tip], land, profile=scenery.Profile(prior=LEVEL))
     np.testing.assert_array_equal(part.xyz, upper.xyz)
+
+
+def mountain(cell=CELL, altitude=2700., grade=.3, water=0):
+    z = np.linspace(-.5, .5, 15)*cell.size[1]
+    return scenery.Terrain(tuple(np.repeat(altitude+grade*z, 15)), water)
+
+
+def slope_piece(terrain, x, level, gap=-2.):
+    xyz = np.array([(x, 0., -10.), (x, 0., 10.), (x-np.sign(x)*10., 0., 0.)])
+    xyz[:, 1] = terrain.sample(xyz[:, (0, 2)], CELL)[0]+gap
+    return scenery.Piece(xyz, np.zeros((3, 2)), np.array([[0, 1, 2]], np.int32), b"", level=level)
+
+
+@pytest.mark.parametrize("west_level", [18, 20])
+def test_mountain_seam_survives_different_fits(west_level):
+    east = Cell(CELL.row, CELL.col+1)
+    edges = []
+    for cell, side, level, gap in [(CELL, 1, west_level, -2.), (east, -1, 20, -5.)]:
+        terrain = mountain(cell)
+        piece = slope_piece(terrain, side*cell.size[0]/2, level, gap)
+        (part,), origin, *_ = scenery.fit(cell, [piece], terrain, profile=scenery.Profile(prior=LEVEL))
+        edges.append(part.xyz[:2, 1]+origin)
+    np.testing.assert_allclose(edges[0], [2697.+1.88, 2703.+1.88])
+    np.testing.assert_array_equal(*edges)
+
+
+@pytest.mark.parametrize("case", ["low", "flat", "protected", "water", "coarse"])
+def test_mountain_clamp_skips_other_surfaces(case):
+    terrain = mountain(altitude=2240. if case == "low" else 2700.,
+                       grade=.05 if case == "flat" else .3, water=int(case == "water"))
+    protected = shapely.box(-50., -50., -40., -40.) if case == "protected" else None
+    level = 17 if case == "coarse" else 20
+    low = slope_piece(terrain, 30., level)
+    high = slope_piece(terrain, 60., level, 8.)
+    (part,), origin, *_ = scenery.fit(CELL, [low, high], terrain, protected, profile=scenery.Profile(prior=LEVEL))
+    np.testing.assert_array_equal(part.xyz+[0., origin, 0.], high.xyz)
+
+
+def test_mountain_clamp_rejects_reversed_face_and_preserves_high_vertices():
+    terrain = mountain()
+    # The low end would rise past the other two vertices, reversing the normal.
+    xyz = np.array([(0., 2702.05, 0.), (0., 2690., 1.), (1., 2702.05, 0.)])
+    sliver = scenery.Piece(xyz, np.zeros((3, 2)), np.array([[0, 1, 2]], np.int32), b"", level=20)
+    slope = slope_piece(terrain, 30., 20, [-2., -2., 6.])
+    (part,), origin, *_ = scenery.fit(CELL, [sliver, slope], terrain, profile=scenery.Profile(prior=LEVEL))
+    np.testing.assert_allclose(part.xyz[:, 1]+origin, [2697.+1.88, 2703.+1.88, 2706.])

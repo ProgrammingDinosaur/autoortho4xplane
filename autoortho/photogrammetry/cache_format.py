@@ -16,7 +16,7 @@ import struct
 import time
 
 from . import bc1
-from .cache_index import Entry, area, file_id
+from .cache_index import Entry, area
 from .cache_paths import checked_file, plain, read_file
 from .cache_policy import policy_for
 from .geo import Cell
@@ -399,18 +399,30 @@ def pack(folder, meta, path, check=lambda: None):
         return entry
 
 
-def inspect_header(stream, entry, identity):
-    if not entry.current(int(time.time())) or entry.recipe != identity.recipe:
-        raise ValueError("Model no longer matches demand")
+def _read_header(stream, expected_id, stored):
     raw = _exact(stream, HEADER.size)
     magic, version, count, nr, nm, size, total, ident, check = HEADER.unpack(raw)
     if (magic != b"AOPG" or version != 1 or count not in (2, 3) or not 0 < nr <= MAX_META
-            or not 0 < nm <= MAX_META or not 0 < size <= MAX_FILE or size != entry.stored
-            or os.fstat(stream.fileno()).st_size != size or ident != entry.id):
+            or not 0 < nm <= MAX_META or not 0 < size <= MAX_FILE or size != stored
+            or os.fstat(stream.fileno()).st_size != size or ident != expected_id):
         raise ValueError("Bad saved model header")
     data = _exact(stream, count*MEMBER.size + nr + nm)
     if digest(raw[:-32]+ZERO+data) != check:
         raise ValueError("Saved model header checksum mismatch")
+    return count, nm, size, total, data
+
+
+def verify_header(stream, ident, stored):
+    """Prove ownership without requiring an unexpired or still supported recipe."""
+    count, nm, _, _, data = _read_header(stream, ident, stored)
+    if entry_id(data[count*MEMBER.size:-nm], digest(data[-nm:])) != ident:
+        raise ValueError("Wrong saved model identity")
+
+
+def inspect_header(stream, entry, identity):
+    if not entry.current(int(time.time())) or entry.recipe != identity.recipe:
+        raise ValueError("Model no longer matches demand")
+    count, nm, size, total, data = _read_header(stream, entry.id, entry.stored)
     receipt = BuildReceipt(identity, entry.created, entry.expires, "lit" if count == 3 else "unlit")
     if data[count*MEMBER.size:-nm] != receipt.packed():
         raise ValueError("Wrong compatibility receipt")
@@ -488,10 +500,8 @@ def members(stream, meta, descriptors, check):
     yield FILES[2], (meta.manifest,)
 
 
-def open_entry(stream, entry, identity):
-    if file_id(os.fstat(stream.fileno())) != entry.stamp:
-        raise ValueError("Replaced saved model")
-    return inspect_header(stream, entry, identity)
+# read_file pins the open handle. Only the content can identify a copied model.
+open_entry = inspect_header
 
 
 def verify_existing(folder, meta, check):

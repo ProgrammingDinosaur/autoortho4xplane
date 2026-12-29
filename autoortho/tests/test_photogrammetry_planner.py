@@ -648,6 +648,7 @@ def test_first_moving_view_of_a_new_scenery_epoch_gets_loading_grace(tmp_path):
             start = 100. * epoch
             view = replace(V, epoch=epoch, seq=epoch)
             assert s._new_view(view, ("127.0.0.1", 10001), start)
+            assert (s.start, s.scene_start) == (100., start)  # Fast loading for each scene.
             g = s.governor
             for i in range(25):
                 g.observe(start+i/4, view, "", {"disk": ["startup"]}, 0., True)

@@ -249,7 +249,7 @@ def test_first_terrain_request_never_overflows_the_shared_list(demand):
 
 
 def test_loads_speed_up_on_even_frames_and_stop_at_one_uneven_frame():
-    s = NS(frames=deque(maxlen=12), guard="", governor=NS(level=0), start=0., pace=UPLOAD_PACE[0],
+    s = NS(frames=deque(maxlen=12), guard="", governor=NS(level=0), scene_start=0., pace=UPLOAD_PACE[0],
            pace_after=0.)
     even = [Session._slots(s, NS(frame_ms=33.), 1.+i*.25) for i in range(16)]
     assert even[0] == 2 and even[-1] == wire.MAX_LOADS and even == sorted(even)
@@ -265,7 +265,7 @@ def test_loads_speed_up_on_even_frames_and_stop_at_one_uneven_frame():
 def test_mild_frames_do_not_slow_the_first_loading():
     """27 frames of 19 to 30 ms cost London half of its first minute."""
     def loads(start, now, frame):
-        s = NS(frames=deque([10.]*8, maxlen=24), guard="", governor=NS(level=0), start=start,
+        s = NS(frames=deque([10.]*8, maxlen=24), guard="", governor=NS(level=0), scene_start=start,
                pace=UPLOAD_PACE[1], pace_after=0.)
         return Session._slots(s, NS(frame_ms=frame), now)
     assert loads(100., 130., 24.) == wire.MAX_LOADS

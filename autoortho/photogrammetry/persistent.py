@@ -781,7 +781,8 @@ class PersistentCache:
                 self._track(asset, old.id)
                 self.stats["duplicate"] += 1
                 return
-        reserve = (meta.reserve+4095) & ~4095
+        unit = index.layout.cluster
+        reserve = (meta.reserve + unit - 1) // unit * unit
         # Leave headroom for the next WAL transaction before making a file.
         terrain, distance = self.reading[asset]
         priority = meta.entry.lod + (10 if distance < 3000 else 0)

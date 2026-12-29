@@ -761,7 +761,6 @@ class DatarefTracker(object):
                             self.window_width = window_width
                         if fov_deg:
                             self.fov_deg = fov_deg
-                        # Missing optional values arrive as -1.
                         if frame_period is not None and 0 < frame_period < 5:
                             self.frame_period = frame_period
                         if paused is not None and paused >= 0:
@@ -813,6 +812,8 @@ class DatarefTracker(object):
         messages = (self.subscribe_messages if subscribe
                     else self.unsubscribe_messages)
         udp_port = CFG.flightdata.xplane_udp_port
+        if subscribe:
+            self._asked_at = time.monotonic()
 
         for message in messages:
             try:
@@ -831,7 +832,6 @@ class DatarefTracker(object):
             with self._lock:
                 self.data_valid = False
             if now - self._asked_at > self.UDP_TIMEOUT_SEC:
-                self._asked_at = now
                 try:
                     self._request_datarefs(subscribe=True)
                 except Exception:
@@ -904,7 +904,7 @@ class DatarefTracker(object):
             # X-Plane answers requests that it read in different frames in
             # separate packets, for the whole flight. Put the parts together.
             now = time.monotonic()
-            if now - self._parts_since > self.MAX_PARTS_S:
+            if self._parts is None or now - self._parts_since > self.MAX_PARTS_S:
                 self._parts = [None] * num_datarefs
                 self._parts_since = now
             retvalues = [old if new is None else new
@@ -914,12 +914,9 @@ class DatarefTracker(object):
             if any(v is None for v in retvalues[:5]):
                 self._parts = retvalues
                 return None
-            self._parts = [None] * num_datarefs
-            self._parts_since = self._complete_at = now
-
-            # Replace remaining None values with -1.0 for optional datarefs
-            retvalues = [v if v is not None else -1.0 for v in retvalues]
-
+            self._parts = None
+            self._complete_at = now
+            # A missing optional value stays None, so the last one is kept.
             return retvalues
 
         except Exception as e:
@@ -945,7 +942,7 @@ class DatarefTracker(object):
         """
         values = self._decode_packet(data)
         retvalues = {}
-        for idx, value in enumerate(values):
+        for idx, value in enumerate(values or ()):
             if idx < len(self.datarefs):
                 retvalues[idx] = (
                     value,

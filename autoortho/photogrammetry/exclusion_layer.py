@@ -6,7 +6,7 @@ and never needs a scenery reload. It holds rectangles and nothing else.
 X-Plane applies them to the packs below it, so every airport above the layer
 keeps its buildings.
 
-A separate object-only layer sits above selected stock landmarks. Both
+A separate layer hides selected stock objects and facades. Both
 layers and the scenery order change only with X-Plane closed.
 """
 from collections import defaultdict
@@ -183,7 +183,10 @@ def overlay(tile, boxes, reserved=None, kinds=KINDS):
         if not (lon-1e-9 <= w < e <= lon+1+1e-9 and lat-1e-9 <= s < n <= lat+1+1e-9):
             raise ValueError("Exclusion outside its tile")
         box = f"{w:.9f}/{s:.9f}/{e:.9f}/{n:.9f}"
-        props.extend(("sim/exclude_"+kind, box) for kind in kinds)
+        # The upper layer targets exactly one kind per anchor. The lower
+        # layer applies the same set of kinds to every coverage rectangle.
+        targets = (boxes[w, s, e, n],) if isinstance(boxes, dict) else kinds
+        props.extend(("sim/exclude_"+kind, box) for kind in targets)
     if reserved:
         props = landmarks.preserve(props, reserved)
     table = "".join(f"{k}\0{v}\0" for k, v in props).encode("ascii")
@@ -225,7 +228,7 @@ def _inspect(folder, owner=OWNER):
     if type(info) is not dict or info.get("owner") != owner or info.get("version") != FORMAT:
         raise error
     if owner == LANDMARK_OWNER:
-        if info.get("kinds") != ["obj"] or "sha256" not in info:
+        if info.get("kinds") not in (["obj"], ["obj", "fac"]) or "sha256" not in info:
             raise error
     elif "kinds" in info and info["kinds"] not in (["net"], [*KINDS, "net"]):
         raise error
@@ -374,18 +377,17 @@ def _lower_airports(root, raw):
 # The small layer above the stock landmarks
 
 
-def hidden(root, raw, stock, tile, lat, lon):
-    """Only skip a fallback cut for a verified, active exclusion above its pack."""
+def active_landmarks(root, raw):
+    """Verify the entire upper layer once per index, not once per tower."""
     try:
         index, on = pack._line(raw, LANDMARK_LAYER)
-        if on and index < stock:
+        if on:
             _, nav = _inspect(root/LANDMARK_ENTRY, LANDMARK_OWNER)
             if nav.name == NAV:
-                rules = landmarks._live(root, tile, LANDMARK_ENTRY)
-                return landmarks._excluded(rules, [dsf.Zone("obj", lon, lat)])
+                return index
     except (OSError, SetupError, ValueError):
         log.warning("Cannot verify landmark exclusions. Keeping the stock landmark cut.")
-    return False
+    return None
 
 
 def _park_landmarks(root, folder):
@@ -417,29 +419,29 @@ def _landmark_order(root, folder, raw, info, grids):
     if info is None and plain(folder, optional=True):
         return raw, False  # Foreign folder.
     index, on = pack._line(raw, LANDMARK_LAYER)
-    if index is not None and info is None:
-        return raw, False  # An entry alone does not prove ownership.
+    if index is not None and (info is None or not on):
+        return raw, False  # Foreign entry or explicitly disabled.
     rest = pack._strip(raw, index)
-    tiles = defaultdict(set)
+    tiles = defaultdict(dict)
     first = None
+    kinds = ("obj",)
     if grids:
         now = time.time()
-        for i, tile, lat, lon, _, choice, _ in landmarks.installed(root, rest, hide_only=True):
-            if choice != "hide" or priority(Cell.at(lat, lon), now, *grids) != 0:
-                continue
-            # OBJ commands locate the placement by its DSF anchor, even for
-            # a mesh offset from it. Rio's three objects share one anchor.
-            x, z = axes(lat)
-            tiles[tile].add((lon-30/x, lat-30/z, lon+30/x, lat+30/z))
+        def covered(lat, lon):
+            return priority(Cell.at(lat, lon), now, *grids) == 0
+
+        for i, tile, pin, radius in landmarks.exclusion_targets(root, rest, covered):
+            if pin.kind == "fac":
+                kinds = ("obj", "fac")
+            x, z = axes(pin.lat)
+            box = (pin.lon-radius/x, pin.lat-radius/z, pin.lon+radius/x, pin.lat+radius/z)
+            tiles[tile][box] = pin.kind
             first = i if first is None else min(first, i)
     if not tiles:
         return rest, False
-    if index is not None and not on:
-        return raw, False  # Respect a user-disabled entry.
-    tiles = {tile: sorted(boxes) for tile, boxes in tiles.items()}
-    key = pack._digest(repr(tiles).encode())
+    key = pack._digest(repr(dict(tiles)).encode())
     if not info or info.get("key") != key:
-        _stage(root, folder, key, tiles, sum(map(len, tiles.values())), bool(info), {}, ("obj",), LANDMARK_OWNER)
+        _stage(root, folder, key, tiles, sum(map(len, tiles.values())), bool(info), {}, kinds, LANDMARK_OWNER)
     if first == index:
         return raw, True
     lines = rest.split(b"\n")

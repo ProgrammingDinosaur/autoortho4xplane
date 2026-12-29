@@ -389,8 +389,8 @@ class Spare:
     SETTLE = 6.   # After giving way, until the card shows what it brought.
     REST = 30.    # No growth for so long after giving way.
     # Of the share so far. Exchanges and detail far out have their own part of
-    # it, so its use can settle at 57 %. It must grow from there.
-    USED = .5
+    # it. In flights its use settled at 47 to 50 %. It must grow from there.
+    USED = .4
     PATIENCE = 120.  # Seconds for X-Plane to take its own textures back.
 
     def __init__(self, card=partial(read_card, max_age=.2)):

@@ -233,16 +233,16 @@ class TestDatarefTrackerDecodePacket:
 
         result = dt._decode_packet(packet)
 
-        # Returns all 7 datarefs (fills in -1.0 for missing optional ones)
+        # Has a place for every dataref
         assert len(result) == len(dt.datarefs)
         assert result[0] == 0.0
         assert result[1] == 10.0
         assert result[2] == 20.0
         assert result[3] == 30.0
         assert result[4] == 40.0
-        # Optional datarefs filled with -1.0
-        assert result[5] == -1.0
-        assert result[6] == -1.0
+        # Missing optional datarefs stay None, never an invented value
+        assert result[5] is None
+        assert result[6] is None
 
     def test_decode_packet_out_of_order(self):
         """Test decoding packet with values in non-sequential order."""
@@ -723,6 +723,20 @@ def test_split_answers_are_put_together():
     assert dt._decode_packet(_packet([(0, 1.0), (1, 1.0)])) is None
     dt._parts_since -= dt.MAX_PARTS_S + 1
     assert dt._decode_packet(_packet([(2, 45.0), (3, 20.0), (4, 60.0)])) is None
+
+
+def test_parts_are_timed_from_the_first_part(monkeypatch):
+    """Not from the answer before, or a stutter between them loses both parts."""
+    dt = datareftrack.DatarefTracker()
+    clock = [1.0]  # The clock may start near zero.
+    monkeypatch.setattr(datareftrack, "time", Mock(monotonic=lambda: clock[0]))
+    essential = [(i, float(i)) for i in range(5)]
+    assert dt._decode_packet(_packet(essential))[:5] == [0.0, 1.0, 2.0, 3.0, 4.0]
+    clock[0] += 2.0
+    assert dt._decode_packet(_packet(essential[:3])) is None
+    clock[0] += 0.6
+    assert dt._decode_packet(_packet(essential[3:]))[:5] == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert dt.DecodePacket(_packet(essential[:3])) == {}
 
 
 @pytest.mark.parametrize("lost", [False, True])

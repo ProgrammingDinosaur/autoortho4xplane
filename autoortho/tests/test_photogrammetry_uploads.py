@@ -19,7 +19,7 @@ def queue(*textures, slow=True):
     s.state = s.placed = NS(revision=1, active={}, pending={}, warming={}, failed={})
     s.options, s.sent = NS(far_m=12000), []
     s.gate, s.governor = NS(clear=lambda _: True), NS(level=int(slow))
-    s.frames, s.pace_after, s.start = deque(maxlen=24), 0., 0.
+    s.frames, s.pace_after, s.scene_start = deque(maxlen=24), 0., 0.
     s.last_budget, s.pace, s.credit = 100., UPLOAD_PACE[0 if slow else 1], 4*MiB
     s.reported, s.allowed, s.slow_until = 100., set(), 0.
     s.for_first = 0.
