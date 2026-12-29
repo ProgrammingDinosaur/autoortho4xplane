@@ -205,12 +205,24 @@ def test_seasonal_castle_requires_the_whole_local_export(tmp_path, monkeypatch):
     assert context(tmp_path, here)[2] is not None
 
 
+def airport_file(root, *pads):
+    """Every installation has one. The first pad lies far out at sea."""
+    apt = root/"Global Scenery/Global Airports/Earth nav data/apt.dat"
+    apt.parent.mkdir(parents=True, exist_ok=True)
+    text = "I\n1100 Version\n"
+    for i, (lat, lon) in enumerate(((10., -150.), *pads)):
+        text += f"\n17 600 0 0 XPAD{i} [H] Pad\n102 H1 {lat:.7f} {lon:.7f} 0.0 15.20 15.20 2 0 0 0.25 0\n"
+    apt.write_text(text+"99\n", newline="\n")
+    return apt
+
+
 def layer_setup(root, tile, patch, *, lower=False):
     from autoortho.photogrammetry import install, exclusion_layer as layer
     from autoortho.tests.test_photogrammetry_layer import grid, block
     ini, folder, path = install_pack(root, tile, patch)
     (root/"Output").mkdir()
     patch.setattr(install, "_running", lambda: False)
+    airport_file(root)
     if lower:
         ini.write_bytes(ini.read_bytes().replace(HEAD, HEAD+b"SCENERY_PACK Custom Scenery/yAutoOrtho_Overlays/\r\n"))
 
@@ -713,6 +725,7 @@ def test_tower_exclusions_are_disjoint_from_every_remaining_cut(tmp_path, monkey
         rows.setdefault(row, []).append((col, col, 1))
     monkeypatch.setattr(install, "_running", lambda: False)
     (tmp_path/"Output").mkdir()
+    airport_file(tmp_path)
     exclusion_layer.arm(tmp_path, True, grids=[grid(rows)])
     index = landmarks.Index(tmp_path)
     hidden = {pin for _, _, pin, _ in targets}
@@ -836,6 +849,31 @@ def test_a_missing_export_vetoes_the_stack_and_a_neighbouring_cut(tmp_path, monk
     assert before < after and len(after-before) == 5
     monkeypatch.setattr(landmark_data, "HIDE_COMPLEXES", False)
     assert len(targets()) == 1
+
+
+def test_a_helipad_on_a_roof_keeps_the_stock_tower(tmp_path, monkeypatch):
+    """The 3D model is cut around the pad, so hiding X-Plane's tower too left an empty lot in Los Angeles."""
+    from autoortho.tests.test_photogrammetry_layer import boxes
+
+    layer, ini, _, maps = layer_setup(tmp_path, ST_LOUIS, monkeypatch)
+    install_tower(tmp_path, monkeypatch, "uh_universal01b.fac")
+    at = 38.627996014, -90.187473774
+    path = tmp_path/layer.LANDMARK_ENTRY/building_dsf.relative(ST_LOUIS)
+
+    def hidden():
+        layer.arm(tmp_path, True, grids=maps(at))
+        return [b for b in boxes(path, "fac") if -90.18754 < b[0] < -90.18667 and 38.62777 < b[1] < 38.62817
+                ] if path.is_file() else []
+
+    assert len(hidden()) == 5
+    airport_file(tmp_path, at)
+    assert not hidden()
+    # A pad further away than its cut and our margin changes nothing.
+    apt = airport_file(tmp_path, (at[0]+.003, at[1]))
+    assert len(hidden()) == 5
+    # Without airport data every tower stays.
+    apt.unlink()
+    assert not hidden()
 
 
 def test_partial_coverage_of_a_podium_keeps_the_whole_building(tmp_path, monkeypatch):

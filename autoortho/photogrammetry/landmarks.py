@@ -30,7 +30,7 @@ def _verified(path, digest):
     return len(content) <= 1 << 20 and hashlib.sha256(content).hexdigest() == digest
 
 
-def installed(root, raw, *, below=None, covered=None):
+def installed(root, raw, *, below=None, covered=None, near_airport=lambda extent: False):
     """An INI entry alone is insufficient. Require the measured DSF and the model."""
     enabled = {name.casefold(): (i, name) for i, on, name in pack.entries(raw) if on}
     autogen = root/"Resources/default scenery/1000 autogen"
@@ -76,7 +76,7 @@ def installed(root, raw, *, below=None, covered=None):
                 if resource not in exports:
                     exports[resource] = (autogen/landmark_data.AUTOGEN[resource]).is_file()
             lower = below is not None and city != "Salzburg"
-            for placement in _towers(tile, exports, hide_towers, covered, lower):
+            for placement in _towers(tile, exports, hide_towers, covered, lower, near_airport):
                 yield priority, tile, *placement
 
 
@@ -92,7 +92,7 @@ def _covered(extent, covered):
     return True
 
 
-def _towers(tile, exports, hide, covered, lower):
+def _towers(tile, exports, hide, covered, lower, near_airport=lambda extent: False):
     towers = [(a, b, resource, ((ring,),), corner)
               for resource, entries in landmark_data.HIGH_RISES[tile].items()
               for a, b, ring, corner in entries]
@@ -112,6 +112,8 @@ def _towers(tile, exports, hide, covered, lower):
             if not all(covered(*towers[j][:2]) for j in members):
                 continue
             if not all(covered(a, b) for a, b, _, _ in extras):
+                continue
+            if near_airport(extent):
                 continue
         active.add(i)
 
@@ -157,9 +159,10 @@ def _anchors(lat, lon, resource, parts):
             yield dsf.Zone("fac", lon+x/east, lat-z/north)
 
 
-def exclusion_targets(root, raw, covered):
+def exclusion_targets(root, raw, covered, near_airport=lambda extent: False):
     """Emit every pin of an eligible group or none at all."""
-    for order, tile, lat, lon, resource, choice, _, pin in installed(root, raw, covered=covered):
+    for order, tile, lat, lon, resource, choice, _, pin in installed(root, raw, covered=covered,
+                                                                          near_airport=near_airport):
         if choice != "hide":
             continue
         if resource.startswith("objects/"):

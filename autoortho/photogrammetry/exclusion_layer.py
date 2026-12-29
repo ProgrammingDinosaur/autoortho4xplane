@@ -18,6 +18,7 @@ import logging
 import math
 from pathlib import Path
 import re
+import tempfile
 import time
 
 import numpy as np
@@ -414,7 +415,37 @@ def _park_landmarks(root, folder):
         return None
 
 
-def _landmark_order(root, folder, raw, info, grids):
+def _near_airport(root):
+    """The 3D models are cut around every airport and helipad, also on a roof.
+
+    X-Plane's tower must stay there, or nothing is left. Use the same shapes as
+    the cut. Without airport data every tower stays.
+    """
+    import shapely
+    from .airports import Airports, Unavailable, active_paths
+    airports = None
+
+    def near(extent):
+        nonlocal airports
+        try:
+            if airports is None:
+                with tempfile.TemporaryDirectory(prefix="ao-airports-") as index:
+                    airports = Airports(active_paths(root), Path(index))
+            west, south, east, north = extent
+            cell = Cell.at((south+north)/2, (west+east)/2)
+            mask = airports.mask(cell)
+        except (Unavailable, OSError, ValueError) as exc:
+            log.warning("Keeping a stock tower. Cannot check the airports: %s", exc)
+            return True
+        x, z = axes(cell.lat)
+        # A fragment of a building that reaches into the cut goes with it.
+        room = landmarks.MARGIN
+        return mask is not None and bool(mask.intersects(shapely.box(
+            (west-cell.lon)*x-room, (cell.lat-north)*z-room, (east-cell.lon)*x+room, (cell.lat-south)*z+room)))
+    return near
+
+
+def _landmark_order(root, folder, raw, info, grids, active=True):
     """Stage a parked overlay and put its entry immediately above the first target."""
     if info is None and plain(folder, optional=True):
         return raw, False  # Foreign folder.
@@ -430,7 +461,10 @@ def _landmark_order(root, folder, raw, info, grids):
         def covered(lat, lon):
             return priority(Cell.at(lat, lon), now, *grids) == 0
 
-        for i, tile, pin, radius in landmarks.exclusion_targets(root, rest, covered):
+        # Settings only prepare the layer. Reading all airports would freeze
+        # their window, and the next start of streaming checks again.
+        near = _near_airport(root) if active else lambda extent: False
+        for i, tile, pin, radius in landmarks.exclusion_targets(root, rest, covered, near):
             if pin.kind == "fac":
                 kinds = ("obj", "fac")
             x, z = axes(pin.lat)
@@ -552,7 +586,7 @@ def _arm(root, folder, enabled, active, grids, kinds):
         if not info or info.get("key") != key:
             info, nav = _replace(root, folder, key, grids, airports, exists, reserved, kinds)
         try:
-            new, use_top = _landmark_order(root, top, new, top_info, grids if "obj" in kinds else ())
+            new, use_top = _landmark_order(root, top, new, top_info, grids if "obj" in kinds else (), active)
         except (SetupError, OSError, ValueError) as exc:
             log.warning("Keeping stock landmarks. Cannot prepare exclusions: %s", exc)
             top_info, use_top = None, False  # Leave the parked folder and its entry alone.
