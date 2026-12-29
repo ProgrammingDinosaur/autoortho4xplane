@@ -230,7 +230,12 @@ class _Windows:
             parts = [n for k, n in used.items() if k.startswith(name)]
             if parts:
                 cards[name] = None if None in parts else (own, sum(parts))
-        return combine(cards, self._simulator(now), _ram())
+        # A virtual screen lists its card a second time. That entry has no
+        # counters, but the same memory and X-Plane's use of it.
+        sizes = {self.adapters[name][1] for name in cards}
+        simulator = {name: use for name, use in self._simulator(now).items()
+                     if name in cards or self.adapters[name][1] not in sizes}
+        return combine(cards, simulator, _ram())
 
 
 class _Linux:

@@ -147,6 +147,49 @@ def test_windows_rejects_partial_counters_only_on_the_affected_card(monkeypatch)
     assert card.read(2.) == Reading(4096, 2048, 1024)
 
 
+@pytest.mark.parametrize("order", [("twin_", "card_", "chip_"), ("chip_", "card_", "twin_")])
+def test_windows_reads_a_card_that_it_lists_twice(monkeypatch, order):
+    """Without this a flight had no reading as soon as X-Plane ran, and a tenth of its detail."""
+    card = graphics_memory._Windows.__new__(graphics_memory._Windows)
+    sizes = {"twin_": (1, 32187), "card_": (2, 32187), "chip_": (3, 0)}
+    card.adapters = {name: sizes[name] for name in order}
+    used = {"card_phys_0": 10000, "chip_phys_0": 0}
+    card._used = lambda: used
+    monkeypatch.setattr(graphics_memory, "_ram", lambda: (196000, 160000))
+    # The two are asked one after the other, so their numbers can differ a little.
+    card._simulator = lambda now: {name: (31419, {"twin_": 8010, "card_": 8000, "chip_": 0}[name]) for name in order}
+    assert card.read(1.) == Reading(32187, 22187, 8000)
+    # It stands in for a silent entry of the same card only, never for a counter that fails.
+    used["card_phys_0"] = None
+    assert card.read(2.) is None
+    # A card without any counter stays unknown beside one of another size.
+    used["card_phys_0"], sizes["twin_"] = 10000, (1, 24564)
+    card.adapters = {name: sizes[name] for name in order}
+    assert card.read(3.) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Asks Windows about a running program")
+def test_windows_still_answers_while_the_simulator_uses_the_card(monkeypatch):
+    """Any program that draws can play X-Plane here."""
+    psutil = pytest.importorskip("psutil")
+    try:
+        card = graphics_memory._Windows()
+    except OSError:
+        pytest.skip("no graphics counters")
+    if (card.read(1.) or Reading(0, 0, None)).total < graphics_memory.INTEGRATED_MB:
+        pytest.skip("no card of its own")
+    card.process = None
+    for process in psutil.process_iter(["name"]):
+        if (process.info["name"] or "").lower() not in ("dwm.exe", "explorer.exe"):
+            continue
+        card.process = card.kernel.OpenProcess(0x400, False, process.pid)
+        if card.process and any(use for _, use in card._simulator(2.).values()):
+            reading = card.read(2.)
+            assert reading and reading.simulator and 0 < reading.free <= reading.total
+            return
+    pytest.skip("no program that draws")
+
+
 @pytest.mark.parametrize("total", [4096, 8188, 12282, 16376, 24564, 32187, 49000])
 def test_margins_fit_the_card(total):
     m = margins(total)
