@@ -93,6 +93,38 @@ def _built(xyz, faces, ids, need):
     return built
 
 
+def _wooded_walls(xyz, faces, ids, height, high, need, green, low):
+    """A forest cut can turn a previously walled patch into one airborne side."""
+    plants = green(high)
+    low[high[plants]] = True
+    if not plants.any() or plants.all():
+        return
+    left = high[~plants]
+    # All these faces passed the same test with the forest still in place.
+    # Keep supported faces, even a single wall touching a neighbouring roof.
+    wall = _built(xyz, faces[left], ids, need[~plants])
+    lifted = ~wall & (height[left].min(axis=1) > 5.)
+    if not lifted.any():
+        return
+    # A bridge or a roof may already enter this cell aloft. The original
+    # walls must reach grade themselves, not by way of a terrain sheet.
+    source = _connected(ids[faces[high]])
+    grounded = np.bincount(source, height[high].min(axis=1) <= 5.) > 0
+    tips = left[lifted & grounded[source[~plants]]]
+    if not len(tips):
+        return
+    low[tips] = True
+    attached = np.zeros(len(ids), bool)
+    attached[ids[faces[~low]]] = True
+    corners = ids[faces[tips]]
+    group = _connected(corners)
+    # An isolated horizontal deck is not evidence of a cut wall.
+    normal = _normals(xyz[faces[tips]])
+    steep = np.abs(normal[:, 1]) < STEEP*np.linalg.norm(normal, axis=1)
+    loose = (np.bincount(group, attached[corners].any(axis=1)) == 0) & (np.bincount(group, steep) > 0)
+    low[tips] = loose[group]
+
+
 def _ground(grid, window):
     """Square minimum then maximum. Each square is two one-dimensional passes."""
     pad = window//2
@@ -149,10 +181,11 @@ def low_sheets(cell, xyz, faces, above, hill, stand, ids, green=None, part=(0., 
     if hill is not None:
         high = np.flatnonzero(~low & (stand > 0) & ~level)
         if len(high):
-            low[high[~_built(xyz, faces[high], ids, stand[high]*hill[j, i][high])]] = True
-            high = high[~low[high]]
-            if green is not None and len(high):
-                low[high[green(high)]] = True
+            need = stand[high]*hill[j[high], i[high]]
+            wall = _built(xyz, faces[high], ids, need)
+            low[high[~wall]] = True
+            if green is not None and wall.any():
+                _wooded_walls(xyz, faces, ids, height, high[wall], need[wall], green, low)
         # Opposite slopes cancel at a crest. The local relief can still be
         # much too high for the level-ground cap. Remove only whole, sloping
         # forest patches, never part of a building that crosses the crest.
@@ -172,6 +205,40 @@ def low_sheets(cell, xyz, faces, above, hill, stand, ids, green=None, part=(0., 
             omit = forest & (np.bincount(group, keep) == 0) & (np.bincount(group, slope) > 0)
             low[crest[omit[group]]] = True
     return low
+
+
+def quay_feet(faces, ids, above, keep, wall):
+    """Keep original lower courses where the water clearance cut a wall.
+
+    Require a shared edge with at least one raised endpoint, even across
+    UV seams. A corner alone could lead to a neighbouring patch of water.
+    """
+    lower = np.flatnonzero(wall & ~keep)
+    if not len(lower):
+        return
+
+    def edges(triangles):
+        a = ids[triangles]
+        b = a[:, (1, 2, 0)]
+        return np.minimum(a, b).astype(np.int64)*len(ids) + np.maximum(a, b)
+
+    upper = faces[wall & keep]
+    height = above[upper]
+    # A diagonal can already touch the ground at one end.
+    top = np.maximum(height, height[:, (1, 2, 0)])
+    rim = (top > GROUND) & (top <= CLEARANCE)
+    if not rim.any():
+        return
+    pairs = edges(faces[lower])
+    link = np.isin(pairs, edges(upper)[rim]).any(axis=1)
+    if not link.any():
+        return
+    _, index = np.unique(pairs, return_inverse=True)
+    group = _connected(index.reshape(-1, 3))
+    # Require an edge at grade. A single low corner can add a new spike.
+    grounded = np.count_nonzero(above[faces[lower]] <= GROUND, axis=1) >= 2
+    restore = (np.bincount(group, link) > 0) & (np.bincount(group, grounded) > 0)
+    keep[lower[restore[group]]] = True
 
 
 def waves(xyz, faces, above, wet, ids):

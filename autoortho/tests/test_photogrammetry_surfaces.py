@@ -547,3 +547,131 @@ def test_isolated_volume_needs_a_closed_dry_shell_and_a_clear_footprint(case):
     bad = repair(CELL, xyz, full, xyz[:, 1].copy(), water=case == "water")
     assert sorted(bad) == (list(range(len(faces))) if case in ("floating", "uv", "touching") else [])
     np.testing.assert_array_equal(xyz, before)
+
+
+@pytest.mark.parametrize("level", [20, 22])
+def test_water_cut_keeps_the_real_base_of_a_subdivided_quay(level):
+    # The clearance test used to leave the top of the terminal hanging
+    # above the water. The lower course has its own material and UVs.
+    land = scenery.Terrain((0.,)*225, 1 << 112)
+    lower, upper = (wall((-6., 0., 6.), low=a, high=b) for a, b in ((0., 2.4), (2.4, 8.)))
+    lower.level = upper.level = level
+    lower.uv += .25
+    # A separate low patch on the water is not the foot of this wall.
+    separate = wall((-6., 0., 6.), z=8., low=0., high=2.4)
+    separate.level = level
+    parts, _, _, removed, _ = scenery.fit(
+        CELL, [lower, upper, separate], land, profile=scenery.Profile(prior=LEVEL))
+    assert removed == len(separate.faces)
+    assert len(parts) == 2
+    for fitted, source in zip(parts, (lower, upper)):
+        np.testing.assert_array_equal(fitted.xyz, source.xyz)
+        np.testing.assert_array_equal(fitted.uv, source.uv)
+        np.testing.assert_array_equal(fitted.faces, source.faces)
+
+
+@pytest.mark.parametrize("case", ["cut", "supported", "airborne", "bank", "roof"])
+def test_a_hillside_wall_must_still_stand_after_the_forest_cut(case):
+    # Fold in a steep source sheet. Both sides together pass the wall
+    # test. Removing the wooded slope leaves just the upper lip in the air.
+    land = slope(CELL, .15)
+    xz = np.array([[-10., 0.], [10., 0.], [-10., 2.], [10., 2.]])
+    base = land.sample(xz, CELL)[0] + (20. if case in ("airborne", "bank") else 0.)
+    xyz = np.concatenate([np.column_stack((xz[:, 0], base+h, xz[:, 1])) for h in (0., 20., 40.)])
+    faces = np.array([[0, 4, 1], [1, 4, 5], [4, 8, 5], [5, 8, 9],
+                      [2, 3, 6], [3, 7, 6], [6, 7, 10], [7, 11, 10],
+                      [8, 10, 9], [9, 10, 11]], np.int32)
+    if case == "bank":
+        # The upper section connects to the terrain by a sloping sheet.
+        # That distant ground is not the foot of a wall here.
+        xyz = np.vstack((xyz, [[-10., 98.5, -90.], [10., 101.5, -90.]]))
+        faces = np.vstack((faces, np.array([[0, 12, 1], [1, 12, 13]], np.int32)))
+    wood = np.ones(len(faces), bool)
+    if case == "roof":
+        wood[-2:] = False
+    else:
+        wood[0 if case == "supported" else 2:4] = False
+    above = xyz[:, 1]-land.sample(xyz[:, (0, 2)], CELL)[0]
+    low = low_sheets(CELL, xyz, faces, above, hillside(CELL, land),
+                     np.full(len(faces), STAND[16]), positions(xyz), lambda i: wood[i])
+    # A suspended structure without a base here was already aloft in the source.
+    expected = np.ones(len(faces), bool) if case == "cut" else wood
+    np.testing.assert_array_equal(low, expected)
+
+
+def test_water_clearance_does_not_restore_a_deep_skirt_or_a_protected_wall():
+    land = scenery.Terrain((0.,)*225, 1 << 112)
+    upper = wall((-6., 0., 6.), low=2.4, high=8.)
+    skirt = wall((-6., 0., 6.), low=-20., high=2.4)
+    upper.level = skirt.level = 22
+    fitted = scenery.Profile(prior=LEVEL)
+    (part,), *_ = scenery.fit(CELL, [skirt, upper], land, profile=fitted)
+    np.testing.assert_array_equal(part.xyz, upper.xyz)
+    # The lower course alone reaches the mask.
+    lower = wall((-6., 0., 6.), low=0., high=2.4)
+    lower.level = 22
+    lower.xyz[::2, 2] = 1.
+    (part,), *_ = scenery.fit(CELL, [lower, upper], land, shapely.box(-10., .5, 10., 10.), profile=fitted)
+    np.testing.assert_array_equal(part.xyz, upper.xyz)
+
+
+def test_water_cut_needs_a_shared_wall_edge_not_a_single_corner():
+    land = scenery.Terrain((0.,)*225, 1 << 112)
+    lower = wall((-6., 0., 6.), low=0., high=2.4)
+    upper = wall((-6., 0., 6.), low=2.4, high=8.)
+    # The first triangle meets a foot at just one point. The second
+    # touches both ends of the upper course, but spans two of its edges.
+    xyz = np.array([[6., 0., 0.], [7., 0., 0.], [7., 2., 0.],
+                    [-6., 2.4, 0.], [6., 2.4, 0.], [0., 0., 1.]])
+    loose = scenery.Piece(xyz, np.zeros((6, 2)), np.arange(6).reshape(-1, 3), b"")
+    lower.level = upper.level = loose.level = 20
+    parts, _, _, removed, _ = scenery.fit(CELL, [lower, upper, loose], land, profile=scenery.Profile(prior=LEVEL))
+    assert removed == 2
+    assert len(parts) == 2
+    for fitted, source in zip(parts, (lower, upper)):
+        np.testing.assert_array_equal(fitted.xyz, source.xyz)
+
+
+@pytest.mark.parametrize("axis", [0, 2])
+@pytest.mark.parametrize("interior", [False, True])
+def test_water_cut_leaves_vertical_skirts_at_the_packet_edge_alone(axis, interior):
+    # Vertical strips bordering the flat open water in Santa Monica.
+    land = scenery.Terrain((0.,)*225, 1 << 112)
+    lower = wall((-6., 0., 6.), low=0., high=2.4)
+    upper = wall((-6., 0., 6.), low=2.4, high=3.2)
+    lower.level = upper.level = 18
+    lower.xyz = np.vstack((lower.xyz, [0., 0., 12.]))
+    lower.uv = np.vstack((lower.uv, [.5, 1.]))
+    lower.faces = np.vstack((lower.faces, np.array([[0, 6, 4]], np.int32)))
+    if interior:
+        # A seam between two child octants runs through the midpoint.
+        lower.xyz = np.vstack((lower.xyz, [0., 0., -12.]))
+        lower.uv = np.vstack((lower.uv, [.5, 0.]))
+        lower.faces = np.vstack((lower.faces, np.array([[0, 4, 7]], np.int32)))
+    if axis == 0:
+        for p in (lower, upper):
+            p.xyz = p.xyz[:, (2, 1, 0)]
+    (part,), *_ = scenery.fit(CELL, [lower, upper], land, profile=scenery.Profile(prior=LEVEL))
+    np.testing.assert_array_equal(part.xyz, upper.xyz)
+
+
+def test_water_cut_can_split_a_wall_on_its_diagonal():
+    # One endpoint of the open edge already reaches grade, the other hangs.
+    land = scenery.Terrain((0.,)*225, 1 << 112)
+    xyz = np.array([[0., -.2, 0.], [1.5, 3.2, 0.], [-3., 2.4, 0.], [-3., -.2, 0.]])
+    faces = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
+    source = scenery.Piece(xyz, np.zeros((4, 2)), faces, b"", level=20)
+    (part,), *_ = scenery.fit(CELL, [source], land, profile=scenery.Profile(prior=LEVEL))
+    np.testing.assert_array_equal(part.xyz, xyz)
+    np.testing.assert_array_equal(part.faces, faces)
+
+
+def test_a_single_low_tip_does_not_make_a_quay_footing():
+    # Restoring just the point below an open edge can create a new spike.
+    land = scenery.Terrain((0.,)*225, 1 << 112)
+    upper = wall((-6., 0., 6.), low=2.4, high=7.)
+    upper.level = 20
+    xyz = np.array([[-6., 2.4, 0.], [-3., .1, 0.], [0., 2.4, 0.]])
+    tip = scenery.Piece(xyz, np.zeros((3, 2)), np.array([[0, 1, 2]], np.int32), b"", level=20)
+    (part,), *_ = scenery.fit(CELL, [upper, tip], land, profile=scenery.Profile(prior=LEVEL))
+    np.testing.assert_array_equal(part.xyz, upper.xyz)

@@ -10,7 +10,7 @@ from . import native, night
 from .bc1 import DAY_SIDES, LIT_SIZES, dds_bc1
 from .elevation import SIDE, Profile
 from .surfaces import (CLEARANCE, FLOOR, GROUND, RAISE, STAND, clip_walls, excluded, hillside, low_sheets, positions,
-                       repair, waves)
+                       quay_feet, repair, waves)
 from .rocktree import Piece, Unavailable, MAX_TRIANGLES, MAX_VERTICES, MAX_PARTS
 
 
@@ -286,6 +286,23 @@ def sea_level(pieces, vertices, wet):
     return middle if size[np.abs(height-middle) < 1.].sum() > .5*size.sum() else None
 
 
+def _shore_walls(xyz, faces, possible):
+    """Packets and their octants have vertical skirts even on open water."""
+    index = np.flatnonzero(possible)
+    if not len(index):
+        return possible
+    for axis in (0, 2):
+        lo, hi = xyz[:, axis].min(), xyz[:, axis].max()
+        if hi-lo > .1:
+            # A skirt follows the edge or midline to within centimetres.
+            mid = (lo+hi)*.5
+            along = xyz[:, axis][faces[index]]
+            start, end = along.min(axis=1), along.max(axis=1)
+            seam = (end <= lo+.05) | (start >= hi-.05) | ((start >= mid-.05) & (end <= mid+.05))
+            possible[index[seam]] = False
+    return possible
+
+
 def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skipped=None, profile=None):
     # An incomplete quarter can inherit one octant of its parent. The mask
     # removes faces, not their vertices. Only fit and check the part in use.
@@ -326,6 +343,9 @@ def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skip
     keep = np.empty(sum(len(p.faces) for p in pieces), bool)
     cut = np.zeros_like(keep)
     crossing = np.empty_like(keep) if terrain.water else None
+    # Never recover a base across a protected footprint or from coarse sheets.
+    recover = terrain.water and protected is None and any(p.level > 16 for p in pieces)
+    wall = np.zeros_like(keep) if recover else None
     start = 0
     for p, offset in zip(pieces, offsets):
         # Keep terrain and polygon work bounded to one source piece.
@@ -338,17 +358,25 @@ def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skip
         if terrain.water:
             crossing[span] = terrain.water_crossing(xyz[:, (0, 2)], faces, cell)
             height = above[part][faces]
-            stands = height.min(axis=1) > CLEARANCE
+            bottom = height.min(axis=1)
+            stands = bottom > CLEARANCE
             if p.level > 16:
                 # The hull of a ship, a quay or a house at a canal goes down to the water.
                 a, b, c = xyz[faces].transpose(1, 0, 2)
                 normal = np.cross(b-a, c-a)
-                stands |= ((np.abs(normal[:, 1]) < .5*np.linalg.norm(normal, axis=1))
-                           & (height.max(axis=1) > CLEARANCE))
+                steep = np.abs(normal[:, 1]) < .5*np.linalg.norm(normal, axis=1)
+                top = height.max(axis=1)
+                stands |= steep & (top > CLEARANCE)
+                if wall is not None:
+                    possible = steep & crossing[span] & (top > 0.) & (bottom >= -GROUND)
+                    wall[span] = _shore_walls(xyz, faces, possible)
             keep[span] &= ~crossing[span] | stands
             if surface is not None:
                 # Only surviving faces at sea level need the wider shore test.
-                sea = np.flatnonzero(keep[span] & surface[part][faces].all(axis=1))
+                at_sea = surface[part][faces].all(axis=1)
+                if wall is not None:
+                    wall[span] &= ~at_sea
+                sea = np.flatnonzero(keep[span] & at_sea)
                 if len(sea):
                     keep[span][sea] &= ~terrain.water_crossing(xyz[:, (0, 2)], faces[sea], cell, 1)
         if protected is not None:
@@ -366,6 +394,8 @@ def fit(cell, pieces, terrain, protected=None, synthetic=False, *, added=0, skip
                                 for p, offset in zip(pieces, offsets)])
         stand = np.concatenate([np.full(len(p.faces), STAND.get(p.level, 0.)) for p in pieces])
         ids = positions(vertices)
+        if wall is not None:
+            quay_feet(faces, ids, above, keep, wall)
         if stand.any() and not synthetic:
             keep &= ~low_sheets(cell, vertices, faces, above, hillside(cell, terrain), stand, ids,
                                 lambda chosen: _green(pieces, chosen), terrain.place)

@@ -29,7 +29,7 @@ from .zone import GROW, ZONED
 
 
 log = logging.getLogger(__name__)
-CONVERSION_VERSION = 12  # Settle exposed land footings in coastal models.
+CONVERSION_VERSION = 13  # Keep the bases of waterfront walls and remove cut hillside scraps.
 COARSE_RESERVATION = 6*MiB
 MAX_SIDES = 24  # Coarse models under way next to one detailed job.
 PASSED_S = 4.  # For so long, models that are complete may go before an older one.
