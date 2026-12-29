@@ -1199,7 +1199,7 @@ static void camera_state(void) {
     if (origin_lat && origin_lon) {
         float a = XPLMGetDataf(origin_lat), b = XPLMGetDataf(origin_lon);
         if (last_origin_lat != a || last_origin_lon != b) {
-            reset_terrain();
+            shift_terrain();
             last_origin_lat = a;
             last_origin_lon = b;
             recent_count = 0;

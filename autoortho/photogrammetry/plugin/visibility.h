@@ -156,12 +156,27 @@ static XPLMProbeRef shadow_probe;
 static struct {
     unsigned next;
     double x, z, low;          /* current pass */
-    double last_x, last_z, floor;
+    double last_x, last_z, floor; /* last complete pass */
+    double lat, lon, alt;         /* the same in the world */
     int complete;
 } terrain;
 
 static void reset_terrain(void) {
     terrain.next=terrain.complete=0;
+}
+
+/* The last floor still holds in the new local axes, but they can tilt by
+   300 m over 18 km. Allow for that until the next pass is complete. */
+static void shift_terrain(void) {
+    terrain.next=0;
+    if (!terrain.complete) return;
+    XPLMWorldToLocal(terrain.lat,terrain.lon,terrain.alt,
+                     &terrain.last_x,&terrain.floor,&terrain.last_z);
+    terrain.floor-=400.;
+}
+
+static int far_from(const XPLMCameraPosition_t *c, double x, double z) {
+    return !(fabs(c->x-x)<=2000. && fabs(c->z-z)<=2000.);
 }
 
 /* A 350 m drop carries a shadow 4 km at 5 degrees. Cover a 12 km
@@ -172,32 +187,35 @@ static double shadow_floor(const XPLMCameraPosition_t *c, double bottom) {
     static const int km[]={-18,-14,-10,-6,-3,-1,0,1,3,6,10,14,18};
     enum { side=sizeof km/sizeof km[0] };
     if (!shadow_probe || !isfinite(bottom)) return -INFINITY;
+    if (terrain.next && far_from(c,terrain.x,terrain.z)) terrain.next=0;
     if (!terrain.next) {
         terrain.x=c->x;
         terrain.z=c->z;
         terrain.low=INFINITY;
     }
-    unsigned i=terrain.next++;
+    unsigned i=terrain.next;
     float x=(float)(terrain.x+1000*km[i%side]);
     float z=(float)(terrain.z+1000*km[i/side]);
     XPLMProbeInfo_t hit={0};
     hit.structSize=sizeof hit;
-    if (XPLMProbeTerrainXYZ(shadow_probe,x,12000.f,z,&hit)!=xplm_ProbeHitTerrain ||
-        !isfinite(hit.locationY)) {
-        reset_terrain();
-        return -INFINITY;
+    /* Ask again in the next frame after a miss. The last pass stays valid:
+       showing every model for a moment costs X-Plane a visible stutter. */
+    if (XPLMProbeTerrainXYZ(shadow_probe,x,12000.f,z,&hit)==xplm_ProbeHitTerrain &&
+        isfinite(hit.locationY)) {
+        /* Boxes and hits already share local Y. Lower the estimate immediately,
+           but never raise it on the evidence of an incomplete pass. */
+        terrain.low=fmin(terrain.low,hit.locationY);
+        ++terrain.next;
     }
-    /* Boxes and hits already share local Y. Lower the estimate immediately,
-       but never raise it on the evidence of an incomplete pass. */
-    terrain.low=fmin(terrain.low,hit.locationY);
     if (terrain.next==side*side) {
         terrain.next=0;
         terrain.complete=1;
         terrain.floor=terrain.low;
         terrain.last_x=terrain.x;
         terrain.last_z=terrain.z;
+        XPLMLocalToWorld(terrain.x,terrain.low,terrain.z,&terrain.lat,&terrain.lon,&terrain.alt);
     }
-    if (!terrain.complete || fabs(c->x-terrain.last_x)>2000. || fabs(c->z-terrain.last_z)>2000.)
+    if (!terrain.complete || far_from(c,terrain.last_x,terrain.last_z))
         return -INFINITY;
     return fmin(bottom,fmin(terrain.floor,terrain.low))-100.;
 }
@@ -258,13 +276,12 @@ static enum ViewReason view_mode(void) {
    Stop comparing consecutive frames after a long pause. */
 static int camera_steady(const XPLMCameraPosition_t *c, double dt, uint64_t now) {
     static XPLMCameraPosition_t previous;
-    int jump=fabs(c->y-previous.y)>100. || hypot(c->x-previous.x,c->z-previous.z)>100.;
-    if (jump) reset_terrain();
-    if (jump || !(dt>0. && dt<=.2) ||
+    if (!(dt>0. && dt<=.2) ||
         fabs(remainder(c->heading-previous.heading,360.))>=60.*dt ||
         fabs(c->pitch-previous.pitch)>=60.*dt ||
         fabs(remainder(c->roll-previous.roll,360.))>=60.*dt ||
-        fabs(c->zoom-previous.zoom)>.1) {
+        fabs(c->zoom-previous.zoom)>.1 || fabs(c->y-previous.y)>100. ||
+        hypot(c->x-previous.x,c->z-previous.z)>100.) {
         no_hide_until=now+250;
     }
     previous=*c;

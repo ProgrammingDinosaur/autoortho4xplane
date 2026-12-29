@@ -586,6 +586,169 @@ def test_tapered_mast_is_detected_without_a_city_hint(monkeypatch):
 
 
 @native
+def test_office_windows_mix_warm_and_cool_groups_without_moving(monkeypatch):
+    mark(monkeypatch)
+    wall = WALL.copy()
+    wall[2:, 1] = 100
+    result = render(points=wall, size=1024)
+    assert result.shape == (256, 256, 3)
+    # One glass material, no changes in the source photograph. Count only
+    # resolved panes on the upper floors, away from the ground wash.
+    top = result[8:174].astype(int)
+    bright = top[:, :, 1] > 90
+    warm = bright & (top[:, :, 0] > top[:, :, 2]+35)
+    cool = bright & (top[:, :, 2] > top[:, :, 0]+12)
+    assert warm.sum() > bright.sum()*.05
+    assert cool.sum() > bright.sum()*.20
+    np.testing.assert_array_equal(result, render(points=wall, faces=FACES[::-1], size=1024))
+
+
+@native
+def test_wide_flat_top_is_not_an_unmarked_lattice(monkeypatch):
+    # At a cut, a narrow office with a setback passes the old taper test.
+    # Its roof stays broad, unlike the tip of a lattice mast.
+    corners = ((-1, -1), (-1, 1), (1, 1), (1, -1))
+    data = [], [], []
+    for i, (cx, cz) in enumerate(corners):
+        dx, dz = corners[(i+1) % 4]
+        for j in range(40):
+            w = 5.
+            d = 4.-3*j/40
+            e = 4.-3*(j+1)/40
+            panel(*data, [(cx*w, j*4, cz*d), (dx*w, j*4, dz*d),
+                          (dx*w, j*4+4, dz*e), (cx*w, j*4+4, cz*e)],
+                  (.25*i, .025*j, .25*(i+1), .025*(j+1)))
+    mark(monkeypatch)
+    office = render(*data, size=1024, colour=(157, 131, 104))
+    assert office.shape == (512, 512, 3)
+    assert np.median(office[180:375]) < 20
+    assert np.median(office[:80]) > 80
+    mark(monkeypatch, (0, 0, 5, 110, 1))
+    tower = render(*data, size=1024, colour=(157, 131, 104))
+    assert np.median(tower[180:375]) > 80
+
+
+@native
+def test_tower_wash_stops_at_the_roof_but_windows_continue(monkeypatch):
+    data = [], [], []
+    for i in range(40):
+        panel(*data, [(-15, 5*i, 0), (15, 5*i, 0), (15, 5*i+5, 0), (-15, 5*i+5, 0)],
+              (.04, i*.018, .96, (i+1)*.018))
+    # A flat terrace with a pale, inset machine room and a low parapet.
+    panel(*data, [(-15, 200, 0), (15, 200, 0), (15, 200, 20), (-15, 200, 20)],
+          (.04, .73, .96, .76))
+    panel(*data, [(-7, 200, 7), (7, 200, 7), (7, 212, 7), (-7, 212, 7)],
+          (.10, .78, .60, .99))
+    panel(*data, [(-15, 200, 0), (15, 200, 0), (15, 202, 0), (-15, 202, 0)],
+          (.65, .78, .95, .99))
+    mark(monkeypatch)
+    windows = render(*data, colour=(149, 155, 162))
+    mark(monkeypatch, (0, 0, 2, 124, 1))
+    lit = render(*data, colour=(149, 155, 162))
+    assert np.median(lit[2:27, 15:75]) < 10
+    assert np.median(lit[2:27, 85:120]) < 10
+    assert windows[2:27, 15:75].max() > 50
+    np.testing.assert_array_equal(lit[2:27], windows[2:27])
+
+
+@native
+def test_tall_landmark_spire_above_terrace_keeps_its_wash(monkeypatch):
+    mark(monkeypatch, (0, 0, 2, 124, 1))
+    data = [], [], []
+    for i in range(30):
+        panel(*data, [(-12, 5*i, 0), (12, 5*i, 0), (12, 5*i+5, 0), (-12, 5*i+5, 0)],
+              (.04, i*.021, .96, (i+1)*.021))
+    panel(*data, [(-12, 150, 0), (12, 150, 0), (12, 150, 20), (-12, 150, 20)],
+          (.04, .65, .96, .70))
+    panel(*data, [(-2, 150, 8), (2, 150, 8), (1, 185, 8), (-1, 185, 8)],
+          (.40, .72, .60, .99))
+    result = render(*data, colour=(148, 149, 150))
+    assert np.median(result[3:28, 55:70]) > 150
+
+
+def rooftop_mast(half=False, shift=0, base=150):
+    data = [], [], []
+    for i in range(30):
+        y = base*i/30
+        panel(*data, [(-15, y, 0), (15, y, 0), (15, y+base/30, 0), (-15, y+base/30, 0)],
+              (.04, i*.021, .96, (i+1)*.021))
+    panel(*data, [(-15, base, 0), (15, base, 0), (15, base, 20), (-15, base, 20)],
+          (.04, .65, .96, .70))
+    for x in ([-1] if half else [-1, 1]):
+        for i in range(12):
+            y = base+i*4
+            panel(*data, [(x, y, 8), (x, y, 10), (x, y+4, 10), (x, y+4, 8)],
+                  (.10 if x<0 else .55, .72+i*.02, .45 if x<0 else .90, .74+i*.02))
+    return [(x+shift, y, z) for x, y, z in data[0]], data[1], data[2]
+
+
+@native
+@pytest.mark.parametrize("half", [False, True])
+def test_mast_above_offices_has_points_and_only_a_faint_base(monkeypatch, half):
+    def mast(*hints, base=150):
+        mark(monkeypatch, *hints)
+        pixels = render(*rooftop_mast(half, base=base), colour=(150, 150, 150), size=1024)
+        # Sample the same side even when the helper chooses a smaller atlas.
+        return pixels[int(.04*len(pixels)):int(.28*len(pixels)), int(.24*len(pixels))].astype(int)
+
+    known = mast((15, 8, 2, 124, 1))
+    unknown = mast()
+    offset = mast((26, 8, 2, 124, 1))
+    assert np.median(offset[-15:, 2]) < 8
+    # The wider landmark atlas does not change measured beacon elevations.
+    np.testing.assert_array_equal(known[:, 0] > 200, offset[:, 0] > 200)
+    if half:
+        both = render(*rooftop_mast(), colour=(150, 150, 150), size=1024)
+        np.testing.assert_array_equal(both[20:143, 122], offset)
+    for strip in known, unknown:
+        red = (strip[:, 0] > 140) & (strip[:, 1] < 55)
+        assert red[:6].any() and red[10:-10].any() and red.mean() < .25
+        assert np.median(strip[5:len(strip)//3, 2]) < 8
+    assert 15 < np.median(known[-15:, 2]) < 110
+    assert np.median(unknown[-15:, 2]) < 8
+    assert mast(base=70)[:, 0].max() < 140
+    assert np.median(mast((0, 8, 5, 120, 1))[:, 2]) > 140
+
+
+@native
+def test_nearby_roof_edge_is_not_a_clear_aerial(monkeypatch):
+    mark(monkeypatch, (0, 8, 2, 124, 1))
+    points, uv, faces = rooftop_mast()
+    panel(points, uv, faces, [(4, 174, 7), (8, 174, 7), (8, 174, 10), (4, 174, 10)],
+          (.06, .66, .35, .69))
+    result = render(points, uv, faces, size=1024, colour=(150, 150, 150))
+    tip = result[21:29, 122].astype(int)
+    assert not ((tip[:, 0] > 140) & (tip[:, 1] < 55)).any()
+
+
+@native
+def test_isolated_tip_above_missing_wall_gets_no_warning_light(monkeypatch):
+    mark(monkeypatch, (0, 8, 2, 124, 1))
+    points, uv, faces = rooftop_mast()
+    # A second building or a missing middle can put two disconnected
+    # features in the same height profile.
+    faces = [f for f in faces if not 162 <= min(points[i][1] for i in f) < 182]
+    result = render(points, uv, faces, size=1024, colour=(150, 150, 150))
+    tip = result[21:29, 122].astype(int)
+    assert not ((tip[:, 0] > 140) & (tip[:, 1] < 55)).any()
+
+
+@native
+def test_close_observation_tower_does_not_take_the_office_mast(monkeypatch):
+    points, uv, faces = rooftop_mast()
+    # An even taller observation tower shares the office hint's radius.
+    for i in range(48):
+        y = i*5
+        panel(points, uv, faces, [(19, y, 8), (27, y, 8), (27, y+5, 8), (19, y+5, 8)],
+              (.965, i*.02, .995, (i+1)*.02))
+    mark(monkeypatch, (23, 8, 5, 120, 1), (0, 8, 2, 124, 1))
+    result = render(points, uv, faces, size=1024, colour=(150, 150, 150))
+    assert np.median(result[50:400, 502, 2]) > 130
+    assert np.median(result[25:70, 123, 2]) < 20
+    assert result[20:26, 123, 0].max() > 200
+
+
+@native
 def test_antenna_does_not_consume_the_entire_crown(monkeypatch):
     mark(monkeypatch, (0, 0, 2, 120, 1))
     data = [], [], []

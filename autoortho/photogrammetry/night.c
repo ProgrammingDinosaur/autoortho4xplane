@@ -24,12 +24,14 @@ typedef unsigned char byte;
 #define SLICES 3456  /* 0.25 metre bins, covering a wall up to 864 m tall. */
 #define MAX_MARKERS 32
 typedef struct {
-    float x,z,top,cornice,shoulder;
+    float x,z,top,cornice,shoulder,roof;
     float sum[SLICES], weight[SLICES], ledge[SLICES];
     float base[SLICES], band[SLICES];  /* Wall area, then signed row contrast. */
     /* Upper structure dimensions, used only for unmarked, tapered masts. */
     float low,high,xmin,xmax,zmin,zmax,nx,nz;
-    int marked, measured;
+    int marked, measured, freestanding;
+    float tip, tx, tz, mast, left, right, front, back;
+    int tip_faces, uplight;
 } Tower;
 typedef struct {
     float wall, top, aligned_x, aligned_z;
@@ -39,6 +41,7 @@ typedef struct {
     float skylight, tilted, tilt_x, tilt_z;
     float tone, variation, samples; /* Survey totals, then wall mean and confidence. */
     byte panel, at_edge; /* 0 absent, 1 candidate, 2 curved neighbours. */
+    byte broad_top;
     int tower;
 } Block;
 #define DECK_BINS 17
@@ -62,6 +65,7 @@ typedef struct {
     Span bridge;
     int sculpted, venue;
     Arcade arcade;
+    float first_mast;
 } Area;
 typedef struct { byte r, g, b, state; } Light;
 typedef struct { float x, y, z, length; } Normal;
@@ -410,6 +414,17 @@ static void classify_wall(const Area *a, Block *b, int i) {
     }
 }
 
+/* Where two point radii overlap, keep the office out of both the
+ * observation tower search and its floodlight. */
+static int nearer_office(const float *marks, int count, float x, float z, float distance) {
+    for (int i=0;i<count;i++,marks+=5) {
+        if (marks[2]!=2) continue;
+        float dx=x-marks[0], dz=z-marks[1];
+        if (dx*dx+dz*dz<lower(20*20,distance)) return 1;
+    }
+    return 0;
+}
+
 static void locate(Area *a, const float *marks, int count) {
     int steep=steep_terrain(a), patches=0;
     for (int i=0;i<a->rows*a->columns;i++) {
@@ -490,6 +505,7 @@ static void locate(Area *a, const float *marks, int count) {
             float d=sqrtf((x-m[0])*(x-m[0])+(z-m[1])*(z-m[1]));
             float weight=b->top*ramp(46-d,0,30);
             if (weight<=best) continue;
+            if (b->high>.1f && nearer_office(marks,count,x,z,d*d)) continue;
             best=weight;peak=b->top;px=x;pz=z;
         }
         if (!peak) continue;
@@ -502,7 +518,11 @@ static void locate(Area *a, const float *marks, int count) {
             float core=ramp(r-d,0,r*.46f);
             float taper=ramp(68-d,0,34)*ramp(peak,180,306)*(1-ramp(b->top,92,145));
             float value=m[4]*higher(core,taper);
-            if (value>b->spire) { b->spire=value; b->peak=peak; }
+            if (value>b->spire) {
+                float dx=x-m[0], dz=z-m[1];
+                if (b->high>.1f && nearer_office(marks,count,x,z,dx*dx+dz*dz)) continue;
+                b->spire=value; b->peak=peak;
+            }
         }
     }
     /* A compact, raised, warm roof with slopes in several directions.
@@ -533,12 +553,13 @@ static void locate(Area *a, const float *marks, int count) {
             if (b->top<25 || b->wall<42 || (b->high>.1f)!=marked) continue;
             float x=((i%a->columns+.5f)/a->columns-.5f)/a->dx;
             float z=((i/a->columns+.5f)/a->rows-.5f)/a->dz;
+            int freestanding=marked && b->spire>.1f;
             float closest=marked?110*110:44*44;
             int which=-1;
             for (int j=0;j<a->count;++j) {
                 Tower *t=a->towers+j;
                 float d=(x-t->x)*(x-t->x)+(z-t->z)*(z-t->z);
-                if (d<closest && t->marked==marked) { closest=d; which=j; }
+                if (d<closest && t->marked==marked && t->freestanding==freestanding) { closest=d; which=j; }
             }
             if (which<0) {
                 if (a->count>=MAX_TOWERS) continue;
@@ -546,6 +567,7 @@ static void locate(Area *a, const float *marks, int count) {
                 a->towers[which].x=x;
                 a->towers[which].z=z;
                 a->towers[which].marked=marked;
+                a->towers[which].freestanding=freestanding;
                 a->towers[which].xmin=a->towers[which].zmin=20000;
                 a->towers[which].xmax=a->towers[which].zmax=-20000;
             }
@@ -586,6 +608,18 @@ static void analyse(Tower *p) {
                 p->shoulder=clamp(.25f*i,.721f*p->top,p->top);
                 break;
             }
+        }
+    }
+    /* The first substantial terrace in the crown is the roof, even if
+     * a penthouse has a larger flat top. Ledge bins use the same vertical
+     * origin as the floor samples, independent of terrain under each wall. */
+    if (p->marked && p->top>85) {
+        for (int i=(int)(.905f*p->shoulder*4);i<=last;i++) {
+            if (p->ledge[i]<=26) continue;
+            /* More than 20 m of wall above this shelf can be a landmark
+             * spire. Keep its existing lighting if in doubt. */
+            if (last-i<=80) p->roof=.25f*i;
+            break;
         }
     }
     if (last-first<60) return;
@@ -656,20 +690,74 @@ static void analyse(Tower *p) {
     }
 }
 
-static void sample_rows(Area *a, const float *xyz, const float *uv, const int *indices, int count) {
+/* A rooftop aerial needs a broad shelf on substantial walls and a long
+ * narrow continuation. Work in the common height bins. The sum of band
+ * divided by 16 is wall area (eight samples of twice the triangle area).
+ * Accept a half section at a cut, but never a lone flat spire panel. */
+static void find_aerial(Tower *t, const float *marks, int count) {
+    if (t->tip_faces<6 || t->tip<90 || t->tip>=SLICES*.25f ||
+        t->right-t->left>5 || t->back-t->front>5 ||
+        higher(t->right-t->left,t->back-t->front)<.5f) return;
+    float point=20*20, tower=46*46;
+    for (int i=0;i<count;i++,marks+=5) {
+        float dx=t->tx-marks[0], dz=t->tz-marks[1], d=dx*dx+dz*dz;
+        if (marks[2]==2) point=lower(point,d);
+        if (marks[2]==5) tower=lower(tower,d);
+    }
+    if (tower<46*46 && (point>=20*20 || tower<=point)) return;
+    float above=0;
+    int gap=0;
+    for (int i=(int)(4*t->tip);i>t->tip*2.f;i--) {
+        /* A clipped wall and an unrelated roof may share a profile.
+         * Never bridge more than eight metres of missing samples. */
+        gap=t->band[i]>0?0:gap+1;
+        if (gap>32) return;
+        float length=t->tip-.25f*i;
+        if (above>16*16*length+640) break;
+        if (length>=10 && t->ledge[i]>26) {
+            if (length<18 || above<=16*length || above>16*12*length) return;
+            float below=0;
+            for (int j=i-48;j<i;j++) below+=t->band[j];
+            if (below>16*12*12 && below*length>24*above) {
+                t->mast=.25f*i;
+                t->uplight=point<20*20;
+                return;
+            }
+        }
+        above+=t->band[i];
+    }
+}
+
+/* Check above the shelf, including geometry in neighbouring blocks.
+ * A roof edge pinched to a point can look like a pole from the tip alone. */
+static int isolated_aerial(const Tower *t, const float *xyz, int vertices, float bias) {
+    int samples=0;
+    float base=t->mast+4-bias, top=t->tip+1-bias;
+    for (int i=0;i<vertices;i++,xyz+=3) {
+        if (xyz[1]<=base || xyz[1]>top) continue;
+        float dx=xyz[0]-t->tx, dz=xyz[2]-t->tz, d=dx*dx+dz*dz;
+        if (d<=16) samples++;
+        else if (d<81) return 0;
+    }
+    return samples>=24;
+}
+
+static void sample_rows(Area *a, const float *xyz, const float *uv, const int *indices,
+                        int count, const float *marks, int markers, int vertices) {
     if (!a->count) return;
     static const float weights[8][2]={
         {.73f,.08f},{.36f,.21f},{.1f,.19f},{.11f,.76f},
         {.25f,.49f},{.49f,.44f},{.26f,.04f},{.48f,.08f}};
     for (int t=0;t<count;t++,indices+=3) {
         const float *p=xyz+3*indices[0],*q=xyz+3*indices[1],*r=xyz+3*indices[2];
+        float y=(p[1]+q[1]+r[1])/3;
+        if (y+a->bias<13) continue;
         float x=(p[0]+q[0]+r[0])/3,z=(p[2]+q[2]+r[2])/3;
         Block *b=a->blocks+block(a,x,z);
         if (!b->tower) continue;
         Tower *tower=a->towers+b->tower-1;
         Normal n=normal(p,q,r);
-        float y=(p[1]+q[1]+r[1])/3;
-        if (n.length<.05f || y+a->bias<13) continue;
+        if (n.length<.05f) continue;
         if (!tower->marked && tower->top>29 && fabsf(n.y)<.46f*n.length &&
             a->strength>.44f && b->cliff<.12f && b->foliage<.25f) {
             float fraction=(y+a->bias)/tower->top;
@@ -689,6 +777,21 @@ static void sample_rows(Area *a, const float *xyz, const float *uv, const int *i
             continue;
         }
         if (fabsf(n.y)>.38f*n.length) continue;
+        if (tower->top>85 && y+a->bias>tower->top-12) {
+            for (int k=0;k<3;k++) {
+                const float *v=xyz+3*indices[k];
+                float height=v[1]+a->bias;
+                if (height<tower->top-8) continue;
+                if (!tower->tip) {
+                    tower->left=tower->right=v[0];
+                    tower->front=tower->back=v[2];
+                }
+                tower->left=lower(tower->left,v[0]); tower->right=higher(tower->right,v[0]);
+                tower->front=lower(tower->front,v[2]); tower->back=higher(tower->back,v[2]);
+                tower->tip=higher(tower->tip,height);
+            }
+            tower->tip_faces++;
+        }
         const float *l=uv+2*indices[0],*m=uv+2*indices[1],*o=uv+2*indices[2];
         float size=fabsf((m[0]-l[0])*(o[1]-l[1])-(m[1]-l[1])*(o[0]-l[0]))*a->size*a->size;
         if (size<.3f) continue;
@@ -709,6 +812,14 @@ static void sample_rows(Area *a, const float *xyz, const float *uv, const int *i
     }
     for (int i=0;i<a->count;i++) {
         Tower *t=a->towers+i;
+        t->tx=.5f*(t->left+t->right);
+        t->tz=.5f*(t->front+t->back);
+        find_aerial(t,marks,markers);
+        if (t->mast && !isolated_aerial(t,xyz,vertices,a->bias)) {
+            t->mast=0;
+            t->uplight=0;
+        }
+        if (t->mast) a->first_mast=lower(a->first_mast,t->mast);
         analyse(t);
         /* A needle narrows toward its tip and has sides in several
          * directions. Exclude cropped office walls, isolated poles, broad
@@ -728,7 +839,14 @@ static void sample_rows(Area *a, const float *xyz, const float *uv, const int *i
             float z=((k/a->columns+.5f)/a->rows-.5f)/a->dz-pz;
             float reach=ramp(r-sqrtf(x*x+z*z),0,r*.51f);
             float light=reach*mix(.52f,.84f,ramp(t->top,40,115));
-            if (light>b->spire) { b->spire=light; b->peak=t->top; }
+            if (light>b->spire) {
+                /* In a cut cell even an office setback can pass the
+                 * centroid taper test. A broad tip rules out a needle.
+                 * Leave mapped towers and masonry landmarks alone. */
+                b->broad_top=!b->spire && !b->stone && t->top>=90 &&
+                             higher(t->right-t->left,t->back-t->front)>9;
+                b->spire=light; b->peak=t->top;
+            }
         }
     }
 }
@@ -747,9 +865,17 @@ static inline float contrast(const Area *a, int u, int v, int center) {
 static inline void lamp(Light *s, float r, float g, float b) {
     /* Conservatively resolve repeated atlas coordinates, independent of
      * triangle order. A roof or a wet surface has the final veto. */
+    if (r>=13) s->state=3;
     if (r > s->r) s->r = (byte)clamp(r,0,255);
     if (g > s->g) s->g = (byte)clamp(g,0,255);
     if (b > s->b) s->b = (byte)clamp(b,0,255);
+}
+
+/* State 3 records a bright original sample, even for a dimmed ornament. */
+static inline void ornament(Light *s, float r, float g, float b, int roof) {
+    if (roof) {
+        if (r>=13) s->state=3;
+    } else lamp(s,r,g,b);
 }
 
 static inline void span_light(const Area *a, const Normal *n, Light *s, float x, float z,
@@ -801,7 +927,7 @@ static inline void distant(const Area *a, const Normal *n, const Block *site, fl
     lamp(s,level*mix(1,.81f,cool),level*mix(.69f,.93f,cool),level*mix(.41f,1,cool));
 }
 
-static inline void shade(const Area *a, const Normal *n, int u, int v, float x, float y,
+static inline void surface_light(const Area *a, const Normal *n, int u, int v, float x, float y,
                          float z, float coarse, Light *s STUDY_ARGS(float slope, const Usage *usage, int member)) {
     int wet;
     float h=above(a,x,y,z,&wet);
@@ -930,6 +1056,10 @@ static inline void shade(const Area *a, const Normal *n, int u, int v, float x, 
         float trim=.68f+.32f*ramp(.5f-fabsf(fract(h/13)-.5f),.15f,.48f);
         float frame=ramp(h,4,27)*ramp(.98f-slope,0,.36f);
         float light=site->spire*ambient*frame*trim*(132+196*ramp(gray,21,157));
+        if (site->broad_top) {
+            if (light*(1-.38f*silver)>=13) s->state=3;
+            light*=.8f*ramp(h/site->peak,.75f,.90f);
+        }
         lamp(s,light*(1-.38f*silver),light*(.92f-.23f*iron-.21f*red),
              light*(.87f-.52f*iron-.16f*red+.18f*silver));
     }
@@ -946,7 +1076,9 @@ static inline void shade(const Area *a, const Normal *n, int u, int v, float x, 
         float trim=crown*site->high*ambient*ramp(1-slope,.04f,.35f);
         float light=trim*(41+208*ramp(gray,32,135));
         float warmth=ramp((float)r-b,-3,19);
-        lamp(s,light*(.83f+.17f*warmth),light*.935f,light*(1-.25f*warmth));
+        /* Stop only the decorative wash. Inset floors still get windows. */
+        int roof=t->roof && y+a->bias>=t->roof;
+        ornament(s,light*(.83f+.17f*warmth),light*.935f,light*(1-.25f*warmth),roof);
     }
     if (score<.12f || (gray<12 && tall<.3f)) return;
     /* Only reduce ordinary room lighting. A verified landmark, span or
@@ -956,7 +1088,8 @@ static inline void shade(const Area *a, const Normal *n, int u, int v, float x, 
     float east=(a->east+x*a->dx*a->span)*183.f;
     float north=(a->south-z*a->dz*a->span)*183.f;
     int ix=(int)floor32(east),iz=(int)floor32(north);
-    float along=fabsf(n->x)>fabsf(n->z)?north:east;
+    int axis=fabsf(n->x)>fabsf(n->z);
+    float along=axis?north:east;
     float storey=(h-.35f)/3.25f;
     float center=y+a->altitude+(0.5f-fract(storey))*3.25f;
     float measured=0, opening=0;
@@ -975,13 +1108,20 @@ static inline void shade(const Area *a, const Normal *n, int u, int v, float x, 
         if (t->cornice && site->high>.08f) {
             float trim=ramp(1.12f-fabsf(height-t->cornice+.65f),0,.75f);
             float edge=trim*likelihood*site->high*168;
-            lamp(s,edge*.82f,edge*.91f,edge);
+            ornament(s,edge*.82f,edge*.91f,edge,t->roof && height>=t->roof);
+            if (t->uplight && t->cornice<=t->mast && height<=t->cornice &&
+                t->cornice-height<3 && (x-t->tx)*(x-t->tx)+(z-t->tz)*(z-t->tz)<21*21) {
+                byte vote=s->state;
+                lamp(s,137*ambient,178*ambient,220*ambient);
+                s->state=vote;
+            }
         }
     }
     int floor=(int)floor32(center/3.25f);
     uint32_t seed=noise(ix,iz,floor), group=noise(ix/4,iz/4,floor);
     float office=tall*(.66f+.34f*ramp((float)b-r,-16,15));
-    float share=(noise(ix/22,iz/22,floor)&255)/255.f;
+    uint32_t block_floor=noise(ix/22,iz/22,floor);
+    float share=(block_floor&255)/255.f;
     float occupancy=mix(.19f+.145f*a->strength,.19f+.53f*share*share,office);
     float test=mix((seed&255)/255.f,(group&255)/255.f,.8f*office);
     float pane_along=along;
@@ -993,9 +1133,6 @@ static inline void shade(const Area *a, const Normal *n, int u, int v, float x, 
         if (member) rooms(usage,member,x,y,z,measured,center-a->altitude,
                           &pane_along,&storey,&share,&occupancy,&test);
     }
-#else
-    float row=ramp(.336f-fabsf(fract(storey)-.51f),0,.115f);
-    float bay=ramp(.355f+office*.06f-fabsf(fract(pane_along)-.5f),0,.11f);
 #endif
     float chance=occupancy*(1-.77f*civic)*(1-.85f*site->spire)*(1-.72f*site->arena);
     /* At close range prefer photographed recesses to invented windows on
@@ -1016,15 +1153,11 @@ static inline void shade(const Area *a, const Normal *n, int u, int v, float x, 
      * resolved window towards the mean of a room group on these surfaces.
      * Leave the unused part of a dark wall black. */
     if (test<chance || (coarse>.02f && test<chance+.24f*coarse)) {
-        float light;
-#if AO_NIGHT_STUDY
-        /* A group-only contribution mixes from zero. Match reporting above
-         * still includes the unlit rooms, but neither case needs a pane. */
-        if (test>=chance) light=0;
-        else {
+        /* Group-only light starts at zero and needs no pane or contrast. */
+        float light=0;
+        if (test<chance) {
             float row=ramp(.336f-fabsf(fract(storey)-.51f),0,.115f);
             float bay=ramp(.355f+office*.06f-fabsf(fract(pane_along)-.5f),0,.11f);
-#endif
             float local=contrast(a,u,v,gray);
             float glass=higher(local,ramp(176.f-gray,0,104));
             light=(.35f+.65f*glass)*higher(row*bay,local*.73f);
@@ -1038,33 +1171,80 @@ static inline void shade(const Area *a, const Normal *n, int u, int v, float x, 
                  * the generic bay mask when mullions are visible. */
                 light=mix(light,opening*(.82f+.18f*row)*(.86f+.14f*bay),measured);
             }
-#if AO_NIGHT_STUDY
         }
-#endif
         if (coarse>.0f) {
             float group_light=chance*(.56f+.56f*share);
-            light=mix(test<chance ? light : 0,group_light,coarse*.91f);
+            light=mix(light,group_light,coarse*.91f);
         }
         float level=(147+((seed>>8)&63)+office*61)*likelihood*light;
         float cool=clamp(office*.58f+((group>>8)&63)/233.f+((seed>>16)&31)/170.f,0,1);
+        float red=level*mix(1,.81f,cool), green_light=level*mix(.67f,.93f,cool);
+        float blue=level*mix(.38f,1,cool);
 #if AO_NIGHT_STUDY
-        if (palette) tinted_lamp(s,level*mix(1,.81f,cool),level*mix(.67f,.93f,cool),
-                                 level*mix(.38f,1,cool),palette);
+        if (palette) tinted_lamp(s,red,green_light,blue,palette);
         else
 #endif
-        lamp(s,level*mix(1,.81f,cool),level*mix(.67f,.93f,cool),level*mix(.38f,1,cool));
+        {
+            /* Give some upper floors warmer rooms. Use independent bits
+             * for the two facade axes, stable across atlas and cell cuts.
+             * Leave dim samples alone so no light-map vote can change. */
+            if (level>20 && level<255 && office>.5f && !civic && !site->spire && !site->arena) {
+                float district=(noise(ix/64,iz/64,0)&255)/255.f;
+                float rank=((block_floor>>(axis?8:16))&255)/255.f;
+                float warm=ramp(.18f+.20f*district+.14f*ramp(h,24,110)-rank,0,.24f);
+                float shift=lower(255-red,.26f*level)*warm;
+                /* Compensate in green for the change in squared red and
+                 * blue, using the same energy approximation as the mips. */
+                if (shift>0) {
+                    float r2=red+shift, b2=blue-1.5f*shift;
+                    green_light=sqrtf(green_light*green_light+
+                        (.2126f*(red*red-r2*r2)+.0722f*(blue*blue-b2*b2))/.7152f);
+                    red=r2;
+                    blue=b2;
+                }
+            }
+            lamp(s,red,green_light,blue);
+        }
     }
-#if AO_NIGHT_STUDY
     /* The ground glow ends at 8 m. The stone wash ends at a texel
      * height of 34 m or a block top of 47 m, whichever applies first. */
-    if (h>=8 && (gray<=126 || r-b<=-9 || (h>=34 || top>=47) || mass<=42)) return;
-#endif
+    if (h>=8 && (gray<=126 || r-b<=-9 || h>=34 || top>=47 || mass<=42)) return;
     float pale=ramp(gray,126,193)*ramp((float)r-b,-9,10);
     float stone=pale*ramp(mass,42,155)*ramp(top,6,13)*(1-ramp(top,25,47));
     float pool=ramp(.48f-fabsf(fract(along*.265f)-.5f),0,.42f);
     float wash=likelihood*(20*ramp(8-h,0,7)+stone*(25+53*pool)*ramp(34-h,0,22));
     wash*=1-.72f*surface*(1-site->variation)*ramp(h,2,5);
     lamp(s,wash,wash*.735f,wash*.445f);
+}
+
+/* Preserve the old material's admission vote even on a shared atlas.
+ * A single red texel must never allocate a new texture. */
+static inline void shade(const Area *a, const Normal *n, int u, int v, float x, float y,
+                         float z, float coarse, Light *s STUDY_ARGS(float slope, const Usage *usage, int member)) {
+    const Tower *t=NULL;
+    float height=y+a->bias;
+    if (height>=a->first_mast) {
+        int index=a->blocks[block(a,x,z)].tower;
+        if (index) t=a->towers+index-1;
+    }
+    if (!t || !t->mast || height<t->mast || height>t->tip+1 ||
+        (x-t->tx)*(x-t->tx)+(z-t->tz)*(z-t->tz)>6*6) {
+        surface_light(a,n,u,v,x,y,z,coarse,s STUDY_ARGS(slope,usage,member));
+        return;
+    }
+    Light old={0,0,0,s->state};
+    surface_light(a,n,u,v,x,y,z,coarse,&old STUDY_ARGS(slope,usage,member));
+    if (old.state==1) { s->state=1; return; }
+    float length=t->tip-t->mast;
+    float foot=t->uplight?1-ramp(height-t->mast,0,.62f*length):0;
+    /* Shared world elevations keep the 18 m spacing through cuts.
+     * 120 m is a visual threshold for tall skyline features. */
+    float step=fabsf(fract((y+a->altitude)/18+.5f)-.5f)*18;
+    if (t->top>=120 && (t->tip-height<1.6f ||
+        (step<.85f && t->tip-height>7 && height-t->mast>3)))
+        lamp(s,248,26,15);
+    else lamp(s,56*foot,69*foot,84*foot);
+    s->state=old.state;
 }
 
 /* Shade ordinary faces immediately. Only a triangle receiving a new
@@ -1075,10 +1255,10 @@ static int raster(const Area *a, const float *xyz, const float *uv,
                   const int *idx, int count, Light *lights, int side STUDY_ARGS(const Usage *usage, int deferred)) {
     int stride=a->size/side;
     int64_t budget = (int64_t)side*side*64+count*16;
+    int plain_roofs=!a->venue && !a->bridge.half && !a->sculpted && !a->arcade.width;
 #if AO_NIGHT_STUDY
     const int *indices=idx;
     int sparse=deferred && !usage->palette;
-    int plain_roofs=!a->venue && !a->bridge.half && !a->sculpted && !a->arcade.width;
     int next=0, hits=0, total=sparse?usage->count:count;
     for (int f=0;f<total;f++) {
         int t=sparse?usage->faces[f].triangle:f;
@@ -1106,7 +1286,7 @@ static int raster(const Area *a, const float *xyz, const float *uv,
                 Light *s=lights+at;
                 const Usage *material=material_at(usage,at,s);
                 if (s->state==1) continue;
-                s->state=2;
+                s->state|=2;
                 float a1=hit.a1, a2=hit.a2, a0=1-a1-a2;
                 shade(a,&cache->n,hit.i*stride+stride/2,hit.j*stride+stride/2,
                       a0*p[0]+a1*q[0]+a2*r[0], a0*p[1]+a1*q[1]+a2*r[1],
@@ -1117,9 +1297,6 @@ static int raster(const Area *a, const float *xyz, const float *uv,
         if (deferred) cache=NULL;  /* Uncached face, rescan below. */
         if (cache) cache->end=hits;  /* Includes empty UVs. */
 #endif
-        Normal n=normal(p,q,r);
-        if (n.length < .00001f) continue;
-        int roof=fabsf(n.y) >= (a->span>1 ? .988f : .946f)*n.length;
         float x0=uv[2*idx[0]]*side, y0=(1-uv[2*idx[0]+1])*side;
         float x1=uv[2*idx[1]]*side, y1=(1-uv[2*idx[1]+1])*side;
         float x2=uv[2*idx[2]]*side, y2=(1-uv[2*idx[2]+1])*side;
@@ -1131,6 +1308,11 @@ static int raster(const Area *a, const float *xyz, const float *uv,
         x1-=x0; y1-=y0; x2-=x0; y2-=y0;
         float det = x1*y2-x2*y1;
         if (fabsf(det)<.000001f) continue;
+        /* On a small atlas many faces cannot reach a texel centre.
+         * Only compute their 3D normals once there is a box to scan. */
+        Normal n=normal(p,q,r);
+        if (n.length < .00001f) continue;
+        int roof=fabsf(n.y) >= (a->span>1 ? .988f : .946f)*n.length;
         budget-=(h-l+1)*(k-b+1);
         if (budget<0) return 0;
         float d=1.f/det;
@@ -1180,12 +1362,10 @@ static int raster(const Area *a, const float *xyz, const float *uv,
                     continue;
                 }
                 const Usage *material=deferred?material_at(usage,at,s):NULL;
-                if (roof && plain_roofs) { s->state=1; continue; }
-#else
-                if (roof && !a->venue && !a->bridge.half && !a->sculpted && !a->arcade.width) { s->state=1; continue; }
 #endif
+                if (roof && plain_roofs) { s->state=1; continue; }
                 if (s->state==1) continue;
-                s->state=2;
+                s->state|=2;
                 shade(a,&n,i*stride+stride/2,j*stride+stride/2,
                       a0*p[0]+a1*q[0]+a2*r[0], a0*p[1]+a1*q[1]+a2*r[1],
                       a0*p[2]+a1*q[2]+a2*r[2],coarse,s STUDY_ARGS(slope,material,member));
@@ -1203,9 +1383,9 @@ static int resolve(const Light *samples, int side, byte *dst) {
     for (int i=0; i<side*side; i++,dst+=4) {
         dst[3]=255;
         const Light *p=samples+i;
-        if (p->state==2) {
+        if (p->state>=2) {
             dst[0]=p->r; dst[1]=p->g; dst[2]=p->b;
-            bright+=p->r>12;
+            bright+=p->state==3;
         } else if (!p->state && i>=side && i<side*(side-1) && (i&(side-1)) && (i&(side-1))!=side-1) {
             /* One texel beyond the chart, never onto a vetoed surface.
              * In particular, never fill from an already padded texel. */
@@ -1214,7 +1394,7 @@ static int resolve(const Light *samples, int side, byte *dst) {
             for (int j=0;j<4;j++) {
                 const Light *q=p+offsets[j];
                 if (!q->state) continue;
-                if (q->state==2) { r+=q->r; g+=q->g; b+=q->b; }
+                if (q->state>=2) { r+=q->r; g+=q->g; b+=q->b; }
                 ++count;
             }
             if (count) { dst[0]=r/count; dst[1]=g/count; dst[2]=b/count; }
@@ -1279,7 +1459,7 @@ EXPORT int ao_night_v5(const float *xyz, const float *uv, int vertices, const in
     Area a = {heights, wet, rgb, grid, size,
               (int)clamp(layout[0]/12,3,160), (int)clamp(layout[1]/12,3,160),
               1.f/layout[0],1.f/layout[1],layout[2],layout[3],layout[4],layout[5],
-              layout[6],layout[7],layout[8],strength,NULL,NULL,0,layout[2]-10*floor32(heights[grid*grid/2]*.1f),{.half=0},0,0,{.width=0}};
+              layout[6],layout[7],layout[8],strength,NULL,NULL,0,layout[2]-10*floor32(heights[grid*grid/2]*.1f),{.half=0},0,0,{.width=0},20000};
     int side=size/2;
     a.blocks=calloc((size_t)a.columns*a.rows,sizeof(Block));
     Light *samples=NULL;
@@ -1298,7 +1478,7 @@ EXPORT int ao_night_v5(const float *xyz, const float *uv, int vertices, const in
         locate(&a,marks,count);
         find_span(&a,xyz,idx,triangles,marks,count);
         a.arcade=find_arcade(&a,xyz,idx,triangles,marks,count);
-        sample_rows(&a,xyz,uv,idx,triangles);
+        sample_rows(&a,xyz,uv,idx,triangles,marks,count,vertices);
         int landmark=(a.bridge.half>0 || a.arcade.width>0) && size>512 && a.span<=1;
         if ((count || a.count) && size>512 && a.span<=1) {
             for (int i=0;i<a.rows*a.columns;++i) {

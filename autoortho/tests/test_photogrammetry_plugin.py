@@ -223,24 +223,26 @@ def test_low_sun_over_a_bare_valley(tmp_path):
                 assert h.stub.fake_protect(1) == 1
                 assert h.stats["shown"] < len(rows)/2
             h.stub.fake_sun(180, 5)
-            camera(flags=8)  # A single failed probe invalidates the pass.
-            assert h.stub.fake_protect(1) == 1
-            assert h.stats["shown"] == len(rows)
+            # Failed probes are repeated. The last complete pass stays valid,
+            # because showing everything for a moment costs a stutter.
+            camera(flags=8)
+            for _ in range(3):
+                assert h.stub.fake_protect(1) == 1
+                assert h.stats["shown"] == 1
             camera()
-            assert h.stub.fake_protect(frames-1) == frames-1
-            assert h.stats["shown"] == len(rows)
-            assert h.stub.fake_protect(1) == 1 and h.stats["shown"] == 1
+            assert h.stub.fake_protect(frames) == frames
+            assert h.stats["shown"] == 1
 
             camera(2750)
             p.tick()
             assert h.stats["shown"] == len(rows)
             p.wait(.35)
-            assert h.stats["shown"] == len(rows)
-            h.stub.fake_protect(frames)
             assert h.stats["shown"] == 1
+            # New local axes. The old floor counts with a wide margin, never less.
             h.stub.fake_axes((ct.c_double*9)(1, 0, 0, 0, 1, 0, 0, 0, 1))
             p.tick()
-            assert h.stats["shown"] == len(rows)
+            h.stub.fake_protect(1)
+            assert 1 < h.stats["shown"] < len(rows)
             h.stub.fake_protect(frames)
             assert h.stats["shown"] == 1
             terrain(2470)
