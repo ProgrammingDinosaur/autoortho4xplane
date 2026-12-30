@@ -103,6 +103,72 @@ def test_governor_caps_textures_when_graphics_memory_is_full():
     assert gov.summary()["texture_cap_px"] == 4096
 
 
+def _card_flight(gov, n, free_gb, t0=0.0, can_give=False, vram=3 * GB):
+    decisions = []
+    for i in range(n):
+        sample = Sample(t=t0 + 2.0 * (i + 1), cpu_percent=60, free_ram_bytes=16 * GB, total_ram_bytes=32 * GB,
+                        connected=True, speed_kt=250, altitude_ft=10000, near_real=50 * int(t0 / 2 + i),
+                        graphics_memory_bytes=vram, card_total_bytes=8 * GB,
+                        card_free_bytes=int(free_gb * GB), scenery_3d_can_give=can_give)
+        decision = gov.observe(sample, starting=False)
+        if decision is not None and decision.lever == gv.TEXTURE_CAP_LEVER:
+            decisions.append(decision)
+    return decisions
+
+
+def _card_governor(allow=True, **kwargs):
+    levers = gv.levers_for(_cfg(allow))
+    values = {name: spec.minimum for name, spec in levers.items()}
+    return Governor(levers, values, mode="auto", vram_budget_bytes=3 * GB, **kwargs)
+
+
+def test_the_card_itself_decides_when_it_can_be_read():
+    # The textures alone are past the assumed budget, but the card has room.
+    gov = _card_governor()
+    assert not _card_flight(gov, 30, 2.0) and gov.notice is None
+    # 3D scenery gives way first.
+    assert not _card_flight(gov, 30, 0.3, t0=100.0, can_give=True)
+    # X-Plane fills a card with room by itself, and goes back within a minute or so.
+    assert not _card_flight(gov, 50, 0.3, t0=200.0) and not _card_flight(gov, 5, 2.0, t0=300.0)
+    cap = _card_flight(gov, 90, 0.3, t0=310.0)
+    assert [d.new for d in cap] == [4096] and "0.3 of 8.0 GB free" in cap[0].text()
+    # Back to full size once the card has had room for a while.
+    assert not _card_flight(gov, 30, 1.5, t0=500.0)
+    lift = _card_flight(gov, 120, 4.0, t0=600.0)
+    assert [d.new for d in lift] == [0] and lift[0].t >= 600 + gv.VRAM_ROOM_S
+    assert lift[0].text().startswith("lift the texture size cap")
+    # Too early once. The next time it takes longer.
+    assert _card_flight(gov, 90, 0.3, t0=900.0)
+    assert [d.t for d in _card_flight(gov, 300, 4.0, t0=1100.0)][0] >= 1100 + 2 * gv.VRAM_ROOM_S
+
+
+def test_shared_memory_adds_smaller_textures_to_what_helps_the_ram():
+    """On Apple processors the textures of X-Plane take the same memory as everything else."""
+    for is_shared in (False, True):
+        gov = _card_governor(brake_free_bytes=4 * GB)
+        moved = []
+        for i in range(90):
+            decision = gov.observe(Sample(t=2.0 * i, free_ram_bytes=3 * GB, total_ram_bytes=16 * GB, connected=True,
+                                          near_real=50 * i, card_total_bytes=10 * GB, card_free_bytes=5 * GB,
+                                          card_shared=is_shared), starting=False)
+            if decision is not None:
+                moved.append(decision.lever)
+        assert (gv.TEXTURE_CAP_LEVER in moved) == is_shared
+        assert gov.state == "memory"
+
+
+def test_a_limit_of_the_user_counts_beside_the_card():
+    gov = _card_governor(vram_limit_set=True)
+    assert [d.new for d in _card_flight(gov, 30, 4.0)] == [4096]
+
+
+def test_a_full_card_without_permission_tells_the_user():
+    gov = _card_governor(False)
+    assert not _card_flight(gov, 50, 0.3) and gov.notice is None
+    assert not _card_flight(gov, 40, 0.3, t0=100.0)
+    assert "graphics card is nearly full" in gov.notice and "allow auto-tuning" in gov.notice
+
+
 def test_without_permission_it_only_tells_the_user():
     levers = gv.levers_for(_cfg(False))
     values = {name: spec.minimum for name, spec in levers.items()}

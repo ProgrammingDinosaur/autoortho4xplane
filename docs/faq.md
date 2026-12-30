@@ -1,5 +1,20 @@
 # FAQ and Troubleshooting
 
+## Why does 3D scenery say downloads stopped?
+
+Google can refuse a request with HTTP 403. AutoOrtho then makes no more
+3D requests in this streaming session. Loaded models and satellite imagery
+stay available. Stop streaming after the flight, wait and try again later.
+Avoid repeated restarts. Check for an AutoOrtho update.
+See [Reading Live status](photogrammetry.md#reading-live-status).
+
+## Will 3D scenery keep working?
+
+There is no guarantee. Google does not support this use of the Google
+Earth web service and can change it at any time. Saved models also need
+an internet check. You can turn off 3D and keep satellite imagery.
+Read [How long will it keep working?](photogrammetry.md#how-long-will-it-keep-working).
+
 ## Application File Structure
 
 ### Important: Do NOT delete the `ao_files` folder!

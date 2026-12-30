@@ -14866,9 +14866,15 @@ def start_predictive_dds(tile_cacher=None) -> None:
             except ImportError:
                 from aopipeline.disk_budget_manager import DiskBudgetManager
             
-            total_budget_gb = int(getattr(CFG.cache, 'file_cache_size', 30))
-            total_budget_mb = total_budget_gb * 1024  # GB -> MB
-            dds_pct = int(getattr(CFG.autoortho, 'dds_budget_pct', 80))
+            try:
+                from autoortho.cache_budget import from_config as cache_budget
+            except ImportError:
+                from cache_budget import from_config as cache_budget
+            allocation = cache_budget(CFG)
+            if allocation.problem:
+                log.warning(allocation.problem)
+            total_budget_mb = allocation.imagery >> 20
+            dds_pct = allocation.dds_pct
             
             cache_dir = str(CFG.paths.cache_dir)
             disk_budget_manager = DiskBudgetManager(
@@ -14888,7 +14894,8 @@ def start_predictive_dds(tile_cacher=None) -> None:
 
             if dynamic_dds_cache is not None:
                 dynamic_dds_cache._budget_manager = disk_budget_manager
-            log.info(f"Disk budget manager initialized (total={total_budget_gb}GB, dds_pct={dds_pct}%)")
+            log.info("Disk budget %s initialized (imagery=%d MiB, saved 3D=%d MiB, DDS=%d%%)",
+                     allocation.generation(cache_dir), total_budget_mb, allocation.photo >> 20, dds_pct)
         except Exception as e:
             log.warning(f"Failed to initialize Disk Budget Manager: {e}")
             disk_budget_manager = None

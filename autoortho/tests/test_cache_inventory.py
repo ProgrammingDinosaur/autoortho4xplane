@@ -372,3 +372,17 @@ def test_keep_offline_stops_starting_tiles_when_throttled(tmp_path, monkeypatch)
     assert len(result.errors) == 1 and "429" in result.errors[0]
     assert (result.bytes, result.files) == (10, 1)
     assert ts.read_pins(root) == set(cells)  # pins stay; a later run resumes
+
+
+def test_cell_cleanup_skips_unowned_jpegs_and_dds(stores):
+    ao_dir, cache, *_ = stores
+    foreign = [chunk_name(47.5, -122.5, 16, "Photos"),
+               "dds_cache/+40-130/+47-123/BI/notes.txt",
+               "dds_cache/+40-130/+47-123/BI/snapshot.dds",
+               "dds_cache/+40-130/+47-123/Album/100_200_z18.dds"]
+    for name in foreign:
+        write(os.path.join(cache, name), 10)
+    cell = ci.scan(ao_dir, cache).cells[47, -123]
+    assert cell.chunk_bytes == 140 and cell.dds_bytes == 520
+    ci.delete_cells(ao_dir, cache, [(47, -123)], mesh=False)
+    assert all(os.path.isfile(os.path.join(cache, name)) for name in foreign)

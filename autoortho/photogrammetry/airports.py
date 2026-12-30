@@ -23,6 +23,29 @@ from .rocktree import Unavailable
 HEADER = re.compile(rb"(?:^|\n)(?:1|16|17)[ \t]+[^\n]+")
 ANCHOR = re.compile(rb"\n(?:100|101|102|11[1-6]|14|19|18|1300)[ \t]+[^\n]+")
 MAX_APT = 32 << 20
+# A declared boundary already excludes the airport. Extra clearance for
+# sampling and registration should not remove an entire city block next to it.
+# Keep larger clearances for uncertain polygons, paving, runways and pads.
+BOUNDARY_MARGIN = 8.
+FALLBACK_MARGIN = 35.
+
+
+def covered_blocks(cell, protected):
+    """L18 footprints safely inside a protected airport, in octree order.
+
+    Keep a full tenth of the *parent cell* on every side for registration
+    error and overlap. A boundary intersection, a hole or uncertain coverage
+    retains the original work. Never use this hint as the airport cut.
+    """
+    if protected is None or abs(cell.lat) > 85:
+        return ()
+    w, h = cell.size
+    k = np.arange(16)
+    x = ((k//4 & 1)*2 + (k & 1) - 1.5)*w/4
+    z = -((k//8)*2 + (k//2 & 1) - 1.5)*h/4
+    a, b = (.125+.1)*w, (.125+.1)*h
+    boxes = shapely.box(x-a, z-b, x+a, z+b)
+    return tuple(np.flatnonzero(shapely.covers(protected, boxes)).tolist())
 
 
 def active_paths(xplane, mounts=()):
@@ -112,7 +135,7 @@ ROW = struct.Struct("<QIdd64s")
 INDEX = struct.Struct("<4s32s")
 
 
-def _read_index(path, folder, cooperate, budget):
+def _read_index(path, folder, cooperate, budget, build=True):
     stat = path.stat()
     digest = hashlib.sha256(os.fsencode(str(path)) + struct.pack("<QQ", stat.st_size, stat.st_mtime_ns)).hexdigest()
     dest = folder / (digest + ".idx")
@@ -125,6 +148,8 @@ def _read_index(path, folder, cooperate, budget):
                 and hashlib.sha256(body).digest() == checksum):
             data = body
     if data is None:
+        if not build:
+            raise Unavailable("Airport index not built yet")
         budget[0] -= 4096 + INDEX.size
         if budget[0] < 0:
             raise ValueError("Airport index exceeds its disk reservation")
@@ -160,18 +185,19 @@ def _read_index(path, folder, cooperate, budget):
 
 
 class Airports:
-    def __init__(self, paths, index_dir, cooperate=lambda: None):
+    def __init__(self, paths, index_dir, cooperate=lambda: None, *, build=True):
         self.grid = defaultdict(list)
         self.stamps = {}
         # Each scenery revision has an independent bounded cache. An instance
         # method decorated at class level would retain old databases as keys.
         self._shapes = lru_cache(maxsize=128)(self._load_shapes)
+        self._mask = lru_cache(maxsize=1024)(self._find_mask)
         seen = set()
         budget = [30 << 20]
         for path in paths:
             st = path.stat()
             self.stamps[path] = st.st_size, st.st_mtime_ns
-            for start, size, lat, lon, code in _read_index(path, index_dir, cooperate, budget):
+            for start, size, lat, lon, code in _read_index(path, index_dir, cooperate, budget, build):
                 if code in seen:
                     continue
                 seen.add(code)
@@ -180,47 +206,98 @@ class Airports:
             raise Unavailable("No usable airport records")
         self.count = len(seen)
 
+    def current(self, paths):
+        """The same packs with the same files. A reload would read them again."""
+        if list(paths) != list(self.stamps):
+            return False
+        for path, stamp in self.stamps.items():
+            st = path.stat()
+            if (st.st_size, st.st_mtime_ns) != stamp:
+                return False
+        return True
+
+    def start(self, at, place):
+        """The named runway end or parking spot of an airport near this position."""
+        code, runway, ramp = (place.get(k, "").encode() for k in ("airport", "runway", "ramp"))
+        if not code or not (runway or ramp):
+            return None
+        y, x = math.floor(at[0]), math.floor(at[1])
+        for a, b, path, start, size in [item for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+                                        for item in self.grid.get((y+dy, int(wrap(x+dx))), ())]:
+            if distance(*at, a, b) > 15000:
+                continue
+            with path.open("rb") as f:
+                f.seek(start)
+                lines = f.read(size).splitlines()
+            if not lines or lines[0].split()[4:5] != [code]:
+                continue
+            for line in lines:
+                row = line.split()
+                try:
+                    if runway and row[:1] == [b"100"]:
+                        for end in (8, 17):
+                            if row[end] == runway:
+                                return _coordinates(row, end+1)
+                    elif ramp and row[:1] == [b"1300"] and line.split(None, 6)[6].strip() == ramp:
+                        return _coordinates(row, 1)
+                except (ValueError, IndexError):
+                    continue
+        return None
+
     @staticmethod
-    def _load_shapes(path, start, size, lat, lon):
+    def _load_shapes(path, start, size, lat, lon, margin):
         with path.open("rb") as f:
             f.seek(start)
             data = f.read(size)
         if len(data) != size:
             raise ValueError("Incomplete airport record")
-        return parse(data, lat, lon)
+        return parse(data, lat, lon, margin=margin)
 
-    def mask(self, cell):
+    def _check(self, path):
+        st = path.stat()
+        if (st.st_size, st.st_mtime_ns) != self.stamps[path]:
+            raise Unavailable("Airport data changed. Restart streaming")
+
+    def mask(self, cell, *, margin=BOUNDARY_MARGIN):
+        """Each area is asked for again by every quarter and every level of it."""
+        geom, paths = self._mask(cell, margin)
+        for path in paths:
+            self._check(path)
+        return geom
+
+    def _find_mask(self, cell, margin):
         lat, lon = cell.lat, cell.lon
         cos_lat = math.cos(math.radians(lat))
         x_scale, y_scale = axes(lat)
-        result = []
+        result, paths = [], set()
         radius = min(180, math.ceil(.3 / max(.001, cos_lat)))
         for y in range(math.floor(lat)-1, math.floor(lat)+2):
             for x in range(math.floor(lon)-radius, math.floor(lon)+radius+1):
                 for a, b, path, start, length in self.grid.get((y, int(wrap(x))), ()):
                     if distance(lat, lon, a, b) > 25000:
                         continue
-                    st = path.stat()
-                    if (st.st_size, st.st_mtime_ns) != self.stamps[path]:
-                        raise Unavailable("Airport data changed. Restart streaming")
+                    if path not in paths:
+                        self._check(path)
+                        paths.add(path)
                     try:
-                        shapes = self._shapes(path, start, length, a, b)
+                        shapes = self._shapes(path, start, length, a, b, margin)
                     except (IndexError, ValueError, shapely.errors.GEOSException) as exc:
                         raise Unavailable("Cannot protect nearby airport") from exc
                     east, south = wrap(b - lon) * x_scale, (lat - a) * y_scale
                     for geom in shapes:
                         x0, y0, x1, y1 = geom.bounds
-                        if x0+east > 1300 or x1+east < -1300 or y0+south > 650 or y1+south < -650:
+                        if (x0+east > 1300*cell.span or x1+east < -1300*cell.span
+                                or y0+south > 650*cell.span or y1+south < -650*cell.span):
                             continue
                         result.append(shapely.affinity.translate(geom, xoff=east, yoff=south))
         if not result:
-            return None
+            return None, tuple(paths)
         geom = shapely.union_all(result)
         shapely.prepare(geom)
-        return geom
+        return geom, tuple(paths)
 
 
-def _curve(points):
+def _curve(points, *, legacy=False):
     result = []
     for i, (p, handle) in enumerate(points):
         q, next_handle = points[(i+1) % len(points)]
@@ -229,13 +306,23 @@ def _curve(points):
         else:
             a = p if handle is None else handle
             b = q if next_handle is None else 2 * q - next_handle
-            for t in np.arange(0, 1, 1/16):
+            steps = 16
+            if not legacy:
+                # Linear interpolation error on a cubic is bounded by
+                # max |B''| / (8 * steps**2). Keep it below half a metre,
+                # even for the long handles occasionally found in apt.dat.
+                curvature = max(math.hypot(*(p-2*a+b)), math.hypot(*(q-2*b+a)))
+                steps = max(steps, math.ceil(math.sqrt(1.5*curvature)))
+                if steps > 128:
+                    raise ValueError("Unbounded airport curve")
+            for step in range(steps):
+                t = step/steps
                 s = 1 - t
                 result.append(s*s*s*p + 3*s*s*t*a + 3*s*t*t*b + t*t*t*q)
     return result
 
 
-def parse(data, lat, lon):
+def parse(data, lat, lon, *, margin=BOUNDARY_MARGIN):
     """Protect boundaries, strips and heliports. Use paving as a fallback."""
     width, height = axes(lat)
 
@@ -258,6 +345,7 @@ def parse(data, lat, lon):
         if nodes:
             raise ValueError("Open airport polygon")
         if rings:
+            pad = FALLBACK_MARGIN
             if target is pads:
                 # Without a declared boundary, conservatively enclose each
                 # pavement and its control points. Airport packs can contain
@@ -265,9 +353,11 @@ def parse(data, lat, lon):
                 shape = shapely.multipoints(np.vstack(rings)).convex_hull
             else:
                 shape = Polygon(rings[0], rings[1:])
-                if not shape.is_valid:
+                if shape.is_valid:
+                    pad = max(BOUNDARY_MARGIN, margin)
+                else:
                     shape = shapely.make_valid(shape)
-            target.append(shape.buffer(35))
+            target.append(shape.buffer(pad))
             rings.clear()
 
     for raw in data.splitlines():
@@ -293,7 +383,7 @@ def parse(data, lat, lon):
                     rings.append([v for a, b in nodes for v in
                                   ((a,) if b is None else (a, b, 2*a-b))])
                 else:
-                    rings.append(_curve(nodes))
+                    rings.append(_curve(nodes, legacy=margin == FALLBACK_MARGIN))
                 nodes.clear()
         elif tag in (b"100", b"101"):
             i, j = (9, 18) if tag == b"100" else (4, 7)
@@ -311,4 +401,8 @@ def parse(data, lat, lon):
         elif tag == b"102":
             strips.append(Point(xy(row, 2)).buffer(max(metres(row[5]), metres(row[6])) + 35))
     finish()
+    if strips and data.split(None, 1)[0] == b"17":
+        # The pad is all there is to a heliport on a roof. The wide circle would
+        # take the blocks around it, and a city centre has dozens of them.
+        return strips + (airports or pads)
     return strips + (airports or pads or [Point(0, 0).buffer(250)])

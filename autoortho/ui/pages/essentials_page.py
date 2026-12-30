@@ -142,7 +142,7 @@ class EssentialsPage(QWidget):
             )
             f_layout.addRow(label, _path_row(edit, button))
         self.disk_cache_spin = QSpinBox()
-        self.disk_cache_spin.setSuffix(" GB")
+        self.disk_cache_spin.setSuffix(" GiB")
         self.disk_cache_spin.setAccessibleName("Disk cache limit")
         f_layout.addRow("Disk cache limit", self.disk_cache_spin)
         layout.addWidget(folders)

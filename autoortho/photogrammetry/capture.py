@@ -32,6 +32,7 @@ class ImagerySampler:
         self.probe_started = False
         self._row_lock = threading.Lock()
         self._rows = self._row_peak = 0
+        self._row_writes = None
         self._sequence = self._generation = 0
         self._phase = None
         self._since = time.monotonic()
@@ -128,13 +129,36 @@ class ImagerySampler:
         with self._row_lock:
             values["exact_rows"] = self._row_peak
             self._row_peak = self._rows
-        cache = g.dynamic_dds_cache
+        return self._row_pressure(values)
+
+    def _row_pressure(self, values):
+        """Distinguish memory-only rows from imminent or active persistence."""
+        cache = self.g.dynamic_dds_cache
         if cache is None:
+            self._row_writes = None
             values.update(row_queue_bytes=0, row_writing=0)
-        else:
-            with cache._partial_row_condition:
-                values["row_queue_bytes"] = cache._partial_row_queue_bytes
-                values["row_writing"] = int(getattr(cache, "_partial_row_active", False))
+            return False
+        with cache._partial_row_condition:
+            queued = cache._partial_row_queue_bytes
+            # A whole write can start and finish between two 4 Hz samples.
+            writes = (getattr(cache, "_partial_row_persisted", 0),
+                      getattr(cache, "_partial_row_not_persisted", 0))
+            writing = (getattr(cache, "_partial_row_active", True) or
+                       (self._row_writes is not None and writes != self._row_writes))
+            self._row_writes = writes
+            values.update(row_queue_bytes=queued, row_writing=int(writing))
+            if not queued or writing or not hasattr(cache, "_grace_left_locked"):
+                return False
+            # Match the cache worker's early-write paths. Only peek at the
+            # head. Taking due rows would mutate the queue and call tile code.
+            if (cache._partial_row_stop or cache._partial_row_flushers
+                    or cache._partial_row_released or queued >= cache._partial_row_queue_soft
+                    or queued > cache._partial_row_hold_bytes):
+                return False
+            # Reserve two sample lifetimes before the oldest possible write.
+            # A control grant expires in 0.4 s, even if a sample is lost.
+            left = cache._grace_left_locked()
+            return left is not None and left > 2 * MAX_AGE_S
 
     def sample(self):
         at = time.monotonic()
@@ -146,7 +170,7 @@ class ImagerySampler:
         }
         self._startup(values)
         self._downloads(values, at)
-        self._recovery(values, at)
+        in_grace = self._recovery(values, at)
         gate = g._live_tile_admission
         with gate._cond:
             values["building_now"] = gate._held
@@ -160,7 +184,7 @@ class ImagerySampler:
             self.native_peak = active
         self._since = at
         self._sequence += 1
-        return Sample(self._sequence, self._generation, at, time.monotonic(), values)
+        return Sample(self._sequence, self._generation, at, time.monotonic(), values, row_queue_in_grace=in_grace)
 
 
 class Recorder:
@@ -224,7 +248,10 @@ class Recorder:
                         # flight tracker. Keep the raw trace conservative.
                         dormant = (g.chunk_getter._instance is None and not g._dsf_open_count
                                    and not g.start_warm_state.armed)
-                        sock.sendto(packet(key, "sample", pid=os.getpid(), sample=data,
+                        # Where imagery expects the aircraft, from the first
+                        # detailed reads or the simulator's own position.
+                        start = g.start_warm_state.estimate.focus
+                        sock.sendto(packet(key, "sample", pid=os.getpid(), sample=data, start=start,
                                            dormant=dormant, graphics=sampler.graphics), dest)
                     except OSError:
                         pass  # A gap expires permits in the parent.
@@ -240,3 +267,58 @@ class Recorder:
                 sock.close()
             if out:
                 out.close()
+
+
+class CameraTrace:
+    """Opt-in copy of accepted plugin views for replay. Never wait for disk in poll()."""
+    def __init__(self, folder):
+        import queue
+
+        self.path = Path(folder)/f"views-{uuid.uuid4().hex}.csv"
+        self.queue = queue.Queue(maxsize=128)
+        self.last = None
+        self.dropped = 0
+        self.shutdown = threading.Event()
+        self.thread = threading.Thread(target=self._write, name="PhotoViews", daemon=True)
+        self.thread.start()
+
+    def observe(self, view, stamp):
+        if view is None or self.last is view or self.shutdown.is_set():
+            return
+        import queue
+
+        self.last = view
+        try:
+            self.queue.put_nowait((stamp, view, self.dropped))
+        except queue.Full:
+            self.dropped += 1
+
+    def _write(self):
+        import csv
+        import queue
+        from dataclasses import fields
+
+        from .protocol import View
+        columns = [f.name for f in fields(View)]
+        try:
+            with self.path.open("x", newline="", encoding="utf-8") as out:
+                writer = csv.writer(out)
+                writer.writerow(["received", "dropped", *columns])
+                count = 0
+                while count < MAX_SAMPLES and not (self.shutdown.is_set() and self.queue.empty()):
+                    try:
+                        stamp, view, dropped = self.queue.get(timeout=.1)
+                    except queue.Empty:
+                        continue
+                    writer.writerow([stamp, dropped, *(getattr(view, c) for c in columns)])
+                    count += 1
+                    if count % 8 == 0:
+                        out.flush()
+        except OSError:
+            log.warning("Camera trace unavailable")
+        finally:
+            self.shutdown.set()
+
+    def close(self):
+        self.shutdown.set()
+        self.thread.join(timeout=.35)

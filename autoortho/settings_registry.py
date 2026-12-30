@@ -312,7 +312,7 @@ _LIVE = {
     "photogrammetry.far_m",
     "photogrammetry.max_level",
     "photogrammetry.max_cells",
-    "photogrammetry.vram_budget_mb",
+    "photogrammetry.graphics_budget_mb",
     "photogrammetry.storage_gb",
     "photogrammetry.max_mbps",
     "streaming.texture_wait_policy",
@@ -390,6 +390,8 @@ _RANGES = {
     "autoortho.streaming_builder_pool_size": (2, 64),
     "autoortho.tile_queue_max_size": (10, 500),
     "autoortho.dds_budget_pct": (10, 90),
+    # Restart-bound. Every imagery mount and the photo worker must agree.
+    "photogrammetry.cache_gb": (0, 100_000),
     "autoortho.fallback_timeout": (10, 120),
     "pydds.dds_compression_level": (1, 19),
     "scenery.max_download_workers": (1, 8),

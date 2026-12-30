@@ -11,6 +11,7 @@ import time
 from types import SimpleNamespace as NS
 
 from autoortho.http2_broker import HTTP2Broker
+from autoortho.limits import Limits
 from autoortho.photogrammetry import protocol, supervisor
 from autoortho.photogrammetry.admission import VETOES, Sample
 from autoortho.photogrammetry.coordination import address, packet
@@ -28,7 +29,9 @@ def airport(root, real=None):
     else:
         packs.write_text("SCENERY_PACK *GLOBAL_AIRPORTS*\n")
         apt.write_bytes(b"I\n1200 Version\n1 0 0 0 TEST Test\n102 H1 41.9 -74.0 0 24 22 1 0 0 0.25 0\n99\n")
-    (root / "X-Plane.exe").touch()
+    binary = root / supervisor.install.EXECUTABLE
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.touch()
     (root / "Resources/plugins").mkdir(parents=True)
 
 
@@ -47,8 +50,9 @@ class Rig:
         os.environ["AO_PHOTO_TEST_SOURCE"] = "live" if live else "fixture"
         os.environ["AO_PHOTO_PLUGIN"] = os.environ["AO_TEST_PHOTO_PLUGIN"]
         self.settings = asdict(Options(enabled=True))
-        cfg = NS(photogrammetry=self.settings, paths=NS(xplane_path=str(root)))
-        limits = NS(ram_gb=5, vram_gb=8, cpu_threads=6)
+        cfg = NS(photogrammetry=self.settings, paths=NS(xplane_path=str(root)),
+                 is_custom=lambda section, key: False)
+        limits = Limits(ram_gb=5, vram_gb=8, bandwidth_mbps=None, cpu_cores=6)
         self.mount = NS(cfg=cfg, mount_workers=[NS(pid=os.getpid())], _active_mountpoints=[],
                         _download_broker=broker, _resource_limits=lambda: limits)
         self.control = supervisor.Supervisor(self.mount)
@@ -56,6 +60,7 @@ class Rig:
         self.sensor = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.next_emit = self.seq = 0
         self.values = dict.fromkeys(VETOES, 0)
+        self.row_queue_in_grace = False
         self.frozen = False
         self.seen = []
         self.control.start()
@@ -64,7 +69,7 @@ class Rig:
         now = time.monotonic()
         if now >= self.next_emit and not self.frozen:
             self.seq += 1
-            sample = Sample(self.seq, 1, now, now, self.values)
+            sample = Sample(self.seq, 1, now, now, self.values, row_queue_in_grace=self.row_queue_in_grace)
             self.sensor.sendto(packet(self.key, "sample", pid=os.getpid(), sample=asdict(sample)), self.dest)
             self.next_emit = now+.19
         self.host.step()
@@ -95,18 +100,21 @@ class Rig:
             if check():
                 return
             time.sleep(.014)
-        raise AssertionError((supervisor.status(), self.host.stats, self.seen))
+        age = f"last report {time.monotonic()-self.control.last:.1f} s ago"
+        raise AssertionError((age, supervisor.status(), self.host.stats, self.seen))
 
     def delay(self, seconds):
         until = time.monotonic()+seconds
         self.wait(lambda: time.monotonic() >= until, seconds+1)
 
     def detailed(self, count):
-        """Require a confirmed L18 instance per cell, even if a coarse offer was superseded."""
+        """Require a confirmed L18 instance per cell, even if a coarse offer was superseded.
+
+        A coarse model whose finer one is ready first is loaded and never placed."""
         s, stats = self.control.latest, self.host.stats
         if (stats["instances"] != count or stats["pending"] or s.get("active") != count or
                 s.get("loading") or s.get("completed", 0) < count*2 or
-                s.get("placements", 0) != stats["loads"]):
+                s.get("placements", 0) != stats["instances"]+stats["drops"] or stats["objects"]):
             return False
         base = self.host.base
         try:

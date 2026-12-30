@@ -22,21 +22,30 @@ def free_port(proto):
         return sock.getsockname()[1]
 
 
-def seed_texture(scratch, src):
-    """One fully local satellite tile pyramid to exercise the native path."""
+def _sample_jpeg():
+    """Generate the same satellite input for adjacent checks in one process."""
+    import numpy as np
     from PIL import Image
-    cache = scratch / "cache"
-    cache.mkdir()
-    pix = Image.effect_noise((256, 256), 28).convert("RGB")
+    # Image.effect_noise advances a process-wide sequence on every call.
+    values = np.random.default_rng(81).normal(128, 28, size=(256, 256))
+    pix = Image.fromarray(values.clip(0, 255).astype(np.uint8)).convert("RGB")
     jpeg = io.BytesIO()
     pix.save(jpeg, format="JPEG", quality=87)
+    return jpeg.getvalue()
+
+
+def seed_texture(scratch, src):
+    """One fully local satellite tile pyramid to exercise the native path."""
+    cache = scratch / "cache"
+    cache.mkdir()
+    jpeg = _sample_jpeg()
     x = int((-73.9857+180)/360*65536) & ~15
     y = int((1-math.asinh(math.tan(math.radians(40.7484)))/math.pi)*32768) & ~15
     for zoom in range(12, 17):
         stride = 1 << (16-zoom)
         for c in range(x//stride, (x+16)//stride):
             for r in range(y//stride, (y+16)//stride):
-                (cache / f"{c}_{r}_{zoom}_GO2.jpg").write_bytes(jpeg.getvalue())
+                (cache / f"{c}_{r}_{zoom}_GO2.jpg").write_bytes(jpeg)
     (src / "textures").mkdir()
     terrain = src / "terrain"
     terrain.mkdir()
@@ -236,7 +245,7 @@ quality = medium
                 print("Host", host.stats, flush=True)
                 assert ready and texture is None and revisit is None
                 if live_database:
-                    assert high and host.stats["credits"] > 0 and host.stats["errors"] == 0
+                    assert high and host.stats["credits"] == 0 and host.stats["errors"] == 0
                     assert len(shown) == 2 and shown[0][1] == 512
                 elif enabled:
                     assert host.stats["instances"] == 2

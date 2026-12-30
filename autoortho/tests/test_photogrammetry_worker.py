@@ -1,18 +1,18 @@
 """Full process tests using the compiled simulator host and live pressure feed."""
 import os
-import sys
 import time
 
 import psutil
 import pytest
 
 from autoortho.http2_broker import HTTP2Broker
+from autoortho.photogrammetry.admission import ROWS_BEHIND
 from tools.photogrammetry.check_host import Rig
 
 
 pytestmark = pytest.mark.skipif(
-    sys.platform != "win32" or not os.environ.get("AO_TEST_PHOTO_PLUGIN"),
-    reason="Requires the Windows XPLM plugin and an isolated SDK host",
+    not os.environ.get("AO_TEST_PHOTO_PLUGIN"),
+    reason="Requires the XPLM plugin and an isolated SDK host",
 )
 
 
@@ -30,24 +30,37 @@ def settle(rig):
     rig.wait(lambda: rig.detailed(3), 15)
 
 
+def test_memory_only_rows_allow_placement_after_quiet(rig):
+    rig.values["row_queue_bytes"] = ROWS_BEHIND+1
+    rig.delay(3.5)
+    assert not rig.seen
+    rig.row_queue_in_grace = True
+    rig.delay(1.1)
+    assert not rig.seen  # settling after the old block
+    settle(rig)
+    assert rig.host.stats["instances"] == 3 and rig.host.stats["errors"] == 0
+    assert rig.values["row_queue_bytes"] == ROWS_BEHIND+1
+
+
 def test_pressure_pause_and_live_hide(rig):
     rig.values["warm_jobs"] = 2
     rig.delay(3.8)
     assert not rig.seen and rig.control.issued == 0
     rig.values["warm_jobs"] = 0
-    rig.values["exact_rows"] = 1
+    rig.values["disk_brake"] = 1
     rig.delay(2.6)
     assert not rig.seen
-    rig.values["exact_rows"] = 0
+    rig.values["disk_brake"] = 0
+    rig.values["exact_rows"] = 1  # Images that are being saved stop nothing.
     rig.frozen = True
     rig.delay(2.1)
     assert not rig.seen
     rig.frozen = False
     settle(rig)
     before = rig.host.stats
-    rig.host.camera(lat=42, flags=1)
+    rig.host.camera(flags=1)
     rig.delay(1.1)
-    rig.host.camera(lat=42, flags=2)
+    rig.host.camera(flags=2)
     rig.delay(.6)
     assert rig.host.stats["instances"] == 3 and rig.host.stats["drops"] == before["drops"]
     rig.host.camera()
@@ -62,10 +75,17 @@ def test_pressure_pause_and_live_hide(rig):
 
 def test_confirmed_hide_then_simulator_exit_keeps_release_ack(rig):
     settle(rig)
-    placements = rig.host.stats["loads"]
+    rig.wait(lambda: rig.control.latest.get("first_level18_s", 0) > 0)
+    latest = rig.control.latest
+    assert 0 < latest["first_job_s"] <= latest["first_ready_s"]
+    assert latest["first_ready_s"] <= latest["first_detail_s"] <= latest["first_level18_s"]
+    placements = rig.host.stats["instances"]+rig.host.stats["drops"]
     rig.settings.update(show_models=False)
     rig.wait(lambda: rig.host.stats["instances"] == 0 and
              rig.control.latest.get("pinned") == 0 and rig.control.latest.get("active") == 0)
+    cleared = rig.control.latest
+    assert cleared["peak_confirmed_active"] == 3 and cleared["peak_confirmed_refined"] == 0
+    assert cleared["active_atlases"] == {} and cleared["last_nonempty_atlases"]
     assert rig.control.latest["placements"] == placements
     assert rig.host.stats["drops"] == placements
     # The simulator has stopped sending frames before the parent stops.
@@ -84,6 +104,9 @@ def test_crashed_mesh_child_preserves_active_scenery(rig):
              rig.control.latest.get("reused", 0) >= 3)
     after = rig.host.stats
     assert rig.control.restarts == 1
+    # A one-chart source has a 1024 px atlas even on a 2048 px request.
+    assert rig.control.latest["active_atlases"] == {"1024": 3}
+    assert rig.control.latest["latest"]["texture"] == 1024
     assert stats["drops"] == after["drops"] and stats["loads"] == after["loads"]
     assert rig.mount._download_broker.server_stats()["entries"] == 0
 
