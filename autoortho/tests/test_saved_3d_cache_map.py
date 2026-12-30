@@ -119,6 +119,10 @@ def test_inventory_and_narrow_edits(panel, tmp_path):
     assert panel.fine_selection == {key} and not panel.keep_button.isEnabled()
     assert "19." in saved_3d.area_label(key)
     assert "Saved 3D" in panel.hover_text(key)
+    status = []
+    panel.statusChanged.connect(status.append)
+    panel._emit_status()
+    assert "1 smaller area selected" in status[-1]
     panel.canvas.set_zoom(3)
     assert not panel.selection and panel.fine_selection == {key}
     panel._on_picked([key[:2]], False)
@@ -179,6 +183,148 @@ def test_mixed_delete_defaults_to_no_photo(panel, tmp_path, monkeypatch):
     panel._on_scanned(panel._generation, panel.inventory)
     assert panel._ask_delete() == "mesh"
     assert choices == [(False, False, True), (True, False, False)]
+
+
+def test_saved_view_defaults_to_only_saved_models_and_asks_twice(panel, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialogButtonBox, QPushButton
+
+    with db.Catalog(tmp_path, create=True, write=True) as writer:
+        model = place(writer, 1)
+    panel.refresh()
+    key = model.lat, model.lon
+    tile = panel.inventory.cell(key)
+    tile.dsf_bytes, tile.chunk_bytes = 120, 180
+    panel._on_scanned(panel._generation, panel.inventory)
+    panel.colour_combo.setCurrentIndex(panel.colour_combo.findData(panel_ui.BY_PHOTO))
+    panel.set_selection([key])
+    calls = []
+
+    def choose(dialog):
+        calls.append("choose")
+        assert [b.isChecked() for b in dialog.findChildren(QCheckBox)] == [False, False, True]
+        buttons = dialog.findChild(QDialogButtonBox)
+        assert buttons.button(QDialogButtonBox.StandardButton.Cancel).isDefault()
+        assert any("Review" in b.text() for b in buttons.findChildren(QPushButton))
+        return QDialog.DialogCode.Accepted
+
+    def review(parent, preview, action, *, other):
+        assert action == "delete" and preview.count == 1 and not other
+        calls.append(action)
+        return "cancel" if len(calls) == 2 else "confirm"
+
+    monkeypatch.setattr(QDialog, "exec", choose)
+    monkeypatch.setattr(saved_3d, "confirm", review)
+    monkeypatch.setattr(ci, "delete_cells", lambda *a, **kw: pytest.fail("Touched scenery or imagery"))
+    panel.delete_button.click()
+    assert db.preview(tmp_path).count == 1
+    panel.delete_button.click()
+    assert calls == ["choose", "delete"] * 2 and db.preview(tmp_path).count == 0
+
+
+def test_setup_delete_saved_3d_only_keeps_imagery(app, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import threading
+    from PySide6.QtWidgets import QDialogButtonBox, QPushButton, QWidget
+    from autoortho.ui import cache_actions
+    from autoortho.utils import cache_cleanup
+    from autoortho import cache_budget
+
+    folder = tmp_path / ("simulator" * 10)
+    folder.mkdir()
+    previewed = []
+    window = QWidget()
+    window.cfg = SimpleNamespace(paths=SimpleNamespace(cache_dir=str(folder)))
+    window.running = False
+    window._thread_running = lambda worker: False
+    monkeypatch.setattr(cache_cleanup, "require_stopped", lambda: None)
+    with db.Catalog(folder, create=True, write=True) as writer:
+        place(writer, 1)
+    texture = folder / "1_2_BI_16_16.dds"
+    texture.write_bytes(b"imagery")
+
+    def review(dialog):
+        imagery, saved = dialog.findChildren(QCheckBox)
+        assert "1 model ·" in saved.text() and "KiB" in saved.text()
+        assert imagery.isChecked() and not saved.isChecked()
+        imagery.click()
+        saved.click()
+        buttons = dialog.findChild(QDialogButtonBox)
+        assert buttons.button(QDialogButtonBox.StandardButton.Cancel).isDefault()
+        assert any(b.text() == "Delete saved 3D" for b in buttons.findChildren(QPushButton))
+        previewed.append(True)
+        return QDialog.DialogCode.Accepted if len(previewed) == 2 else QDialog.DialogCode.Rejected
+
+    def delete(**kwargs):
+        assert kwargs["scope"] == cache_cleanup.Scope.PHOTO
+        assert kwargs["reviewed"].count == 1
+        success, _, _ = cache_cleanup.maintain(
+            None, folder, budget=cache_budget.split_budget(5 << 30, 1 << 30),
+            progress=lambda message: None, cancel_event=threading.Event(), **kwargs)
+        assert success
+
+    window.on_clean_cache = delete
+    monkeypatch.setattr(QDialog, "exec", review)
+    monkeypatch.setattr(cache_actions, "background", lambda window, work: work())
+    cache_actions.delete_choice(window)
+    assert db.preview(folder).count == 1
+    cache_actions.delete_choice(window)
+    assert db.preview(folder).count == 0 and texture.read_bytes() == b"imagery"
+
+
+def test_kept_deletion_names_scope_and_requires_second_confirmation(app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    with db.Catalog(tmp_path, create=True, write=True) as writer:
+        place(writer, 1)
+    preview = db.preview(tmp_path)
+    db.edit(tmp_path, preview, "keep")
+    steps = []
+
+    def accept(box):
+        assert box.defaultButton() == box.button(QMessageBox.StandardButton.Cancel)
+        assert "satellite imagery will stay" in box.text() and "1 kept model (" in box.text()
+        steps.append("review")
+        next(b for b in box.buttons() if b.text() == "Delete saved 3D").click()
+
+    def cancel(parent, title, text, buttons, default):
+        assert default == QMessageBox.StandardButton.Cancel and "cannot be undone" in text
+        steps.append("kept")
+        return default
+
+    monkeypatch.setattr(QMessageBox, "exec", accept)
+    monkeypatch.setattr(QMessageBox, "warning", cancel)
+    assert saved_3d.confirm(None, db.preview(tmp_path), "delete") == "cancel"
+    assert steps == ["review", "kept"]
+
+
+def test_saved_view_keyboard_order_and_size_boundary(panel, app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    cell = ci.PhotoCell(400, 1 << 30, 0, 16, 20, 1, 2)
+    panel._on_scanned(panel._generation, ci.CacheInventory(cells={(19, -100): cell}))
+    panel.canvas.set_zoom(10)
+    panel.colour_combo.setCurrentIndex(panel.colour_combo.findData(panel_ui.BY_PHOTO))
+    assert panel._overview.layers[panel_ui.BY_PHOTO][1][0][1] == "3D 1 GiB or more"
+    assert "1.0 GiB" in panel.hover_text((19, -100))
+    panel.show()
+    panel.colour_combo.setFocus()
+    app.processEvents()
+    for current, following in ((panel.colour_combo, panel.smaller), (panel.smaller, panel.photo_button),
+                               (panel.photo_button, panel.fit_button)):
+        assert current.accessibleName()
+        QTest.keyClick(current, Qt.Key.Key_Tab)
+        assert app.focusWidget() is following
+    assert panel.list_photo.isEnabled() and not panel.keep_photo.isEnabled()
+    panel.hide()
+
+
+def test_empty_saved_view_explains_how_to_save(panel):
+    status = []
+    panel.statusChanged.connect(status.append)
+    panel.colour_combo.setCurrentIndex(panel.colour_combo.findData(panel_ui.BY_PHOTO))
+    assert "No saved 3D" in status[-1] and "Photogrammetry" in status[-1]
+    assert panel.photo_button.isHidden() and not panel.smaller.isEnabled()
 
 
 def test_longitude_wrapping_polar_list_and_ownership():

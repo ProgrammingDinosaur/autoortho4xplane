@@ -125,6 +125,18 @@ those values are kept, and Home says so: **Review** opens them in the
 Expert table, and **Use automatic values** puts AutoOrtho's own values back
 (press **Apply** to keep them).
 
+## Photogrammetry
+
+In **Settings > Photogrammetry**, install the X-Plane 12 plugin and enable
+3D scenery for the next streaming start. **Show models while flying** controls
+visibility. Choose a **Quality** preset or **Custom**. **Session storage**
+and **Download ceiling** limit working space and traffic. **Keep 3D scenery
+between flights** uses part of the disk cache.
+
+Use **Show all settings > Advanced** for original buildings and roads.
+Read the [3D scenery guide](photogrammetry.md) for setup, service limits
+and the [Saved 3D map](photogrammetry.md#cache-map-for-saved-3d).
+
 ## Applying and reverting settings
 
 Configuration edits remain pending until **Apply** is selected. **Revert**

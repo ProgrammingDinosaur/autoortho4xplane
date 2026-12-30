@@ -608,6 +608,63 @@ def test_another_busy_program_slows_3d_scenery_but_does_not_stop_it():
     assert free(300., 60) == 0
 
 
+def test_controller_and_converters_have_distinct_priorities(monkeypatch):
+    from unittest.mock import Mock
+    from autoortho.photogrammetry import worker, workshop
+
+    launch = NS(CREATE_NO_WINDOW=4, NORMAL_PRIORITY_CLASS=2, BELOW_NORMAL_PRIORITY_CLASS=1,
+                Popen=lambda args, **kw: kw["creationflags"], DEVNULL=None)
+    monkeypatch.setattr(workshop, "subprocess", launch)
+    monkeypatch.setattr(workshop, "os", NS(name="nt", pathsep=";"))
+    monkeypatch.setattr(workshop, "sys", NS(frozen=True, executable="python"))
+    assert workshop.launch({"AO_PHOTO_PARENT": "parent"}) == launch.CREATE_NO_WINDOW | launch.NORMAL_PRIORITY_CLASS
+    assert workshop.launch({workshop.ADDRESS: "helper"}) == launch.CREATE_NO_WINDOW | launch.BELOW_NORMAL_PRIORITY_CLASS
+
+    # POSIX helpers lower themselves after exec, even with a normal parent.
+    nice = Mock(return_value=0)
+    env = {"AO_PHOTO_PARENT": ""}
+    monkeypatch.setattr(worker, "os", NS(name="posix", environ=env, nice=nice))
+    monkeypatch.setattr(workshop, "main", lambda: 0)
+    assert worker.main() == 2
+    nice.assert_not_called()
+    env[workshop.ADDRESS] = "helper"
+    assert worker.main() == 0
+    nice.assert_called_with(5)
+
+
+@pytest.mark.parametrize("age, polls", [(.8, 1), (6.1, 0), (-1., 0)])
+def test_delayed_control_proves_life_but_never_grants_credit(tmp_path, monkeypatch, age, polls):
+    from unittest.mock import Mock
+    from autoortho.photogrammetry import worker
+    from autoortho.photogrammetry.session import Session
+
+    key = bytes(16)
+    now = [10.]
+    sock = Mock()
+    data = packet(key, "control", seq=1, at=17.-age, grant=512, blocks={})
+    sock.recvfrom.side_effect = [BlockingIOError(), (data, ("127.0.0.1", 13000)),
+                                 BlockingIOError(), BlockingIOError()]
+    monkeypatch.setattr(worker, "channel", lambda: sock)
+    monkeypatch.setenv("AO_PHOTO_PARENT", "13000/"+key.hex())
+    monkeypatch.setenv("AO_PHOTO_XPLANE", str(tmp_path))
+    session = Mock(stopping=False, provider_stop=None, job=None)
+    session.status.return_value = {}
+    session.builder.wake = None
+    session.gate = Gate(lambda: now[0])
+    session.configure = lambda msg: Session.configure(session, msg)
+    monkeypatch.setattr(worker, "time", NS(monotonic=lambda: now[0]))
+    turns = iter([17., 23.])
+
+    def wake(*args):
+        now[0] = next(turns)
+
+    monkeypatch.setattr(worker, "select", NS(select=wake))
+    assert worker.main(session_factory=lambda *a, **kw: session) == 0
+    assert session.poll.call_count == 1+polls
+    assert not session.gate.credit and session.gate.seq == 0
+    session.close.assert_called_once()
+
+
 def test_process_gauges_must_come_from_the_expected_launcher():
     from autoortho.photogrammetry.supervisor import _launcher
     assert _launcher(os.getpid(), {os.getpid()}) == (os.getpid(), None)

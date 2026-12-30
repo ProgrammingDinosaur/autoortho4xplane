@@ -51,6 +51,7 @@ if __package__ and __package__.startswith("autoortho."):
         SceneryChoice,
         build_readiness,
         format_bytes,
+        format_iec_bytes,
         free_space_bytes,
         infer_setup_complete,
         package_storage_requirements,
@@ -145,6 +146,7 @@ else:
         SceneryChoice,
         build_readiness,
         format_bytes,
+        format_iec_bytes,
         free_space_bytes,
         infer_setup_complete,
         package_storage_requirements,
@@ -1293,7 +1295,7 @@ class ConfigUI(QMainWindow):
             ),
             numeric_bindings=(
                 ("Memory cache", self.mem_cache_slider, 1, " GB"),
-                ("Disk cache limit", self.file_cache_slider, 1, " GB"),
+                ("Disk cache limit", self.file_cache_slider, 1, " GiB"),
             ),
             restore_defaults=False,
         )
@@ -1355,6 +1357,7 @@ class ConfigUI(QMainWindow):
         show_allocation()
         self.photo_settings.changed.connect(self._on_settings_control_changed)
         self.photo_settings.changed.connect(self._schedule_target_cost)
+        self.photo_settings.open_map_requested.connect(self._open_saved_3d_map)
         self.categorized_settings_page.add_category(
             "Photogrammetry",
             [self.photo_settings],
@@ -3625,18 +3628,18 @@ class ConfigUI(QMainWindow):
             self.cache_storage_label.setToolTip(
                 f"Compiled textures  {format_bytes(summary.dds)}\n"
                 f"Source imagery and image store  {format_bytes(summary.jpeg)}\n"
-                f"Saved models  {format_bytes(saved.live)}  ·  {format_bytes(saved.protected)} kept\n"
-                f"Awaiting removal  {format_bytes(saved.retiring)}\n"
-                f"3D catalog and journal  {format_bytes(saved.overhead)}\n"
+                f"Saved models  {format_iec_bytes(saved.live)}  ·  {format_iec_bytes(saved.protected)} kept\n"
+                f"Awaiting removal  {format_iec_bytes(saved.retiring)}\n"
+                f"3D catalog and journal  {format_iec_bytes(saved.overhead)}\n"
                 f"Other files  {format_bytes(summary.other)}\n"
                 "X-Plane's session files have a separate allowance."
             )
             if summary.problem:
                 photo = "  ·  " + summary.problem
             elif saved.disk:
-                photo = f"  ·  {format_bytes(saved.disk)} saved 3D"
+                photo = f"  ·  {format_iec_bytes(saved.disk)} saved 3D"
                 if saved.protected:
-                    photo += f" ({format_bytes(saved.protected)} kept)"
+                    photo += f" ({format_iec_bytes(saved.protected)} kept)"
         self._schedule_target_cost()
         self.cache_storage_label.setText(
             f"Cache on disk {format_bytes(usage)}{photo}  ·  {format_bytes(free)} free"
@@ -4930,9 +4933,9 @@ class ConfigUI(QMainWindow):
             "Background cleanup evicts the oldest entries after this soft\n"
             "limit is exceeded."
         )
-        self.file_cache_label = QLabel(f"{self.cfg.cache.file_cache_size} GB")
+        self.file_cache_label = QLabel(f"{self.cfg.cache.file_cache_size} GiB")
         self.file_cache_slider.valueChanged.connect(
-            lambda v: self.file_cache_label.setText(f"{v} GB")
+            lambda v: self.file_cache_label.setText(f"{v} GiB")
         )
         file_cache_layout.addWidget(self.file_cache_slider)
         file_cache_layout.addWidget(self.file_cache_label)
@@ -4940,14 +4943,14 @@ class ConfigUI(QMainWindow):
 
         # Packed imagery ([cache] chunk_store)
         self.chunk_store_check = QCheckBox(
-            "Pack downloaded imagery into a few files (recommended)"
+            "Pack downloaded imagery into a few files"
         )
         self.chunk_store_check.setChecked(
             self._config_flag(self.cfg.cache, "chunk_store", True)
         )
         self.chunk_store_check.setObjectName("chunk_store")
         self.chunk_store_check.setToolTip(
-            "Keeps downloaded imagery in one database file per 10 degree\n"
+            "Recommended. Keeps imagery in one database file per 10 degree\n"
             "square of the map instead of one file per image: far less CPU,\n"
             "antivirus work and disk space. An older cache is moved over in\n"
             "the background while you are not flying."
@@ -4998,8 +5001,7 @@ class ConfigUI(QMainWindow):
         self.delete_cache_btn = StyledButton("Delete Cache")
         self.delete_cache_btn.clicked.connect(self.on_delete_cache)
         self.delete_cache_btn.setToolTip(
-            "Delete all cache files.\n"
-            "This should be faster than cleaning with a non-zero limit."
+            "Choose satellite imagery, saved 3D models or both. Review the selection before deleting."
         )
         cache_buttons_layout.addWidget(self.delete_cache_btn)
         cache_buttons_layout.addStretch()
@@ -6068,6 +6070,7 @@ class ConfigUI(QMainWindow):
         
         # Builder RAM estimate label
         self.builder_ram_label = QLabel()
+        self.builder_ram_label.setWordWrap(True)
         self.builder_ram_label.setStyleSheet("color: #888; font-size: 11px; margin-left: 10px;")
         self._update_builder_concurrency_labels()
         autoortho_layout.addWidget(self.builder_ram_label)
@@ -6077,6 +6080,7 @@ class ConfigUI(QMainWindow):
         self.buffer_pool_label = QLabel(
             "Concurrent imagery memory buffers:"
         )
+        self.buffer_pool_label.setWordWrap(True)
         self.buffer_pool_label.setToolTip(
             "Number of pre-allocated buffers for zero-copy DDS building.\n\n"
             "Buffer size is calculated dynamically based on your settings:\n"
@@ -6464,6 +6468,9 @@ class ConfigUI(QMainWindow):
         )
         self.live_tile_admission_spinbox.setObjectName("live_tile_admission")
         memory_layout.addWidget(self.live_tile_admission_spinbox)
+        memory_layout.addStretch()
+        autoortho_layout.addLayout(memory_layout)
+        memory_layout = QHBoxLayout()
         memory_layout.addWidget(QLabel("Fallback image cache/tile:"))
         self.tile_image_cache_mb_spinbox = ModernSpinBox()
         self.tile_image_cache_mb_spinbox.setRange(0, 512)
@@ -8707,6 +8714,11 @@ class ConfigUI(QMainWindow):
         editor = getattr(self, "custom_map_editor", None)
         if editor is not None:
             editor.set_view(CACHE_VIEW)
+
+    def _open_saved_3d_map(self):
+        self._open_scenery_map()
+        self.custom_map_editor.cache_panel.show_saved_3d()
+        QTimer.singleShot(0, self.flight_plan_page.scroll_to_map)
 
     def _on_stream_limit(self, limit_gb):
         try:

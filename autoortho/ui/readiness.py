@@ -82,10 +82,18 @@ def _now() -> datetime:
 
 
 def format_bytes(num_bytes: int | float | None) -> str:
+    return _format_bytes(num_bytes, ("B", "KB", "MB", "GB", "TB", "PB"))
+
+
+def format_iec_bytes(num_bytes: int | float | None) -> str:
+    """Match disk allowances and map legend values expressed in GiB and MiB."""
+    return _format_bytes(num_bytes, ("B", "KiB", "MiB", "GiB", "TiB", "PiB"))
+
+
+def _format_bytes(num_bytes, units):
     if num_bytes is None:
         return "0 B"
     value = float(num_bytes)
-    units = ["B", "KB", "MB", "GB", "TB", "PB"]
     for unit in units:
         if abs(value) < 1024.0 or unit == units[-1]:
             if unit == "B":

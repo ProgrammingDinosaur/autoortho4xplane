@@ -51,9 +51,9 @@ def _status_packet(key, status, **fields):
 
 
 def main(*, session_factory=None):
-    if os.name == "posix" and (workshop.ADDRESS in os.environ or "AO_PHOTO_PARENT" in os.environ):
-        # Lower our own priority after exec. Helpers inherit it without a
-        # second reduction or an unsafe preexec_fn in the threaded parent.
+    if os.name == "posix" and os.environ.get(workshop.ADDRESS):
+        # Only converters lower their priority. The worker must keep up with
+        # the parent's short-lived permits even on a full processor.
         try:
             os.nice(max(0, 5-os.nice(0)))
         except OSError:
@@ -126,10 +126,6 @@ def main(*, session_factory=None):
         last = time.monotonic()
         while True:
             now = time.monotonic()
-            if now-last > 6:
-                # A crashed parent is not an instruction to clear the scene.
-                # Keep files pinned until a new full simulator snapshot arrives.
-                return 0
             for _ in range(32):
                 try:
                     data, sender = sock.recvfrom(MAX_PACKET+1)
@@ -141,9 +137,16 @@ def main(*, session_factory=None):
                     msg = unpack(data, key)
                     if msg["kind"] == "control":
                         session.configure(msg)
-                        last = session.gate.stamp
+                        # A delayed heartbeat still proves life at send time.
+                        # Only Gate.apply can renew a permit or spendable credit.
+                        if last < msg["at"] <= time.monotonic():
+                            last = msg["at"]
                 except (ValueError, KeyError, TypeError, OverflowError):
                     continue
+            if now-last > 6:
+                # A crashed parent is not an instruction to clear the scene.
+                # Keep files pinned until a new full simulator snapshot arrives.
+                return 0
             session.poll(recorder)
             if session.stopping:
                 stop_at = stop_at or now+1.3

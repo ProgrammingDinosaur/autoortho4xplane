@@ -188,8 +188,7 @@ class Capacity:
         elif full:
             # When the processor stays full without 3D scenery and without
             # much work on imagery, another program fills it. Waiting would not
-            # help, so go on half of the time, at the low priority of our
-            # programs. Else the ground below stays coarse for as long as it runs.
+            # help, so go on half of the time with low priority converters.
             waited = now-self.full_since
             if waited < PAUSE_S or waited % (2*PAUSE_S) < PAUSE_S or self.used_cores > .5*self.threads:
                 reasons["cpu"].add("CPU reserve")

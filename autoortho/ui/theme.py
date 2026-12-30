@@ -694,10 +694,18 @@ QComboBox::drop-down {{
     border: none;
     width: {control.sm}px;
 }}
-QComboBox::down-arrow {{
-    width: 10px;
-    height: 10px;
-    margin-right: {spacing.sm}px;
+QComboBox::down-arrow,
+QSpinBox::down-arrow,
+QDoubleSpinBox::down-arrow {{
+    image: url("{_asset_path("chevron-down.svg")}");
+    width: 12px;
+    height: 12px;
+}}
+QSpinBox::up-arrow,
+QDoubleSpinBox::up-arrow {{
+    image: url("{_asset_path("chevron-up.svg")}");
+    width: 12px;
+    height: 12px;
 }}
 QAbstractSpinBox::up-button,
 QAbstractSpinBox::down-button {{

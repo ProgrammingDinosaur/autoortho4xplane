@@ -40,14 +40,14 @@ from PySide6.QtWidgets import (
 if __package__ and __package__.startswith("autoortho."):
     from autoortho import cache_inventory as ci
     from autoortho import kept_imagery
-    from autoortho.ui.readiness import format_bytes
+    from autoortho.ui.readiness import format_bytes, format_iec_bytes
     from autoortho.ui.task_models import TaskType
     from autoortho.ui.widgets.custom_map_editor import (
         CACHE_VIEW, PINNED_COLOR, SELECT, cell_label)
 else:
     import cache_inventory as ci
     import kept_imagery
-    from ui.readiness import format_bytes
+    from ui.readiness import format_bytes, format_iec_bytes
     from ui.task_models import TaskType
     from ui.widgets.custom_map_editor import (
         CACHE_VIEW, PINNED_COLOR, SELECT, cell_label)
@@ -83,7 +83,7 @@ PHOTO_BINS = (
     (10 << 20, "#bd96ff", "3D 1–10 MiB"),
     (100 << 20, "#9161ec", "3D 10–100 MiB"),
     (1 << 30, "#7044cb", "3D 100 MiB–1 GiB"),
-    (float("inf"), "#5029a0", "3D over 1 GiB"),
+    (float("inf"), "#5029a0", "3D 1 GiB or more"),
 )
 # Colours for "Colour by: Scenery set", per set id; others get the last one.
 SET_COLORS = {"xp12": "#3fa7d6", "xp11": "#c77dff"}
@@ -146,7 +146,7 @@ def describe_cell(cell, usage: Optional["ci.CellUsage | ci.PhotoCell"], current_
     if usage.has_photo:
         lines.append("Saved 3D  ·  " + saved_3d.summary(usage))
         if usage.photo_protected_bytes:
-            lines.append(f"Kept 3D  ·  {format_bytes(usage.photo_protected_bytes)}")
+            lines.append(f"Kept 3D  ·  {format_iec_bytes(usage.photo_protected_bytes)}")
         if usage.photo_used:
             lines.append("Last displayed  ·  " + saved_3d.when(usage.photo_used))
         if usage.photo_expired:
@@ -387,7 +387,13 @@ class CachePanel(QWidget):
     def deactivate(self):
         self.active = False
 
+    def show_saved_3d(self):
+        self.colour_combo.setCurrentIndex(self.colour_combo.findData(BY_PHOTO))
+        self.colour_combo.setFocus()
+
     def refresh_if_stale(self):
+        if self._scanning:
+            return
         if self.inventory is None or time.monotonic() - self._scanned_at > RESCAN_AFTER:
             self.refresh()
 
@@ -802,7 +808,7 @@ class CachePanel(QWidget):
         self.rows.setDirection(QBoxLayout.Direction.TopToBottom if usable or photo_view
                                else QBoxLayout.Direction.LeftToRight)
         self.smaller.setVisible(photo_view)
-        self.smaller.setEnabled((self.canvas.photo_selectable or fine) and not self.busy)
+        self.smaller.setEnabled((fine or (usable and self.canvas.photo_selectable)) and not self.busy)
         self.photo_button.setVisible(usable)
         self.list_photo.setEnabled(usable and not self.busy)
         self.keep_photo.setEnabled(can_change and photo_bytes > protected)
@@ -867,23 +873,27 @@ class CachePanel(QWidget):
                 stamp = "  ·  last checked " + saved_3d.when(self._last_photo) if self._last_photo else ""
                 parts.append(inv.photo_error + stamp)
             elif data.photo_models:
-                parts.append(f"saved 3D {format_bytes(data.photo_bytes)} in {data.photo_models:,} models")
+                parts.append(f"saved 3D {format_iec_bytes(data.photo_bytes)} in {data.photo_models:,} models")
                 if data.protected:
-                    parts.append(f"{format_bytes(data.protected)} kept")
+                    parts.append(f"{format_iec_bytes(data.protected)} kept")
             if inv.photo_totals.retiring:
-                parts.append(f"3D removal pending for {format_bytes(inv.photo_totals.retiring)}")
+                parts.append(f"3D removal pending for {format_iec_bytes(inv.photo_totals.retiring)}")
         if self.selection or self.fine_selection:
             count = len(self.fine_selection or self.selection)
-            units = "smaller areas " if self.fine_selection else ""
-            parts.append(f"{count} {units}selected ({format_bytes(self.selection_bytes('all'))})")
+            units = ("smaller area " if count == 1 else "smaller areas ") if self.fine_selection else ""
+            size = format_iec_bytes if self.selection_bytes("photo") else format_bytes
+            parts.append(f"{count} {units}selected ({size(self.selection_bytes('all'))})")
             if self.fine_selection and not self.canvas.photo_selectable:
                 parts.append("zoom in to change the selected small areas")
             if self.selection_bytes("photo"):
-                parts.extend(f"{label} {format_bytes(self.selection_bytes(kind))}" for kind, label in
+                parts.extend(f"{label} {format_iec_bytes(self.selection_bytes(kind))}" for kind, label in
                              (("mesh", "scenery"), ("imagery", "imagery"), ("photo", "3D"))
                              if self.selection_bytes(kind))
         elif self.colour_combo.currentData() == BY_PHOTO:
-            parts.append("select by model centre · zoom in to choose smaller areas")
+            if inv and not inv.photo_error and not self._overview.photo_models:
+                parts.append("No saved 3D. Check Keep 3D scenery between flights in Settings > Photogrammetry.")
+            elif inv and not inv.photo_error:
+                parts.append("Select by model centre. Zoom in to choose smaller areas.")
         elif inv is not None and not self.busy:
             parts.append("click a tile or drag a box to select, or pick a region; "
                          "right-drag pans, the wheel zooms")
@@ -926,29 +936,33 @@ class CachePanel(QWidget):
         layout = QVBoxLayout(dialog)
         heading = QLabel("What do you want to delete?")
         layout.addWidget(heading)
+        # In Saved 3D, never preselect another layer on a mixed tile.
+        photo_view = self.colour_combo.currentData() == BY_PHOTO
         mesh_check = QCheckBox(f"&Scenery ({format_bytes(mesh)})")
         mesh_check.setEnabled(mesh > 0)
-        mesh_check.setChecked(mesh > 0)
+        mesh_check.setChecked(mesh > 0 and not photo_view)
         layout.addWidget(mesh_check)
         layout.addWidget(self._note(
             "Downloaded again the next time you fly there if downloading while "
             "flying is on. Downloaded tiles stop being kept."))
         imagery_check = QCheckBox(f"&Imagery ({format_bytes(imagery)})")
         imagery_check.setEnabled(imagery > 0)
-        imagery_check.setChecked(imagery > 0 and mesh == 0)
+        imagery_check.setChecked(imagery > 0 and mesh == 0 and not photo_view)
         layout.addWidget(imagery_check)
         layout.addWidget(self._note("Downloaded again when X-Plane needs it."))
         photo_check = None
         if photo:
             models = sum(u.photo_models for u in (self.usage(c) for c in selection) if u)
-            photo_check = QCheckBox(f"Saved &3D ({models:,} models, {format_bytes(photo)})")
-            photo_check.setChecked(not (mesh or imagery))
+            unit = "model" if models == 1 else "models"
+            photo_check = QCheckBox(f"Saved &3D ({models:,} {unit}, {format_iec_bytes(photo)})")
+            photo_check.setChecked(photo_view or not (mesh or imagery))
             layout.addWidget(photo_check)
             layout.addWidget(self._note("Review the exact selection and any kept models before deleting."))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         ok = buttons.addButton("Delete", QDialogButtonBox.ButtonRole.DestructiveRole)
         ok.clicked.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
         layout.addWidget(buttons)
 
         def update():
@@ -957,7 +971,8 @@ class CachePanel(QWidget):
                     + (photo if photo_check and photo_check.isChecked() else 0))
             ok.setEnabled(size > 0)
             verb = "Review" if photo_check and photo_check.isChecked() else "Delete"
-            ok.setText(f"{verb} {format_bytes(size)}" if size else verb)
+            display = format_iec_bytes if photo_check and photo_check.isChecked() else format_bytes
+            ok.setText(f"{verb} {display(size)}" if size else verb)
 
         mesh_check.toggled.connect(update)
         imagery_check.toggled.connect(update)
@@ -1123,9 +1138,9 @@ class CachePanel(QWidget):
                 failed = bool(report.failed)
                 parts = [f"{title} · {report.changed:,} changed of {report.attempted:,} checked"]
                 if action == "delete":
-                    parts.append(f"freed {format_bytes(report.freed)}")
+                    parts.append(f"freed {format_iec_bytes(report.freed)}")
                 if report.pending:
-                    parts.append(f"{format_bytes(report.pending)} pending removal")
+                    parts.append(f"{format_iec_bytes(report.pending)} pending removal")
                 if report.skipped:
                     parts.append(f"{report.skipped:,} skipped")
                 if report.failed:

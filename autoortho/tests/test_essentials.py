@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest  # noqa: E402
-from PySide6.QtWidgets import QCheckBox, QComboBox, QLineEdit, QSlider, QSpinBox  # noqa: E402
+from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QLineEdit, QSlider, QSpinBox  # noqa: E402
 
 import aoconfig  # noqa: E402
 import connection_test  # noqa: E402
@@ -383,6 +383,175 @@ def test_photogrammetry_live_building_notice_clears_and_respects_worker_warnings
     assert page.building_status.isHidden() and not page.building_status.text()
 
 
+def test_photo_controls_round_trip_with_advanced_and_custom_values(config_ui, qt_app, tmp_path):
+    from photogrammetry.options import Options
+
+    ui, page = config_ui, config_ui.photo_settings
+    old = page.snapshot()
+    page.enabled.setChecked(True)
+    page.show_models.setChecked(False)
+    assert not page.hide_roads.isEnabled() and not page.keep_original_buildings.isEnabled()
+    page.show_models.setChecked(True)
+    page.quality.setCurrentText("Custom")
+    page.keep_original_buildings.setChecked(True)
+    page.hide_roads.setChecked(True)
+    page.near.setValue(4200)
+    page.far.setValue(17000)
+    page.level.setCurrentText("21")
+    page.cells.setValue(735)
+    page.graphics.setValue(1024)
+    page.storage.setValue(16)
+    page.speed.setValue(42)
+    qt_app.processEvents()
+    expected = Options(enabled=True, quality="custom", near_m=4200, far_m=17000, max_level=21,
+                       max_cells=735, graphics_budget_mb=1024, storage_gb=16, max_mbps=42,
+                       auto_buildings=False, hide_roads=True)
+    assert Options.read(dict(page.snapshot())) == expected
+    assert ui.on_revert() and page.snapshot() == old
+    page.restore(expected)
+    ui.save_config(persist=True, refresh_scenery=False)
+    assert Options.read(AOConfig(str(tmp_path / ".autoortho")).photogrammetry) == expected
+
+
+def test_photo_graphics_ceiling_matches_preview_and_model(config_ui):
+    from photogrammetry.options import LIMITS, Options
+
+    page = config_ui.photo_settings
+    page.quality.setCurrentText("Custom")
+    for control, key in ((page.graphics, "graphics_budget_mb"), (page.cells, "max_cells"),
+                         (page.near, "near_m"), (page.storage, "storage_gb"), (page.speed, "max_mbps")):
+        assert (control.minimum(), control.maximum()) == LIMITS[key]
+    for value in (21, 127, 128, 0):
+        page.graphics.setValue(value)
+        assert page.graphics.value() == Options.read(dict(page.snapshot())).graphics_budget_mb
+
+
+def test_photo_plugin_position_and_tab_order(qt_app, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QStackedWidget, QWidget
+    from ui.widgets.photogrammetry import PhotoSettings, install
+
+    state = "ready"
+
+    def change(path, remove):
+        nonlocal state
+        state = "missing" if remove else "ready"
+
+    monkeypatch.setattr(install, "status", lambda path: state)
+    monkeypatch.setattr(install, "change", change)
+    p = PhotoSettings({"cache_gb": 2}, lambda: "test", lambda: False)
+    tabs = QStackedWidget()
+    tabs.addWidget(p)
+    tabs.addWidget(QWidget())
+
+    def check(plugin_first):
+        qt_app.processEvents()
+        titles = [p.layout().itemAt(i).widget().title() for i in range(p.layout().count())]
+        groups = ["X-Plane plugin", "3D scenery (beta)"]
+        assert titles == (groups if plugin_first else groups[::-1]) + ["Saved 3D scenery", "Live status"]
+        scenery = [p.enabled, p.show_models, p.quality, p.storage, p.speed]
+        plugin = [p.install_button, p.remove_button]
+        saved = [p.save_models, p.cache_size, p.open_cache_map]
+        controls = (plugin + scenery if plugin_first else scenery + plugin) + saved
+        active = [w for w in controls if w.isEnabled()]
+        active[0].setFocus()
+        for current, following in zip(active, active[1:]):
+            QTest.keyClick(current, Qt.Key.Key_Tab)
+            assert qt_app.focusWidget() is following
+
+    try:
+        tabs.show()
+        check(False)
+        assert p.show_models.y() < p.quality.y() < p.storage.y()
+        state = "update"
+        p.refresh_path()
+        p.enabled.setChecked(True)
+        p._status()
+        check(False)  # A path refresh and live changes must not move the controls.
+        tabs.setCurrentIndex(1)
+        tabs.setCurrentIndex(0)
+        check(True)
+        p.install_button.click()  # Update
+        check(False)
+        p.remove_button.click()
+        check(True)
+        p.install_button.click()  # Install
+        check(False)
+    finally:
+        tabs.close()
+        tabs.deleteLater()
+
+
+def test_photo_path_and_keyboard_access(config_ui, qt_app, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QAccessible
+    from PySide6.QtTest import QTest
+    from ui.widgets.photogrammetry import install
+
+    ui, p = config_ui, config_ui.photo_settings
+    ui._setup_wizard_checked = True
+    monkeypatch.setattr(install, "status", lambda path: "ready")
+    ui.resize(820, 620)
+    ui.navigate_to("settings", "Photogrammetry")
+    ui.show()
+    qt_app.processEvents()
+    initial = p.minimumSizeHint().width()
+    monkeypatch.setattr(p, "_path", lambda: "C:/" + "simulator" * 20 + "/X-Plane 12")
+    p.refresh_path()
+    qt_app.processEvents()
+    assert p.minimumSizeHint().width() <= initial
+    assert "\u200b" in p.plugin_note.text()
+    assert p.plugin_note.text().replace("\u200b", "").endswith("X-Plane 12")
+    p.enabled.setFocus()
+    QTest.keyClick(p.enabled, Qt.Key.Key_Space)
+    assert p.enabled.isChecked()
+    p.quality.setCurrentText("Custom")
+    qt_app.processEvents()
+    for control in (p.show_models, p.quality, p.storage, p.speed, p.near, p.far,
+                    p.level, p.cells, p.graphics, p.remove_button, p.save_models):
+        QTest.keyClick(qt_app.focusWidget(), Qt.Key.Key_Tab)
+        assert qt_app.focusWidget() is control
+        assert QAccessible.queryAccessibleInterface(control).text(QAccessible.Text.Name)
+    assert "403" in " ".join(label.text() for label in p.findChildren(QLabel))
+
+
+def test_photo_refusal_stays_visible_during_pending_edits(config_ui, monkeypatch):
+    from photogrammetry import supervisor
+    from ui.runtime_state import RuntimeState
+
+    page = config_ui.photo_settings
+    config_ui.runtime_state = RuntimeState.RUNNING
+    message = "Google HTTP 403. 3D downloads stopped for this session."
+    monkeypatch.setattr(supervisor, "status", lambda: {"message": message, "denied": True})
+    page._plugin = "update"
+    page._status()
+    assert not page.install_button.isEnabled() and not page.remove_button.isEnabled()
+    assert page.summary.text() == message
+
+
+def test_photo_storage_units_and_narrow_settings(config_ui, qt_app):
+    from PySide6.QtWidgets import QScrollArea
+
+    ui = config_ui
+    ui._setup_wizard_checked = True
+    ui.resize(820, 620)
+    ui.show()
+    ui.categorized_settings_page.set_show_all(True)
+    ui.file_cache_slider.setValue(42)
+    assert "saved 3D" in ui.delete_cache_btn.toolTip()
+    assert ui.file_cache_label.text() == "42 GiB"
+    assert ui.essentials_page.disk_cache_spin.suffix() == " GiB"
+    for name, child in (("Advanced", ui.photo_settings.hide_roads), ("Setup & Storage", ui.file_cache_slider)):
+        ui.navigate_to("settings", name)
+        qt_app.processEvents()
+        while not isinstance(child, QScrollArea):
+            child = child.parentWidget()
+        assert not child.horizontalScrollBar().maximum() or child.horizontalScrollBar().isVisible()
+    header = ui.shell.header
+    assert header.brand_image_label.isHidden() or header.start_stop_button.width() >= header.start_stop_button.sizeHint().width()
+
+
 def test_photogrammetry_apply_revert_and_live_changes(qt_app, config_ui, tmp_path):
     ui = config_ui
     page = ui.photo_settings
@@ -429,6 +598,89 @@ def test_photogrammetry_apply_revert_and_live_changes(qt_app, config_ui, tmp_pat
     assert ui.settings_session.dirty and not ui.settings_session.restart_required
     ui.save_config(persist=True, refresh_scenery=False)
     assert not ui.cfg.photogrammetry.show_models
+
+
+def test_open_cache_map_preserves_edits_and_reuses_scan(config_ui, qt_app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QScrollArea
+    from ui import main_window
+    from ui.widgets import cache_map_panel, custom_map_editor
+
+    ui = config_ui
+    ui._setup_wizard_checked = True
+    editor = ui.custom_map_editor
+    panel = editor.cache_panel
+    page = ui.photo_settings
+    monkeypatch.setattr(main_window, "validate_configuration", lambda *a, **kw: [])
+    monkeypatch.setattr(ui, "_prepare_runtime_directories", lambda: [])
+    monkeypatch.setattr(editor, "_tiles_loaded", True)
+    scans = []
+
+    def start_scan():
+        scans.append(panel.paths())
+        panel._scanning = True
+
+    monkeypatch.setattr(panel, "refresh", start_scan)
+    ui.resize(820, 620)
+    ui.navigate_to("settings", "Photogrammetry")
+    ui.show()
+    qt_app.processEvents()
+    assert not page.save_models.isChecked()
+    assert page.open_cache_map.isEnabled() and page.open_cache_map.accessibleName()
+    original = int(ui.cfg.photogrammetry.max_mbps)
+    page.speed.setValue(37)
+    qt_app.processEvents()
+    assert ui.settings_session.dirty
+    page.open_cache_map.click()
+    qt_app.processEvents()
+    assert ui.shell.current_page() is ui.flight_plan_page
+    assert editor.view == custom_map_editor.CACHE_VIEW
+    assert panel.colour_combo.currentData() == cache_map_panel.BY_PHOTO
+    viewport = ui.flight_plan_page.findChild(QScrollArea).viewport()
+    combo = panel.colour_combo
+    assert viewport.rect().contains(combo.mapTo(viewport, combo.rect().center()))
+
+    # Reopening during the initial scan and after it finishes should both reuse it.
+    for finished in (False, True):
+        if finished:
+            panel._on_scanned(panel._generation, cache_map_panel.ci.CacheInventory())
+        combo.setCurrentIndex(0)
+        ui.navigate_to("settings", "Photogrammetry")
+        page.open_cache_map.click()
+        qt_app.processEvents()
+        assert combo.currentData() == cache_map_panel.BY_PHOTO
+        assert len(scans) == 1
+
+    ui.navigate_to("settings", "Photogrammetry")
+    assert ui.settings_session.dirty and page.speed.value() == 37
+    assert int(ui.cfg.photogrammetry.max_mbps) == original
+    assert ui.on_save()
+    assert int(AOConfig(str(tmp_path / ".autoortho")).photogrammetry.max_mbps) == 37
+
+
+def test_open_cache_map_while_streaming_keeps_actions_locked(config_ui, qt_app):
+    import cache_inventory as ci
+    from ui.runtime_state import RuntimeState
+
+    ui = config_ui
+    ui._setup_wizard_checked = True
+    ui.navigate_to("settings", "Photogrammetry")
+    ui.show()
+    qt_app.processEvents()
+    panel = ui.custom_map_editor.cache_panel
+    key = (19, -100)
+    cell = ci.PhotoCell(1, 1024, 0, 16, 20, 1, 2)
+    panel._on_scanned(panel._generation, ci.CacheInventory(cells={key: cell}))
+    ui._set_runtime_state(RuntimeState.RUNNING)
+    button = ui.photo_settings.open_cache_map
+    assert button.isEnabled()
+    button.click()
+    qt_app.processEvents()
+    panel.set_selection([key])
+    assert ui.shell.current_page() is ui.flight_plan_page
+    assert panel.locked and panel.photo_button.isVisible()
+    assert not panel.keep_photo.isEnabled()
+    assert not panel.remove_fine.isEnabled()
+    assert not panel.delete_button.isEnabled()
 
 
 def test_saved_models_apply_revert_and_stop(config_ui, qt_app, tmp_path, monkeypatch):
@@ -483,6 +735,8 @@ def test_saved_models_apply_revert_and_stop(config_ui, qt_app, tmp_path, monkeyp
         with writer.start(key, 65536).open("r+b") as f:
             f.write(key * 256)
         writer.publish(entry)
+    imagery = folder / "1_2_BI_16_16.dds"
+    imagery.write_bytes(b"imagery")
     page.save_models.setChecked(False)
     choice = "Cancel"
     assert not ui.on_save()
@@ -492,6 +746,7 @@ def test_saved_models_apply_revert_and_stop(config_ui, qt_app, tmp_path, monkeyp
     assert ui.on_save() and not ui.settings_session.dirty
     assert int(AOConfig(path).photogrammetry.cache_gb) == 0
     assert cache_actions.photo.summary(folder).live == 0
+    assert imagery.read_bytes() == b"imagery"
 
 
 @pytest.mark.skipif(not os.getenv("AO_TEST_PHOTO_PLUGIN"),

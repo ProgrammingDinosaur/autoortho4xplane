@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Qt
 from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QProgressBar, QVBoxLayout
 
-from .readiness import format_bytes
+from .readiness import format_iec_bytes
 from .widgets import saved_3d
 if __package__.startswith("autoortho."):
     from autoortho.cache_budget import GIB, from_config, split_budget
@@ -132,8 +132,8 @@ def apply_budget(window):
                            if isinstance(m, dict) and m.get("mountpoint"))
             saved = background(window, lambda: _validate_folder(parent, xp, mounts))
             if saved.protected > target.photo:
-                raise ValueError(f"Kept 3D models use {format_bytes(saved.protected)}. Increase the "
-                                 "3D allowance or stop keeping some areas on the Cache Map.")
+                raise ValueError(f"Kept 3D models use {format_iec_bytes(saved.protected)}. Increase the "
+                                 "3D allowance or stop keeping some areas in Flight Plan & Map under Scenery & Cache.")
             if (target.imagery < previous.imagery and previous.managed) or path_change:
                 lines = [f"{total} GiB total  ·  {target.imagery >> 30} GiB imagery  ·  {amount} GiB saved 3D."]
                 if target.imagery < previous.imagery and previous.managed:
@@ -201,7 +201,7 @@ def _reset(window, parent):
         buttons = QMessageBox.StandardButton
         if QMessageBox.warning(
                 window, "Reset damaged saved 3D?",
-                f"This removes {reviewed.files:,} recognized files ({format_bytes(reviewed.size)}). "
+                f"This removes {reviewed.files:,} recognized files ({format_iec_bytes(reviewed.size)}). "
                 "The catalog is damaged, so kept models cannot be identified. "
                 "This reset removes them too. Imagery and simulator files will stay in place.",
                 buttons.Yes | buttons.Cancel, buttons.Cancel) != buttons.Yes:
@@ -223,7 +223,7 @@ def _reset(window, parent):
             report = background(window, reset, "Resetting saved 3D…")
         finally:
             updated(window)
-        window.update_status_bar(f"Saved 3D reset. Freed {format_bytes(report.freed)}.")
+        window.update_status_bar(f"Saved 3D reset. Freed {format_iec_bytes(report.freed)}.")
     except Exception as exc:
         QMessageBox.warning(window, "Saved 3D reset stopped", str(exc))
     finally:
@@ -245,7 +245,8 @@ def delete_choice(window, suggested=Scope.IMAGERY):
     dialog = QDialog(window)
     dialog.setWindowTitle("Delete cache data?")
     layout = QVBoxLayout(dialog)
-    location = QLabel(parent)
+    location = QLabel(saved_3d.wrap_path(parent))
+    location.setAccessibleName(parent)
     location.setTextFormat(Qt.TextFormat.PlainText)
     location.setWordWrap(True)
     layout.addWidget(location)
@@ -256,12 +257,13 @@ def delete_choice(window, suggested=Scope.IMAGERY):
     saved.setEnabled(bool(preview and preview.removable))
     if saved.isEnabled():
         saved.setChecked(suggested in (Scope.PHOTO, Scope.ALL))
-        saved.setText(f"Delete saved 3D · {preview.count:,} models · {format_bytes(preview.size)} "
-                      f"({format_bytes(preview.kept)} kept)")
+        unit = "model" if preview.count == 1 else "models"
+        saved.setText(f"Delete saved 3D · {preview.count:,} {unit} · {format_iec_bytes(preview.size)} "
+                      f"({format_iec_bytes(preview.kept)} kept)")
     layout.addWidget(saved)
     if preview and (preview.pending or preview.reserved):
-        layout.addWidget(QLabel(f"{format_bytes(preview.pending)} pending removal  ·  "
-                                f"{format_bytes(preview.reserved)} reserved by unfinished writes"))
+        layout.addWidget(QLabel(f"{format_iec_bytes(preview.pending)} pending removal  ·  "
+                                f"{format_iec_bytes(preview.reserved)} reserved by unfinished writes"))
     if problem:
         layout.addWidget(QLabel(problem))
     layout.addWidget(QLabel("You may need to download these files again on your next flight."))

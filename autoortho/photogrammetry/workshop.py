@@ -36,8 +36,13 @@ def launch(env):
         parent = str(Path(__file__).resolve().parents[2])
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (parent, env.get("PYTHONPATH"))))
         args.extend(("-m", "autoortho.photogrammetry.worker"))
-    flags = (subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
-             if os.name == "nt" else 0)
+    flags = 0
+    if os.name == "nt":
+        # A below-normal worker can miss every heartbeat behind normal jobs.
+        # Keep the converters below normal, including when started under load.
+        controller = env.get("AO_PHOTO_PARENT") and not env.get(ADDRESS)
+        flags = subprocess.CREATE_NO_WINDOW | (subprocess.NORMAL_PRIORITY_CLASS if controller
+                                              else subprocess.BELOW_NORMAL_PRIORITY_CLASS)
     return subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
 

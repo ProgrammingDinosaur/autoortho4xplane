@@ -1,5 +1,6 @@
 """Dialogs and numeric selection for the saved 3D layer. No filesystem access."""
 from datetime import datetime
+import re
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, Qt, QSortFilterProxyModel
 from PySide6.QtWidgets import (
@@ -7,11 +8,16 @@ from PySide6.QtWidgets import (
     QListView, QMessageBox, QVBoxLayout,
 )
 
-from ..readiness import format_bytes
+from ..readiness import format_iec_bytes
 if __package__.startswith("autoortho."):
     from autoortho.photogrammetry.cache_index import bounds
 else:
     from photogrammetry.cache_index import bounds
+
+
+def wrap_path(value):
+    """Allow Qt to wrap long folder names without changing the filesystem path."""
+    return re.sub(r"(\S{22})(?=\S)", r"\1" + "\u200b", str(value))
 
 
 def when(stamp):
@@ -32,7 +38,7 @@ def summary(usage):
     lo, hi = usage.photo_minimum, usage.photo_maximum
     levels = f"L{lo}" if lo == hi else f"L{lo}–L{hi}"
     return (f"{usage.photo_models:,} model{'s' if usage.photo_models != 1 else ''}  ·  "
-            f"{format_bytes(usage.photo_bytes)}  ·  {levels}")
+            f"{format_iec_bytes(usage.photo_bytes)}  ·  {levels}")
 
 
 class Areas(QAbstractListModel):
@@ -93,6 +99,11 @@ def choose(parent, usage, *, smaller=False):
     return set(), False
 
 
+def kept_label(preview):
+    unit = "model" if preview.protected == 1 else "models"
+    return f"{preview.protected:,} kept {unit} ({format_iec_bytes(preview.kept)})"
+
+
 def confirm(parent, preview, action, *, other=""):
     """Return one of cancel, expand and confirm. Expansion requires a fresh preview."""
     verb = {"keep": "Keep saved 3D", "release": "Stop keeping 3D", "delete": "Delete saved 3D"}[action]
@@ -102,19 +113,21 @@ def confirm(parent, preview, action, *, other=""):
         n, size = preview.protected, preview.kept
     elif action == "keep":
         n, size = preview.eligible, preview.eligible_size
-    lines = [f"{n:,} model{'s' if n != 1 else ''}  ·  {format_bytes(size)}"]
+    lines = [f"{n:,} model{'s' if n != 1 else ''}  ·  {format_iec_bytes(size)}"]
     if preview.selection.minimum > 14:
         lines.append(f"Only L{preview.selection.minimum} and finer will be removed. "
                      f"{preview.remaining:,} coarser models will remain in the selection.")
     if action == "delete":
         if preview.reserved:
-            lines.append(f"Unfinished writes reserve up to {format_bytes(preview.reserved)}.")
+            lines.append(f"Unfinished writes reserve up to {format_iec_bytes(preview.reserved)}.")
         if preview.pending and preview.selection.cells is None:
-            lines.append(f"{format_bytes(preview.pending)} of earlier removals are still pending.")
+            lines.append(f"{format_iec_bytes(preview.pending)} of earlier removals are still pending.")
         if other:
             lines.append(other)
+        else:
+            lines.append("Only saved 3D models will be deleted. Scenery tiles and satellite imagery will stay.")
         if preview.protected:
-            lines.append(f"Includes {preview.protected:,} kept models ({format_bytes(preview.kept)}).")
+            lines.append(f"Includes {kept_label(preview)}.")
         if preview.outside:
             lines.append(f"The map selects by model centre. {preview.outside:,} models extend beyond "
                          "their selected area.")
@@ -153,7 +166,6 @@ def confirm(parent, preview, action, *, other=""):
 def confirm_kept(parent, preview):
     return QMessageBox.warning(
         parent, "Delete kept 3D models?",
-        f"Delete {preview.protected:,} kept models ({format_bytes(preview.kept)}) and remove their "
-        "protection? This cannot be undone.",
+        f"Delete {kept_label(preview)} and remove protection? This cannot be undone.",
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
         QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes

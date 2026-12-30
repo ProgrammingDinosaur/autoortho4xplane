@@ -1,5 +1,8 @@
 # Instructions
 
+For optional buildings and landmarks in X-Plane 12, see
+[3D scenery and the Saved 3D cache](photogrammetry.md).
+
 ## Linux Setup
 Assumptions:
 
