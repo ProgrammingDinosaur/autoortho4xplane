@@ -713,7 +713,8 @@ def test_mast_above_offices_has_points_and_only_a_faint_base(monkeypatch, half):
 @native
 @pytest.mark.parametrize("axis", [0, 2])
 @pytest.mark.parametrize("hint", [False, True])
-def test_cut_office_corner_keeps_windows_and_has_no_warning_lights(monkeypatch, axis, hint):
+@pytest.mark.parametrize("height", [48, 30])
+def test_cut_office_corner_keeps_windows_and_has_no_warning_lights(monkeypatch, axis, hint, height):
     # Two narrow returns of a much wider office survive on a podium at
     # the cut. Even a nearby high-rise hint cannot make a flat corner a mast.
     edge = CELL.size[axis // 2] / 2
@@ -730,19 +731,21 @@ def test_cut_office_corner_keeps_windows_and_has_no_warning_lights(monkeypatch, 
         panel(*data, [place(-30, y, 0), place(0, y, 0),
                       place(0, y+5, 0), place(-30, y+5, 0)],
               (.04, i*.021, .96, (i+1)*.021))
+    dy = height/12
     for i in range(12):
-        y = 150+i*4
+        y = 150+i*dy
         for u, (x0, z0), (x1, z1) in ((.10, (0, 7), (-2, 8)), (.55, (-2, 8), (0, 11))):
             panel(*data, [place(x0, y, z0), place(x1, y, z1),
-                          place(x1, y+4, z1), place(x0, y+4, z0)],
+                          place(x1, y+dy, z1), place(x0, y+dy, z0)],
                   (u, .72+i*.02, u+.35, .74+i*.02))
     panel(*data, [place(-30, 150, 0), place(0, 150, 0),
                   place(0, 150, 20), place(-30, 150, 20)], (.04, .65, .96, .70))
     result = render(*data, size=1024)
     # Keep the same cornice. A wider upper floor beyond the cut provides
     # the ordinary wall control, with its own disjoint texture rectangle.
-    panel(*data, [place(-8, 181, 7), place(-5, 181, 7),
-                  place(-5, 181, 11), place(-8, 181, 11)], (.97, .02, .99, .03))
+    level = 150+height-17
+    panel(*data, [place(-8, level, 7), place(-5, level, 7),
+                  place(-5, level, 11), place(-8, level, 11)], (.97, .02, .99, .03))
     control = render(*data, size=1024)
     corner = result[:int(.28*len(result))]
     assert not ((corner[:, :, 0] > 200) & (corner[:, :, 1] < 55)).any()
@@ -769,6 +772,92 @@ def test_tapered_mast_on_a_mapped_roof_at_the_cut(monkeypatch):
     assert 15 < np.median(known[-12:, 2]) < 110
     distant = tip(32)
     assert not ((distant[:, 0] > 200) & (distant[:, 1] < 55)).any()
+
+
+@native
+def test_short_mapped_aerial_cut_above_its_flared_foot(monkeypatch):
+    # The foot flares in the first four metres and the last six metres
+    # narrow to a needle. The two measurement bands see the same shaft.
+    edge = -CELL.size[0]/2
+    points, uv, faces = rooftop_mast(half=True)
+    for i, (x, y, z) in enumerate(points):
+        if z in (8, 10):
+            y = 150+(y-150)*.625
+            z = 9+(z-9)*(1.5 if y == 150 else .4 if y > 174 else 1)
+        points[i] = (edge+max(0, x), y, z)
+
+    def strip(offset):
+        mark(monkeypatch, (edge+offset, 9, 2, 124, 1))
+        pixels = render(points, uv, faces, size=1024)
+        return pixels[20:143, 122].astype(int)
+
+    near = strip(7)
+    red = (near[:, 0] > 200) & (near[:, 1] < 55)
+    assert red[:8].any() and red[10:-10].any()
+    assert 15 < np.median(near[-12:, 2]) < 110
+    far = strip(11)
+    assert not ((far[:, 0] > 200) & (far[:, 1] < 55)).any()
+
+
+@native
+def test_aerial_peak_crosses_two_edge_profiles(monkeypatch):
+    # A distant wall takes the first profile within 110 m. Neither side
+    # alone has six tip faces, but they share a peak and the same shelf.
+    edge = -CELL.size[0]/2
+    mark(monkeypatch, (edge+7, 0, 2, 160, 1))
+    data = [], [], []
+    panel(*data, [(edge, 0, -115), (edge+8, 0, -115),
+                  (edge+8, 50, -115), (edge, 50, -115)], (.01, .01, .03, .20))
+    panel(*data, [(edge, 150, -10), (edge+10, 150, -10),
+                  (edge+10, 150, 10), (edge, 150, 10)], (.04, .65, .96, .70))
+    for z, u in ((-1, .10), (1, .55)):
+        for i in range(30):
+            y = i*5
+            panel(*data, [(edge, y, z*8), (edge+10, y, z*8),
+                          (edge+10, y+5, z*8), (edge, y+5, z*8)],
+                  (u, i*.021, u+.35, (i+1)*.021))
+        for i in range(6):
+            y = 150+i*5
+            panel(*data, [(edge, y, z), (edge+1.5, y, z),
+                          (edge+1.5, y+5, z), (edge, y+5, z)],
+                  (u, .72+i*.04, u+.35, .76+i*.04))
+    result = render(*data, size=1024)
+    for col in (122, 352):
+        tip = result[20:30, col]
+        assert ((tip[:, 0] > 200) & (tip[:, 1] < 55)).any()
+
+
+@native
+def test_thin_stepped_return_of_a_cut_mast(monkeypatch):
+    # The other side of the same cut has only a strip of roof. Its lower
+    # collar broadens above that strip, unlike a flat return of a wall.
+    edge = CELL.size[0]/2
+    mark(monkeypatch, (edge+6, 9, 2, 124, 1))
+    data = [], [], []
+    for i in range(12):
+        y = 150+i*2
+        panel(*data, [(edge-.1, y, 8), (edge-.1, y, 10),
+                      (edge-.1, y+2, 10), (edge-.1, y+2, 8)],
+              (.10, .72+i*.02, .45, .74+i*.02))
+    panel(*data, [(edge-.1, 0, 6), (edge-.1, 0, 7),
+                  (edge-.1, 150, 7), (edge-.1, 150, 6)], (.04, 0, .96, .62))
+    panel(*data, [(edge-.1, 150, 6), (edge, 150, 6),
+                  (edge, 150, 12), (edge-.1, 150, 12)], (.04, .64, .96, .68))
+
+    panel(*data, [(edge-1, 132, 5), (edge, 132, 5),
+                  (edge, 132, 8), (edge-1, 132, 8)], (.04, .62, .96, .64))
+
+    def lights():
+        strip = render(*data, size=1024)[:, 122]
+        tip = strip[20:30]
+        red = (tip[:, 0] > 200) & (tip[:, 1] < 55)
+        return red.any(), np.median(strip[234:238, 2])
+
+    assert not lights()[0]
+    panel(*data, [(edge-1.4, 158, 8), (edge, 158, 8),
+                  (edge, 158, 10), (edge-1.4, 158, 10)], (.04, .68, .96, .70))
+    red, blue = lights()
+    assert red and blue > 150
 
 
 @native

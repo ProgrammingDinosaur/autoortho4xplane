@@ -31,7 +31,7 @@ typedef struct {
     float low,high,xmin,xmax,zmin,zmax,nx,nz;
     int marked, measured, freestanding;
     float tip, tx, tz, mast, left, right, front, back;
-    int tip_faces, uplight;
+    int tip_faces, uplight, require_taper;
 } Tower;
 typedef struct {
     float wall, top, aligned_x, aligned_z;
@@ -572,6 +572,20 @@ static void locate(Area *a, const float *marks, int count) {
                 a->towers[which].xmax=a->towers[which].zmax=-20000;
             }
             b->tower=which+1;
+            /* A peak on the boundary may cross two strips when the first
+             * strip joined a distant profile. Keep its ledge and tip together. */
+            if (marked && !freestanding && b->top>90 && !a->towers[which].top) {
+                int col=i%a->columns, row=i/a->columns;
+                int step=(col==0 || col==a->columns-1) && row ? a->columns :
+                         (row==0 || row==a->rows-1) && col ? 1 : 0;
+                Block *prev=b-step;
+                if (step && prev->tower && prev->spire<=.1f &&
+                    fabsf(prev->top-b->top)<.01f && fabsf(a->towers[prev->tower-1].top-b->top)<.01f &&
+                    nearer_office(marks,count,x,z,10*10) &&
+                    nearer_office(marks,count,x-(step==1 ? 1.f/a->columns/a->dx : 0),
+                                  z-(step==1 ? 0 : 1.f/a->rows/a->dz),10*10))
+                    prev->tower=b->tower;
+            }
             a->towers[which].top=higher(a->towers[which].top,b->top);
         }
     }
@@ -582,13 +596,14 @@ static void locate(Area *a, const float *marks, int count) {
 static void analyse(Tower *p) {
     float signal[SLICES]={0}, total=0, spread=0;
     int samples=0, first=SLICES, last=0;
-    float best=0;
+    /* A clipped deck can leave only a strip of its cornice too. */
+    float best=p->mast && p->ledge[(int)(4*p->mast)]<26 ? 2 : 26;
     for (int i=0;i<SLICES;i++) {
         if (p->weight[i]>0) {
             if (i<first) first=i;
             last=i;
         }
-        if (p->marked && i>p->top*2.5f && p->ledge[i]>higher(26,best)) {
+        if (p->marked && i>p->top*2.5f && p->ledge[i]>best) {
             best=p->ledge[i]; p->cornice=(i+.5f)*.25f;
         }
     }
@@ -708,8 +723,12 @@ static void find_aerial(Tower *t, const float *marks, int count, int cut) {
     /* At a cut the missing half of an office may be in the next model.
      * Only a closely registered high-rise can support an edge mast. */
     if (cut && point>=12*12) return;
+    /* The narrow tip of a closely mapped high-rise is stronger evidence
+     * than a short office return, even where the foot itself is clipped. */
+    int narrow=cut && point<10*10 && higher(t->right-t->left,t->back-t->front)<3.5f;
+    int sliver=narrow && lower(t->right-t->left,t->back-t->front)<.5f;
     float above=0;
-    int gap=0;
+    int gap=0, collar=0;
     for (int i=(int)(4*t->tip);i>t->tip*2.f;i--) {
         /* A clipped wall and an unrelated roof may share a profile.
          * Never bridge more than eight metres of missing samples. */
@@ -717,6 +736,18 @@ static void find_aerial(Tower *t, const float *marks, int count, int cut) {
         if (gap>32) return;
         float length=t->tip-.25f*i;
         if (above>16*16*length+640) break;
+        /* The far side of a cut can retain only a sliver of the deck.
+         * Require a second horizontal step, a thin wall and a real flare
+         * before accepting such a fragment without a full shelf. */
+        if (sliver && length<=.2f*t->tip) {
+            if (length>=10 && length<18 && t->ledge[i]>1) collar=1;
+            if (collar && length>=18 && t->ledge[i]>.25f && t->ledge[i]<1 &&
+                above>16*length && above<16*2.5f*length) {
+                t->mast=.25f*i;
+                t->uplight=t->require_taper=1;
+                return;
+            }
+        }
         if (length>=10 && t->ledge[i]>26) {
             if (length<18 || (cut && length>.4f*t->tip) ||
                 above<=16*length || above>16*12*length) return;
@@ -725,6 +756,9 @@ static void find_aerial(Tower *t, const float *marks, int count, int cut) {
             if (below>16*12*12 && below*length>24*above) {
                 t->mast=.25f*i;
                 t->uplight=point<20*20;
+                /* A short aerial can flare entirely below the sample band.
+                 * Only a point on the roof can replace that evidence. */
+                t->require_taper=cut && !(narrow && length<=.2f*t->tip);
                 return;
             }
         }
@@ -734,7 +768,7 @@ static void find_aerial(Tower *t, const float *marks, int count, int cut) {
 
 /* Check above the shelf, including geometry in neighbouring blocks.
  * A roof edge pinched to a point can look like a pole from the tip alone. */
-static int isolated_aerial(const Tower *t, const float *xyz, int vertices, float bias, int cut) {
+static int isolated_aerial(const Tower *t, const float *xyz, int vertices, float bias) {
     int samples=0, tapered=0;
     float base=t->mast+4-bias, tip=t->tip-bias;
     for (int i=0;i<vertices;i++,xyz+=3) {
@@ -744,12 +778,13 @@ static int isolated_aerial(const Tower *t, const float *xyz, int vertices, float
             samples++;
             /* A cut corner keeps the same section down to the podium.
              * Look for a wider foot below the top eight metres. */
-            if (cut && xyz[1]<tip-8 && (xyz[0]<t->left-.5f || xyz[0]>t->right+.5f ||
-                                        xyz[2]<t->front-.5f || xyz[2]>t->back+.5f))
+            if (t->require_taper && xyz[1]<tip-8 &&
+                (xyz[0]<t->left-.5f || xyz[0]>t->right+.5f ||
+                 xyz[2]<t->front-.5f || xyz[2]>t->back+.5f))
                 tapered=1;
         } else if (d<81) return 0;
     }
-    return samples>=24 && (!cut || tapered);
+    return samples>=24 && (!t->require_taper || tapered);
 }
 
 static void sample_rows(Area *a, const float *xyz, const float *uv, const int *indices,
@@ -827,7 +862,7 @@ static void sample_rows(Area *a, const float *xyz, const float *uv, const int *i
         /* The whole six-metre shading radius needs neighbouring geometry. */
         int cut=(fabsf(t->tx)+6)*a->dx>=.5f || (fabsf(t->tz)+6)*a->dz>=.5f;
         find_aerial(t,marks,markers,cut);
-        if (t->mast && !isolated_aerial(t,xyz,vertices,a->bias,cut)) {
+        if (t->mast && !isolated_aerial(t,xyz,vertices,a->bias)) {
             t->mast=0;
             t->uplight=0;
         }
