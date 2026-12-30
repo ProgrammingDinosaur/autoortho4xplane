@@ -448,7 +448,7 @@ def test_photo_plugin_position_and_tab_order(qt_app, monkeypatch):
     def check(plugin_first):
         qt_app.processEvents()
         titles = [p.layout().itemAt(i).widget().title() for i in range(p.layout().count())]
-        groups = ["X-Plane plugin", "3D scenery (beta)"]
+        groups = ["X-Plane plugin", "3D scenery"]
         assert titles == (groups if plugin_first else groups[::-1]) + ["Saved 3D scenery", "Live status"]
         scenery = [p.enabled, p.show_models, p.quality, p.storage, p.speed]
         plugin = [p.install_button, p.remove_button]

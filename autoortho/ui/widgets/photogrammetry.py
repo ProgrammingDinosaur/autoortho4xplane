@@ -79,7 +79,7 @@ class PhotoSettings(QWidget):
                               "AutoOrthoPhoto uses its own folder under Resources/plugins."))
         outer.addWidget(self.plugin_group)
 
-        group = QGroupBox("3D scenery (beta)")
+        group = QGroupBox("3D scenery")
         layout = QVBoxLayout(group)
         self.enabled = QCheckBox("Enable photogrammetry on the next streaming start")
         self.show_models = QCheckBox("Show models while flying")

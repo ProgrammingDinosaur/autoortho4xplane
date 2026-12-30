@@ -3,9 +3,9 @@
 AutoOrtho can add buildings, bridges and other city landmarks to your satellite
 imagery. It turns Google Earth 3D data into textured models that follow the
 terrain in X-Plane. This is called **photogrammetry**. You can keep your
-usual satellite source. **3D scenery starts off.**
+usual satellite source. **3D scenery is off by default.**
 
-**3D scenery is a beta.** It is ready to fly with, but expect gaps, coarse
+This is the first version, so expect some issues such as gaps, coarse
 buildings or overlapping scenery in some places. We have flown it on Windows.
 On Linux and macOS it should work and passes our automatic tests, but nobody
 has flown with it there yet. It needs more testing before we can call it
@@ -56,8 +56,8 @@ photogrammetry on the next streaming start** and select **Apply**.
    **X-Plane folder**. Point it at the simulator you will fly.
 2. Open **Settings → Photogrammetry**. If **X-Plane plugin** comes first,
    choose **Install plugin** or **Update plugin** as prompted. When the
-   plugin is up to date, this group sits below **3D scenery (beta)**.
-3. In **3D scenery (beta)**, tick **Enable photogrammetry on the next
+   plugin is up to date, this group sits below **3D scenery**.
+3. In **3D scenery**, tick **Enable photogrammetry on the next
    streaming start**. Leave **Show models while flying** on and **Quality**
    at **Medium**. Read the notes below **Quality**. Leave **Session storage**
    and **Download ceiling** on automatic for your first flight. Click **Apply**.
@@ -76,7 +76,7 @@ received and the **active** model count. A model can cover several blocks,
 contain more than one detail level or be behind you. A high count alone
 cannot tell you how sharp the street ahead will look.
 
-![Photogrammetry enabled with Medium quality, automatic session storage and no separate download limit](imgs/3d-settings.png)
+![Photogrammetry off by default with Medium quality, automatic session storage and no separate download limit](imgs/3d-settings.png)
 
 ## Choosing detail
 

@@ -1361,10 +1361,6 @@ class ConfigUI(QMainWindow):
         self.categorized_settings_page.add_category(
             "Photogrammetry",
             [self.photo_settings],
-            recommendation=(
-                "Beta: add Google Earth 3D scenery in X-Plane 12. Satellite imagery keeps priority. "
-                "Coverage varies and some objects may overlap existing scenery."
-            ),
             restore_defaults=False, essential=True,
         )
         self._build_tuning_page()

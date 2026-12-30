@@ -333,7 +333,7 @@ def test_settings_schema_renders_and_each_category_is_navigable(
     }
 
     expected.insert(expected.index("Auto-Tuning"), "Photogrammetry")
-    expected_groups["Photogrammetry"] = {"X-Plane plugin", "3D scenery (beta)", "Live status"}
+    expected_groups["Photogrammetry"] = {"X-Plane plugin", "3D scenery", "Live status"}
     assert page.category_names() == expected
     # Opening the main window must not start the modal first-run wizard.
     config_ui.cfg.general.setup_complete = True
