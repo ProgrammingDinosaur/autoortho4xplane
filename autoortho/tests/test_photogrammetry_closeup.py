@@ -384,6 +384,29 @@ def test_first_hit_positions_expire_when_the_building_leaves_the_view(monkeypatc
     assert visibility.sight(view, CELL, [patch], FLAT, 15.).detail is None
 
 
+def test_the_page_says_what_automatic_session_storage_means_here(qt_app, tmp_path, monkeypatch):
+    from autoortho.ui.widgets import photogrammetry as page
+    disk = NS(free=100 << 30)
+    monkeypatch.setattr(page.shutil, "disk_usage", lambda path: disk)
+    widget = page.PhotoSettings(dict(enabled=True), lambda: tmp_path, lambda: False)
+    try:
+        assert "session storage is 20 GiB" in widget.description.text()
+        disk.free = 0
+        widget.refresh_path()
+        assert "session storage is 8 GiB" in widget.description.text()
+        widget.storage.setValue(12)  # The field itself shows a chosen value.
+        assert "session storage" not in widget.description.text()
+        widget.storage.setValue(0)
+        def unreadable(path):
+            raise OSError("no such drive")
+        monkeypatch.setattr(page.shutil, "disk_usage", unreadable)
+        widget.refresh_path()
+        assert "session storage" not in widget.description.text() and "km out" in widget.description.text()
+    finally:
+        widget.close()
+        widget.deleteLater()
+
+
 def test_custom_detail_setting_and_confirmed_level_counts(qt_app, tmp_path, monkeypatch):
     from autoortho.photogrammetry import supervisor
     from autoortho.ui.widgets.photogrammetry import PhotoSettings

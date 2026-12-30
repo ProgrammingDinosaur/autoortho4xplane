@@ -90,9 +90,10 @@ class Options:
         Every model on display keeps its files, half as large again as on the
         graphics card. Too little room here ends the detail while the card is
         still half empty. More room than that saves
-        building again what comes back into view.
+        building again what comes back into view. Beyond 28 GiB a long flight
+        over a large city got hardly sharper, at fewer frames per second.
         """
-        return self.storage_gb << 30 or min(32 << 30, max(8 << 30, spare//5))
+        return self.storage_gb << 30 or min(28 << 30, max(8 << 30, spare//5))
 
     @property
     def graphics_mb(self):

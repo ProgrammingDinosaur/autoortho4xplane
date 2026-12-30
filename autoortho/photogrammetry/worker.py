@@ -123,9 +123,13 @@ def main(*, session_factory=None):
             recorder = CameraTrace(folder)
         next_report = last_report = stop_at = 0.
         stop_reported = False
-        last = time.monotonic()
+        last = turn = time.monotonic()
         while True:
             now = time.monotonic()
+            # After a pause of this process, the oldest waiting messages come
+            # first. Its own silence is not the parent's.
+            last += max(0., now-turn-1.)
+            turn = now
             for _ in range(32):
                 try:
                     data, sender = sock.recvfrom(MAX_PACKET+1)

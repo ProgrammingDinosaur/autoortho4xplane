@@ -114,7 +114,7 @@ Two settings apply to every quality choice.
 
 - **Session storage** is working space on the X-Plane drive under
   `Output/AutoOrthoPhoto`. **Automatic** uses one fifth of free space,
-  with a minimum budget of 8 GiB and a maximum of 32 GiB. Files grow as
+  with a minimum budget of 8 GiB and a maximum of 28 GiB. Files grow as
   models arrive. Set 1 to 100 GiB yourself or use 0 for **Automatic**.
 - **Download ceiling** sets a limit between 1 and 1,000 Mbit/s for 3D traffic.
   **Automatic (no limit)** sets no separate cap. Enter 0 to return to it.
@@ -283,6 +283,10 @@ view by day to check whether the building itself is present.
 
 ## Known limits
 
+- 3D scenery is made for low and slow VFR flights. On fast departures and
+  climbs, detail near the aircraft arrives late. Satellite imagery goes first.
+- It has not been flown in VR, with several X-Plane windows or on a graphics
+  card with 8 to 12 GB. In VR and with several windows it costs more performance.
 - A low sun just behind the aircraft can cause short stutters.
 - Night lighting is an estimate. It is not a night photograph.
 - Some landmarks overlap models, especially in higher-priority scenery packs.

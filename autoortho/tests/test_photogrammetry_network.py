@@ -632,8 +632,8 @@ def test_controller_and_converters_have_distinct_priorities(monkeypatch):
     nice.assert_called_with(5)
 
 
-@pytest.mark.parametrize("age, polls", [(.8, 1), (6.1, 0), (-1., 0)])
-def test_delayed_control_proves_life_but_never_grants_credit(tmp_path, monkeypatch, age, polls):
+def _run_worker(tmp_path, monkeypatch, waiting, turns):
+    """Run the worker on a scripted clock. Returns its session and when it left."""
     from unittest.mock import Mock
     from autoortho.photogrammetry import worker
     from autoortho.photogrammetry.session import Session
@@ -641,9 +641,14 @@ def test_delayed_control_proves_life_but_never_grants_credit(tmp_path, monkeypat
     key = bytes(16)
     now = [10.]
     sock = Mock()
-    data = packet(key, "control", seq=1, at=17.-age, grant=512, blocks={})
-    sock.recvfrom.side_effect = [BlockingIOError(), (data, ("127.0.0.1", 13000)),
-                                 BlockingIOError(), BlockingIOError()]
+
+    def receive(size):
+        if waiting and waiting[0][0] <= now[0]:
+            _, seq, at = waiting.pop(0)
+            return packet(key, "control", seq=seq, at=at, grant=512, blocks={}), ("127.0.0.1", 13000)
+        raise BlockingIOError
+
+    sock.recvfrom.side_effect = receive
     monkeypatch.setattr(worker, "channel", lambda: sock)
     monkeypatch.setenv("AO_PHOTO_PARENT", "13000/"+key.hex())
     monkeypatch.setenv("AO_PHOTO_XPLANE", str(tmp_path))
@@ -653,16 +658,39 @@ def test_delayed_control_proves_life_but_never_grants_credit(tmp_path, monkeypat
     session.gate = Gate(lambda: now[0])
     session.configure = lambda msg: Session.configure(session, msg)
     monkeypatch.setattr(worker, "time", NS(monotonic=lambda: now[0]))
-    turns = iter([17., 23.])
+    steps = iter(turns)
 
     def wake(*args):
-        now[0] = next(turns)
+        now[0] = next(steps)
 
     monkeypatch.setattr(worker, "select", NS(select=wake))
     assert worker.main(session_factory=lambda *a, **kw: session) == 0
-    assert session.poll.call_count == 1+polls
-    assert not session.gate.credit and session.gate.seq == 0
     session.close.assert_called_once()
+    return session, now[0]
+
+
+@pytest.mark.parametrize("age, left", [(.8, 21.), (6.1, 16.5), (-1., 16.5)])
+def test_delayed_control_proves_life_but_never_grants_credit(tmp_path, monkeypatch, age, left):
+    session, end = _run_worker(tmp_path, monkeypatch, [(15.5, 1, 15.5-age)],
+                               (10+.5*n for n in range(1, 40)))
+    assert end == left
+    assert not session.gate.credit and session.gate.seq == 0
+
+
+@pytest.mark.parametrize("pause", [7., 10., 14.])
+def test_a_pause_of_the_worker_is_not_the_silence_of_its_parent(tmp_path, monkeypatch, pause):
+    """The driver of the graphics card held a flight for ten seconds. The oldest
+    32 of 100 waiting messages looked like a parent that had gone."""
+    woke = 10+pause
+    waiting = [(10+.1*n, n, 10+.1*n) for n in range(1, int(pause*10)+1)]
+    session, end = _run_worker(tmp_path, monkeypatch, waiting, (woke+.5*n for n in range(40)))
+    assert not waiting  # Every message was read.
+    assert end == woke+6.5  # Then the parent really went silent.
+
+
+def test_a_parent_that_died_during_a_pause_is_still_noticed(tmp_path, monkeypatch):
+    session, end = _run_worker(tmp_path, monkeypatch, [], (20+.5*n for n in range(40)))
+    assert end == 25.5
 
 
 def test_process_gauges_must_come_from_the_expected_launcher():

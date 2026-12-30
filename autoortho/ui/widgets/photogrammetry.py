@@ -1,6 +1,7 @@
 """3D scenery options, installation and live diagnostics in Settings."""
 from dataclasses import asdict
 from pathlib import Path
+import shutil
 import sys
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -108,7 +109,7 @@ class PhotoSettings(QWidget):
         self.storage = spin("storage_gb", "GiB", 1)
         self.storage.setSpecialValueText("Automatic")
         self.storage.setToolTip("Buildings for this session, on X-Plane's drive. Automatic takes a fifth of its free "
-                                "space, from 8 to 32 GiB. More room allows more detail, and places you return to appear at once.")
+                                "space, from 8 to 28 GiB. More room allows more detail, and places you return to appear at once.")
         self.speed = spin("max_mbps", "Mbit/s", 1)
         self.speed.setSpecialValueText("Automatic (no limit)")
         self.speed.setToolTip("Automatic uses the whole connection. 3D scenery slows down in steps when satellite "
@@ -307,7 +308,7 @@ class PhotoSettings(QWidget):
 
     def refresh_path(self):
         self._check_plugin()
-        self._status()
+        self._describe()  # Also refreshes the live status.
 
     def hideEvent(self, event):
         self.timer.stop()
@@ -525,16 +526,27 @@ class PhotoSettings(QWidget):
         limits = (f"The graphics ceiling is {values.graphics_budget_mb:,} MiB."
                   if values.graphics_budget_mb else
                   "Automatic aims to keep 512 to 1,024 MiB of graphics memory free.")
+        room = self._automatic_storage(values)
         self.description.setText(
             f"Up to {values.far_m/1000:g} km out. {detail} "
             f"The starting target of {values.max_cells} areas can grow with available graphics memory. "
-            f"{limits} If X-Plane slows down, the most distant detail goes first."
+            f"{limits} {room}If X-Plane slows down, the most distant detail goes first."
         )
         self.show_models.setEnabled(self.enabled.isChecked())
         visible = self.enabled.isChecked() and self.show_models.isChecked()
         self.keep_original_buildings.setEnabled(visible)
         self.hide_roads.setEnabled(visible)
         self._status()
+
+    def _automatic_storage(self, values):
+        """What Automatic means on this drive, or nothing where it cannot be read."""
+        if values.storage_gb:
+            return ""
+        try:
+            free = shutil.disk_usage(self._path()).free
+        except (OSError, TypeError, ValueError):
+            return ""
+        return f"Automatic session storage is {values.storage(free)/(1 << 30):.0f} GiB with the space free now. "
 
     def _edited(self, *_):
         if self._loading:
