@@ -2735,8 +2735,8 @@ def test_lru_eviction_skips_kept_tiles(cache_dir, monkeypatch):
     map) are never evicted to make room."""
     from autoortho.aopipeline import dynamic_dds_cache as ddc
     cache = ddc.DynamicDDSCache(cache_dir=cache_dir, max_size_mb=10, enabled=True)
-    kept = os.path.join(cache_dir, "dds_cache", "+40-130", "+47-123", "BI", "1_2_z16.dds")
-    other = os.path.join(cache_dir, "dds_cache", "+40-130", "+48-123", "BI", "2_2_z16.dds")
+    kept = os.path.join(cache._dds_root, "+40-130", "+47-123", "BI", "1_2_z16.dds")
+    other = os.path.join(cache._dds_root, "+40-130", "+48-123", "BI", "2_2_z16.dds")
     for path in (kept, other):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as fh:
@@ -2992,7 +2992,7 @@ def test_eviction_takes_small_entries_last(cache_dir):
     left to evict, however old it is."""
     from autoortho.aopipeline import dynamic_dds_cache as ddc
     cache = ddc.DynamicDDSCache(cache_dir=cache_dir, max_size_mb=10, enabled=True)
-    root = os.path.join(cache_dir, "dds_cache", "+40-130", "+47-123", "BI")
+    root = os.path.join(cache._dds_root, "+40-130", "+47-123", "BI")
     os.makedirs(root)
     sizes = {"old_small": 1000, "big": 2 * MB, "new_small": 1000, "newest_big": 3 * MB}
     with cache._lock:

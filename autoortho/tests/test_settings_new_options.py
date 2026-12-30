@@ -7,6 +7,7 @@ processes started as needed (Advanced, Engine, Network and Memory).
 
 import os
 import sys
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -120,6 +121,8 @@ def test_apply_rebuilds_inactive_layer_when_only_roads_change(config_ui, tmp_pat
     monkeypatch.setattr(install, "status", lambda path: "ready")
     monkeypatch.setattr(main_window, "validate_configuration", lambda *a, **kw: [])
     monkeypatch.setattr(ui, "_prepare_runtime_directories", lambda: [])
+    # A source checkout has no coverage map. AutoOrtho downloads it on first use.
+    monkeypatch.setattr(exclusion_layer, "coverage", lambda: [SimpleNamespace(_data=b"map")])
     monkeypatch.setattr(exclusion_layer, "rectangles", lambda *_: ({(0, 0): [(0, 0, .1, .1)]}, 1))
     photo.refresh_path()
     photo.enabled.setChecked(True)
