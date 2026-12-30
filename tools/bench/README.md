@@ -12,6 +12,7 @@ judges its items by. Every figure there should come from these, run on an idle P
 | `make_scenario.py` | Makes a synthetic trace along a straight route from a mount's texture list, until a recorded one exists |
 | `fake_xplane.py` | Answers AutoOrtho's dataref (RREF) subscriptions with the trace's positions |
 | `sampler.py` | Per-process CPU seconds (user, kernel), working set, private bytes, threads, read and write bytes |
+| `pressure_replay.py` | [Photogrammetry experiment](../../docs/developer/photogrammetry.md). Replays hypothetical work against worker pressure traces and checks for overlap with slow DDS operations |
 | `chunk_store_gate.py` | Step 3's decision gate: chunk writes and texture reads, one file per chunk against the packed store |
 | `scorecard.py` | The prediction plan's scorecard from a recorded trace: ready share by level and phase, the rings, F7, miss causes; with `--log`, the in-place plan's gates W, R and M |
 | `predict_sim.py` | The prediction plan's simulator: a trace's demand replayed through the prefetcher as it was, as Gate 0 proposed to patch it and as shipped, and a capacity model (Gate 0), and the line, core and zoom matrix |

@@ -259,8 +259,14 @@ class CompactHeader(QFrame):
                 Qt.TransformationMode.SmoothTransformation,
             )
         )
-        self.brand_image_label.show()
+        self.brand_image_label.setVisible(self.width() >= 800)
         self.app_icon_label.hide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Give the status text and Start Streaming room at the minimum window size.
+        if not self.brand_image_label.pixmap().isNull():
+            self.brand_image_label.setVisible(event.size().width() >= 800)
 
     def set_runtime_state(
         self,

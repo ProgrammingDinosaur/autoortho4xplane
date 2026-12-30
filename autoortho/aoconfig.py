@@ -343,7 +343,7 @@ dds_cache_maintenance_workers = 2
 # When total cache exceeds file_cache_size, oldest data is evicted
 # Categories: DDS cache (compiled textures), JPEGs (source images)
 disk_budget_enabled = True
-# Literal percentage of file_cache_size allocated to persistent DDS cache
+# Literal percentage of the imagery share allocated to persistent DDS cache
 # (10-90). JPEG source files receive the remainder.
 dds_budget_pct = 80
 # Maximum threads for native pipeline operations (per concurrent build)
@@ -705,8 +705,8 @@ hardware_baseline = True
 mode = auto
 # Keep a record of each flight's signals for replaying the governor offline.
 record_samples = True
-# Let auto-tuning cap photo textures at 4096 px when the textures X-Plane
-# holds near the graphics memory limit. A capped texture (8192 px at ZL17 on
+# Let auto-tuning cap photo textures at 4096 px when the graphics card is
+# nearly full and 3D scenery has already given way, or at your own limit. A capped texture (8192 px at ZL17 on
 # ZL16 scenery, ZL19 near airports) takes a quarter of the graphics memory and
 # shows the detail of one zoom level lower. Your zoom target is not changed.
 allow_texture_cap = False
@@ -732,6 +732,42 @@ cpu_cores = auto
 # Protect X-Plane's frame rate: when X-Plane's frames get slower while
 # streaming, auto-tuning (Auto mode) eases off background work first.
 protect_sim_fps = True
+
+[photogrammetry]
+# Stream Google Earth 3D scenery with the X-Plane 12 plugin.
+enabled = False
+# Hide models and stop new work without changing satellite scenery.
+show_models = True
+# Hide original buildings and trees in mapped 3D areas. On first use they
+# may overlap. Once the coverage map downloads, close X-Plane and restart
+# AutoOrtho. Start streaming before reopening X-Plane.
+auto_buildings = True
+# Hide X-Plane roads, street lamps and moving traffic together in mapped 3D areas.
+# Start streaming before opening X-Plane for this change to take effect.
+hide_roads = False
+# Low, Medium, High or Custom. Automatic reductions protect satellite imagery.
+quality = medium
+# Custom high-detail radius in metres.
+near_m = 3000
+# Custom outer radius in metres.
+far_m = 12000
+# Custom maximum geometry level. Choose 16, 18, 19, 20, 21 or 22.
+max_level = 20
+# Starting target for visible cells. It can grow with available graphics memory.
+max_cells = 400
+# Custom ceiling on estimated 3D model and texture memory in MiB. Zero is
+# automatic. Aim to keep 1/16 of the card free (512 to 1,024 MiB). Grow only
+# with twice that much to spare. A lower custom ceiling always applies.
+graphics_budget_mb = 0
+# Session files in X-Plane Output in GiB, separate from the imagery cache. Zero
+# takes a fifth of the free space on that drive, from 8 to 28.
+storage_gb = 0
+# Keep 3D scenery between flights within the total disk cache, in GiB.
+# Zero disables saving and reuse. Leave at least 1 GiB for imagery.
+cache_gb = 0
+# Mesh ceiling in Mbit/s. Zero is no limit. 3D scenery then slows down only
+# while satellite images arrive late or the processor is almost full.
+max_mbps = 0
 
 [time_exclusion]
 # Enable sun-position-based AutoOrtho exclusion.

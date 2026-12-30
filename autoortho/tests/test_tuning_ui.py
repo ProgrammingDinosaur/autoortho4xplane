@@ -114,6 +114,18 @@ def test_mount_lifecycle_runs_and_summarises(tmp_path, monkeypatch):
     assert learned["autoortho.provider_origin_max_concurrency"] == 160
 
 
+def test_mesh_flight_never_overwrites_normal_governor_profile(tmp_path):
+    import autoortho as ao_module
+
+    mount = ao_module.AOMount.__new__(ao_module.AOMount)
+    mount.cfg = AOConfig(str(tmp_path / ".autoortho"))
+    before = mount._governor_profile_key(gv, connection_test)
+    mount._photo_supervisor = object()
+    mixed = mount._governor_profile_key(gv, connection_test)
+    mount._photo_supervisor = None
+    assert before != mixed and before == mount._governor_profile_key(gv, connection_test)
+
+
 def test_advise_flight_starts_from_accepted_suggestions(tmp_path):
     import autoortho as ao_module
 

@@ -80,6 +80,11 @@ from collections import OrderedDict, deque
 from functools import lru_cache
 from typing import Callable, Iterable, Iterator, Optional
 
+if __package__:
+    from . import cache_files
+else:
+    import cache_files
+
 log = logging.getLogger(__name__)
 
 STATUS_DATA = 1
@@ -384,16 +389,7 @@ def chunk_file_name(col: int, row: int, zoom: int, maptype: str) -> str:
 
 def parse_chunk_name(name: str) -> Optional[tuple[int, int, int, str]]:
     """``"{col}_{row}_{zoom}_{maptype}.jpg"`` -> ``(col, row, zoom, maptype)``."""
-    base = os.path.basename(str(name))
-    if not base.endswith(".jpg") or base.startswith("."):
-        return None
-    parts = base[:-4].split("_")
-    if len(parts) != 4:
-        return None
-    col, row, zoom, maptype = parts
-    if not (col.isdigit() and row.isdigit() and zoom.isdigit()) or not maptype:
-        return None
-    return int(col), int(row), int(zoom), maptype
+    return cache_files.legacy_key(os.path.basename(name))
 
 
 def is_jpeg(data) -> bool:
@@ -451,7 +447,13 @@ class _Band:
         self._wal_stale_fds: list = []
 
     def _connect(self) -> sqlite3.Connection:
-        os.makedirs(self.store.directory, exist_ok=True)
+        if (not cache_files.directory(self.store.cache_dir)
+                or not cache_files.directory(self.store.directory)):
+            raise sqlite3.OperationalError("Unsafe chunk store directory")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = self.path + suffix
+            if os.path.lexists(path) and not cache_files.database(path):
+                raise sqlite3.OperationalError("Unsafe chunk store file")
         conn = sqlite3.connect(
             self.path,
             timeout=_BUSY_TIMEOUT_MS / 1000.0,
@@ -603,7 +605,9 @@ class _Band:
         moved = True
         for suffix in ("", "-wal", "-shm"):
             source = self.path + suffix
-            if not os.path.exists(source):
+            if (not cache_files.directory(self.store.cache_dir)
+                    or not cache_files.directory(self.store.directory)
+                    or not cache_files.database(source)):
                 continue
             try:
                 if suffix:
@@ -750,7 +754,8 @@ class ChunkStore:
         max_pending_bytes: int = 256 * 1024 * 1024,
         clock: Callable[[], float] = time.time,
     ):
-        self.cache_dir = str(cache_dir)
+        self._configured_dir = _normalize(cache_dir)
+        self.cache_dir = cache_files.resolve_root(cache_dir)
         self.directory = os.path.join(self.cache_dir, STORE_DIRNAME)
         self.batch_rows = max(1, int(batch_rows))
         self.batch_seconds = max(0.001, float(batch_seconds))
@@ -812,7 +817,11 @@ class ChunkStore:
         # Held by a commit from its check of the pending map to its end, and
         # by a delete: a write deleted meanwhile cannot land after the delete.
         self._commit_lock = threading.RLock()
+        if os.path.lexists(self.cache_dir) and not cache_files.directory(self.cache_dir):
+            raise OSError("Unsafe cache directory")
         os.makedirs(self.directory, exist_ok=True)
+        if not cache_files.directory(self.directory):
+            raise OSError("Unsafe chunk store directory")
 
     # ----------------------------------------------------------- plumbing
 
@@ -827,17 +836,23 @@ class ChunkStore:
                 self._bands[name] = band
             return band
 
-    def _existing_bands(self) -> list[_Band]:
+    def _band_files(self):
+        if not cache_files.directory(self.cache_dir) or not cache_files.directory(self.directory):
+            return
         try:
-            names = [
-                entry.name[: -len(".sqlite")]
-                for entry in os.scandir(self.directory)
-                if entry.name.endswith(".sqlite") and entry.is_file()
-            ]
+            with os.scandir(self.directory) as entries:
+                for entry in entries:
+                    if cache_files.packed_name(entry.name):
+                        info = cache_files.database(entry.path)
+                        if info is not None:
+                            yield entry.name, info
         except OSError:
-            names = []
-        for name in names:
-            self._band(name)
+            return
+
+    def _existing_bands(self) -> list[_Band]:
+        for name, _ in self._band_files():
+            if name.endswith(".sqlite"):
+                self._band(name[:-len(".sqlite")])
         with self._bands_lock:
             return list(self._bands.values())
 
@@ -1863,17 +1878,8 @@ class ChunkStore:
 
     def size_bytes(self) -> int:
         """Bytes the store's files take on disk."""
-        total = 0
-        try:
-            for entry in os.scandir(self.directory):
-                if entry.name.endswith((".sqlite", ".sqlite-wal")) and entry.is_file():
-                    try:
-                        total += entry.stat().st_size
-                    except OSError:
-                        pass
-        except OSError:
-            return 0
-        return total
+        return sum(info.st_size for name, info in self._band_files()
+                   if name.endswith((".sqlite", ".sqlite-wal")))
 
     def _meta_total(self, key: str) -> int:
         total = 0
@@ -2033,34 +2039,46 @@ class ChunkStore:
         now = time.monotonic()
         if checked and now - checked < max_age:
             return pending
-        pending = os.path.exists(self.legacy_marker_path)
+        pending = cache_files.regular(self.legacy_marker_path) is not None
         self._legacy_state = (now, pending)
         return pending
 
     def set_legacy_pending(self, pending: bool) -> None:
         path = self.legacy_marker_path
         try:
-            if pending:
-                with open(path, "a", encoding="utf-8"):
+            if not cache_files.directory(self.cache_dir) or not cache_files.directory(self.directory):
+                return
+            if pending and not os.path.lexists(path):
+                with open(path, "x", encoding="utf-8"):
                     pass
-            elif os.path.exists(path):
+            elif not pending and cache_files.regular(path):
                 os.remove(path)
         except OSError as exc:
             log.debug("Could not update %s: %s", path, exc)
         self._legacy_state = (time.monotonic(), bool(pending))
 
+    def legacy_path(self, path):
+        folder, name = os.path.split(path)
+        if _normalize(folder) == self._configured_dir:
+            return os.path.join(self.cache_dir, name)
+        # legacy_stat will reject anything outside the resolved root.
+        return path
+
     def import_legacy(
-        self, path: str, data: bytes, *, keep: bool = False
+        self, path: str, data: bytes, *, keep: bool = False, source=None
     ) -> bool:
-        """Move an old-layout file into the store; the file goes once committed."""
-        parsed = parse_chunk_name(path)
-        if parsed is None or not is_jpeg(data):
+        """Move an old-layout file into the store. Remove only the file read."""
+        path = self.legacy_path(path)
+        info = cache_files.legacy_stat(self.cache_dir, path)
+        if info is None or not is_jpeg(data):
             return False
-        col, row, zoom, maptype = parsed
+        if source is not None and not cache_files.same_file(source, info):
+            return False
+        col, row, zoom, maptype = cache_files.legacy_key(os.path.basename(path))
 
         def remove_file():
             try:
-                os.remove(path)
+                cache_files.remove_legacy(self.cache_dir, path, info)
             except OSError:
                 pass
 
@@ -2176,7 +2194,8 @@ def open_store(cache_dir: str, **kwargs) -> ChunkStore:
             store = ChunkStore(cache_dir, **options)
             if _write_policy:
                 store.set_write_policy(**_write_policy)
-            if not store.legacy_pending(max_age=0.0) and folder_has_legacy_chunks(cache_dir):
+            if (not store.legacy_pending(max_age=0.0)
+                    and next(cache_files.legacy_files(store.cache_dir), None) is not None):
                 store.set_legacy_pending(True)
             _stores[key] = store
         return store
@@ -2209,14 +2228,7 @@ def flush_all(timeout: float = 30.0) -> None:
 
 def folder_has_legacy_chunks(cache_dir: str) -> bool:
     """True when ``cache_dir`` holds at least one old-layout chunk file."""
-    try:
-        with os.scandir(cache_dir) as entries:
-            for entry in entries:
-                if parse_chunk_name(entry.name) is not None:
-                    return True
-    except OSError:
-        return False
-    return False
+    return next(cache_files.legacy_files(cache_files.resolve_root(cache_dir)), None) is not None
 
 
 # -------------------------------------------------------------- the path API
@@ -2248,20 +2260,41 @@ def _keep_legacy(path: str) -> bool:
         return False
 
 
+def _legacy_location(store, path, roots=None):
+    if store is not None:
+        return store.cache_dir, store.legacy_path(path)
+    folder, name = os.path.split(path)
+    if roots is None:
+        root = cache_files.resolve_root(folder)
+    else:
+        if folder not in roots:
+            roots[folder] = cache_files.resolve_root(folder)
+        root = roots[folder]
+    return root, os.path.join(root, name)
+
+
+def _read_legacy(store, path):
+    root, path = _legacy_location(store, path)
+    info = cache_files.legacy_stat(root, path)
+    if info is None:
+        return None
+    data = _read_file(path)
+    if data and store is not None:
+        store.import_legacy(path, data, keep=_keep_legacy(path), source=info)
+    return data
+
+
 def read_chunk_path(path: str) -> Optional[bytes]:
     """A chunk's bytes, by its old file path."""
     store, parsed = _store_and_key(path)
     if store is None:
-        return _read_file(path)
+        return _read_legacy(None, path)
     col, row, zoom, maptype = parsed
     data = store.get(col, row, zoom, maptype)
     if data:
         return data
     if store.legacy_pending():
-        data = _read_file(path)
-        if data:
-            store.import_legacy(path, data, keep=_keep_legacy(path))
-            return data
+        return _read_legacy(store, path)
     return None
 
 
@@ -2293,7 +2326,7 @@ def read_chunk_paths(
         store, _parsed = _store_and_key(path)
         if store is not None:
             stores[id(store)] = store
-    legacy_misses: list[str] = []
+    legacy_misses = {}
     for (store_id, maptype, zoom), items in groups.items():
         store = stores[store_id]
         seen: set = set()
@@ -2309,19 +2342,29 @@ def read_chunk_paths(
                 if no_imagery_out is not None:
                     no_imagery_out.add(path)
             elif legacy:
-                legacy_misses.append(path)
+                source = store.legacy_path(path)
+                info = cache_files.legacy_stat(store.cache_dir, source)
+                if info is not None:
+                    legacy_misses[source] = (path, store, info)
     reader = legacy_reader or (
         lambda items: {p: d for p in items if (d := _read_file(p)) is not None}
     )
     if plain:
-        result.update(reader(plain))
+        roots = {}
+        for path in plain:
+            root, source = _legacy_location(None, path, roots)
+            info = cache_files.legacy_stat(root, source)
+            if info is not None:
+                legacy_misses[source] = (path, None, info)
     if legacy_misses:
-        recovered = reader(legacy_misses)
+        recovered = reader(list(legacy_misses))
         for path, data in recovered.items():
-            store, _parsed = _store_and_key(path)
+            if path not in legacy_misses:
+                continue
+            requested, store, info = legacy_misses[path]
             if store is not None:
-                store.import_legacy(path, data, keep=_keep_legacy(path))
-            result[path] = data
+                store.import_legacy(path, data, keep=_keep_legacy(path), source=info)
+            result[requested] = data
     return result
 
 
@@ -2333,7 +2376,7 @@ def lookup_chunk_path(path: str) -> tuple[Optional[bytes], bool]:
     """
     store, parsed = _store_and_key(path)
     if store is None:
-        return _read_file(path), False
+        return _read_legacy(None, path), False
     col, row, zoom, maptype = parsed
     seen: set = set()
     data = store.get_many(
@@ -2344,33 +2387,31 @@ def lookup_chunk_path(path: str) -> tuple[Optional[bytes], bool]:
     if seen:
         return None, True
     if store.legacy_pending():
-        data = _read_file(path)
-        if data:
-            store.import_legacy(path, data, keep=_keep_legacy(path))
-            return data, False
+        return _read_legacy(store, path), False
     return None, False
 
 
 def chunk_path_exists(path: str) -> bool:
     store, parsed = _store_and_key(path)
     if store is None:
-        return os.path.isfile(path)
+        return cache_files.legacy_stat(*_legacy_location(None, path)) is not None
     col, row, zoom, maptype = parsed
     if store.contains_many(maptype, zoom, [(col, row)]):
         return True
-    return store.legacy_pending() and os.path.isfile(path)
+    return store.legacy_pending() and cache_files.legacy_stat(*_legacy_location(store, path)) is not None
 
 
 def chunk_paths_present(paths: Iterable[str]) -> set:
     """The paths among ``paths`` whose chunk is stored (or still a file)."""
     paths = list(paths)
     present = set()
+    roots = {}
     groups: dict[tuple, list[tuple[str, int, int]]] = {}
     stores = {}
     for path in paths:
         store, parsed = _store_and_key(path)
         if store is None:
-            if os.path.isfile(path):
+            if cache_files.legacy_stat(*_legacy_location(None, path, roots)):
                 present.add(path)
             continue
         col, row, zoom, maptype = parsed
@@ -2381,7 +2422,7 @@ def chunk_paths_present(paths: Iterable[str]) -> set:
         found = store.contains_many(maptype, zoom, [(c, r) for _p, c, r in items])
         legacy = store.legacy_pending()
         for path, col, row in items:
-            if (col, row) in found or (legacy and os.path.isfile(path)):
+            if (col, row) in found or (legacy and cache_files.legacy_stat(*_legacy_location(store, path))):
                 present.add(path)
     return present
 
@@ -2417,8 +2458,12 @@ def remove_chunk_path(path: str) -> None:
     if store is not None:
         col, row, zoom, maptype = parsed
         store.delete(col, row, zoom, maptype)
+    root, path = _legacy_location(store, path)
+    info = cache_files.legacy_stat(root, path)
+    if info is None:
+        return
     try:
-        os.remove(path)
+        cache_files.remove_legacy(root, path, info)
     except OSError:
         pass
 
@@ -2473,11 +2518,6 @@ def present_chunk_names(cache_dir: str) -> set:
                 names.add(chunk_file_name(col, row, zoom, maptype))
         if not store.legacy_pending():
             return names
-    try:
-        with os.scandir(cache_dir) as entries:
-            for entry in entries:
-                if parse_chunk_name(entry.name) is not None:
-                    names.add(entry.name)
-    except OSError:
-        pass
+    root = store.cache_dir if store is not None else cache_files.resolve_root(cache_dir)
+    names.update(entry.name for entry, _ in cache_files.legacy_files(root))
     return names

@@ -99,7 +99,7 @@ def format_dsf_band(lat_band: int, lon_band: int) -> str:
     return f"{lat_band:+03d}{lon_band:+04d}"
 
 
-def get_dds_cache_dir(cache_dir: str, row: int, col: int, zoom: int, maptype: str) -> str:
+def get_dds_cache_dir(cache_dir: str, row: int, col: int, zoom: int, maptype: str, *, dds_root=None) -> str:
     """
     Get the directory path for a cached DDS file based on DSF coordinates.
     
@@ -122,11 +122,11 @@ def get_dds_cache_dir(cache_dir: str, row: int, col: int, zoom: int, maptype: st
     band_name = format_dsf_band(lat_band, lon_band)
     tile_name = format_dsf_name(lat_1deg, lon_1deg)
     
-    return os.path.join(cache_dir, "dds_cache", band_name, tile_name, maptype)
+    return os.path.join(dds_root or os.path.join(cache_dir, "dds_cache"), band_name, tile_name, maptype)
 
 
 def get_dds_cache_path(cache_dir: str, row: int, col: int,
-                       maptype: str, zoom: int, max_zoom: int) -> str:
+                       maptype: str, zoom: int, max_zoom: int, *, dds_root=None) -> str:
     """
     Get the full path for a cached DDS file.
     
@@ -147,7 +147,7 @@ def get_dds_cache_path(cache_dir: str, row: int, col: int,
     Returns:
         Full path to the DDS cache file (without extension - caller appends .dds or .ddm)
     """
-    dds_dir = get_dds_cache_dir(cache_dir, row, col, zoom, maptype)
+    dds_dir = get_dds_cache_dir(cache_dir, row, col, zoom, maptype, dds_root=dds_root)
     return os.path.join(dds_dir, f"{row}_{col}_z{max_zoom}")
 
 

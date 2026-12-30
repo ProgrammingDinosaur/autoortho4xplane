@@ -165,3 +165,83 @@ def test_deleting_a_tile_of_another_set_takes_its_terrain(tmp_path):
     ci.delete_cells(str(root.parent), "", [a], mesh=True, imagery=False)
     assert not (root / "terrain" / ter_inside(a)).exists()
     assert ts.read_tile_sources(str(root)) == {}
+
+
+@pytest.mark.parametrize("folder", ["nav", "degree", "textures", "terrain"])
+@pytest.mark.parametrize("switch", [False, True])
+def test_mesh_cleanup_refuses_linked_folders(tmp_path, folder, switch):
+    cell = (47, -123)
+    root = make_pkg(tmp_path)
+    dsf = put_dsf(root, cell)
+    terrain = root/"terrain"/ter_inside(cell)
+    mask = root/"textures"/mask_for(terrain.name)
+    terrain.write_bytes(b"terrain")
+    mask.write_bytes(b"mask")
+    if switch or folder == "terrain":
+        ts.write_tile_sources(str(root), {cell: "xp11"})
+    write_index(str(root), ["textures/"+mask.name])
+    linked = {"nav": dsf.parent.parent, "degree": dsf.parent, "terrain": terrain.parent, "textures": mask.parent}[folder]
+    outside = linked.rename(tmp_path/"outside")
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(linked))
+    else:
+        linked.symlink_to(outside, target_is_directory=True)
+    try:
+        if switch:
+            result = ci.switch_to_current_set(str(root.parent), [cell])
+        else:
+            result = ci.delete_cells(str(root.parent), "", [cell], imagery=False)
+        assert dsf.read_bytes() == b"XPLNEDSF"
+        assert terrain.read_bytes() == b"terrain" and mask.read_bytes() == b"mask"
+        assert result.errors and not result.files and not result.bytes
+        assert not ts.read_pins(str(root))
+        if switch:
+            assert ts.read_tile_sources(str(root)) == {cell: "xp11"}
+    finally:
+        if os.name == "nt":
+            linked.rmdir()
+        else:
+            linked.unlink()
+
+
+@pytest.mark.parametrize("folder", ["scenery", "package"])
+@pytest.mark.parametrize("switch", [False, True])
+def test_mesh_cleanup_works_in_a_package_kept_on_another_drive(tmp_path, folder, switch):
+    """Many people link Custom Scenery, or one package in it, to a larger drive."""
+    cell = (47, -123)
+    root = make_pkg(tmp_path)
+    dsf = put_dsf(root, cell)
+    ts.write_tile_sources(str(root), {cell: "xp11"})
+    linked = root.parent if folder == "scenery" else root
+    linked.rename(tmp_path/"other drive")
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(tmp_path/"other drive"), str(linked))
+    else:
+        linked.symlink_to(tmp_path/"other drive", target_is_directory=True)
+    try:
+        if switch:
+            result = ci.switch_to_current_set(str(root.parent), [cell])
+        else:
+            result = ci.delete_cells(str(root.parent), "", [cell], imagery=False)
+        assert not result.errors and result.files == 1 and not dsf.exists()
+    finally:
+        if os.name == "nt":
+            linked.rmdir()
+        else:
+            linked.unlink()
+
+
+def test_mesh_cleanup_refuses_linked_dsf(tmp_path):
+    cell = (47, -123)
+    root = make_pkg(tmp_path)
+    dsf = put_dsf(root, cell)
+    outside = dsf.rename(tmp_path/"outside")
+    if os.name == "nt":
+        dsf.hardlink_to(outside)
+    else:
+        dsf.symlink_to(outside)
+    result = ci.delete_cells(str(root.parent), "", [cell], imagery=False)
+    assert result.errors and not result.files and not result.bytes
+    assert dsf.samefile(outside)

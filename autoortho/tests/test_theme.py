@@ -76,6 +76,9 @@ def test_stylesheet_contains_required_selectors_and_states():
 
     assert "font-family" not in sheet.lower()
     assert "checkmark.svg" in sheet
+    for arrow in ("chevron-down.svg", "chevron-up.svg"):
+        assert arrow in sheet
+        assert os.path.isfile(os.path.join(os.path.dirname(__file__), "..", "imgs", arrow))
     assert sheet.rfind('QPushButton[role="primary"]:focus') > sheet.find(
         'QPushButton[role="primary"]'
     )

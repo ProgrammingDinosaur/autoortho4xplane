@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>AutoOrtho coverage</title>
+    <link rel="stylesheet" href="panel.css">
+    <script defer src="geometry.js"></script>
+    <script defer src="capture.js"></script>
+    <script defer src="panel.js"></script>
+</head>
+<body>
+<main>
+    <header>
+        <h1><img src="map.svg" width="22" height="22" alt=""> 3D map coverage</h1>
+        <span id="mode">Idle</span>
+    </header>
+    <p>Open <b>Network</b> once, return here, select <b>Start</b> and reload the
+       <a href="https://maps-docs-team.web.app/samples/3d-coverage-map/dist/" target="_blank"
+          rel="noopener noreferrer">coverage viewer</a> in the inspected tab.
+       Keep this panel open while you explore the map.</p>
+    <div class="row">
+        <button id="toggle" type="button">Start</button>
+        <button id="save" type="button" disabled>Save map</button>
+        <button id="reset" type="button" disabled>Clear</button>
+    </div>
+    <p id="status" role="status"></p>
+    <dl>
+        <div><dt>Tiles read</dt><dd id="tiles">0</dd></div>
+        <div><dt>With polygons</dt><dd id="filled">0</dd></div>
+        <div><dt>Unavailable</dt><dd id="missing">0</dd></div>
+        <div><dt>Pending</dt><dd id="pending">0</dd></div>
+    </dl>
+    <footer>Only the map you view contributes to this file. Unseen areas remain unknown.
+       Save writes geometry and capture timing to your PC. No request URLs,
+       cookies or headers are saved.</footer>
+</main>
+</body>
+</html>

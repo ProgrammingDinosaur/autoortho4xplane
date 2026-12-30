@@ -7,6 +7,7 @@ processes started as needed (Advanced, Engine, Network and Memory).
 
 import os
 import sys
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -69,6 +70,72 @@ def test_search_finds_them_by_their_text(qt_app, config_ui):
                  for i in range(page.category_list.count())]
         assert category in names, (query, names)
     page.search_edit.clear()
+
+
+def test_road_and_lamp_choice_is_searchable_and_needs_a_restart(qt_app, config_ui, tmp_path):
+    from aoconfig import AOConfig
+
+    ui = config_ui
+    page = ui.categorized_settings_page
+    photo = ui.photo_settings
+    check = photo.hide_roads
+    assert not check.isChecked() and not check.isEnabled()
+    assert "photogrammetry.hide_roads" in ui.WIDGET_BOUND_SETTINGS
+    for term in ("roads", "street lamps", "traffic"):
+        assert term in check.text().lower()
+        page.search_edit.setText(term)
+        assert "Advanced" in page.visible_category_names()
+    page.search_edit.clear()
+    assert _category(ui, "Advanced").page.isAncestorOf(check)
+    photo.enabled.setChecked(True)
+    assert check.isEnabled()
+    ui.settings_session.mark_applied(ui._snapshot_settings())
+    check.setChecked(True)
+    qt_app.processEvents()
+    assert ui.settings_session.restart_required
+    ui.on_revert()
+    assert not check.isChecked()
+    check.setChecked(True)
+    ui.save_config(persist=True, refresh_scenery=False)
+    saved = AOConfig(str(tmp_path / ".autoortho")).photogrammetry
+    assert saved.hide_roads is True and saved.auto_buildings is True
+    page.restore_defaults_requested.emit("Advanced")
+    assert not check.isChecked()
+    photo.restore(saved)
+    assert check.isChecked()
+
+
+def test_apply_rebuilds_inactive_layer_when_only_roads_change(config_ui, tmp_path, monkeypatch):
+    from photogrammetry import building_pack, exclusion_layer, install
+    from ui import main_window
+
+    ui = config_ui
+    photo = ui.photo_settings
+    root = tmp_path / "X-Plane"
+    (root / "Custom Scenery").mkdir()
+    (root / "Output").mkdir()
+    ini = root / "Custom Scenery" / "scenery_packs.ini"
+    ini.write_bytes(b"I\n1000 Version\nSCENERY\nSCENERY_PACK *GLOBAL_AIRPORTS*\n")
+    monkeypatch.setattr(install, "xplane_root", lambda path: root)
+    monkeypatch.setattr(install, "_running", lambda: False)
+    monkeypatch.setattr(install, "status", lambda path: "ready")
+    monkeypatch.setattr(main_window, "validate_configuration", lambda *a, **kw: [])
+    monkeypatch.setattr(ui, "_prepare_runtime_directories", lambda: [])
+    # A source checkout has no coverage map. AutoOrtho downloads it on first use.
+    monkeypatch.setattr(exclusion_layer, "coverage", lambda: [SimpleNamespace(_data=b"map")])
+    monkeypatch.setattr(exclusion_layer, "rectangles", lambda *_: ({(0, 0): [(0, 0, .1, .1)]}, 1))
+    photo.refresh_path()
+    photo.enabled.setChecked(True)
+    assert ui.on_save()
+    folder = root / "Custom Scenery" / building_pack.NAME
+    tile, = (folder / exclusion_layer.OFF).glob("*/*.dsf")
+    before = tile.read_bytes()
+    assert b"sim/exclude_net" not in before
+    photo.hide_roads.setChecked(True)
+    assert tile.read_bytes() == before and ui.on_save()
+    assert b"sim/exclude_net" in tile.read_bytes() and not (folder / exclusion_layer.NAV).exists()
+    photo.hide_roads.setChecked(False)
+    assert ui.on_save() and tile.read_bytes() == before
 
 
 def test_native_opens_need_native_reads(qt_app, config_ui):

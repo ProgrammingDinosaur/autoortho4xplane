@@ -2735,15 +2735,15 @@ def test_lru_eviction_skips_kept_tiles(cache_dir, monkeypatch):
     map) are never evicted to make room."""
     from autoortho.aopipeline import dynamic_dds_cache as ddc
     cache = ddc.DynamicDDSCache(cache_dir=cache_dir, max_size_mb=10, enabled=True)
-    kept = os.path.join(cache_dir, "dds_cache", "+40-130", "+47-123", "BI", "a.dds")
-    other = os.path.join(cache_dir, "dds_cache", "+40-130", "+48-123", "BI", "b.dds")
+    kept = os.path.join(cache._dds_root, "+40-130", "+47-123", "BI", "1_2_z16.dds")
+    other = os.path.join(cache._dds_root, "+40-130", "+48-123", "BI", "2_2_z16.dds")
     for path in (kept, other):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as fh:
             fh.write(b"DDS " + b"\0" * 1000)
     with cache._lock:
-        cache._entries["kept"] = (kept, kept + ".ddm", 1004, 0)
-        cache._entries["other"] = (other, other + ".ddm", 1004, 0)
+        cache._entries["kept"] = (kept, kept[:-4] + ".ddm", 1004, 0)
+        cache._entries["other"] = (other, other[:-4] + ".ddm", 1004, 0)
         cache._current_size += 2008
     monkeypatch.setattr(ddc, "protect_dds", lambda path: "+47-123" in path)
     freed = cache.evict_lru(5000)
@@ -2992,12 +2992,12 @@ def test_eviction_takes_small_entries_last(cache_dir):
     left to evict, however old it is."""
     from autoortho.aopipeline import dynamic_dds_cache as ddc
     cache = ddc.DynamicDDSCache(cache_dir=cache_dir, max_size_mb=10, enabled=True)
-    root = os.path.join(cache_dir, "dds_cache", "+40-130", "+47-123", "BI")
+    root = os.path.join(cache._dds_root, "+40-130", "+47-123", "BI")
     os.makedirs(root)
     sizes = {"old_small": 1000, "big": 2 * MB, "new_small": 1000, "newest_big": 3 * MB}
     with cache._lock:
         for age, (name, size) in enumerate(sizes.items()):
-            path = os.path.join(root, name + ".dds")
+            path = os.path.join(root, f"{age}_2_z16.dds")
             with open(path, "wb") as fh:
                 fh.write(b"DDS ")
             cache._entries[name] = (path, path[:-4] + ".ddm", size, age)
@@ -3005,7 +3005,7 @@ def test_eviction_takes_small_entries_last(cache_dir):
     try:
         assert cache.evict_lru(1) == 2 * MB
         assert list(cache._entries) == ["old_small", "new_small", "newest_big"]
-        assert not os.path.exists(os.path.join(root, "big.dds"))
+        assert not os.path.exists(os.path.join(root, "1_2_z16.dds"))
 
         # More than the large entries hold: they go first, then the oldest
         # small one.
@@ -3458,3 +3458,33 @@ def test_metadata_is_written_when_a_reader_closes_it(dds_cache, mock_tile, monke
     assert len(attempts) == 3
     meta, _raw = _entry(dds_cache, mock_tile)
     assert 0 in meta["populated_mipmaps"]
+
+
+def test_dds_scan_only_evicts_orphans_in_the_texture_layout(tmp_path):
+    from autoortho.aopipeline.dynamic_dds_cache import DynamicDDSCache
+
+    def _write(path, size, mtime):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(b"x" * size)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    from autoortho.aopipeline.disk_budget_manager import DiskBudgetManager
+    root = tmp_path / "dds_cache"
+    folder = root / "+20+040/+24+049/BI"
+    foreign = [root / "essay.dds", root / "Camera/1_2_z16.dds",
+               folder / "private.ddm", folder / "private.dds",
+               folder / "private.ddm.rows", folder.parent / "unknown/1_2_z16.dds"]
+    for path in foreign:
+        _write(str(path), 20, mtime=1000)
+    orphan = _write(str(folder / "1_2_z16.dds"), 10, mtime=1000)
+    cache = DynamicDDSCache(cache_dir=str(tmp_path), max_size_mb=10, enabled=True)
+    try:
+        before = DiskBudgetManager(str(tmp_path), 10).scan_disk_usage()
+        assert cache.scan_existing() == 0
+        assert not os.path.exists(orphan)
+        assert all(path.is_file() for path in foreign)
+        assert before.dds_bytes == 10
+    finally:
+        cache.close()

@@ -134,11 +134,12 @@ class TuningPage(QWidget):
         )
         self.texture_cap_check.setObjectName("allow_texture_cap")
         self.texture_cap_check.setToolTip(
-            "In Auto mode, when the photo textures X-Plane holds near the\n"
-            "graphics memory limit, textures above 4096 px (ZL17 on ZL16\n"
-            "scenery, ZL19 near airports) are built at 4096 px: a quarter of\n"
-            "the memory, with the detail of one zoom level lower. Your zoom\n"
-            "target is not changed. Applies to textures opened afterwards."
+            "In Auto mode, when the graphics card is nearly full and 3D\n"
+            "scenery has given back what it can, textures above 4096 px\n"
+            "(ZL17 on ZL16 scenery, ZL19 near airports) are built at 4096 px:\n"
+            "a quarter of the memory, with the detail of one zoom level\n"
+            "lower. It ends when the card has room again. Your zoom target\n"
+            "is not changed. Applies to textures opened afterwards."
         )
         layout.addWidget(self.texture_cap_check)
 
@@ -213,7 +214,14 @@ class TuningPage(QWidget):
         fps_text = f" · X-Plane {fps:.0f} fps" if fps else ""
         vram = snapshot.get("graphics_memory_bytes") or 0
         budget = snapshot.get("vram_budget_bytes") or 0
-        if vram and budget:
+        card = snapshot.get("card_total_bytes") or 0
+        if snapshot.get("card_shared"):
+            free = (snapshot.get("card_free_bytes") or 0) / 1024 ** 3
+            fps_text += f" · room for {free:.1f} GB more graphics"
+        elif card:
+            used = card - (snapshot.get("card_free_bytes") or 0)
+            fps_text += f" · graphics card {used / 1024 ** 3:.1f} of {card / 1024 ** 3:.1f} GB"
+        elif vram and budget:
             fps_text += f" · textures {vram / 1024 ** 3:.1f} of {budget / 1024 ** 3:.1f} GB"
         elif vram:
             fps_text += f" · textures {vram / 1024 ** 3:.1f} GB"
