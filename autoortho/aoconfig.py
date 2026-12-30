@@ -760,7 +760,7 @@ max_cells = 400
 # with twice that much to spare. A lower custom ceiling always applies.
 graphics_budget_mb = 0
 # Session files in X-Plane Output in GiB, separate from the imagery cache. Zero
-# takes a tenth of the free space on that drive, from 8 to 32.
+# takes a fifth of the free space on that drive, from 8 to 32.
 storage_gb = 0
 # Keep 3D scenery between flights within the total disk cache, in GiB.
 # Zero disables saving and reuse. Leave at least 1 GiB for imagery.

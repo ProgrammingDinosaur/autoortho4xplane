@@ -87,10 +87,12 @@ class Options:
     def storage(self, spare):
         """Bytes for session files, with this many free on the drive.
 
-        Every model on display keeps its files. More room than that saves
+        Every model on display keeps its files, half as large again as on the
+        graphics card. Too little room here ends the detail while the card is
+        still half empty. More room than that saves
         building again what comes back into view.
         """
-        return self.storage_gb << 30 or min(32 << 30, max(8 << 30, spare//10))
+        return self.storage_gb << 30 or min(32 << 30, max(8 << 30, spare//5))
 
     @property
     def graphics_mb(self):

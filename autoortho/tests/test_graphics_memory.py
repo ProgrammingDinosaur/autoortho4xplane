@@ -519,7 +519,7 @@ def test_shared_ram_brake_and_imagery_can_recover_together(gb):
 def test_worker_does_not_cap_grants_at_three_quarters_of_the_disk_or_postpone_releases(monkeypatch):
     from autoortho.photogrammetry import session
 
-    worker = NS(gate=NS(apply=lambda *a: True), denied=False, spare_disk=100 << 30, store=NS(),
+    worker = NS(gate=NS(apply=lambda *a: True), denied=False, spare_disk=50 << 30, store=NS(),
                 goal=0, graphics=0, view=NS(used_mb=0), options=None, stopping=False,
                 demand=NS(no_room=set()))
     now = 100.

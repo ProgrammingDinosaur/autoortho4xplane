@@ -89,6 +89,6 @@ def test_the_counters_of_a_new_plugin_start_again():
 def test_session_storage_follows_the_drive():
     gib = 1 << 30
     assert Options().storage_gb == 0
-    assert [Options().storage(free*gib)//gib for free in (0, 50, 120, 900)] == [8, 8, 12, 32]
+    assert [Options().storage(free*gib)//gib for free in (0, 40, 100, 160, 900)] == [8, 8, 20, 32, 32]
     assert Options(storage_gb=5).storage(900*gib) == 5*gib
     assert Options.read(dict(storage_gb=-3)).storage_gb == 0

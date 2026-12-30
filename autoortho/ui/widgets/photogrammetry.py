@@ -100,8 +100,8 @@ class PhotoSettings(QWidget):
         form.addRow("Quality", self.quality)
         self.storage = spin("storage_gb", "GiB", 1)
         self.storage.setSpecialValueText("Automatic")
-        self.storage.setToolTip("Buildings for this session, on X-Plane's drive. Automatic takes a tenth of its free "
-                                "space, from 8 to 32 GiB. More room means that places you return to appear at once.")
+        self.storage.setToolTip("Buildings for this session, on X-Plane's drive. Automatic takes a fifth of its free "
+                                "space, from 8 to 32 GiB. More room allows more detail, and places you return to appear at once.")
         self.speed = spin("max_mbps", "Mbit/s", 1)
         self.speed.setSpecialValueText("Automatic (no limit)")
         self.speed.setToolTip("Automatic uses the whole connection. 3D scenery slows down in steps when satellite "
