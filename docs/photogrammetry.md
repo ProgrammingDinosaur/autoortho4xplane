@@ -58,8 +58,7 @@ photogrammetry on the next streaming start** and select **Apply**.
    choose **Install plugin** or **Update plugin** as prompted. When the
    plugin is up to date, this group sits below **3D scenery**.
 3. In **3D scenery**, tick **Enable photogrammetry on the next
-   streaming start**. Leave **Show models while flying** on and **Quality**
-   at **Medium**. Read the notes below **Quality**. Leave **Session storage**
+   streaming start**. Leave **Quality** at **Medium**. Hover over **Quality** for details. Leave **Session storage**
    and **Download ceiling** on automatic for your first flight. Click **Apply**.
 4. On **Home**, select **Start Streaming**. Wait for streaming to start,
    **then open X-Plane**. X-Plane decides which original buildings to show
@@ -158,7 +157,7 @@ airport boundaries, lighting or detail can require another download.
 2. In **Settings**, tick **Show all settings**. In **Setup & Storage**,
    set **Disk cache soft limit** to at least 2 GiB on a local drive.
    In **Photogrammetry**, tick **Keep 3D scenery between flights**.
-3. Choose **Space for saved 3D scenery**, leaving at least 1 GiB for imagery.
+3. Choose **Cache limit**, leaving at least 1 GiB for imagery.
    Check the split and click **Apply**. Saving starts with the next session.
 
 A 30 GiB cache with 5 GiB for 3D leaves 25 GiB for imagery. To keep the full
@@ -253,6 +252,14 @@ Storage > Delete Cache**. Clear **Delete satellite imagery and its cache
 files** and select **Delete saved 3D**. Check the size before confirming.
 This leaves the session files in X-Plane alone.
 
+## Hiding models during a flight
+
+In **Settings**, turn on **Show all settings** and open **Advanced >
+Photogrammetry**. **Show models while flying** is checked by default.
+Uncheck it and select **Apply** to hide models and pause new 3D downloads.
+Check it again and apply to resume. X-Plane may need a restart to bring
+back its original buildings.
+
 ## Original buildings and night lighting
 
 By default, AutoOrtho adds a scenery layer to hide original buildings and
@@ -273,7 +280,7 @@ again. You may see both sets of buildings.
 same **Advanced** group. Turn it on to hide X-Plane's roads in mapped
 areas. Moving cars and street lamps disappear with them. Bridges, railways
 and power lines can also disappear. Streets, parks and buildings may look
-darker at night. Both Advanced settings affect mapped areas beyond the
+darker at night. Building and road settings affect mapped areas beyond the
 visible models. Apply them with streaming stopped and X-Plane closed.
 
 Night lighting comes on with dusk in X-Plane. AutoOrtho estimates lit
@@ -300,7 +307,7 @@ view by day to check whether the building itself is present.
 | Flat blocks, gaps or buildings that float or sink | Try another block outside the airport. Coverage, shorelines and steep terrain can cause gaps. Check whether the problem persists as sharper models arrive. |
 | Duplicate buildings | Check **Live status**. Once the coverage map is ready, close X-Plane and restart AutoOrtho. Clear **Keep original buildings** if selected, then start streaming before reopening X-Plane. Some landmarks can still appear twice. |
 | Google scenery temporarily unavailable | Wait for the retry shown in Live status. If it says **3D downloads stopped for this session**, a refusal such as HTTP 403 has stopped new 3D requests. Satellite streaming can continue. |
-| No buildings after hiding models | Hiding pauses new 3D downloads after **Apply**. Turn **Show models while flying** back on and apply. The original buildings may need a fresh start as described below. |
+| No buildings after hiding models | Hiding pauses new 3D downloads after **Apply**. Turn **Show models while flying** back on under **Advanced > Photogrammetry** and apply. The original buildings may need a fresh start as described below. |
 
 To return to satellite imagery alone, close X-Plane, stop streaming,
 clear **Enable photogrammetry on the next streaming start** and click

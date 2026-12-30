@@ -65,50 +65,37 @@ class PhotoSettings(QWidget):
         layout = QVBoxLayout(self.plugin_group)
         self.plugin_note = text()
         self.plugin_note.setMinimumWidth(1)
-        layout.addWidget(self.plugin_note)
         buttons = QHBoxLayout()
+        buttons.addWidget(self.plugin_note, 1)
         self.install_button = StyledButton("Install plugin", primary=True)
         self.remove_button = StyledButton("Remove plugin")
         self.install_button.clicked.connect(lambda: self._change_plugin(False))
         self.remove_button.clicked.connect(lambda: self._change_plugin(True))
         buttons.addWidget(self.install_button)
         buttons.addWidget(self.remove_button)
-        buttons.addStretch()
         layout.addLayout(buttons)
-        layout.addWidget(text("Close X-Plane and stop streaming before changing the plugin. "
-                              "AutoOrthoPhoto uses its own folder under Resources/plugins."))
+        self.plugin_help = text("Close X-Plane and stop streaming before changing the plugin.")
+        self.plugin_help.setToolTip("AutoOrthoPhoto uses its own folder under Resources/plugins.")
+        layout.addWidget(self.plugin_help)
         outer.addWidget(self.plugin_group)
 
         group = QGroupBox("3D scenery")
         layout = QVBoxLayout(group)
         self.enabled = QCheckBox("Enable photogrammetry on the next streaming start")
-        self.show_models = QCheckBox("Show models while flying")
         layout.addWidget(self.enabled)
-        layout.addWidget(self.show_models)
+        self.hidden_notice = text("Models are turned off in Advanced. Select Apply after changing this setting.")
+        layout.addWidget(self.hidden_notice)
+        if sys.platform != "win32":
+            layout.addWidget(text("Flight testing so far has been on Windows only."))
+
+        form = QFormLayout()
         self.quality = QComboBox()
         for name in ("Low", "Medium", "High", "Custom"):
             self.quality.addItem(name, name.lower())
-        quality = QFormLayout()
-        quality.addRow("Quality", self.quality)
-        layout.addLayout(quality)
-
-        layout.addWidget(text(
-            "Google can refuse requests (error 403) or change its service at any time, "
-            "so AutoOrtho cannot promise that 3D scenery will keep working. Satellite imagery is unaffected."))
-        if sys.platform != "win32":
-            layout.addWidget(text(
-                "3D scenery should work on Linux and macOS and passes our automatic tests there, but it has not "
-                "been flown on them yet. Your reports help to make it stable."))
-        layout.addWidget(text(
-            "AutoOrtho sends Google Earth the camera area and may include your expected "
-            "departure. No API key is used. Use only where permitted."))
-        layout.addWidget(text("Hiding models pauses 3D downloads after Apply. Scenery hidden by AutoOrtho "
-                              "can still be missing until you restart X-Plane."))
-
-        form = QFormLayout()
+        form.addRow("Quality", self.quality)
         self.storage = spin("storage_gb", "GiB", 1)
         self.storage.setSpecialValueText("Automatic")
-        self.storage.setToolTip("Buildings for this session, on X-Plane's drive. Automatic takes a fifth of its free "
+        self.storage.setToolTip("Working files in Output/AutoOrthoPhoto on X-Plane's drive. Automatic takes a fifth of its free "
                                 "space, from 8 to 28 GiB. More room allows more detail, and places you return to appear at once.")
         self.speed = spin("max_mbps", "Mbit/s", 1)
         self.speed.setSpecialValueText("Automatic (no limit)")
@@ -118,8 +105,6 @@ class PhotoSettings(QWidget):
         form.addRow("Session storage", self.storage)
         form.addRow("Download ceiling", self.speed)
         layout.addLayout(form)
-        self.description = text()
-        layout.addWidget(self.description)
         self.custom = QWidget()
         custom = QFormLayout(self.custom)
         custom.setContentsMargins(0, 4, 0, 0)
@@ -151,15 +136,16 @@ class PhotoSettings(QWidget):
         group = QGroupBox("Saved 3D scenery")
         layout = QVBoxLayout(group)
         self.save_models = QCheckBox("&Keep 3D scenery between flights")
-        self.save_models.setToolTip("Use a separate share of the disk cache starting with the next flight. "
+        self.save_models.setToolTip("Use a share of the disk cache starting with the next flight. "
+                                    "Saved models still expire and require an internet connection. "
                                     "Turning this off offers to clear saved models when you apply settings.")
         layout.addWidget(self.save_models)
         self.cache_size = spin("cache_gb", "GiB", 1)
         self.cache_size.setMinimum(1)
         self.cache_size.setAccessibleName("Space for saved 3D scenery")
-        form = QFormLayout()
-        form.addRow("Space for saved 3D scenery", self.cache_size)
-        layout.addLayout(form)
+        self.cache_form = QFormLayout()
+        self.cache_form.addRow("Cache limit", self.cache_size)
+        layout.addLayout(self.cache_form)
         self.cache_split = text()
         self.cache_usage = text()
         layout.addWidget(self.cache_split)
@@ -168,14 +154,17 @@ class PhotoSettings(QWidget):
         self.open_cache_map.setAccessibleName("Open Cache Map for saved 3D scenery")
         self.open_cache_map.clicked.connect(self.open_map_requested)
         layout.addWidget(self.open_cache_map, alignment=Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(text("Kept models still expire and need an internet connection to check for changes. "
-                              "Session storage is separate."))
         outer.addWidget(group)
 
         # The settings window places this group in Advanced. Keep one owner
         # for all 3D edits, including Apply, Revert and restart detection.
         self.building_options = QGroupBox("Photogrammetry")
         layout = QVBoxLayout(self.building_options)
+        self.show_models = QCheckBox("Show models while flying")
+        layout.addWidget(self.show_models)
+        layout.addWidget(text(
+            "Uncheck and select Apply to hide models and pause 3D downloads during a flight. "
+            "You may need to restart X-Plane to restore its original scenery."))
         self.keep_original_buildings = QCheckBox("Keep original buildings")
         layout.addWidget(self.keep_original_buildings)
         layout.addWidget(text(
@@ -189,11 +178,11 @@ class PhotoSettings(QWidget):
             "X-Plane places street lamps and cars on its roads, so all three disappear together. "
             "Parks and buildings may look darker at night. Bridges, railways and power lines can also disappear."))
         layout.addWidget(text(
-            "Both settings apply in mapped 3D areas, even beyond the distance where models are visible. "
+            "Building and road settings apply in mapped 3D areas, even beyond the visible models. "
             "Stop streaming and close X-Plane. Select Apply, start streaming, then open X-Plane."))
 
-        group = QGroupBox("Live status")
-        layout = QVBoxLayout(group)
+        self.live_group = QGroupBox("Live status")
+        layout = QVBoxLayout(self.live_group)
         self.summary = text()
         self.details = text()
         self.details.setToolTip(
@@ -210,7 +199,7 @@ class PhotoSettings(QWidget):
             "under Output/AutoOrtho Building Backups before it changes the order.")
         layout.addWidget(self.building_status)
         layout.addWidget(self.details)
-        outer.addWidget(group)
+        outer.addWidget(self.live_group)
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self._status)
@@ -248,6 +237,7 @@ class PhotoSettings(QWidget):
         enabled = self.save_models.isChecked()
         self.save_models.setEnabled(enabled or (EARTH.enabled and total >= 2))
         self.cache_size.setEnabled(enabled and EARTH.enabled and total >= 2)
+        self.cache_form.setRowVisible(self.cache_size, enabled)
         try:
             split = cache_budget.split_budget(total << 30, amount << 30)
             note = f"{total} GiB total  ·  {split.imagery >> 30} GiB imagery  ·  {amount} GiB saved 3D."
@@ -262,16 +252,17 @@ class PhotoSettings(QWidget):
         if not self._managed:
             note += " Automatic imagery cleanup is off. The 3D limit still applies."
         self.cache_split.setText(note)
+        self.cache_split.setVisible(enabled or total < 2 or not EARTH.enabled)
         usage = ""
         summary = self._cache_summary
-        if live:
+        if live and (enabled or live.get("disk") or live.get("problem") or live.get("quota")):
             usage = live.get("problem") or (
                 f"Saved 3D uses {format_iec_bytes(live.get('disk'))}  ·  "
                 f"{format_iec_bytes(live.get('protected'))} kept  ·  "
                 f"{live.get('persistent', 0)+live.get('workspace', 0):,} restored this flight")
             if live.get("quota"):
                 usage += "  ·  Saving limited by available space"
-        elif summary:
+        elif summary and (enabled or summary.problem or summary.saved.disk or summary.saved.retiring):
             saved = summary.saved
             usage = summary.problem or (
                 f"Saved 3D uses {format_iec_bytes(saved.disk)}  ·  {format_iec_bytes(saved.protected)} kept")
@@ -300,7 +291,7 @@ class PhotoSettings(QWidget):
 
         # Moving a group in a layout does not update Qt's keyboard focus chain.
         plugin = (self.install_button, self.remove_button)
-        scenery = (self.enabled, self.show_models, self.quality, self.storage, self.speed,
+        scenery = (self.enabled, self.quality, self.storage, self.speed,
                    self.near, self.far, self.level, self.cells, self.graphics)
         order = scenery + plugin if ready else plugin + scenery
         for first, second in zip(order, order[1:]):
@@ -326,6 +317,9 @@ class PhotoSettings(QWidget):
             self._plugin = ""
             self.plugin_note.setText(wrap_path(exc))
         self.install_button.setText("Update plugin" if self._plugin == "update" else "Install plugin")
+        self.install_button.setVisible(self._plugin in ("missing", "update"))
+        self.remove_button.setVisible(self._plugin in ("ready", "update"))
+        self.plugin_help.setVisible(bool(self._plugin))
 
     def _change_plugin(self, remove):
         try:
@@ -411,7 +405,11 @@ class PhotoSettings(QWidget):
         self.building_status.setText(notice)
         self.building_status.setVisible(bool(notice))
         self.summary.setText(message)
-        if info.get("protocol") and running and self._plugin == "ready":
+        active = running and bool(info.get("protocol")) and self._plugin == "ready"
+        self.live_group.setVisible(bool(notice or active or self.enabled.isChecked()
+                                        or (running and info.get("message"))))
+        self.details.setVisible(active)
+        if active:
             link = "Connected" if info.get("linked") else "Waiting for X-Plane"
             performance = ""
             if info.get("frames"):
@@ -434,8 +432,7 @@ class PhotoSettings(QWidget):
                 f"{info.get('skipped', 0)} skipped  ·  {info.get('errors', 0)} errors{performance}{inventory}"
             )
         else:
-            self.details.setText("X-Plane reads working files under Output/AutoOrthoPhoto. "
-                                 "Manage saved models in Flight Plan & Map under Scenery & Cache.")
+            self.details.clear()
 
     @staticmethod
     def _index_details(status):
@@ -526,27 +523,27 @@ class PhotoSettings(QWidget):
         limits = (f"The graphics ceiling is {values.graphics_budget_mb:,} MiB."
                   if values.graphics_budget_mb else
                   "Automatic aims to keep 512 to 1,024 MiB of graphics memory free.")
-        room = self._automatic_storage(values)
-        self.description.setText(
+        if not values.storage_gb:
+            self.storage.setSpecialValueText(self._automatic_storage(values))
+        self.quality.setToolTip(
             f"Up to {values.far_m/1000:g} km out. {detail} "
             f"The starting target of {values.max_cells} areas can grow with available graphics memory. "
-            f"{limits} {room}If X-Plane slows down, the most distant detail goes first."
+            f"{limits} If X-Plane slows down, the most distant detail goes first."
         )
         self.show_models.setEnabled(self.enabled.isChecked())
+        self.hidden_notice.setVisible(self.enabled.isChecked() and not self.show_models.isChecked())
         visible = self.enabled.isChecked() and self.show_models.isChecked()
         self.keep_original_buildings.setEnabled(visible)
         self.hide_roads.setEnabled(visible)
         self._status()
 
     def _automatic_storage(self, values):
-        """What Automatic means on this drive, or nothing where it cannot be read."""
-        if values.storage_gb:
-            return ""
+        """Show the current budget when the drive is available."""
         try:
             free = shutil.disk_usage(self._path()).free
         except (OSError, TypeError, ValueError):
-            return ""
-        return f"Automatic session storage is {values.storage(free)/(1 << 30):.0f} GiB with the space free now. "
+            return "Automatic"
+        return f"Automatic ({values.storage(free)/(1 << 30):.0f} GiB)"
 
     def _edited(self, *_):
         if self._loading:

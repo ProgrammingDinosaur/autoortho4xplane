@@ -390,18 +390,18 @@ def test_the_page_says_what_automatic_session_storage_means_here(qt_app, tmp_pat
     monkeypatch.setattr(page.shutil, "disk_usage", lambda path: disk)
     widget = page.PhotoSettings(dict(enabled=True), lambda: tmp_path, lambda: False)
     try:
-        assert "session storage is 20 GiB" in widget.description.text()
+        assert widget.storage.text() == "Automatic (20 GiB)"
         disk.free = 0
         widget.refresh_path()
-        assert "session storage is 8 GiB" in widget.description.text()
+        assert widget.storage.text() == "Automatic (8 GiB)"
         widget.storage.setValue(12)  # The field itself shows a chosen value.
-        assert "session storage" not in widget.description.text()
+        assert widget.storage.text() == "12 GiB"
         widget.storage.setValue(0)
         def unreadable(path):
             raise OSError("no such drive")
         monkeypatch.setattr(page.shutil, "disk_usage", unreadable)
         widget.refresh_path()
-        assert "session storage" not in widget.description.text() and "km out" in widget.description.text()
+        assert widget.storage.text() == "Automatic" and "km out" in widget.quality.toolTip()
     finally:
         widget.close()
         widget.deleteLater()
@@ -422,22 +422,22 @@ def test_custom_detail_setting_and_confirmed_level_counts(qt_app, tmp_path, monk
         widget._plugin = "ready"
         widget._status()
         assert dict(widget.snapshot())["max_level"] == 22
-        assert "rising to level 22" in widget.description.text()
-        assert "512 to 1,024 MiB" in widget.description.text()
+        assert "rising to level 22" in widget.quality.toolTip()
+        assert "512 to 1,024 MiB" in widget.quality.toolTip()
         widget.cells.setValue(50)
-        assert "target of 50 areas" in widget.description.text()
-        assert "grow" in widget.description.text() and "graphics memory" in widget.description.text()
+        assert "target of 50 areas" in widget.quality.toolTip()
+        assert "grow" in widget.quality.toolTip() and "graphics memory" in widget.quality.toolTip()
         widget.graphics.setValue(15360)
         assert dict(widget.snapshot())["graphics_budget_mb"] == 15360
-        assert "15,360 MiB" in widget.description.text()
-        assert "target of 50 areas" in widget.description.text() and "At most" not in widget.description.text()
+        assert "15,360 MiB" in widget.quality.toolTip()
+        assert "target of 50 areas" in widget.quality.toolTip() and "At most" not in widget.quality.toolTip()
         assert "12 active" in widget.details.text()
         assert "9 at level 19+" in widget.details.text() and "7 at level 20+" in widget.details.text()
         assert "4 at level 21+" in widget.details.text() and "2 at level 22" in widget.details.text()
         widget.level.setCurrentText("21")
         assert dict(widget.snapshot())["max_level"] == 21
         widget.quality.setCurrentText("High")
-        assert "Level 18 near" in widget.description.text()
+        assert "Level 18 near" in widget.quality.toolTip()
         summary = summarize([info])
         assert summary["peak_confirmed_l22"] == 3 and summary["peak_confirmed_l21"] == 6
         assert summary["detail_selection"]["resumed_promotions"] == 2

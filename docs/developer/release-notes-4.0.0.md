@@ -41,7 +41,9 @@ AutoOrtho hides the default buildings and trees where there's photogrammetry. Ai
 
 This got a bit more complicated as some of X-Plane's landmark packages also include generic buildings. In cities like St. Louis and Los Angeles AutoOrtho replaces those wherever it can hide the whole building without affecting a nearby helipad.
 
-Roads, street lamps and traffic are enabled by default. If you see cars driving through buildings you can disable all three under **Advanced > Hide roads, street lamps and traffic**. You can also **Keep original buildings**.
+Roads, street lamps and traffic are enabled by default. If you see cars driving through buildings, check **Show all settings** and go to **Advanced > Photogrammetry**. There you can **Hide roads, street lamps and traffic** or **Keep original buildings**.
+
+If you want to temporarily hide the 3D scenery while flying, uncheck **Show models while flying** in the same section and click **Apply**. This also pauses 3D downloads. Check it again and apply to resume. You may need to restart X-Plane to get its original buildings back.
 
 **And at night?**
 
@@ -68,7 +70,7 @@ AutoOrtho gives priority to your orthos. If it's falling behind downloading imag
 
 ### Do I have to download the whole city every time I fly?
 
-You can enable **Keep 3D scenery between flights** and choose how much of your disk cache you want to use for photogrammetry. It's disabled by default. You can see what you have saved, keep an area or remove it from the **Cache Map**. Models expire after a maximum of 7 days and you'll still need an internet connection.
+Check **Keep 3D scenery between flights** to see the **Cache limit** setting and choose how much of your disk cache to use for photogrammetry. Saving is off by default. You can see what you have saved, keep an area or remove it from the **Cache Map**. Models expire after a maximum of 7 days and you'll still need an internet connection.
 
 I flew each of these routes twice, starting with an empty 3D cache. Zermatt was on a build close to this release and Rio on an earlier one.
 

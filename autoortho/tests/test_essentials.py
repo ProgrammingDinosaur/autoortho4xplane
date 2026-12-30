@@ -317,6 +317,10 @@ def test_photogrammetry_recovery_is_searchable_only_in_advanced(qt_app, config_u
     assert check.text() == "Keep original buildings"
     assert not photo.isAncestorOf(check)
     assert "Advanced" not in page.visible_category_names()
+    assert not photo.isAncestorOf(photo.show_models)
+    page.search_edit.setText("Show models while flying")
+    assert page.visible_category_names() == ["Advanced"]
+    assert page.stack.currentWidget().isAncestorOf(photo.show_models)
     page.search_edit.setText(check.text())
     assert page.visible_category_names() == ["Advanced"]
     assert page.stack.currentWidget().isAncestorOf(check)
@@ -326,7 +330,9 @@ def test_photogrammetry_recovery_is_searchable_only_in_advanced(qt_app, config_u
     assert page.stack.currentWidget().isAncestorOf(check)
     photo.enabled.setChecked(True)
     check.setChecked(True)
+    photo.show_models.setChecked(False)
     page.restore_defaults_requested.emit("Advanced")
+    assert photo.show_models.isChecked()
     assert not check.isChecked() and dict(photo.snapshot())["auto_buildings"]
     assert photo.enabled.isChecked()
     page.select_category("Photogrammetry")
@@ -450,7 +456,7 @@ def test_photo_plugin_position_and_tab_order(qt_app, monkeypatch):
         titles = [p.layout().itemAt(i).widget().title() for i in range(p.layout().count())]
         groups = ["X-Plane plugin", "3D scenery"]
         assert titles == (groups if plugin_first else groups[::-1]) + ["Saved 3D scenery", "Live status"]
-        scenery = [p.enabled, p.show_models, p.quality, p.storage, p.speed]
+        scenery = [p.enabled, p.quality, p.storage, p.speed]
         plugin = [p.install_button, p.remove_button]
         saved = [p.save_models, p.cache_size, p.open_cache_map]
         controls = (plugin + scenery if plugin_first else scenery + plugin) + saved
@@ -463,7 +469,7 @@ def test_photo_plugin_position_and_tab_order(qt_app, monkeypatch):
     try:
         tabs.show()
         check(False)
-        assert p.show_models.y() < p.quality.y() < p.storage.y()
+        assert p.enabled.y() < p.quality.y() < p.storage.y()
         state = "update"
         p.refresh_path()
         p.enabled.setChecked(True)
@@ -508,12 +514,11 @@ def test_photo_path_and_keyboard_access(config_ui, qt_app, monkeypatch):
     assert p.enabled.isChecked()
     p.quality.setCurrentText("Custom")
     qt_app.processEvents()
-    for control in (p.show_models, p.quality, p.storage, p.speed, p.near, p.far,
+    for control in (p.quality, p.storage, p.speed, p.near, p.far,
                     p.level, p.cells, p.graphics, p.remove_button, p.save_models):
         QTest.keyClick(qt_app.focusWidget(), Qt.Key.Key_Tab)
         assert qt_app.focusWidget() is control
         assert QAccessible.queryAccessibleInterface(control).text(QAccessible.Text.Name)
-    assert "403" in " ".join(label.text() for label in p.findChildren(QLabel))
 
 
 def test_photo_refusal_stays_visible_during_pending_edits(config_ui, monkeypatch):
@@ -527,7 +532,24 @@ def test_photo_refusal_stays_visible_during_pending_edits(config_ui, monkeypatch
     page._plugin = "update"
     page._status()
     assert not page.install_button.isEnabled() and not page.remove_button.isEnabled()
+    assert not page.live_group.isHidden()
     assert page.summary.text() == message
+
+
+def test_photo_inactive_sections_and_storage_warnings(config_ui):
+    p = config_ui.photo_settings
+    assert p.live_group.isHidden() and p.cache_size.isHidden() and p.cache_split.isHidden()
+    assert not p.open_cache_map.isHidden()
+    p.enabled.setChecked(True)
+    assert not p.live_group.isHidden() and p.hidden_notice.isHidden()
+    p.show_models.setChecked(False)
+    assert not p.hidden_notice.isHidden()
+    p.save_models.setChecked(True)
+    assert not p.cache_size.isHidden() and not p.cache_split.isHidden()
+    p.save_models.setChecked(False)
+    p.set_cache_total(1)
+    assert p.cache_size.isHidden() and not p.cache_split.isHidden()
+    assert "at least 2 GiB" in p.cache_split.text()
 
 
 def test_photo_storage_units_and_narrow_settings(config_ui, qt_app):

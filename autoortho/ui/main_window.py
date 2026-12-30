@@ -2871,6 +2871,7 @@ class ConfigUI(QMainWindow):
         if category == "Imagery":
             self.dynamic_zoom_editor.apply_preset("Airliner")
         elif category == "Advanced" and hasattr(self, "photo_settings"):
+            self.photo_settings.show_models.setChecked(True)
             self.photo_settings.keep_original_buildings.setChecked(False)
             self.photo_settings.hide_roads.setChecked(False)
         for attr, value in defaults.get(category, {}).items():
