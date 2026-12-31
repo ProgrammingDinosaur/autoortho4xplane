@@ -6,6 +6,10 @@ In 3.5.0 I mentioned that for 3.6.0 I was going to work on performance over area
 
 **AutoOrtho can now stream photogrammetry from Google Earth into X-Plane 12!**
 
+<img alt="A light aircraft flying over the Seine and the Eiffel Tower in X-Plane 12" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/paris.jpg" />
+
+*Paris at sunset. Flight screenshots in these notes are from 4.0.0 test builds using Google Earth 3D data.*
+
 For those of you who mostly fly airliners and are wondering what good this does you at FL350, all the performance improvements I had planned for 3.6.0 are included in this release. You don't need to enable photogrammetry or install the plugin to get them.
 
 ## ⚠️ Important ⚠️
@@ -29,7 +33,7 @@ Up until now you could fly over a city with AutoOrtho, follow the streets you kn
 3. Check **Enable photogrammetry on the next streaming start** and click **Apply**. I'd leave **Quality** on **Medium** for your first flight.
 4. Click **Start Streaming** and wait for AutoOrtho to start **before opening X-Plane**.
 
-<img alt="Photogrammetry settings in AutoOrtho with Medium quality selected" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/main/docs/imgs/3d-settings.png" />
+<img alt="Photogrammetry enabled for the next streaming start with Medium quality and automatic storage" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/settings.png" />
 
 **Why do I have two sets of buildings?** X-Plane decides which buildings to load when it loads the scenery. The first time you run AutoOrtho the coverage map might still be downloading by then. Once it's ready, close X-Plane, restart AutoOrtho, start streaming and then open X-Plane again.
 
@@ -39,15 +43,25 @@ I'd suggest taking a Cessna or a helicopter for a spin over Mexico City. Fly a b
 
 AutoOrtho hides the default buildings and trees where there's photogrammetry. Airports and helipads are left alone. I also wanted to keep X-Plane's custom landmarks. For example if you fly over Paris you'll still see X-Plane's Eiffel Tower, but the buildings around it come from Google Earth. In Rio, Christ the Redeemer comes from Google Earth as well.
 
+<img alt="Christ the Redeemer above the forest and buildings of Rio de Janeiro" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/rio.jpg" />
+
+*Rio de Janeiro, looking towards Christ the Redeemer.*
+
 This got a bit more complicated as some of X-Plane's landmark packages also include generic buildings. In cities like St. Louis and Los Angeles AutoOrtho replaces those wherever it can hide the whole building without affecting a nearby helipad.
 
 Roads, street lamps and traffic are enabled by default. If you see cars driving through buildings, check **Show all settings** and go to **Advanced > Photogrammetry**. There you can **Hide roads, street lamps and traffic** or **Keep original buildings**.
 
 If you want to temporarily hide the 3D scenery while flying, uncheck **Show models while flying** in the same section and click **Apply**. This also pauses 3D downloads. Check it again and apply to resume. You may need to restart X-Plane to get its original buildings back.
 
+<img alt="The Advanced photogrammetry settings for model visibility, original buildings and roads" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/advanced.png" />
+
 **And at night?**
 
 Google Earth's imagery is taken during the day so AutoOrtho adds lighting to windows, streets and landmarks, as well as the red lights on top of towers. Which windows are lit and what colour they are is an approximation.
+
+<img alt="Lit windows and red tower lights over Lower Manhattan at night" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/new-york-night.jpg" />
+
+*New York City at night.*
 
 ### Performance with photogrammetry enabled
 
@@ -72,6 +86,8 @@ AutoOrtho gives priority to your orthos. If it's falling behind downloading imag
 
 Check **Keep 3D scenery between flights** to see the **Cache limit** setting and choose how much of your disk cache to use for photogrammetry. Saving is off by default. You can see what you have saved, keep an area or remove it from the **Cache Map**. Models expire after a maximum of 7 days and you'll still need an internet connection.
 
+<img alt="Cache Map showing saved 3D models in purple and kept areas with dashed outlines" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/3d-cache-map.png" />
+
 I flew each of these routes twice, starting with an empty 3D cache. Zermatt was on a build close to this release and Rio on an earlier one.
 
 | Downloaded for 3D scenery | First visit | Second visit |
@@ -81,7 +97,7 @@ I flew each of these routes twice, starting with an empty 3D cache. Zermatt was 
 
 On my connection the second flight didn't load any faster. In fact in Zermatt I had fewer buildings for the first couple of minutes, although the highest detail loaded just as quickly. The biggest difference for me was downloading 800 MB instead of 7 GB flying over Rio a second time.
 
-I've added a [photogrammetry guide](https://github.com/ProgrammingDinosaur/autoortho4xplane/blob/main/docs/photogrammetry.md) with all the settings, how to use the Cache Map and what to check if you're having issues.
+I've added a [photogrammetry guide](https://github.com/ProgrammingDinosaur/autoortho4xplane/blob/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/photogrammetry.md) with all the settings, how to use the Cache Map and what to check if you're having issues.
 
 ### What was supposed to be 3.6.0
 
@@ -115,17 +131,7 @@ Before anyone asks, no, I didn't spend 904 seconds looking at the loading screen
 
 Here's where I noticed the biggest difference. In both runs with 4.0.0 AutoOrtho answered half of X-Plane's texture reads in under 2 ms. In 3.5.0 the median was 24 ms on one run and 26 ms on the other.
 
-```text
-Median texture read during takeoff and climb
-
-        First run
-3.5.0   ████████████████████████    24 ms
-4.0.0   █▋                           1.6 ms
-
-        Second run
-3.5.0   ██████████████████████████  26 ms
-4.0.0   █▊                           1.7 ms
-```
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/climb-dark.png" /><img alt="During the climb, median texture reads and CPU time fell in both runs. Total wait fell in one run and rose in the other." src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/climb-light.png" /></picture>
 
 **So why did the total wait go up to 190 seconds on the second run?** The imagery server took over 3 times as long per image as it did on the 42 second run. AutoOrtho can build the textures ahead of you as long as it has the imagery to do so.
 
