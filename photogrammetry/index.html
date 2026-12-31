@@ -1,0 +1,2240 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../photogrammetry-windows/">
+      
+      
+        <link rel="next" href="../scenery/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>3D scenery in X-Plane 12 - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#3d-scenery-in-x-plane-12" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              3D scenery in X-Plane 12
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../photogrammetry-windows/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows photogrammetry flight checks
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    <li class="md-tabs__item md-tabs__item--active">
+      <a href="./" class="md-tabs__link">
+        
+  
+  
+    
+  
+  3D scenery in X-Plane 12
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../developer/3.6.0-technical-debt/" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../photogrammetry-windows/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows photogrammetry flight checks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    3D scenery in X-Plane 12
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    3D scenery in X-Plane 12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#how-long-will-it-keep-working" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How long will it keep working?
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#before-you-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Before you start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#your-first-flight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Your first flight
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#choosing-detail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Choosing detail
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reading-live-status" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading Live status
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#saving-3d-scenery-between-flights" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Saving 3D scenery between flights
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cache-map-for-saved-3d" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cache Map for saved 3D
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Cache Map for saved 3D">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#read-the-colours" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Read the colours
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#select-an-area" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Select an area
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#keep-or-remove-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Keep or remove models
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#hiding-models-during-a-flight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Hiding models during a flight
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#original-buildings-and-night-lighting" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Original buildings and night lighting
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#if-something-looks-wrong" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        If something looks wrong
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_13" >
+        
+          
+          <label class="md-nav__link" for="__nav_13" id="__nav_13_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_13_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_13">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/3.6.0-technical-debt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho 3.6.0 technical debt and performance trade-offs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/orthostreamxp-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ahead of OrthoStreamXP: the plan for 3.6.0, row by row
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/photogrammetry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Photogrammetry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/release-notes-4.0.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho Continued 4.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer/tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#how-long-will-it-keep-working" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How long will it keep working?
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#before-you-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Before you start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#your-first-flight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Your first flight
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#choosing-detail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Choosing detail
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reading-live-status" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading Live status
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#saving-3d-scenery-between-flights" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Saving 3D scenery between flights
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cache-map-for-saved-3d" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cache Map for saved 3D
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Cache Map for saved 3D">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#read-the-colours" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Read the colours
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#select-an-area" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Select an area
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#keep-or-remove-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Keep or remove models
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#hiding-models-during-a-flight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Hiding models during a flight
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#original-buildings-and-night-lighting" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Original buildings and night lighting
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#if-something-looks-wrong" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        If something looks wrong
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="3d-scenery-in-x-plane-12">3D scenery in X-Plane 12</h1>
+<p>AutoOrtho can add buildings, bridges and other city landmarks to your satellite
+imagery. It turns Google Earth 3D data into textured models that follow the
+terrain in X-Plane. This is called <strong>photogrammetry</strong>. You can keep your
+usual satellite source. <strong>3D scenery is off by default.</strong></p>
+<p>This is the first version, so expect some issues such as gaps, coarse
+buildings or overlapping scenery in some places. We have flown it on Windows.
+On Linux and macOS it should work and passes our automatic tests, but nobody
+has flown with it there yet. It needs more testing before we can call it
+stable on those systems. You can switch it off at any time. Satellite imagery
+does not depend on it.</p>
+<h2 id="how-long-will-it-keep-working">How long will it keep working?</h2>
+<p>Do not rely on 3D scenery for the long term. AutoOrtho asks for 3D data
+the way Google Earth's own web page does. This is not an official interface
+for other programs. Google does not support this use. We cannot promise
+long-term support. A change at Google could stop 3D scenery from working
+from one day to the next.</p>
+<p>We tested 3D scenery thoroughly over many cities. Google can still refuse
+a request, for example with <strong>HTTP 403</strong>. In <strong>Settings &gt; Photogrammetry</strong>,
+scroll to <strong>Live status</strong>. You may see <strong>Google HTTP 403</strong> followed by
+<strong>3D downloads stopped for this session.</strong> If this happens on the first
+request, the message says so.</p>
+<p>AutoOrtho stops new 3D requests for the rest of that streaming session.
+It makes no further attempts, even if the 3D worker restarts. Models already
+loaded stay in place. Satellite imagery keeps streaming.</p>
+<p>You can finish the flight. Then stop streaming, wait and try again later.
+Do not restart repeatedly. Check for a newer AutoOrtho version.
+To fly without 3D, close X-Plane, stop streaming, clear <strong>Enable
+photogrammetry on the next streaming start</strong> and select <strong>Apply</strong>.</p>
+<h2 id="before-you-start">Before you start</h2>
+<ul>
+<li>Set up <a href="../scenery/#autoortho-scenery">AutoOrtho scenery</a> and check that
+  streaming works with <strong>X-Plane 12</strong>. The release targets Windows, Linux and
+  macOS. Flight tests so far cover Windows. You need a build with the
+  <strong>Photogrammetry</strong> page and its matching X-Plane plugin.</li>
+<li>Leave free space on the X-Plane drive for working files. The plugin and
+  scenery layer also need write access to <code>Resources/plugins</code>,
+  <code>Custom Scenery</code> and <code>Output</code> in your X-Plane folder.</li>
+<li>Keep an internet connection, even for areas you save. Requests to Google
+  Earth reveal the area around your view and may include your expected
+  departure area. No API key is used. Coverage and access can change.
+  Use the source only where permitted. See the <a href="https://www.google.com/help/terms_maps-earth/">Google Earth additional
+  terms</a>.</li>
+</ul>
+<h2 id="your-first-flight">Your first flight</h2>
+<ol>
+<li>Close X-Plane and stop streaming. In <strong>Settings → Essentials</strong>, check
+   <strong>X-Plane folder</strong>. Point it at the simulator you will fly.</li>
+<li>Open <strong>Settings → Photogrammetry</strong>. If <strong>X-Plane plugin</strong> comes first,
+   choose <strong>Install plugin</strong> or <strong>Update plugin</strong> as prompted. When the
+   plugin is up to date, this group sits below <strong>3D scenery</strong>.</li>
+<li>In <strong>3D scenery</strong>, tick <strong>Enable photogrammetry on the next
+   streaming start</strong>. Leave <strong>Quality</strong> at <strong>Medium</strong>. Hover over <strong>Quality</strong> for details. Leave <strong>Session storage</strong>
+   and <strong>Download ceiling</strong> on automatic for your first flight. Click <strong>Apply</strong>.</li>
+<li>On <strong>Home</strong>, select <strong>Start Streaming</strong>. Wait for streaming to start,
+   <strong>then open X-Plane</strong>. X-Plane decides which original buildings to show
+   as it loads the scenery. On first use, the coverage map may still be
+   downloading and you may see two sets of buildings. Once the map is
+   ready, <strong>close X-Plane and restart AutoOrtho</strong>. Start streaming before
+   reopening X-Plane.</li>
+<li>Try a slow daylight flight over a city such as Mexico City, away from
+   the airport. Let the flight run unpaused. Hold a steady view while the
+   first buildings arrive. Coarse shapes can sharpen in several steps.</li>
+</ol>
+<p>In <strong>Photogrammetry → Live status</strong>, look for <strong>Connected</strong>, the amount
+received and the <strong>active</strong> model count. A model can cover several blocks,
+contain more than one detail level or be behind you. A high count alone
+cannot tell you how sharp the street ahead will look.</p>
+<p><img alt="Photogrammetry off by default with Medium quality, automatic session storage and no separate download limit" src="../imgs/3d-settings.png" /></p>
+<h2 id="choosing-detail">Choosing detail</h2>
+<p>Start with <strong>Medium</strong>. Try <strong>Low</strong> if X-Plane struggles over cities. Try
+<strong>High</strong> if you have room for more detail and a longer initial load.</p>
+<table>
+<thead>
+<tr>
+<th>Quality</th>
+<th style="text-align: right;">Near detail</th>
+<th style="text-align: right;">Outer radius</th>
+<th style="text-align: right;">Detail level</th>
+<th style="text-align: right;">Visible cells</th>
+<th style="text-align: right;">Graphics ceiling</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Low</td>
+<td style="text-align: right;">2 km</td>
+<td style="text-align: right;">8 km</td>
+<td style="text-align: right;">16</td>
+<td style="text-align: right;">160</td>
+<td style="text-align: right;">256 MiB</td>
+</tr>
+<tr>
+<td>Medium</td>
+<td style="text-align: right;">3 km</td>
+<td style="text-align: right;">12 km</td>
+<td style="text-align: right;">20</td>
+<td style="text-align: right;">400</td>
+<td style="text-align: right;">Automatic</td>
+</tr>
+<tr>
+<td>High</td>
+<td style="text-align: right;">5 km</td>
+<td style="text-align: right;">20 km</td>
+<td style="text-align: right;">22</td>
+<td style="text-align: right;">800</td>
+<td style="text-align: right;">Automatic</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Custom</strong> lets you change those five settings individually. Enter
+distances in metres. Select <strong>Apply</strong> to save or <strong>Revert</strong> to discard
+edits. Restart streaming when the settings window asks you to.</p>
+<ul>
+<li><strong>Near detail</strong> sets how far out AutoOrtho first tries to sharpen buildings.
+  Choose 500 to 6,000 m. It favours the direction of travel and can reach
+  farther when caught up.</li>
+<li><strong>Outer radius</strong> sets the range for the wider scene, from <strong>Near detail</strong>
+  up to 30,000 m. A longer range means more ground to load. Actual
+  coverage can shrink when resources run low.</li>
+<li><strong>Detail level</strong> sets the finest detail to request. Choose 16, 18, 19,
+  20, 21 or 22. Levels 21 and 22 are for the closest streets at low
+  speed. Some places have no finer model.</li>
+<li><strong>Visible cells</strong> sets a starting target of 50 to 2,000 areas.
+  The target can grow as more graphics memory becomes available. One area
+  can split into several models and several neighbours can share one model.</li>
+<li><strong>Graphics ceiling</strong> limits the estimated graphics memory for these
+  models. Enter 128 to 262,144 MiB or use 0 for <strong>Automatic</strong>.
+  Automatic aims to keep 512 to 1,024 MiB free. X-Plane, satellite
+  textures and other applications also use memory.</li>
+</ul>
+<p>Two settings apply to every quality choice.</p>
+<ul>
+<li><strong>Session storage</strong> is working space on the X-Plane drive under
+  <code>Output/AutoOrthoPhoto</code>. <strong>Automatic</strong> uses one fifth of free space,
+  with a minimum budget of 8 GiB and a maximum of 28 GiB. Files grow as
+  models arrive. Set 1 to 100 GiB yourself or use 0 for <strong>Automatic</strong>.</li>
+<li><strong>Download ceiling</strong> sets a limit between 1 and 1,000 Mbit/s for 3D traffic.
+  <strong>Automatic (no limit)</strong> sets no separate cap. Enter 0 to return to it.
+  AutoOrtho's overall download limit still applies. 3D work can slow down
+  to let satellite imagery catch up.</li>
+</ul>
+<h2 id="reading-live-status">Reading Live status</h2>
+<p>Scroll to the bottom of <strong>Settings &gt; Photogrammetry</strong> while streaming.
+Some lines appear only after X-Plane connects or the first models arrive.</p>
+<table>
+<thead>
+<tr>
+<th>Line</th>
+<th>What it means</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Status message</td>
+<td>This shows the current task, a reason for waiting, or a download stop.</td>
+</tr>
+<tr>
+<td>Building layer notice</td>
+<td>This tells you which original scenery AutoOrtho can hide and whether a restart is needed.</td>
+</tr>
+<tr>
+<td>Connected or Waiting for X-Plane</td>
+<td>This shows the plugin connection, the protocol version used to talk to it and the 3D source.</td>
+</tr>
+<tr>
+<td>Active, loading, load failures</td>
+<td>These count models in X-Plane, models waiting to finish loading and failed loads.</td>
+</tr>
+<tr>
+<td>Level 19+, 20+, 21+ and 22</td>
+<td>Each count includes models with at least some detail at that level or higher, so do not add the counts together.</td>
+</tr>
+<tr>
+<td>Received, stored, in use</td>
+<td>These show 3D data received, disk space used for session files and the part protected from cleanup.</td>
+</tr>
+<tr>
+<td>Worker</td>
+<td>This is the memory used by the 3D worker.</td>
+</tr>
+<tr>
+<td>Estimated graphics</td>
+<td>The first number estimates graphics memory used by models and the second is the current budget.</td>
+</tr>
+<tr>
+<td>Frames over 50 ms</td>
+<td>These frames took longer than one twentieth of a second and may have felt uneven.</td>
+</tr>
+<tr>
+<td>Models ready, reused, skipped, errors</td>
+<td>These count completed work, reuse, skipped work such as unavailable detail and errors during preparation.</td>
+</tr>
+<tr>
+<td>FPS, p95, Last placement</td>
+<td>These show frames per second, the time within which 95% of frames finished and the time for the latest model placement.</td>
+</tr>
+<tr>
+<td>Building layers</td>
+<td>These counts show how many building layers AutoOrtho reused from the cache, downloaded or scanned locally.</td>
+</tr>
+<tr>
+<td>GitHub index or Built-in 3D map</td>
+<td>This gives a coverage hint for the area, which AutoOrtho checks locally.</td>
+</tr>
+<tr>
+<td>Coverage map ready for the next start</td>
+<td>Close X-Plane, restart AutoOrtho and start streaming before reopening X-Plane.</td>
+</tr>
+</tbody>
+</table>
+<p>A retry countdown means a temporary wait. A <a href="#how-long-will-it-keep-working">session stop</a>
+means there will be no retry. Here is an example with models already loaded.</p>
+<p><img alt="Live status showing Google HTTP 403 and a session download stop with active models" src="../imgs/3d-live-status.png" /></p>
+<h2 id="saving-3d-scenery-between-flights">Saving 3D scenery between flights</h2>
+<p>Saving is optional and starts off. AutoOrtho can reuse complete models on a
+return visit after checking the source and terrain. A change in coverage,
+airport boundaries, lighting or detail can require another download.</p>
+<ol>
+<li>Close X-Plane, stop streaming and let any cache tasks finish.</li>
+<li>In <strong>Settings</strong>, tick <strong>Show all settings</strong>. In <strong>Setup &amp; Storage</strong>,
+   set <strong>Disk cache soft limit</strong> to at least 2 GiB on a local drive.
+   In <strong>Photogrammetry</strong>, tick <strong>Keep 3D scenery between flights</strong>.</li>
+<li>Choose <strong>Cache limit</strong>, leaving at least 1 GiB for imagery.
+   Check the split and click <strong>Apply</strong>. Saving starts with the next session.</li>
+</ol>
+<p>A 30 GiB cache with 5 GiB for 3D leaves 25 GiB for imagery. To keep the full
+30 GiB for imagery, raise the total to 35 GiB. Reducing the imagery allowance
+can remove older imagery. The 3D allowance still applies if automatic imagery
+cleanup is off. Session storage on the simulator drive is separate.</p>
+<p><strong>Saved 3D scenery</strong> shows the split, space used and the amount kept.
+While streaming, it can also show how many models were restored this
+flight. Select <strong>Open Cache Map</strong> to see <a href="#cache-map-for-saved-3d">where models are saved</a>,
+even when saving is off. Your pending settings stay unchanged.</p>
+<p>A second visit still needs an internet connection. AutoOrtho checks the
+current source before reusing models. Saving does not make an offline
+copy of a city.</p>
+<p><strong>Saved models expire after at most seven days</strong>, even if kept or reused.
+Expired files may take space until cleanup. If kept models fill the
+allowance, stop keeping some areas or increase the allowance.</p>
+<p>Turning off photogrammetry leaves the saved models in place. Clearing
+<strong>Keep 3D scenery between flights</strong> and applying with the same cache folder
+can prompt you to remove them. Cancel to keep the previous setting. Changing
+folders leaves files in the old folder.</p>
+<h2 id="cache-map-for-saved-3d">Cache Map for saved 3D</h2>
+<p>In <strong>Settings &gt; Photogrammetry</strong>, select <strong>Open Cache Map</strong> under
+<strong>Saved 3D scenery</strong>. This opens <strong>Flight Plan &amp; Map</strong> in <strong>Scenery &amp; Cache</strong>
+with <strong>Colour by</strong> set to <strong>Saved 3D</strong>. You can also choose this view
+from <strong>Flight Plan &amp; Map</strong> in the sidebar.</p>
+<p><strong>Show Stored</strong> fits the map to saved areas. The map is empty if no models
+have been saved yet. While streaming, you can view the map but cannot
+change the cache.</p>
+<h3 id="read-the-colours">Read the colours</h3>
+<p>Darker purple means more space used. Colour does not tell you how sharp
+the buildings are. The legend shows the ranges present on the map.</p>
+<table>
+<thead>
+<tr>
+<th>From light to dark</th>
+<th>Saved model size in that area</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Palest purple</td>
+<td>Under 1 MiB</td>
+</tr>
+<tr>
+<td>Light purple</td>
+<td>1 to under 10 MiB</td>
+</tr>
+<tr>
+<td>Purple</td>
+<td>10 to under 100 MiB</td>
+</tr>
+<tr>
+<td>Dark purple</td>
+<td>100 MiB to under 1 GiB</td>
+</tr>
+<tr>
+<td>Deepest purple</td>
+<td>1 GiB or more</td>
+</tr>
+</tbody>
+</table>
+<p>A dashed pink outline marks an area with kept models. A blue outline
+marks your selection. In <strong>What's stored</strong>, purple hatching marks tiles
+that also contain saved 3D. Hover over an area for the model count,
+size, detail range, last display time and any kept or expired models.
+For example, <strong>L16–L20</strong> gives the lowest and highest stored levels.
+Some streets may only have the lower level.</p>
+<p><img alt="Saved 3D map with smaller areas, purple size ranges, dashed kept areas and one selected area" src="../imgs/3d-cache-map.png" /></p>
+<h3 id="select-an-area">Select an area</h3>
+<ul>
+<li>Click a one-degree tile or drag a box. Hold <strong>Ctrl</strong> or <strong>Shift</strong> to
+  add to the selection. Right-drag to pan and use the wheel to zoom.
+  <strong>Clear</strong> clears the selection only.</li>
+<li>Zoom in until <strong>Smaller areas</strong> becomes available. Tick it to select
+  squares of 1/32 degree for 3D only. The centre of a model determines
+  which square it belongs to. The model can extend outside that square.</li>
+<li>For keyboard selection, open <strong>Manage 3D &gt; Select areas by coordinates</strong>.
+  Filter by coordinates or a displayed level. Select rows with <strong>Ctrl</strong>
+  or <strong>Shift</strong> and choose <strong>OK</strong>. Tick <strong>Choose smaller areas within the
+  selected tiles</strong> before <strong>OK</strong> to see a second list.</li>
+</ul>
+<h3 id="keep-or-remove-models">Keep or remove models</h3>
+<p>Stop streaming, close X-Plane and let other cache tasks finish before editing.
+Check the model count and size in each preview.</p>
+<table>
+<thead>
+<tr>
+<th>Action</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Manage 3D &gt; Keep saved 3D</strong></td>
+<td>Protects eligible models already on disk from cleanup for space. It does not fetch missing models or extend their expiry.</td>
+</tr>
+<tr>
+<td><strong>Manage 3D &gt; Stop keeping 3D</strong></td>
+<td>Removes protection. Files stay until cleanup, expiry or deletion.</td>
+</tr>
+<tr>
+<td><strong>Manage 3D &gt; Remove finer models</strong></td>
+<td>Choose a level from 15 to 22. The preview shows what will go at that level and above, and how many coarser models will remain.</td>
+</tr>
+<tr>
+<td><strong>Delete</strong> or <strong>Delete saved 3D</strong></td>
+<td>Leave only <strong>Saved 3D</strong> checked to remove models and keep satellite imagery and scenery tiles. Select <strong>Review</strong> and check the final list before deleting.</td>
+</tr>
+<tr>
+<td><strong>Preview with related models</strong></td>
+<td>Recalculates the preview to include models outside the selection that depend on a selected model. If left on disk, they may need a new parent model before reuse.</td>
+</tr>
+</tbody>
+</table>
+<p>Deleting kept models needs a second confirmation. <strong>Cancel</strong> leaves them
+alone. Deleted models can download again on a later flight. The tile
+<strong>Download</strong> and <strong>Stop Keeping</strong> buttons manage scenery tiles, separately
+from <strong>Manage 3D</strong>.</p>
+<p>To clear all saved models, use <strong>Settings &gt; Show all settings &gt; Setup &amp;
+Storage &gt; Delete Cache</strong>. Clear <strong>Delete satellite imagery and its cache
+files</strong> and select <strong>Delete saved 3D</strong>. Check the size before confirming.
+This leaves the session files in X-Plane alone.</p>
+<h2 id="hiding-models-during-a-flight">Hiding models during a flight</h2>
+<p>In <strong>Settings</strong>, turn on <strong>Show all settings</strong> and open <strong>Advanced &gt;
+Photogrammetry</strong>. <strong>Show models while flying</strong> is checked by default.
+Uncheck it and select <strong>Apply</strong> to hide models and pause new 3D downloads.
+Check it again and apply to resume. X-Plane may need a restart to bring
+back its original buildings.</p>
+<h2 id="original-buildings-and-night-lighting">Original buildings and night lighting</h2>
+<p>By default, AutoOrtho adds a scenery layer to hide original buildings and
+trees in mapped 3D areas. This needs a coverage map when streaming starts.
+If the map arrives later, the change takes effect the next time you start
+streaming with X-Plane closed. AutoOrtho backs up <code>scenery_packs.ini</code> under
+<code>Output/AutoOrtho Building Backups</code> before changing the order. Airport
+buildings are protected. Higher-priority landmarks can still overlap.
+<strong>You may see bare imagery</strong> beyond the loaded range, before models
+arrive or if the service is unavailable.</p>
+<p>To keep the originals, close X-Plane and stop streaming. In <strong>Settings</strong>,
+turn on <strong>Show all settings</strong>, then select <strong>Advanced → Photogrammetry →
+Keep original buildings</strong> and <strong>Apply</strong>. Start streaming before X-Plane
+again. You may see both sets of buildings.</p>
+<p><strong>Hide roads, street lamps and traffic</strong> is off by default. It is in the
+same <strong>Advanced</strong> group. Turn it on to hide X-Plane's roads in mapped
+areas. Moving cars and street lamps disappear with them. Bridges, railways
+and power lines can also disappear. Streets, parks and buildings may look
+darker at night. Building and road settings affect mapped areas beyond the
+visible models. Apply them with streaming stopped and X-Plane closed.</p>
+<p>Night lighting comes on with dusk in X-Plane. AutoOrtho estimates lit
+windows from the building surfaces. Some light patterns change as detail
+arrives, and a model can appear without extra lighting. Compare the same
+view by day to check whether the building itself is present.</p>
+<h2 id="known-limits">Known limits</h2>
+<ul>
+<li>3D scenery is made for low and slow VFR flights. On fast departures and
+  climbs, detail near the aircraft arrives late. Satellite imagery goes first.</li>
+<li>It has not been flown in VR, with several X-Plane windows or on a graphics
+  card with 8 to 12 GB. In VR and with several windows it costs more performance.</li>
+<li>A low sun just behind the aircraft can cause short stutters.</li>
+<li>Night lighting is an estimate. It is not a night photograph.</li>
+<li>Some landmarks overlap models, especially in higher-priority scenery packs.</li>
+</ul>
+<h2 id="if-something-looks-wrong">If something looks wrong</h2>
+<table>
+<thead>
+<tr>
+<th>What you see in the simulator or Live status</th>
+<th>What to try</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plugin required, update required or waiting for X-Plane</td>
+<td>Check the X-Plane folder. With streaming stopped and X-Plane closed, use the plugin button. After startup, check Plugin Admin and X-Plane's <code>Log.txt</code>.</td>
+</tr>
+<tr>
+<td>Waiting for imagery or protecting simulator frame time</td>
+<td>Let satellite imagery load and keep the camera steady. Resume normal time if paused or in replay. If slow frames persist, try Low or a shorter outer radius.</td>
+</tr>
+<tr>
+<td>Flat blocks, gaps or buildings that float or sink</td>
+<td>Try another block outside the airport. Coverage, shorelines and steep terrain can cause gaps. Check whether the problem persists as sharper models arrive.</td>
+</tr>
+<tr>
+<td>Duplicate buildings</td>
+<td>Check <strong>Live status</strong>. Once the coverage map is ready, close X-Plane and restart AutoOrtho. Clear <strong>Keep original buildings</strong> if selected, then start streaming before reopening X-Plane. Some landmarks can still appear twice.</td>
+</tr>
+<tr>
+<td>Google scenery temporarily unavailable</td>
+<td>Wait for the retry shown in Live status. If it says <strong>3D downloads stopped for this session</strong>, a refusal such as HTTP 403 has stopped new 3D requests. Satellite streaming can continue.</td>
+</tr>
+<tr>
+<td>No buildings after hiding models</td>
+<td>Hiding pauses new 3D downloads after <strong>Apply</strong>. Turn <strong>Show models while flying</strong> back on under <strong>Advanced &gt; Photogrammetry</strong> and apply. The original buildings may need a fresh start as described below.</td>
+</tr>
+</tbody>
+</table>
+<p>To return to satellite imagery alone, close X-Plane, stop streaming,
+clear <strong>Enable photogrammetry on the next streaming start</strong> and click
+<strong>Apply</strong>. Start streaming again before opening X-Plane. You can also
+choose <strong>Remove plugin</strong> while both are stopped.</p>
+<p>If you report a problem, note the location, time, view, quality setting and
+first status message. Save a screenshot and the relevant log lines before
+the next session. Review them for personal details and paths before sharing.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

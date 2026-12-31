@@ -1,0 +1,2221 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../performance-gap-plan/">
+      
+      
+        <link rel="next" href="../prediction-plan/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Photogrammetry - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#photogrammetry" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Photogrammetry
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../photogrammetry-windows/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows photogrammetry flight checks
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../photogrammetry/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  3D scenery in X-Plane 12
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../3.6.0-technical-debt/" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../photogrammetry-windows/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows photogrammetry flight checks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../photogrammetry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    3D scenery in X-Plane 12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_13" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_13" id="__nav_13_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_13_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_13">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../3.6.0-technical-debt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho 3.6.0 technical debt and performance trade-offs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../orthostreamxp-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ahead of OrthoStreamXP: the plan for 3.6.0, row by row
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Photogrammetry
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Photogrammetry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#what-this-build-does" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What this build does
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="What this build does">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#how-work-is-shared" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How work is shared
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#simulator-safety-and-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Simulator safety and files
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#r12d-starting-point-and-pressure-recorder" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        R12d starting point and pressure recorder
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="R12d starting point and pressure recorder">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#using-the-recorder-without-3d-dispatch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Using the recorder without 3D dispatch
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#collect-and-review-a-diagnostic-run" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Collect and review a diagnostic run
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#earlier-recorder-checks-on-2026-12-18" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Earlier recorder checks on 2026-12-18
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#windows-validation-of-application-c6938670" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Windows validation of application c6938670
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reproduce-the-windows-checks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reproduce the Windows checks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#flight-acceptance-remains-open" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flight acceptance remains open
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-4.0.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho Continued 4.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#what-this-build-does" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What this build does
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="What this build does">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#how-work-is-shared" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How work is shared
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#simulator-safety-and-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Simulator safety and files
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#r12d-starting-point-and-pressure-recorder" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        R12d starting point and pressure recorder
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="R12d starting point and pressure recorder">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#using-the-recorder-without-3d-dispatch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Using the recorder without 3D dispatch
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#collect-and-review-a-diagnostic-run" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Collect and review a diagnostic run
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#earlier-recorder-checks-on-2026-12-18" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Earlier recorder checks on 2026-12-18
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#windows-validation-of-application-c6938670" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Windows validation of application c6938670
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reproduce-the-windows-checks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reproduce the Windows checks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#flight-acceptance-remains-open" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flight acceptance remains open
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="photogrammetry">Photogrammetry</h1>
+<p><strong>Windows status, 18 December 2026.</strong> The implementation on
+<code>feature/photogrammetry</code> is ready for its first manual X-Plane 12 flight.
+The Windows test build uses application commit <code>c6938670</code>. Start with the
+<a href="../../photogrammetry-windows/">flight guide</a>. The R12d flight result,
+matched imagery replays and simulator performance remain open. This feature
+is separate from the 3.6.0 validation. Linux and macOS are deferred.</p>
+<h2 id="what-this-build-does">What this build does</h2>
+<p>The feature is opt-in on Windows x64. It uses the keyless Google Earth
+Rocktree protocol observed in XPME 4.9.2. The adapter and converter are
+implemented here. No XPME component, Google API key, Google account, Bing
+3D data or MSFS installation is required. The existing 2D provider setting
+is independent. The source is undocumented. A successful request provides
+technical evidence only. Check <a href="https://www.google.com/help/terms_maps-earth/">Google Earth's additional terms</a>
+and establish the permissions for in-app use, processing, retention and
+attribution before a public release. Do not distribute source responses or
+converted scenery with the build.</p>
+<table>
+<thead>
+<tr>
+<th>Phase</th>
+<th>Windows implementation</th>
+<th>Evidence still needed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>Based on merged R12d at <code>121b18ca</code>. The test build recompiles the imagery DLL and crash collector from the same source revision as the app.</td>
+<td>Accepted R12d result and the native hashes from that run</td>
+</tr>
+<tr>
+<td>0a</td>
+<td>Optional pressure recorder and offline replay. Live use has extra safeguards below.</td>
+<td>Matched off/on cost with real startup and approach traffic</td>
+</tr>
+<tr>
+<td>1</td>
+<td>XPLM host for X-Plane 12, SDK shim, camera and terrain probes, atomic snapshots, expiration, failure handling and replacement</td>
+<td>Rendering, plugin reloads, camera continuity and actual callback cost in X-Plane</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Spherical source to WGS84 local conversion, clipped levels 16 and 18, OBJ8 and full BC1 mip chains</td>
+<td>Checkpoints, shorelines, vertical residuals and custom airport packs</td>
+</tr>
+<tr>
+<td>3a</td>
+<td>Separate worker, one supervisor across all mounts, resource vetoes, expiring network credits, graphics and disk bounds</td>
+<td>Imagery tails under real simultaneous demand</td>
+</tr>
+<tr>
+<td>3b</td>
+<td>Single converter, one async object load, selective near atlases, pressure recovery and timing counters</td>
+<td>Paired flights and comparison with alternative conversion and upload rates</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Keyless live source, limited single-cell test, offline transport fault tests, visible source credit and session workspace</td>
+<td>Provider permission, reliable live coverage and attribution review</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Default-off controls, plugin install/update/remove, health display, Windows packaging and a first-flight checklist</td>
+<td>Real flight acceptance and release decision</td>
+</tr>
+</tbody>
+</table>
+<h3 id="how-work-is-shared">How work is shared</h3>
+<ul>
+<li>The parent owns one mesh process, even with separate mount workers.
+  Each mount publishes a sequence, generation, monotonic time and pressure
+  readings. The parent requires every worker and independently checks
+  network, CPU and disk quiet periods. An idle, unopened region with no
+  startup work can clear the startup flag only while the camera is live.
+  An active mount, a direct fallback or unknown stage keeps its own veto.
+  The recorder retains the conservative raw observations.</li>
+<li>A mesh transfer never enters the imagery request queue. Each active
+  broker must have spare capacity. Credits come from the same byte limiter,
+  leave a reserve for imagery, expire after 400 ms and are not reissued
+  after a lost datagram. No credits during a broker drain, route change,
+  backlog or direct downloader mode. One HTTP stream, an extra 16 Mbit/s
+  limit and 16 KiB application reads bound the first implementation.
+  Socket buffers, TLS and protocol overhead are outside the payload counter.
+  Redirects, 401, 403, 429 and 451 stop network requests for that worker.
+  Transient failures use backoff and a provider-wide pause. A repeated
+  invalid payload is parked. Ten distinct invalid responses in five minutes
+  stop the source. Previously validated models can still be used.</li>
+<li>The worker runs below normal priority. It limits nested library threads
+  to one. Memory checks include the parent, mounts, broker processes,
+  actual worker and launchers. An additional 384 MiB must be available
+  before starting a conversion. Memory and CPU pressure can stop new
+  stages. Costly disk verification runs on the converter thread.
+  Auto, Advise and Off maintain the same hard guards. Flights with a mesh
+  supervisor have a separate learned tuning key.</li>
+<li>The 3D estimate includes compressed textures and the larger of the
+  object file and a triangle-based geometry estimate. The plugin charges
+  both revisions during a swap. The parent subtracts existing held
+  satellite estimates from 95% of the imagery graphics budget, and also
+  caps model use at one eighth of that budget. Missing gauges restrict the
+  allowance. The figures do not measure actual GPU residency.</li>
+<li>The planner uses the camera's footprint, altitude and motion, with
+  aircraft approach protection. Screen size selects 512, 1,024 or 2,048 px
+  textures. Active objects survive failed upgrades. Under pressure, new
+  work first uses cheaper variants and then a shorter far radius. A
+  higher-quality trial waits 30 s. Frame regression delays the next trial.
+  One converter and one load remain deliberate Windows test limits until
+  real frame headroom is known.</li>
+</ul>
+<h3 id="simulator-safety-and-files">Simulator safety and files</h3>
+<p>The companion plugin lives at
+<code>Resources/plugins/AutoOrthoPhoto/win_x64/AutoOrthoPhoto.xpl</code>. The
+installer verifies ownership, the binary and its checksum before replacing
+or removing it. It refuses linked directories and foreign contents.
+Existing scenery packs and other plugins remain in place. Existing
+buildings can overlap the mesh. There is no exclusion pack.</p>
+<p>The protocol uses a loopback socket, a random token per worker and
+monotonic camera and scenery generations. The helper thread reads
+<code>endpoint.bin</code> and <code>catalog.bin</code> and writes <code>state.bin</code> under
+<code>Output/AutoOrthoPhoto</code>. A PID check rejects dead endpoints. Catalog and
+state rows have fixed lengths and a CRC. Only X-Plane callbacks call XPLM.
+Terrain comes from a 15 × 15 grid of valid hits including the sector edges,
+spread across frames. The parser follows enabled airport packs in order,
+protects boundaries, holes, strips, blast pads and heliports and rejects
+crossing triangles. It checks the entire triangle footprint against a
+conservative sampled water mask. Thin channels can escape that grid.
+Uncertain fits are suppressed. A changed airport or shoreline mask can
+withdraw an already displayed object during scenery reload.</p>
+<p>New revisions use immutable paths under <code>tiles/pg-&lt;digest&gt;/</code>. One
+exclusive writer stages the OBJ8, DDS and manifest on the output volume.
+The session ceiling defaults to 8 GiB, independent of the satellite
+allocation, with at least 2 GiB free required. At 95% the worker trims
+unused revisions toward 80%. It does not delete a queued, catalogued,
+pending or active revision. Telemetry loss alone never releases a pin.
+After a confirmed clear, shutdown removes unused models. On interruption
+the next complete plugin snapshot reconciles outstanding references.
+The airport index is local metadata and persists between sessions. There
+is no persistent provider packet store or cross-flight scenery library.</p>
+<p>The new model is positioned before the previous instance is destroyed.
+Failed loads retain the old instance and use bounded retries. The plugin
+shows a Google Earth credit while source models are visible. The status
+panel and the AutoOrtho log include wait reasons, source bytes, queue
+and conversion timings, placement counts, failures, graphics estimates,
+first observed placement, and frame and plugin-loop timing distributions.
+Frame percentiles are cumulative upper bin edges for valid, unpaused
+camera intervals, at 1 ms resolution capped at 255 ms. Flight-loop bins
+use 5 µs increments capped at 1,275 µs. These exclude work done elsewhere
+by X-Plane and its renderer. Frames with a model only indicate that at
+least one instance was active. They do not establish visible-area quality.</p>
+<h2 id="r12d-starting-point-and-pressure-recorder">R12d starting point and pressure recorder</h2>
+<p>Can a small amount of 3D work start without delaying a texture that X-Plane
+needs? Measure the periods when imagery needs the network, CPU and disk
+before choosing any mesh budgets. Keep the imagery wait policy, governor,
+prefetch, recovery, image store and DDS files under their existing owners.</p>
+<p>The starting revision is <code>121b18ca</code> on <code>develop</code>. It includes R12d and
+<code>df3ec5ed</code>. Coarse and live rescue responses must decode at 256 × 256 before
+the primary is cancelled. Both ordinary exact rows and timeout repairs pass
+their granted thread limit to the native builder. The Windows DLL used for both earlier
+short-run controls had SHA-256
+<code>982d2e5081c7d1dc649119daca0e4211e9c8233a1ba81c5ecd6e1481baa16eb9</code>.
+Record the actual revision, native hashes, effective settings and evidence
+when the full-flight control is accepted.</p>
+<h3 id="using-the-recorder-without-3d-dispatch">Using the recorder without 3D dispatch</h3>
+<p>With photogrammetry off and <code>AO_PHOTOGRAMMETRY_TRACE</code> unset, the mount
+worker skips the diagnostic import. No mesh supervisor or converter starts.</p>
+<p>For a diagnostic run each mount process writes one bounded JSONL file. A
+shared worker counts once. Sampling runs on a daemon thread at a target of
+4 Hz for at most 64,000 samples. Samples contain monotonic times, a sequence,
+a local scenery generation and numeric gauges. No tile IDs, coordinates,
+URLs, credentials or image bytes enter this trace. The recorder never asks
+for broker statistics, drives the flight tracker, opens the lazy getter or
+resets the normal native peak. A write error stops the recorder. Unmount
+waits at most half a second for it.</p>
+<table>
+<thead>
+<tr>
+<th>Signal</th>
+<th>Resources deferred</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>No valid flight data, expected first focus, unfinished warm work, imminent early rows, RAM brake or shutdown</td>
+<td>Network, CPU and disk</td>
+</tr>
+<tr>
+<td>Unknown download stage, live queue, deferred or outstanding requests, alternates, clustered timeouts and imminent or active probes</td>
+<td>Network</td>
+</tr>
+<tr>
+<td>Live build pressure, waiting live admissions, queued or running exact rows and deferred repairs</td>
+<td>CPU and disk</td>
+</tr>
+<tr>
+<td>Native thread reservations and waiters</td>
+<td>CPU</td>
+</tr>
+<tr>
+<td>Pending partial row writes, active writer or disk brake</td>
+<td>Disk</td>
+</tr>
+</tbody>
+</table>
+<p>A parked aircraft may still be in the starting phase. Once a valid focus is
+planned and real warm work drains, the parked flag and retained tiles alone
+do not hold the observer closed. A five-minute hold on a missing image
+does not occupy a resource. A probe due within one second does. Short
+native reservations, eligible alternates, probe starts and exact rows
+survive until the next sample, even if they finish in the meantime.</p>
+<p>The analyzer proposes one hypothetical request per resource every 250 ms.
+It combines every expected worker and uses only samples available by the
+request time. Each resource needs two seconds of continuous quiet. A missing
+worker or a sample older than one second blocks new proposals. A dropped
+sequence or changed generation restarts the quiet period. Mixed sessions,
+extra worker lifetimes and out-of-order samples invalidate the comparison.</p>
+<p><strong>A proposal is only an absence of observed imagery pressure.</strong> The model
+has no view of guaranteed broker capacity, available frame time or how much
+memory a real mesh stage would need. Some gauges are snapshots and can miss
+sub-interval changes. The offline analyzer never dispatches work.</p>
+<h2 id="collect-and-review-a-diagnostic-run">Collect and review a diagnostic run</h2>
+<p>Use an isolated bench home and cache. Leave the control run uninstrumented.
+For a separate run set <code>AO_PHOTOGRAMMETRY_TRACE</code> to an <strong>existing, empty,
+absolute directory</strong> in the bench environment before starting AutoOrtho.
+Use a new directory for every session. Run the <a href="../../tools/bench/README.md">normal harness</a>
+with the same setting. It records the monotonic start and root PID in the
+replay JSON so actual operation times can be matched across processes.
+Keep the JSON beside its <code>.ops.csv.gz</code> file. End the session before analyzing.</p>
+<p>From the checkout root, with the repository Python environment active, use
+the capture directory alone or include a matching replay.</p>
+<pre><code class="language-shell">python -m tools.bench.pressure_replay CAPTURE_DIR
+python -m tools.bench.pressure_replay CAPTURE_DIR --replay RUN.json --csv decisions.csv
+</code></pre>
+<p>The CSV shows elapsed wall seconds, reasons for each resource or <code>propose</code>,
+and the number of slow DDS opens or reads in progress. With a replay,
+elapsed time starts at the first replay event. Without one it starts when
+the first sample becomes available. The default <code>--slow-ms 50</code> selects
+operations for inspection. It is a diagnostic threshold. Review
+<code>proposed_during_slow_dds</code> and <code>blocked_on_next_tick_by</code> alongside the raw
+timestamps. An overlap identifies a possible conflict. Only a matched
+experiment can establish a performance effect. Several reasons can apply
+to one tick. A standalone worker terminated by the Windows harness may lack
+a clean footer. In that case analysis requires a matching replay covered
+through its end.</p>
+<h2 id="earlier-recorder-checks-on-2026-12-18">Earlier recorder checks on 2026-12-18</h2>
+<p>Windows on Python 3.14.7 and Ubuntu under WSL on Python 3.14.10 each
+passed 536 tests in 21 separate suites, including 43 new tests. A simulated
+filesystem exercise ran two worker processes serving three mounts. Each
+process wrote one trace and exited cleanly. The analyzer caught a native
+reservation completed between samples on both systems.</p>
+<p>A separate timing check used saved operation files from smoke, full
+loading and a flight segment. With synthetic observations, all 1,669
+quarter-second checks agreed with a direct count of concurrent slow DDS
+operations. The historical files establish operation times only. They
+contain no measurements of the new observer.</p>
+<p>On Windows, 500 back-to-back idle samples including JSON encoding, a
+buffered write and a flush every fourth sample took a median 17.8 µs
+and p95 28.6 µs each. This excludes normal thread wakeups, contention
+and the cost of the event hooks under load. The paired runs below remain
+necessary.</p>
+<h2 id="windows-validation-of-application-c6938670">Windows validation of application c6938670</h2>
+<p>A packaged AutoOrtho mounted a real WinFsp drive. A local SDK test host
+loaded the actual companion plugin. It supplied a stationary camera over
+Midtown Manhattan (40.7484, -73.9857), synthetic frame intervals of 1/60 s
+and the installed default Global Scenery height raster. The airport
+database and raster were read-only. No simulator was running.</p>
+<p>The first of two bounded live runs requested <strong>one cell</strong> from Google Earth. It received
+5,483,261 payload bytes in 52 requests. The first active snapshot arrived
+<strong>7.251 s after the first valid camera sample</strong>. There were two placements,
+one replacement and no load failures, terrain misses, provider denials or
+worker restarts. Release at shutdown left no host objects or instances.</p>
+<table>
+<thead>
+<tr>
+<th>Source level</th>
+<th style="text-align: right;">Triangles</th>
+<th style="text-align: right;">Atlas</th>
+<th style="text-align: right;">Transfer</th>
+<th style="text-align: right;">Conversion</th>
+<th style="text-align: right;">Raw → fitted p95</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>16</td>
+<td style="text-align: right;">8,561</td>
+<td style="text-align: right;">512 px</td>
+<td style="text-align: right;">0.913 s</td>
+<td style="text-align: right;">0.080 s</td>
+<td style="text-align: right;">3.72 → 2.27 m</td>
+</tr>
+<tr>
+<td>18</td>
+<td style="text-align: right;">162,560</td>
+<td style="text-align: right;">2,048 px</td>
+<td style="text-align: right;">7.312 s</td>
+<td style="text-align: right;">0.513 s</td>
+<td style="text-align: right;">3.04 → 1.66 m</td>
+</tr>
+</tbody>
+</table>
+<p>The coarse fit exceeds the 2 m target. This estimate uses groups of likely
+ground points. It cannot certify alignment against the loaded mesh or
+surveyed landmarks. Measure both levels during the flight. A single cell
+also cannot establish sustained throughput, city coverage or frame cost.</p>
+<p>Four diagnostic snapshots from that run showed up to 114.3 MiB of worker working set,
+21 MiB estimated model graphics memory and 27.32 MiB of managed disk use.
+The longest recorded planning pass took 1.055 ms. Shorter resource peaks
+may have been missed. The host's frame intervals are synthetic.</p>
+<p>A second live run with the optional pressure trace off reopened the full
+satellite DDS while the coarse model was active. The first active report
+came at 9.858 s. The worker reported recovery and chose a 1,024 px atlas
+for the same 162,560-triangle replacement. It spent 8.442 s transferring
+and 0.410 s converting the detailed model. The two fitted residuals were
+unchanged. The run used 53 requests and 5,499,645 payload bytes. No load
+failures, terrain misses or worker restarts were recorded. Different
+request timing precludes attributing the change to the recorder.</p>
+<table>
+<thead>
+<tr>
+<th>Check</th>
+<th>Observed result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Packaged control and live run</td>
+<td>The first 65,664 bytes of one mounted imagery DDS matched exactly. SHA-256 <code>1f0722dee11c02bbab0b3503f98f3efe06aeae79fa557d11e022f07ac672b3e2</code>. Input was a generated local GO2 pyramid. No mesh loads or terrain probes with the feature off.</td>
+</tr>
+<tr>
+<td>Whole satellite DDS</td>
+<td>All 13 mip levels, 11,184,952 bytes with header, matched with 3D off, a synthetic model active and a live Google model active. SHA-256 <code>b106829562fd610ae34ef434cc76ba308a74dfeefe181f1c098729f9ec10eb3b</code>. Each run used its own scratch profile and generated input. This checks data integrity on one tile.</td>
+</tr>
+<tr>
+<td>Plugin imports</td>
+<td>The installed Windows <code>XPLM_64.dll</code> exports all 26 required SDK functions. The plugin exports the five X-Plane entry points. Runtime loading still needs the flight.</td>
+</tr>
+<tr>
+<td>Mounted shutdown</td>
+<td>Both controls exited with code 0. The existing supervisor logged its mount-exited warning after the harness deliberately sent the stop signal in both cases.</td>
+</tr>
+<tr>
+<td>Multiple regions</td>
+<td>Two mounted regions using one shared worker and then separate workers both allowed synthetic placements.</td>
+</tr>
+<tr>
+<td>Native plugin</td>
+<td>200 initial placements and 200 replacements under the SDK host. No pending objects, SDK errors or remaining handles after shutdown. On that run the host measured 0.035 ms p95 and 0.085 ms p99 per callback.</td>
+</tr>
+<tr>
+<td>Lifecycle</td>
+<td>A forced worker crash retained all three instances. A changed airport boundary withdrew unsafe scenery. Hide, re-enable and confirmed release followed by simulator exit were exercised.</td>
+</tr>
+<tr>
+<td>Missing camera</td>
+<td>60 s without samples preserved all three objects and file timestamps. Worker CPU averaged 0.39% of one core.</td>
+</tr>
+<tr>
+<td>Airport data</td>
+<td>Default index of 38,886 airports took 2.837 s cold and 0.038 s warm in a separate check. Masks sampled at KJFK, MMMX, KSFO, EGLL, RJTT and YSSY.</td>
+</tr>
+<tr>
+<td>Packaged settings</td>
+<td>The configuration window opened in an isolated profile. The plugin install, update and removal tests used scratch simulator trees.</td>
+</tr>
+</tbody>
+</table>
+<p>All 120 tests passed across nine Windows photogrammetry suites. They cover
+admission, recorder, replay,
+planning, geometry, network faults, storage, native plugin and worker.
+The synthetic host checks the acknowledged manifest for every final
+level-18 instance. A coarse offer can be replaced before its first load,
+so the shutdown test reconciles the actual loads, placements and releases.
+That test also passed three consecutive standalone repeats.</p>
+<p>Separate regression checks passed on 361 imagery tests covering live
+admission, exact and partial rows, startup, idle warming, native limits,
+timeouts and download stages, plus targeted broker, budgeting, settings
+and UI suites. In <code>test_mount_worker_supervisor.py</code>, 20 passed and four
+failures matched the existing local baseline by name. The failures were
+<code>test_mount_worker_command_and_env_non_frozen</code>,
+<code>test_posix_stop_retains_worker_stuck_after_sigkill</code>,
+<code>test_posix_worker_fault_is_collected_before_handle_cleanup</code> and
+<code>test_provider_probe_failure_does_not_fail_healthy_mounts</code>. This was a
+targeted validation run. Full matched replays remain outstanding.</p>
+<table>
+<thead>
+<tr>
+<th>Windows artifact</th>
+<th>SHA-256</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>autoortho.exe</code></td>
+<td><code>55715f7636e90c1a2192f857ceb425a66236ee0f7c6197379d547b03df9f0a31</code></td>
+</tr>
+<tr>
+<td><code>AutoOrthoPhoto.xpl</code></td>
+<td><code>7b4a98f64ef4b6ddb28f57e043c1a0b569210c54433b4b8256c2554a0df05255</code></td>
+</tr>
+<tr>
+<td><code>aopipeline.dll</code></td>
+<td><code>adcf84cc126f78afa3db40ee2b093e29272ed9efaf1a084324860e379cc2f755</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="reproduce-the-windows-checks">Reproduce the Windows checks</h2>
+<p>Build from a committed checkout into a new empty location. Use the
+project's Python 3.14 dependencies and PyInstaller. Keep the Python
+environment's DLL directory on PATH. The Windows workflow fetches
+<a href="https://github.com/X-Plane/xpsdk/tree/ed88aed734106466436ba9efd9a87332fbd9808e">X-Plane's SDK</a>
+at <code>ed88aed734106466436ba9efd9a87332fbd9808e</code> (4.4.0-r2). Have a matching
+local checkout for the build. Only the XPLM import library is linked.
+The private fake SDK DLL must be absent from every distributable.</p>
+<p>Run this from the repository root, replacing paths with the local build
+locations. Use a scratch profile for every test. The build script archives
+Git before switching the profile. Run Git commits from a normal shell.</p>
+<pre><code class="language-powershell">$build = 'D:\ao-work\photo-run'
+$python = 'D:\ao-work\env\Scripts\python.exe'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/photogrammetry/build_windows.ps1 -Destination $build -Python $python -Sdk 'D:\ao-work\xpsdk' -Compiler 'C:\Programs\msys2\mingw64\bin\gcc.exe'
+$env:USERPROFILE = $env:HOME = &quot;$build\profile&quot;
+$env:QT_QPA_PLATFORM = 'offscreen'
+$env:AO_TEST_PHOTO_PLUGIN = &quot;$build\source\build\photogrammetry\AutoOrthoPhoto.xpl&quot;
+$env:AO_TEST_PHOTO_STRESS = '1'
+$app = &quot;$build\dist\autoortho\autoortho.exe&quot;
+foreach ($test in (Get-ChildItem autoortho/tests/test_photogrammetry_*.py)) {
+    &amp; $python -m pytest -q -p no:cacheprovider $test.FullName
+    if ($LASTEXITCODE -ne 0) { throw &quot;Failed $test&quot; }
+}
+&amp; $python -m tools.photogrammetry.check_host --packaged $app
+&amp; $python -m tools.photogrammetry.check_mount $app $env:AO_TEST_PHOTO_PLUGIN --whole-dds --parked --off
+&amp; $python -m tools.photogrammetry.check_mount $app $env:AO_TEST_PHOTO_PLUGIN --whole-dds --parked
+</code></pre>
+<p>The mount checks require an existing WinFsp driver. They create isolated
+profiles and a small generated local satellite pyramid. Compare the whole
+DDS digest between runs. Use <code>--imagery</code> in place of <code>--whole-dds</code> to
+read just the prefix and record the optional pressure trace in the
+enabled run. To test two regions,
+use a source checkout with a <code>python.exe</code> that has the runtime dependencies.
+Pass that interpreter in place of the packaged app and add <code>--layout shared</code>
+or <code>--layout separate</code>. The source harness replaces the unrelated geolocation
+diagnostic with a check that both mounts are inside its scratch directory.</p>
+<p>Only for an approved live check, add <code>--live-database XPLANE_ROOT</code> to the
+enabled single-mount command. This requests one Manhattan cell and uses
+the installed default airports and elevation raster read-only. It does
+not open the user's mounts. The raster is a test surrogate. Only XPLM
+can measure the actual loaded terrain. This check is outside CI.</p>
+<p>The worker writes aggregate diagnostics to the ordinary AutoOrtho log.
+To summarize one or more logs, give rotations oldest first. This reads
+only local files and reports each child lifetime separately.</p>
+<pre><code class="language-powershell">&amp; $python -m tools.photogrammetry.flight_report 'older.log' 'latest.log'
+</code></pre>
+<h2 id="flight-acceptance-remains-open">Flight acceptance remains open</h2>
+<ol>
+<li>Freeze the accepted R12d result, effective limits, wait policy, native
+   hashes, imagery settings, camera path, weather, hardware and monitor
+   refresh. Keep cold and warm results separate.</li>
+<li>On an idle PC, compare adjacent controls in the same conditions. Use
+   smoke before the longer ref1load, ref1 and heli1 traces. Investigate
+   every false clear or imagery regression before moving to the next test.
+   Require no new read failures or missed recovery and a matched increase
+   of at most 5% in p95 read time and 10% in p99.</li>
+<li>Start with the <a href="../../photogrammetry-windows/">Windows flight guide</a>.
+   Repeat the same five-minute track in each configuration at least three
+   times. Compare baseline, installed but off, and Medium. Measure p95 and
+   p99 frame times and average FPS, including startup. Target a maximum
+   10% FPS loss, 10% p95 and 15% p99 frame-time increases, with no new
+   mesh-attributable frames over 100 ms. These are test gates.</li>
+<li>Inspect coastal, steep and high-altitude terrain, a custom mesh and
+   a coverage edge. Check five airports with default and custom boundaries.
+   Require no protected-area intrusion and investigate every discontinuity.
+   Target 2 m horizontal and 2 m p95 vertical error at surveyed sites. The
+   fit metric in the log uses candidate ground observations and cannot
+   establish either of those independently.</li>
+<li>Measure time to first correctly positioned detail (target 20 s), old/new
+   graphics overlap, queue age, memory peaks, a one-hour soak, ten-minute
+   stationary and paused behavior, and repeat visits. Confirm no recurring
+   idle catalog writes or unnecessary downloads. Keep full-flight results,
+   platform work and distribution approval separate from this local build.</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

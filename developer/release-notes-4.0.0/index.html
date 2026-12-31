@@ -1,0 +1,1912 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../release-notes-3.5.0/">
+      
+      
+        <link rel="next" href="../resource-usage-plan/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>AutoOrtho Continued 4.0.0 - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#autoortho-continued-400" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              AutoOrtho Continued 4.0.0
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../photogrammetry-windows/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows photogrammetry flight checks
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../photogrammetry/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  3D scenery in X-Plane 12
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../3.6.0-technical-debt/" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../photogrammetry-windows/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows photogrammetry flight checks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../photogrammetry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    3D scenery in X-Plane 12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_13" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_13" id="__nav_13_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_13_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_13">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../3.6.0-technical-debt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho 3.6.0 technical debt and performance trade-offs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../orthostreamxp-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ahead of OrthoStreamXP: the plan for 3.6.0, row by row
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../photogrammetry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Photogrammetry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho Continued 4.0.0
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho Continued 4.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#important" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ⚠️ Important ⚠️
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#main-changes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Main changes
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Main changes">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#photogrammetry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Photogrammetry
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#performance-with-photogrammetry-enabled" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Performance with photogrammetry enabled
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#do-i-have-to-download-the-whole-city-every-time-i-fly" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Do I have to download the whole city every time I fly?
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-was-supposed-to-be-360" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What was supposed to be 3.6.0
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#full-changelog" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Full Changelog
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#important" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ⚠️ Important ⚠️
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#main-changes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Main changes
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Main changes">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#photogrammetry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Photogrammetry
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#performance-with-photogrammetry-enabled" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Performance with photogrammetry enabled
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#do-i-have-to-download-the-whole-city-every-time-i-fly" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Do I have to download the whole city every time I fly?
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-was-supposed-to-be-360" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What was supposed to be 3.6.0
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#full-changelog" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Full Changelog
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="autoortho-continued-400">AutoOrtho Continued 4.0.0</h1>
+<p>So, what happened to 3.6.0?</p>
+<p>In 3.5.0 I mentioned that for 3.6.0 I was going to work on performance over areas you hadn't flown over before. Well, I did, but I figured being able to fly over your house and actually see your house in 3D deserved a version bump hehe.</p>
+<p><strong>AutoOrtho can now stream photogrammetry from Google Earth into X-Plane 12!</strong></p>
+<p><img alt="A light aircraft flying over the Seine and the Eiffel Tower in X-Plane 12" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/paris.jpg" /></p>
+<p><em>Paris at sunset. Flight screenshots in these notes are from 4.0.0 test builds using Google Earth 3D data.</em></p>
+<p>For those of you who mostly fly airliners and are wondering what good this does you at FL350, all the performance improvements I had planned for 3.6.0 are included in this release. You don't need to enable photogrammetry or install the plugin to get them.</p>
+<h2 id="important">⚠️ Important ⚠️</h2>
+<ul>
+<li><strong>Photogrammetry is off by default.</strong> This is the first version with photogrammetry, so expect some issues. I've only been able to fly with it on Windows. The Linux and macOS builds include it as well, so if you try it on either of them please let me know how it goes.</li>
+<li><strong>Please keep an eye on your data usage.</strong> In 17 minutes flying over Mexico City I downloaded <strong>25.7 GB</strong> just for photogrammetry. If you have a data cap please check the <strong>Download ceiling</strong> setting before enabling it. By default there's no limit.</li>
+<li>It also writes quite a bit to disk. On an earlier build I had 21 GB of writes in a 15 minute flight. <strong>Session storage</strong> on Automatic uses 20% of the free space on your X-Plane drive, with a minimum of 8 GiB and a maximum of 28 GiB. That's how much space it can use at a time. It can write considerably more during a flight.</li>
+<li><strong>I can't guarantee how long this will work.</strong> AutoOrtho requests the scenery the same way the Google Earth website does. Google can change this at any time. If Google returns a 403, AutoOrtho stops downloading 3D scenery for the rest of that session. Your orthos will continue to load normally. You don't need an API key. Requests to Google include the area you're looking at and may include your departure area.</li>
+<li>If you're updating from 3.4.3 or older please read the Important section of the <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane/releases/tag/3.5.0">3.5.0 release notes</a> regarding the cache migration.</li>
+</ul>
+<h2 id="main-changes">Main changes</h2>
+<h3 id="photogrammetry">Photogrammetry</h3>
+<p>Up until now you could fly over a city with AutoOrtho, follow the streets you know, get to your house and find a generic X-Plane building on top of it. If the area has 3D coverage in Google Earth you can now see the actual buildings, bridges, trees, etc. as well.</p>
+<p><strong>How do I enable it?</strong></p>
+<ol>
+<li>With X-Plane closed and streaming stopped, check that you have the right <strong>X-Plane folder</strong> selected in <strong>Settings &gt; Essentials</strong>.</li>
+<li>Go to <strong>Settings &gt; Photogrammetry</strong> and click <strong>Install plugin</strong>. If you've been testing photogrammetry please <strong>update the plugin</strong> as well. The plugin and AutoOrtho versions need to match.</li>
+<li>Check <strong>Enable photogrammetry on the next streaming start</strong> and click <strong>Apply</strong>. I'd leave <strong>Quality</strong> on <strong>Medium</strong> for your first flight.</li>
+<li>Click <strong>Start Streaming</strong> and wait for AutoOrtho to start <strong>before opening X-Plane</strong>.</li>
+</ol>
+<p><img alt="Photogrammetry enabled for the next streaming start with Medium quality and automatic storage" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/settings.png" /></p>
+<p><strong>Why do I have two sets of buildings?</strong> X-Plane decides which buildings to load when it loads the scenery. The first time you run AutoOrtho the coverage map might still be downloading by then. Once it's ready, close X-Plane, restart AutoOrtho, start streaming and then open X-Plane again.</p>
+<p>I'd suggest taking a Cessna or a helicopter for a spin over Mexico City. Fly a bit away from the airport and give it a few seconds unpaused. The buildings closest to you should start getting sharper and you'll see the rest of the city load progressively. You can see what's being downloaded and what's holding it up under <strong>Photogrammetry &gt; Live status</strong>.</p>
+<p><strong>What happens to my scenery?</strong></p>
+<p>AutoOrtho hides the default buildings and trees where there's photogrammetry. Airports and helipads are left alone. I also wanted to keep X-Plane's custom landmarks. For example if you fly over Paris you'll still see X-Plane's Eiffel Tower, but the buildings around it come from Google Earth. In Rio, Christ the Redeemer comes from Google Earth as well.</p>
+<p><img alt="Christ the Redeemer above the forest and buildings of Rio de Janeiro" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/rio.jpg" /></p>
+<p><em>Rio de Janeiro, looking towards Christ the Redeemer.</em></p>
+<p>This got a bit more complicated as some of X-Plane's landmark packages also include generic buildings. In cities like St. Louis and Los Angeles AutoOrtho replaces those wherever it can hide the whole building without affecting a nearby helipad.</p>
+<p>Roads, street lamps and traffic are enabled by default. If you see cars driving through buildings, check <strong>Show all settings</strong> and go to <strong>Advanced &gt; Photogrammetry</strong>. There you can <strong>Hide roads, street lamps and traffic</strong> or <strong>Keep original buildings</strong>.</p>
+<p>If you want to temporarily hide the 3D scenery while flying, uncheck <strong>Show models while flying</strong> in the same section and click <strong>Apply</strong>. This also pauses 3D downloads. Check it again and apply to resume. You may need to restart X-Plane to get its original buildings back.</p>
+<p><img alt="The Advanced photogrammetry settings for model visibility, original buildings and roads" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/advanced.png" /></p>
+<p><strong>And at night?</strong></p>
+<p>Google Earth's imagery is taken during the day so AutoOrtho adds lighting to windows, streets and landmarks, as well as the red lights on top of towers. Which windows are lit and what colour they are is an approximation.</p>
+<p><img alt="Lit windows and red tower lights over Lower Manhattan at night" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/new-york-night.jpg" /></p>
+<p><em>New York City at night.</em></p>
+<h3 id="performance-with-photogrammetry-enabled">Performance with photogrammetry enabled</h3>
+<p>All of the following tests were done on my PC (Ryzen 9 9950X3D, 192 GB RAM, RTX 5090 32 GB, 1 Gbit/s internet). I'd be particularly interested in seeing how this runs on GPUs with 8 to 12 GB of VRAM.</p>
+<p>Here's how long it took to load Mexico City on Medium with an empty 3D cache on an earlier test build. At level 19 you can already make out individual houses and trees.</p>
+<table>
+<thead>
+<tr>
+<th>After</th>
+<th>Within 1 km, level 19 or finer</th>
+<th>1 to 3 km, level 19 or finer</th>
+<th>3 to 6 km, any 3D</th>
+<th>6 to 12 km, any 3D</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>15 s</td>
+<td>97%</td>
+<td>6%</td>
+<td>61%</td>
+<td>0%</td>
+</tr>
+<tr>
+<td>30 s</td>
+<td>100%</td>
+<td>39%</td>
+<td>97%</td>
+<td>69%</td>
+</tr>
+<tr>
+<td>60 s</td>
+<td>100%</td>
+<td>91%</td>
+<td>98%</td>
+<td>82%</td>
+</tr>
+<tr>
+<td>120 s</td>
+<td>100%</td>
+<td>100%</td>
+<td>98%</td>
+<td>95%</td>
+</tr>
+</tbody>
+</table>
+<p>On a separate 17 minute flight over Mexico City with the settings for this release I averaged <strong>65 FPS</strong> while recording the flight. From the second minute onwards, 98% of what I could see within 3 km was at level 19 or higher. I had 3 frames over 50 ms, 2 of them right at the start.</p>
+<p>How much does that cost in FPS? On an earlier build I flew the same 10 minute flight twice. X-Plane averaged <strong>15.4 ms per frame with its own buildings and 15.2 ms with photogrammetry</strong>. That's pretty much the same on my PC. Of course your mileage will vary, especially with less VRAM or a slower connection.</p>
+<p>AutoOrtho gives priority to your orthos. If it's falling behind downloading imagery or you're running out of CPU it'll slow down photogrammetry. It also tries to leave between 0.5 and 1 GB of VRAM free by removing detail further away from you first.</p>
+<h3 id="do-i-have-to-download-the-whole-city-every-time-i-fly">Do I have to download the whole city every time I fly?</h3>
+<p>Check <strong>Keep 3D scenery between flights</strong> to see the <strong>Cache limit</strong> setting and choose how much of your disk cache to use for photogrammetry. Saving is off by default. You can see what you have saved, keep an area or remove it from the <strong>Cache Map</strong>. Models expire after a maximum of 7 days and you'll still need an internet connection.</p>
+<p><img alt="Cache Map showing saved 3D models in purple and kept areas with dashed outlines" src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/3d-cache-map.png" /></p>
+<p>I flew each of these routes twice, starting with an empty 3D cache. Zermatt was on a build close to this release and Rio on an earlier one.</p>
+<table>
+<thead>
+<tr>
+<th>Downloaded for 3D scenery</th>
+<th>First visit</th>
+<th>Second visit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Zermatt, about four minutes</td>
+<td>3.3 GB</td>
+<td>1.2 GB</td>
+</tr>
+<tr>
+<td>Rio de Janeiro, about six minutes</td>
+<td>7.0 GB</td>
+<td>0.8 GB</td>
+</tr>
+</tbody>
+</table>
+<p>On my connection the second flight didn't load any faster. In fact in Zermatt I had fewer buildings for the first couple of minutes, although the highest detail loaded just as quickly. The biggest difference for me was downloading 800 MB instead of 7 GB flying over Rio a second time.</p>
+<p>I've added a <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane/blob/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/photogrammetry.md">photogrammetry guide</a> with all the settings, how to use the Cache Map and what to check if you're having issues.</p>
+<h3 id="what-was-supposed-to-be-360">What was supposed to be 3.6.0</h3>
+<p>In 3.5.0 if you flew from A to B, landed, turned around and flew back to A, the return flight was where you'd notice most of the performance improvements. On your way to B, assuming you hadn't flown there before, AutoOrtho still had to build most of the textures as X-Plane requested them.</p>
+<p>AutoOrtho was already downloading imagery ahead of you. The problem was that even if I had all the images downloaded, X-Plane still had to wait for AutoOrtho to put them together and compress them into a DDS.</p>
+<p>AutoOrtho now also <strong>builds the texture levels ahead of the aircraft</strong>. This is enabled by default.</p>
+<p>I replayed the same texture requests from a recorded flight twice on each version, with the same settings, an empty cache and photogrammetry disabled.</p>
+<p><strong>Loading screen and first few minutes at the gate</strong></p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>3.5.0</th>
+<th>4.0.0</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Total wait across texture reads</td>
+<td>189 s and 904 s</td>
+<td>46 s and 52 s</td>
+</tr>
+<tr>
+<td>CPU time</td>
+<td>110 s and 118 s</td>
+<td>77 s and 78 s</td>
+</tr>
+<tr>
+<td>Written to disk</td>
+<td>2.2 GiB</td>
+<td>1.2 GiB</td>
+</tr>
+<tr>
+<td>Longest single wait</td>
+<td>0.4 s and 1.0 s</td>
+<td>1.0 s and 1.1 s</td>
+</tr>
+</tbody>
+</table>
+<p>Before anyone asks, no, I didn't spend 904 seconds looking at the loading screen. X-Plane reads several textures at the same time and the table adds up the time spent waiting on each of those reads. The imagery server also seems to have been particularly slow on that run.</p>
+<p><strong>Takeoff and climb to about 5,000 m (8 minutes)</strong></p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>3.5.0</th>
+<th>4.0.0</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Median texture read</td>
+<td>24 and 26 ms</td>
+<td>1.6 and 1.7 ms</td>
+</tr>
+<tr>
+<td>Total wait across texture reads</td>
+<td>62 s and 149 s</td>
+<td>42 s and 190 s</td>
+</tr>
+<tr>
+<td>CPU time</td>
+<td>89 s and 98 s</td>
+<td>68 s and 80 s</td>
+</tr>
+<tr>
+<td>Written to disk</td>
+<td>3.0 GiB</td>
+<td>1.1 GiB</td>
+</tr>
+</tbody>
+</table>
+<p>Here's where I noticed the biggest difference. In both runs with 4.0.0 AutoOrtho answered half of X-Plane's texture reads in under 2 ms. In 3.5.0 the median was 24 ms on one run and 26 ms on the other.</p>
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/climb-dark.png" /><img alt="During the climb, median texture reads and CPU time fell in both runs. Total wait fell in one run and rose in the other." src="https://raw.githubusercontent.com/ProgrammingDinosaur/autoortho4xplane/f372f2c4f7a7c6bef8b20e29cbc6f7451529b45e/docs/imgs/release-4.0.0/climb-light.png" /></picture></p>
+<p><strong>So why did the total wait go up to 190 seconds on the second run?</strong> The imagery server took over 3 times as long per image as it did on the 42 second run. AutoOrtho can build the textures ahead of you as long as it has the imagery to do so.</p>
+<p>CPU time and disk writes went down in both tests. The longest individual wait during loading didn't improve and in one comparison peak RAM usage went up from 1.7 to 2.1 GiB.</p>
+<h2 id="known-limits">Known limits</h2>
+<ul>
+<li><strong>Photogrammetry was tuned for low and slow VFR flights.</strong> Taking off in a jet you'll probably outrun the higher detail scenery, especially while AutoOrtho is busy loading your orthos.</li>
+<li>You can get stutters and occasionally a short freeze loading a new area over a large city. With the sun low behind you, buildings quite far behind the aircraft can still cast shadows into view. On longer test flights I saw about 5 frames over 50 ms every 10 seconds in those conditions.</li>
+<li>I haven't flown with photogrammetry in VR, with multiple X-Plane windows or on an 8 to 12 GB GPU yet. Expect a bigger performance hit in VR and with multiple views.</li>
+<li>Coverage depends on Google Earth. Some towns have no coverage and even in large cities there are blocks that are flat or blurry in Google Earth itself. In two areas in Paris, one right next to the Eiffel Tower, you'll see X-Plane buildings filling in those gaps.</li>
+<li>You may see X-Plane's terrain poking through on steep hills, seams along the water and rough looking bridges, piers and masts up close. In Washington the lawn west of the Washington Monument sits a few metres too high and with streamed scenery the Lincoln Memorial may float slightly.</li>
+<li>Buildings with rooftop helipads can be missing. Some generic towers in landmark packages are still there, for example the Bonaventure Hotel in Los Angeles.</li>
+<li>Distant buildings change detail as you fly. If you quickly look behind you some towers may appear grey for 1 to 3 seconds.</li>
+</ul>
+<h2 id="full-changelog">Full Changelog</h2>
+<p><strong>Photogrammetry</strong></p>
+<ul>
+<li>Added Google Earth photogrammetry for X-Plane 12 and plugin installation, update and removal from AutoOrtho.</li>
+<li>Added Low (8 km), Medium (12 km), High (20 km) and Custom quality settings, Live status, session storage and a separate download limit.</li>
+<li>Added night lighting, handling of X-Plane landmarks and options to keep original buildings or hide roads, street lamps and traffic.</li>
+<li>Added optional 3D caching and support for managing it from the Cache Map.</li>
+<li>Combined smaller models so X-Plane has fewer objects to draw. Models outside your view are skipped when their shadows can't reach it either.</li>
+</ul>
+<p><strong>Performance</strong></p>
+<ul>
+<li>Added texture building ahead of the aircraft and around the departure airport while X-Plane loads.</li>
+<li>Smaller mipmaps are built in one go. For the highest resolution mipmap AutoOrtho prepares a few rows ahead of what X-Plane is reading.</li>
+<li>Reduced disk writes by completing cached textures in place and avoiding duplicate copies of imagery already saved in finished mipmaps.</li>
+<li>Moved more file and folder lookups to the native library on Windows and reduced the amount of data read from streamed DSFs.</li>
+<li>Changed the base imagery kept for distant scenery from ZL12 to ZL13. Existing ZL12 settings are updated automatically.</li>
+</ul>
+<p><strong>Fixes</strong></p>
+<ul>
+<li>Fixed AutoOrtho losing track of the aircraft for most of a flight if X-Plane split its replies into several packets. This also caused prefetch to stop working.</li>
+<li>Fixed textures staying blurry after an image download timed out. AutoOrtho now retries the download and repairs the texture.</li>
+<li>Fixed lower resolution imagery being stretched and saved to the cache when the requested imagery was late.</li>
+<li>Added checks for incomplete or incorrectly sized fallback images.</li>
+<li>Fixed changes to the CPU limit while flying being ignored by work already in progress and texture repairs.</li>
+<li>Added checks that files belong to AutoOrtho before moving or deleting them, including when you've moved your cache.</li>
+</ul>
+<p>Thanks to everyone who's been sending in logs and performance reports. If you try photogrammetry I'd love to know where you flew, what hardware you're using and how it ran for you :)</p>
+<p>*** If you run into any issues please open an issue and attach your <code>autoortho.log</code>, the performance report (Diagnostic tab) and any files under <code>.autoortho-data\crashes</code>. For photogrammetry issues please include a screenshot, the location, time of day, quality setting and what you see in Live status so I can try to reproduce it.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

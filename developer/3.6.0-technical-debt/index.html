@@ -1,0 +1,2397 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../../windows-native-diagnostics/">
+      
+      
+        <link rel="next" href="../governor-behind-detection-plan/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>AutoOrtho 3.6.0 technical debt and performance trade-offs - AutoOrtho Continued</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#autoortho-360-technical-debt-and-performance-trade-offs" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="AutoOrtho Continued" class="md-header__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AutoOrtho Continued
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              AutoOrtho 3.6.0 technical debt and performance trade-offs
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Instructions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../config/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Configuration
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../details/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Approach
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../faq/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  FAQ and Troubleshooting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../info/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Info Attributions and Other Projects
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../macos-stability/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  macOS shutdown and native pipeline stability
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../native-crash-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../performance/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Performance Tuning Guide
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../photogrammetry-windows/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows photogrammetry flight checks
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../photogrammetry/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  3D scenery in X-Plane 12
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../scenery/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scenery Setup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../windows-native-diagnostics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Windows native crash diagnostics
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="./" class="md-tabs__link">
+          
+  
+  
+  Developer
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="AutoOrtho Continued" class="md-nav__button md-logo" aria-label="AutoOrtho Continued" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    AutoOrtho Continued
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ProgrammingDinosaur/autoortho4xplane" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../details/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approach
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ and Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../info/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Info Attributions and Other Projects
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../macos-stability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS shutdown and native pipeline stability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../native-crash-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance Tuning Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../photogrammetry-windows/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows photogrammetry flight checks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../photogrammetry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    3D scenery in X-Plane 12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scenery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery Setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../windows-native-diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows native crash diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_13" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_13" id="__nav_13_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_13_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_13">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho 3.6.0 technical debt and performance trade-offs
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho 3.6.0 technical debt and performance trade-offs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#follow-up-from-the-three-cold-flights" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Follow-up from the three cold flights
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#where-to-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where to start
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Where to start">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#baseline-to-preserve" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Baseline to preserve
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#thread-activity" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Thread activity
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#page-faults-and-kernel-cpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Page faults and kernel CPU
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#builder-memory" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Builder memory
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#loading-and-prefetch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Loading and prefetch
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#texture-consistency-and-io" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Texture consistency and I/O
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cache-growth" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cache growth
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#failure-recovery-and-coverage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Failure recovery and coverage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#smaller-outstanding-costs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Smaller outstanding costs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reproduction-record" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reproduction record
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../governor-behind-detection-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plan: detecting "behind the aircraft" from prefetch misses
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hybrid-read-path-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hybrid read path: plain-file speed for ready textures, a choice for the others
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../in-place-texture-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    In-place texture plan: one file per texture, built where it is served
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../orthostreamxp-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ahead of OrthoStreamXP: the plan for 3.6.0, row by row
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance-gap-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: closing the gap with OrthoStudio XP Live
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../photogrammetry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Photogrammetry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prediction-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction plan: every texture ready before X-Plane asks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../read-fallbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Read fallbacks: what X-Plane gets when a texture read can't wait
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ready-share-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ready share plan: keep what was flown, and make an open cost nothing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-3.5.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release notes for 3.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-notes-4.0.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AutoOrtho Continued 4.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../resource-usage-plan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Resource usage: design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap: the open performance work in one sequence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../self-updater/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Self-updater
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../settings-refactor-proposal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Settings refactor proposal: Target, Limits, Governor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tile-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scenery streaming: how it works and how to maintain it
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#follow-up-from-the-three-cold-flights" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Follow-up from the three cold flights
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#where-to-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where to start
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Where to start">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#baseline-to-preserve" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Baseline to preserve
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#thread-activity" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Thread activity
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#page-faults-and-kernel-cpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Page faults and kernel CPU
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#builder-memory" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Builder memory
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#loading-and-prefetch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Loading and prefetch
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#texture-consistency-and-io" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Texture consistency and I/O
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cache-growth" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cache growth
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#failure-recovery-and-coverage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Failure recovery and coverage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#smaller-outstanding-costs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Smaller outstanding costs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reproduction-record" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reproduction record
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="autoortho-360-technical-debt-and-performance-trade-offs">AutoOrtho 3.6.0 technical debt and performance trade-offs</h1>
+<p>Updated 2026-12-18. Use this as the starting point for work after 3.6.0.
+The <a href="../orthostreamxp-gap-plan/">gap plan</a> has the experiments, including
+unsuccessful ones. The <a href="../roadmap/#next-action">roadmap</a> tracks release work.</p>
+<p><strong>Decision.</strong> Retain the 32 MiB R11 profile for R12d validation.
+Review the remaining waits and gaps before release preparation.
+Keep full-resolution imagery, bounded waits and timeout recovery. Reopen a
+performance decision if it causes frame stalls, memory pressure, a quality
+regression or a repeatable loss on a user-facing measure. Cutting a diagnostic
+counter alone does not justify removing concurrency or serving coarser imagery.</p>
+<h2 id="follow-up-from-the-three-cold-flights">Follow-up from the three cold flights</h2>
+<p>The <a href="../orthostreamxp-gap-plan/#three-cold-ref1-flights-on-2026-12-17">back-to-back comparison</a>
+supersedes the historical baseline below for the release decision.
+R11 recorded just five hard faults in 127.99 million, none during
+the 31 reads over a second. <a href="../orthostreamxp-gap-plan/#r12b-short-validation-on-2026-12-18">R12b short checks</a>
+verified targeted fixes for repeated timeout waits on open 99272,
+recovery of 25 missing rows across 14 textures and duplicate staging
+reads. Short replays saw no exhausted images. They leave the long
+outage risk, the 669 MiB increase in closed buffers and total process
+reads open. Compare these on cold ref1. R12b also averaged higher
+loading wait and p99 than R11. The <a href="../orthostreamxp-gap-plan/#r12c-cache-to-live-investigation-on-2026-12-18">R12c investigation</a>
+found that a live read could update every download in the queue.
+Targeting the tile's outstanding work helped in two ordinary pairs.
+The instrumented pair reduced priority work but had higher p99.
+Track the 115–135 s burst separately.</p>
+<p><strong><a href="../orthostreamxp-gap-plan/#r12c-cold-ref1-on-2026-12-18">R12c cold ref1</a>.</strong>
+The next day's flight used 2.057 GiB median RAM and 18.058 GiB of
+process reads. Closed tile buffers ended at 413 MiB. The process
+tree had 201 median threads. Of 129.10 million page faults only
+seven sampled faults were hard and none coincided with a long read.
+The last five minutes still used 2.124 GiB vs 1.437 GiB on 2.2.1.
+Open 90946 had two 5.1 s waits and a following read lagged by 11.26 s.
+The 12 early recoveries among 16 exhausted images did not guarantee
+a complete on-disk texture. Eight rows were absent across three
+previously complete textures.</p>
+<p><strong><a href="../orthostreamxp-gap-plan/#r12d-short-validation-on-2026-12-18">R12d short checks</a>.</strong>
+Six JPEGs were present without a later row build. Two never arrived.
+Track <code>chunk_timeout_recovered</code> separately from <code>timeout_row_repaired</code>.
+Only an existing compatible partial file with all local neighbours can
+receive the delayed row. Missing neighbours, absent files or compressed
+entries still need a later open. The third delayed probe applies only
+to served full-detail gaps after a timeout or 504. Other levels use
+ordinary reopen recovery. Check the actual network volume including
+cancelled requests, the cost of the added live timers and the change
+in peak and late memory on a longer run. The spare broker can resolve
+isolated BI16 delays but a provider-wide slowdown still blocks reads.</p>
+<p>Local native open tests also emitted the fusepy floating-point
+<code>utimens</code> deprecation warning. Check callback units and
+compatibility before opting into nanoseconds.</p>
+<h2 id="where-to-start">Where to start</h2>
+<table>
+<thead>
+<tr>
+<th>Priority</th>
+<th>Follow-up</th>
+<th>First useful result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><a href="#thread-activity">Thread activity</a></td>
+<td>Time spent ready to run by role during slow reads and slow simulator frames</td>
+</tr>
+<tr>
+<td>1</td>
+<td><a href="#page-faults-and-kernel-cpu">Page faults and kernel CPU</a></td>
+<td>Full-flight hard faults and kernel time by operation under normal and constrained memory</td>
+</tr>
+<tr>
+<td>1</td>
+<td><a href="#builder-memory">Builder memory</a></td>
+<td>Live and idle bytes per builder on approach and across repeated flights</td>
+</tr>
+<tr>
+<td>2</td>
+<td><a href="#loading-and-prefetch">Loading and prefetch</a></td>
+<td>Wait saved per additional byte and CPU second on a second departure</td>
+</tr>
+<tr>
+<td>2</td>
+<td><a href="#texture-consistency-and-io">Texture consistency and I/O</a></td>
+<td>Which path wrote each level and whether a switch was visible</td>
+</tr>
+<tr>
+<td>2</td>
+<td><a href="#cache-growth">Cache growth</a></td>
+<td>Reclaimable and protected bytes after travelling over new ground</td>
+</tr>
+<tr>
+<td>2</td>
+<td><a href="#failure-recovery-and-coverage">Failure recovery and coverage</a></td>
+<td>Exact bytes served on reopen under repeated outages and on the native path</td>
+</tr>
+<tr>
+<td>3</td>
+<td><a href="#smaller-outstanding-costs">Smaller outstanding costs</a></td>
+<td>Power, packaging, platform and test evidence</td>
+</tr>
+</tbody>
+</table>
+<h3 id="baseline-to-preserve">Baseline to preserve</h3>
+<p>Cold Windows ref1, 75,277 reads, one saved flight per build <strong>at different
+times</strong>. These numbers explain the decision. Use back-to-back runs for a
+new comparison. CPU and memory cover the app process tree. Wait sums the
+read durations, which can overlap. I/O is process accounting. Neither
+wall-clock loading time nor simulator frame time can be inferred from it.</p>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th style="text-align: right;">R10f <code>47ecbce9</code></th>
+<th style="text-align: right;">R11 <code>7201dfce</code></th>
+<th style="text-align: right;">OrthoStreamXP 2.2.1 Ultra</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Median threads, busiest process / tree</td>
+<td style="text-align: right;">139 / 182</td>
+<td style="text-align: right;">139 / 183</td>
+<td style="text-align: right;">144 / 144</td>
+</tr>
+<tr>
+<td>Page faults, millions</td>
+<td style="text-align: right;">128.12</td>
+<td style="text-align: right;">129.60</td>
+<td style="text-align: right;">34.46</td>
+</tr>
+<tr>
+<td>Kernel / total CPU, s</td>
+<td style="text-align: right;">293.91 / 1,159.72</td>
+<td style="text-align: right;">298.14 / 1,164.70</td>
+<td style="text-align: right;">121.58 / 2,154.06</td>
+</tr>
+<tr>
+<td>Working set median / peak, GiB</td>
+<td style="text-align: right;">1.762 / 2.072</td>
+<td style="text-align: right;">1.812 / 2.149</td>
+<td style="text-align: right;">2.191 / 3.798</td>
+</tr>
+<tr>
+<td>Read / written, GiB</td>
+<td style="text-align: right;">19.116 / 18.466</td>
+<td style="text-align: right;">17.753 / 18.451</td>
+<td style="text-align: right;">19.015 / 20.077</td>
+</tr>
+<tr>
+<td>Downloaded, decimal GB</td>
+<td style="text-align: right;">9.268</td>
+<td style="text-align: right;">9.249</td>
+<td style="text-align: right;">9.479</td>
+</tr>
+<tr>
+<td>Loading / in-flight wait, s</td>
+<td style="text-align: right;">9.10 / 54.20</td>
+<td style="text-align: right;">9.97 / 54.29</td>
+<td style="text-align: right;">34.62 / 1,080.72</td>
+</tr>
+<tr>
+<td>Read p99 / maximum, ms</td>
+<td style="text-align: right;">11.75 / 579</td>
+<td style="text-align: right;">12.58 / 249</td>
+<td style="text-align: right;">373.86 / 6,443</td>
+</tr>
+<tr>
+<td>Reads over 100 ms / 1 s</td>
+<td style="text-align: right;">31 / 0</td>
+<td style="text-align: right;">21 / 0</td>
+<td style="text-align: right;">2,615 / 74</td>
+</tr>
+</tbody>
+</table>
+<p>See <a href="../orthostreamxp-gap-plan/#r11-cold-ref1-on-2026-12-17">full flight</a>
+and <a href="../orthostreamxp-gap-plan/#r11-memory-and-build-diagnostics-on-2026-12-17">six instrumented checks</a>.
+The remaining sections use paths relative to <code>autoortho/</code> unless indicated.</p>
+<h2 id="thread-activity">Thread activity</h2>
+<p><strong>What changed.</strong> R9c kept 238 median threads in the mount worker.
+In an isolated test a seven-thread request could use the caller plus 27
+helpers because composition and reduction escaped the decode cap. Two
+temporary callers left 54 helpers. R10 bounded the native stages and
+released temporary teams on their owning thread. Keep those fixes. See
+<a href="../orthostreamxp-gap-plan/#why-thread-counts-jump">original reproduction</a>
+and <code>31467c64</code>.</p>
+<p><strong>What remains.</strong> The busiest-process target passed. The total tree still
+has 39 more median threads than the competitor. There is a parent
+(median 16), a worker (139), four brokers (6–8 each) and support work.
+Per-process medians need not sum to the tree median. Starting brokers early
+helps absorb loading bursts. Keeping some OpenMP teams avoids recreating
+them during live reads. The costs include stacks, wakeups, scheduling and
+idle memory. Reducing the worker cap alone cannot remove the broker cost.</p>
+<p>During two R11 loads and one affected segment, 99.66–99.82% of sampled
+thread states were waiting. The p95 number running or ready was four on
+loading and two in flight. The busiest one-second interval still reached
+5.27 cores. <a href="https://learn.microsoft.com/en-us/windows/win32/procthread/context-switches">Waiting threads</a>
+receive no CPU until ready. A 0.26 s sample can miss a short wakeup storm.</p>
+<p><strong>Next experiment</strong></p>
+<ol>
+<li>Add per-role thread state and lifetime data to <code>tools/bench/sampler.py</code>
+   at the repository root. Distinguish busy, ready and waiting time. Key
+   by PID, thread ID and lifetime. A sum over surviving threads loses
+   retired helpers. Use a short Windows scheduler trace for suspected stalls.</li>
+<li>Join the busiest intervals to first data reads, broker queue delay,
+   build slots and frame times when available. Include a lower-core machine.
+   Check broker retirement and startup bursts separately from cruise.</li>
+<li>Test one change at a time. Start with idle broker retirement or reuse
+   of startup workers. Compare <code>AO_COMPACT_NATIVE_TEAMS=1</code> separately.
+   R11 used zero. Keep the existing policy if reduced counts increase
+   wakeups, retries, p99, total CPU or missed deadlines.</li>
+</ol>
+<p>Code and checks include <code>http2_broker.py</code> (<code>BrokerAutoscaler</code>,
+<code>MultiBrokerClient</code>), <code>getortho.py</code> (<code>_native_build_context</code>,
+<code>_settle_native_team</code>, <code>_release_native_team</code>), <code>aopipeline/aodds.c</code>,
+<code>tests/test_native_thread_cap.py</code>, <code>tests/test_native_thread_teams.py</code>
+and <code>tests/test_broker_autoscale.py</code>. Preserve OS-thread ownership of
+TurboJPEG handles and discard a failed decoder before reuse.</p>
+<h2 id="page-faults-and-kernel-cpu">Page faults and kernel CPU</h2>
+<p><strong>What remains.</strong> The mount worker generated 129,360,437 of 129,596,842
+faults on R11. R10f already had 128.12 million across the tree. The
+32 MiB feature cannot explain the historical gap. The kernel CPU excess
+against 2.2.1 is about 177 seconds. The total CPU saving is about 989
+seconds. The share of kernel time caused by faults is unknown.</p>
+<p>A <a href="https://learn.microsoft.com/en-us/windows/win32/memory/working-set">soft fault</a>
+can mean first touch of a new page or data already resident elsewhere.
+It still uses CPU. Hard faults require a backing-file read, which can
+involve a mapped file or the page file. Multiplying total faults by
+4 KiB does not measure physical disk traffic.</p>
+<table>
+<thead>
+<tr>
+<th>R11 short check</th>
+<th style="text-align: right;">Total faults</th>
+<th style="text-align: right;">Hard faults</th>
+<th style="text-align: right;">Reads over 100 ms overlapping a hard-fault sample</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Loading D1</td>
+<td style="text-align: right;">6,489,914</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">0 of 29</td>
+</tr>
+<tr>
+<td>Loading D2</td>
+<td style="text-align: right;">6,412,505</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">0 of 20</td>
+</tr>
+<tr>
+<td>Affected flight segment</td>
+<td style="text-align: right;">5,017,320</td>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">1 of 22</td>
+</tr>
+</tbody>
+</table>
+<p>R10f also had ten hard faults over the same three scenarios. All occurred
+within the first seven seconds of each check. Overlap is approximate and
+does not establish causality. The original full flights lacked hard-fault counts. The later
+three-way comparison supplies them. The test machine had about
+192 GiB of RAM. Avoid extrapolating the ratio to memory-constrained PCs.</p>
+<p><strong>Next experiment</strong></p>
+<ol>
+<li>Capture deltas of total faults, <a href="https://ntdoc.m417z.com/system_process_information">HardFaultCount</a>,
+   user and kernel time, working set, private commit, available RAM and
+   process I/O for each PID. Preserve samples when a broker exits. Check
+   the Windows structure layout and validate totals against the existing
+   sampler. The short probes agreed within 0.1%. Leave unsupported data
+   unknown on other systems.</li>
+<li>Record a shared monotonic origin for operation and process samples.
+   The original probes approximated it using ops file creation and the
+   sampler window. Separate startup, loading, cruise and approach. Join
+   faults to slow-read intervals and frame outliers. Repeat with ordinary
+   memory headroom and under controlled pressure.</li>
+<li>Profile allocation, page zeroing, file mapping, cache traffic and
+   filesystem calls before changing code. Compare work per delivered
+   MiB and CPU by role. Try bounded buffer reuse only where the measured
+   savings justify the extra retained memory. Reject rising hard faults,
+   worse frame times, stale bytes or higher peak memory under pressure.</li>
+</ol>
+<h2 id="builder-memory">Builder memory</h2>
+<p>The last tree sample rose from 1,560 to 1,665 MiB. The worker accounted
+for about 105 MiB, including 13.67 MiB in closed tile buffers. The R11
+flight peak fell by 22 MiB despite a higher peak during loading. The
+last 15-minute medians settled around 1,644 MiB.</p>
+<ul>
+<li>Around worker second 5,557, the first 4096 build on approach replaced
+  an 8192 RGBA image. That releases 192 MiB in isolation. The worker's
+  private resident memory fell 279 MiB on R10f and 181 MiB on R11. The
+  additional R10f drop began earlier and remains unattributed.</li>
+<li>At 5,678 s, builds for <code>111872_55792</code> and <code>111872_55808</code> ran 37 ms
+  apart on R10f and overlapped about 3 ms on R11. Private resident memory
+  rose 0.59 vs 92.03 MiB. These are separate snapshots. Do not add their
+  deltas to the earlier drop.</li>
+<li>Reproduce with one native BC1 builder. Finalize to a file at 32 chunks
+  per side, reset at 16 and repeat at 16. Then keep that handle and build
+  with a second 16-wide handle. A 4096 builder adds 64 MiB of RGBA,
+  16 + 4 MiB of intermediate levels and 8 MiB of compression space.
+  Both libraries added 92 MiB and returned it on destruction. Repeating
+  with the same handle cost essentially zero.</li>
+</ul>
+<p>This is the strongest explanation for the remainder at landing. There
+was no per-handle history to prove it. In <code>aopipeline/AoDDS.py</code>, instrument
+<code>StreamingBuilderPool.acquire</code> and <code>_return_builder</code>. In <code>aopipeline/aodds.c</code>
+track image and scratch capacities at reset, finalize and destruction.
+A smaller tile can retain larger work buffers. Measure idle age and
+capacity across successive routes before proposing a pressure-triggered
+trim. Preserve concurrent builds and avoid forced full Python collection
+on a live read. Collection after the short checks freed negligible RAM.</p>
+<p><strong>Transient peaks.</strong> In the R12b C2 segment the ordinary tree samples
+showed a 297 MiB higher peak than R11. The final samples differed by 1.48 MiB.
+On repeating the segment, the Windows worker peaks agreed within
+0.4 MiB at about 910 MiB. Fast sampling caught both versions building
+level 3 from level 0 on <code>28112_14416</code> and <code>28128_14400</code>. Trace
+<code>_derive_levels_from_mm0</code> in <code>AoDDS.py</code> into <code>aodds_build_mipmap_chain</code>
+in <code>aodds.c</code>. The 1,024 decoded 256-square RGBA images occupy 256 MiB
+while the assembled 8192-square RGBA tile occupies another 256 MiB.
+Measure peak working set alongside interval samples. Keep idle builder
+capacity and the closed tile gauge separate. If this peak causes
+pressure, test decoding directly into the assembled tile. Preserve
+per-thread decoder isolation, recovery on bad input, image quality
+and byte identity for BC1 and BC3 before adopting that change.</p>
+<p><strong>Incomplete tiles.</strong> R12 freed 597.33 MiB of DDS buffers in a scratch
+reproduction. That figure cannot predict working-set savings. During
+a flight, track incomplete rows, pinned files, buffer release, bytes
+read on reopen and healing requests together. Keep tiles resident
+if exact rows are uncommitted, a writer or reader is active, or any
+unbacked gap lacks a corresponding timeout record.</p>
+<h2 id="loading-and-prefetch">Loading and prefetch</h2>
+<p><strong>Live promotion.</strong> R12c moved the first live read to targeted priority
+updates. Both ordinary pairs used more CPU and process reads than R12b.
+The mean increases were 2.45 s and 16.41 MiB. Check the mount worker
+on a full flight. Other callers of <code>reprioritize_queue</code>, including the
+prefetch coordinator and repeated submissions, can still scan the full
+queue. Measure their contribution before changing them. Preserve shared
+owners, retry handoffs, deferred priorities and the live reservation.</p>
+<p><strong>First-row preparation.</strong> The <a href="../orthostreamxp-gap-plan/#can-level-2-be-prepared-earlier">level 2 timing study</a>
+found 19 unready first reads. Retaining one BC1 row for all 170 early
+grids would add 42.5 MiB. A simulation capped at 6 MiB covered those
+19 by preparing 133 rows under optimistic conditions. A better trigger
+and evidence of exact JPEG availability are needed before a real trial.</p>
+<table>
+<thead>
+<tr>
+<th>Choice</th>
+<th>Benefit and cost</th>
+<th>Follow-up</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Warm one level 1 row within the 12,000-image budget</td>
+<td>R10e to R10f loading medians moved from 21 to 15 reads over 100 ms. CPU rose 82.94 to 90.28 s and downloads 528.70 to 551.97 MB.</td>
+<td>Split first data reads from follow-ups. Record pending images, queue age, provider latency and missed row deadlines at the end of loading.</td>
+</tr>
+<tr>
+<td>Reuse recently saved tails at 32 MiB</td>
+<td>Short loading mean reads fell from 928 to 803 MiB vs R10f. Wait rose 9.50 to 10.31 s. Both later instrumented pairs also had higher R11 waits. In D1 p99 reached 27.89 ms vs the saved competitor's 25.71 ms.</td>
+<td>Alternate order. Compare off, 16 and 32 MiB under pressure. At 16 MiB the earlier mean was 854 MiB and 9.61 s. Capture first and worst reads as well as totals.</td>
+</tr>
+<tr>
+<td>Infer the starting position and prefetch early</td>
+<td>R6's estimate missed by 24.6 km. R11 requested 10,519 idle images, of which 4,428 were marked read and 6,091 unread.</td>
+<td>Check another departure and late position updates. Compare bytes by zoom, purpose and eventual use before narrowing the allowance.</td>
+</tr>
+<tr>
+<td>Tight rings, adaptive look-ahead and cancellation off the corridor</td>
+<td>Less speculative work can leave a turn or renewed request waiting. R11 recorded 23,549 unread or outstanding prefetch entries.</td>
+<td>Use <code>DownloadLedger.settle</code> and correlate later opens and re-downloads. These entries overlap other counters and are not a byte saving. Exercise turns, pauses and low-speed routes in future work.</td>
+</tr>
+<tr>
+<td>Prepare level 1 and leave full detail for live demand</td>
+<td>Saves writes but increases sensitivity to late images. In R8 the five worst affected textures accounted for 38.8 s of extra wait vs R7.</td>
+<td>Preserve the early-row admission fix, promotion and exact-source checks. Measure ready ranges per handle alongside complete textures.</td>
+</tr>
+</tbody>
+</table>
+<p>Smoke misses part of the burst just past 120 s. Use all 9,098
+<code>ref1load</code> reads after changing startup behavior. See
+<a href="../orthostreamxp-gap-plan/#r10f-timeout-recovery-and-loading-on-2026-12-17">loading and retry evidence</a>,
+<a href="../orthostreamxp-gap-plan/#r11-short-checks-on-2026-12-17">16 vs 32 MiB</a>
+and <code>start_focus.py</code>, <code>prefetch_corridor.py</code>, <code>prefetch.py</code>,
+<code>download_ledger.py</code> and <code>tests/test_row_ahead.py</code>.</p>
+<h2 id="texture-consistency-and-io">Texture consistency and I/O</h2>
+<p><strong>Saved levels.</strong> In-place completion preserves existing real levels.
+A live tile bypasses <code>_try_prefetch_level1</code> in <code>getortho.py</code>. A staged
+whole-file build can replace the lower levels with a new mip chain.
+In ten different tails out of 7,260, the in-place job queued 16–42 s
+before the first level 1 read. The staged job queued 0.38–25.67 s after
+it. All ten finest levels matched. The twelve staged large builds
+across both flights decoded 1,024 images each without fallback. Timing
+explains the path choice. Why each job reached the queue then is open.</p>
+<p>Strict lower-level preservation also failed on the
+<a href="../orthostreamxp-gap-plan/#seeded-approach-and-cpu-trade-off">seeded approach</a>.
+The tested replacement levels were closer to averaged level 0. That
+cannot rule out a visible transition. Compare decoded BC1 pixels, row
+manifests and hashes by level across a live open, replacement and reopen.
+Capture the view at the zoom transition if a user reports flicker.</p>
+<p><strong>Attribution.</strong> R11 saved 1,395.57 MiB of process reads against R10f.
+Recent data supplied 693.55 MiB directly. R10f staged nine large
+textures and R11 three. Each file can be read twice, for manifest creation
+and validation, about 85.33 MiB together. Six extra files would put R11
+around 18.253 GiB if all else held constant. The native and worker paths
+also changed their shares. Loading alone still read 784 vs 645 MiB on
+the competitor. Keep phase results and total results separate.</p>
+<p><strong>R12 follow-up.</strong> The staged path now shares the source bytes used
+for manifest creation and validation. A 28-file test halved process
+reads to 586.67 MiB. Check actual staged counts and reopens in flight.
+On R12b all saved levels in both flight segments matched R11. Seven
+loading comparisons differed at level 2 depending on whether levels
+1 and 2 were installed together or separately. All observed variants
+existed in older runs. Compare the decoded levels at the transition
+before changing either path. Some eagerly installed levels protect later fallback
+and persistence even when marked unread. Defer the larger T1/T2
+storage redesign until a measured problem warrants migration and
+compatibility risk.</p>
+<p><strong>Recent data.</strong> The 32 MiB limit is per worker. Multiple mounts can
+multiply it. R11 peaked at 31.91 MiB and the three short R11 checks
+ended at zero. Expiry is 10 seconds and reclamation occurs at polling.
+The RAM brake stops admission and clears at the next poll. Test multiple
+workers and pending readers during pressure, eviction, healing and
+replacement. Keep the fallback to disk on uncertain identity or range.
+<code>AO_RECENT_DDS_VERIFY=1</code> compares and serves the file bytes. Short
+verification covered 181.34 MiB without mismatch. The full active run
+did not verify every hit. See <code>aopipeline/aofast.c</code>, <code>aopipeline/AoFast.py</code>,
+<code>tests/test_native_reads.py</code> and <code>tests/test_ram_brake.py</code>.</p>
+<h2 id="cache-growth">Cache growth</h2>
+<ul>
+<li>Protected ZL13 imagery uses four base images per ZL16 texture. The
+  estimate is 0.6 GB per 8,000 new textures vs 0.16 GB previously, outside
+  the normal cache limit. This protects repeat visits and distant detail.
+  Measure actual allocated disk space by region and age. Evaluate a
+  separate budget or expiry for unvisited areas while preserving user
+  downloads and incomplete levels. Check upgrades with old ZL12 settings.</li>
+<li>Saved-level source images can be discarded. A repeated download can
+  cause an image to be kept again. Track repeated transfers, SQLite
+  writes, checkpoints and permanent bytes across a warm revisit.
+  Verify the keep predicate during legacy migrations. A 30 s memo of
+  misses saves lookups but can miss a concurrent insertion. Compare
+  <code>AO_CHUNK_MISS_MEMO_S=0</code> before altering it.</li>
+<li>Retain row coverage and crash consistency during concurrent open,
+  update, rename and eviction. Test sparse files by allocated size.
+  See <code>low_zoom_base.py</code>, <code>kept_imagery.py</code>, <code>chunk_store.py</code>,
+  <code>tests/test_saved_level_images.py</code> and <code>tests/test_rows_in_place.py</code>.</li>
+</ul>
+<h2 id="failure-recovery-and-coverage">Failure recovery and coverage</h2>
+<ul>
+<li>R10d exposed a cancelled retry that stranded a waiting live read. R10e
+  fixed the handoff. R10f repaired stale imagery after three timeouts.
+  R12 bounds the first two attempts on eligible flight prefetches.
+  On a slow but valid 9 s response, this cost two extra requests.
+  Monitor retry bytes, server load and the timing of live promotion.
+  R12b can also duplicate a stalled BI13/14 request on an idle broker.
+  Track frequency, cancellations and valid wins. The ordinary short
+  runs never needed that safeguard.</li>
+<li>Maintenance holds up to 64 candidates, probes one at a time after
+  15 s and respects pressure. A timeout on that probe allows another
+  45 s later. The five-minute expiry remains. The first read can
+  miss its deadline. Already served bytes remain stable during an open.
+  Recovery on a new open cannot force X-Plane to refresh an existing
+  GPU texture.</li>
+<li>The 20 controlled cases used synthetic JPEGs at ten historical
+  coordinates. R12b extended this to 123 native checks across all
+  41 exhausted coordinates, including a second timeout and expiry.
+  Keep comparing reopened bytes with clean controls.
+  Extend to more than 64 failures, cancellation,
+  broker retirement and slow recovery under pressure. Keep genuine
+  no-imagery responses distinct from temporary failure. See
+  <code>getortho.py</code> (<code>UnansweredChunks</code>) and <code>tests/test_timeout_recovery.py</code>.</li>
+<li>The R11 worker trace saw 12,985 real reads and four headers. There
+  were 62,288 reads without a worker event and four unmatched opens.
+  Wanted-level classification covered 48 reads vs 13,326 on 2.2.1.
+  Zero reported substitutions does not certify every response. Add
+  sampled native level, range and provenance records, matched by open ID.
+  Check that instrumentation does not alter timing. Protect header
+  validity, water masks and Python/native read classification parity.</li>
+</ul>
+<h2 id="smaller-outstanding-costs">Smaller outstanding costs</h2>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Decision and what to check next</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Python garbage collection</td>
+<td><code>collector.py</code> freezes startup objects and spaces out full collections to reduce pauses. R11 still recorded nine full collections of at least 100 ms each, 1,394 ms in total, vs nine and 1,385 ms on R10f. The totals cannot identify blocked reads. Timestamp collection intervals and correlate them with worker waits before tuning <code>AO_GC_FULL_EVERY</code>. Check retained cycles and long-session RAM as well as pauses.</td>
+</tr>
+<tr>
+<td>Power and responsiveness</td>
+<td>While active on Windows, the 1 ms timer, 2 ms Python switch interval and power-throttling opt-out reduced lock waits in the lab. Compare power, wakeups and p99 on AC and battery. Check restoration after the last mount stops, including failure paths. See <code>AO_WINDOWS_TIMER_MS</code> and <code>AO_GIL_SWITCH_MS</code>.</td>
+</tr>
+<tr>
+<td>Open latency</td>
+<td>A filesystem filter caused extra directory calls. Native folder attributes can be cached for 10 s. Keep mount location and driver constant. Test invalidation on rename, removal and remount, including external directory changes. Raising dispatcher threads and changing link handling did not solve the measured delay.</td>
+</tr>
+<tr>
+<td>Scenery discovery</td>
+<td>Reading only the packed DSF definitions avoids whole-file decompression. An early 7-Zip stop skips end-of-file integrity checks. Test truncated archives, malformed lengths, fallback and child cleanup. See <code>utils/sevenzip.py</code> and <code>tile_stream.py</code>.</td>
+</tr>
+<tr>
+<td>Transport experiments</td>
+<td>A 50% distant-download reservation did not fix loading. The old level 1 skip had no eligible jobs on R4/R5. Do not budget those savings. Recheck the in-process downloader under equivalent conditions before changing process architecture. Verify provider imagery equivalence before any hostname experiment.</td>
+</tr>
+<tr>
+<td>Instrumentation</td>
+<td>DEBUG, sampling and per-row tracing have costs. Keep them matched across comparisons. Measure overhead separately. Avoid adding per-read Python work to native hits. Retain logs through rotation and separate cumulative bytes from current gauges.</td>
+</tr>
+<tr>
+<td>Native workflow</td>
+<td><a href="https://github.com/ProgrammingDinosaur/autoortho4xplane/actions/runs/50168262398">Build 50168262398</a> succeeded on all three platforms. The runner reported Node 20 actions running under Node 24. Update checkout and artifact actions together and verify the committed libraries. The Windows cross-build differs in hash from the local replay DLL. Record the exact binary used for confirmation.</td>
+</tr>
+<tr>
+<td>Platform coverage</td>
+<td>Windows supplies the replay evidence. Verify Linux and macOS builds, callback behavior, packaging and the native crash collector separately. Local source runs lacked <code>native-build.json</code>. A clean replay does not test crash collection. Investigate worker exit zero logged as an error during requested shutdown.</td>
+</tr>
+<tr>
+<td>Test reliability</td>
+<td>The <a href="../orthostreamxp-gap-plan/#quality-and-failure-checks">R12c Windows suite</a> recorded 91 of the 92 failure and error names seen on R11 and R12b. The two legacy import errors are outside the static list. Isolate the intermittent omitted-level rebuild failure, also seen on R10f, even though it passed on R12c. Keep each file in its own process to avoid import and stub leakage. Exclude crash collector log messages from pytest name comparisons.</td>
+</tr>
+<tr>
+<td>Configuration</td>
+<td>Several R11 behaviors were opt-in during testing. Record effective settings for fresh and upgraded installs. Retire obsolete experiment switches once alternatives are resolved. User-facing choices belong in Settings.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="reproduction-record">Reproduction record</h2>
+<p>The 3.6.0 comparison is limited to ref1 by decision on 2026-12-17.
+There is no R11 helicopter result. A single jet route also leaves
+other airports, sharp turns, prolonged outages and multiple mounts
+underrepresented. Revisit them if a future change depends on them.</p>
+<ol>
+<li>Follow the <a href="../../tools/bench/README.md">bench guide</a>. Use a clean
+   test home, fresh cache for each side and a native library rebuilt from
+   the same source. R11 used aofast 1.5.0. Pin balanced waits, fixed zoom
+   17 / 18 near airports, native opens and reads, prefetch, build-ahead,
+   DEBUG and profiling. The benchmark pinned an 8 GiB cache memory limit
+   and file cache size 30. The Windows worker reported a CPU limit of 28.</li>
+<li>To reproduce the measured R11, R12b and R12c profile, use the internal overrides
+   below in the harness. Separate diagnostic switches from the intended
+   product behavior. Never copy broker endpoints or credentials.</li>
+</ol>
+<table>
+<thead>
+<tr>
+<th>Group</th>
+<th>Effective test values</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prediction</td>
+<td><code>AO_PAGING_TIGHT=1</code>, <code>AO_CORRIDOR_DROP_REST=1</code>, <code>AO_PAGING_ADAPTIVE=1</code>, <code>AO_PAGING_LEVEL1_ONLY=1</code></td>
+</tr>
+<tr>
+<td>Flight</td>
+<td><code>AO_IMMINENT_PROMOTION=1</code>, <code>AO_EARLY_ROWS=1</code>, <code>AO_RELEASE_IDLE_BUFFERS=1</code></td>
+</tr>
+<tr>
+<td>Loading</td>
+<td><code>AO_START_IDLE_WARM=1</code>, <code>AO_START_IDLE_SELECTIVE=1</code>, <code>AO_START_ROWS=1</code>, <code>AO_START_IDLE_HEAD=1</code>, <code>AO_START_IDLE_BUILD_L3=1</code>, <code>AO_START_IDLE_WARM_L1_ROWS=1</code></td>
+</tr>
+<tr>
+<td>Native</td>
+<td><code>AO_COMPACT_NATIVE_TEAMS=0</code>, <code>AO_RECENT_DDS_MB=32</code>, <code>AO_RECENT_DDS_VERIFY=0</code></td>
+</tr>
+<tr>
+<td>Diagnostics</td>
+<td><code>AO_DL_LEVEL_STATS=1</code>, <code>AO_LATE_READ_TRACE=0</code>, <code>AO_LOG_BACKUP_COUNT=9</code>, unique <code>AO_READ_TRACE</code> per run</td>
+</tr>
+</tbody>
+</table>
+<p>After code changes, smoke first. Use short alternating checks for
+diagnosis. For the release comparison run cold ref1 back to back on
+an idle machine. Check competitor version, other CPU load, request
+signatures, returned lengths, errors and substitutions before comparing
+time. Report process I/O and RAM in GiB and downloads in decimal GB.</p>
+<p><strong>Local evidence index.</strong> These files are outside the repository.
+The methods and reference values above remain usable without them.</p>
+<table>
+<thead>
+<tr>
+<th>Bench folder</th>
+<th>Evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>p20</code></td>
+<td><code>ref1-metrics.csv</code>, <code>stalls.csv</code>, <code>quality-detail.csv</code>, <code>flight-integrity.txt</code> and <code>runs/F1-ref1-R12c/scorecard.json</code></td>
+</tr>
+<tr>
+<td><code>p20</code></td>
+<td><code>metrics-c.csv</code>, <code>compare-c.txt</code>, <code>verify_r12c.txt</code>, <code>level2-lead.csv</code>, <code>head-opportunities.txt</code> and their analysis scripts</td>
+</tr>
+<tr>
+<td><code>p20</code></td>
+<td><code>metrics-b.csv</code>, <code>valid-b.jsonl</code>, <code>peakcheck.py</code>, <code>verify_r12b.txt</code>, <code>variants20.txt</code>, <code>nativeb.log</code>, <code>restore.log</code>, <code>base.log</code>, paired <code>stall-final</code>, <code>stage</code> and <code>slow</code> logs</td>
+</tr>
+<tr>
+<td><code>p19</code></td>
+<td><code>ref1-metrics.csv</code>, <code>stalls.csv</code>, <code>quality-detail.csv</code>, <code>compare19.py</code> and <code>quality19.py</code></td>
+</tr>
+<tr>
+<td><code>p18</code></td>
+<td><code>ref1-metrics.csv</code>, <code>ref1-memory.csv</code>, <code>ref1-quality.txt</code>, <code>ref1-tails.csv</code>, <code>ref1-variants.txt</code>, <code>texture-timing.py</code></td>
+</tr>
+<tr>
+<td><code>p18</code></td>
+<td><code>diagnostic.py</code>, <code>watch.py</code>, <code>diag/sitecustomize.py</code>, <code>diagnostic.jsonl</code>, per-run <code>census.csv</code> and <code>mem-*.jsonl</code>, <code>census-review.py</code>, <code>worker-ram.py</code>, <code>builder-probe.py</code> and matching reports</td>
+</tr>
+<tr>
+<td><code>p17</code></td>
+<td><code>io-attribution.txt</code>, <code>io-level4.txt</code>, <code>flight-verify.txt</code>, <code>flight-pixels.txt</code> and the R10f controls</td>
+</tr>
+</tbody>
+</table>
+<p>Before removing any bench evidence, preserve small aggregate results,
+the run configuration, build identifiers and analysis scripts. Keep
+personal paths, credentials, raw flight traces and cached imagery private.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
