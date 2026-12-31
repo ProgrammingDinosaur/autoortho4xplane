@@ -801,12 +801,17 @@ AODDS_API void aodds_fill_missing(
  * Combined fill and compose in a single pass.
  * More efficient than separate fill_missing + compose_chunks as it
  * reduces memory bandwidth by 67% (one pass instead of three).
- */
-AODDS_API int32_t aodds_fill_and_compose(
+ *
+ * Carry the build's cap through every parallel region. A num_threads
+ * clause on decode alone leaves composition, reduction and fallback
+ * compression at the runtime default. Keep standalone API calls at that
+ * default without changing the calling task's OpenMP settings. */
+static int32_t fill_and_compose_capped(
     aodecode_image_t* chunks,
     int32_t chunks_per_side,
     aodecode_image_t* output,
-    uint8_t missing_r, uint8_t missing_g, uint8_t missing_b
+    uint8_t missing_r, uint8_t missing_g, uint8_t missing_b,
+    int32_t max_threads
 ) {
     if (!chunks || !output || !output->data || chunks_per_side <= 0) {
         return 0;
@@ -814,7 +819,7 @@ AODDS_API int32_t aodds_fill_and_compose(
     
     int32_t chunk_count = chunks_per_side * chunks_per_side;
     
-#pragma omp parallel for schedule(dynamic, 4)
+#pragma omp parallel for num_threads(AODDS_OMP_THREADS(max_threads)) schedule(dynamic, 4)
     for (int32_t i = 0; i < chunk_count; i++) {
         int32_t chunk_row = i / chunks_per_side;
         int32_t chunk_col = i % chunks_per_side;
@@ -850,15 +855,26 @@ AODDS_API int32_t aodds_fill_and_compose(
     return 1;
 }
 
+AODDS_API int32_t aodds_fill_and_compose(
+    aodecode_image_t* chunks,
+    int32_t chunks_per_side,
+    aodecode_image_t* output,
+    uint8_t missing_r, uint8_t missing_g, uint8_t missing_b
+) {
+    return fill_and_compose_capped(chunks, chunks_per_side, output,
+                                   missing_r, missing_g, missing_b, 0);
+}
+
 /* ============================================================================
  * SSE2-optimized mipmap reduction (2-4x faster than scalar on x86-64)
  * ============================================================================ */
 #if AODDS_HAS_SSE2
-static void reduce_half_sse2(const aodecode_image_t* input, aodecode_image_t* output) {
+static void reduce_half_sse2(const aodecode_image_t* input, aodecode_image_t* output,
+                             int32_t max_threads) {
     int32_t out_w = input->width / 2;
     int32_t out_h = input->height / 2;
     
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(AODDS_OMP_THREADS(max_threads)) schedule(static)
     for (int32_t y = 0; y < out_h; y++) {
         const uint8_t* src_row0 = input->data + ((y * 2) * input->stride);
         const uint8_t* src_row1 = input->data + ((y * 2 + 1) * input->stride);
@@ -941,12 +957,13 @@ static void reduce_half_sse2(const aodecode_image_t* input, aodecode_image_t* ou
 #endif /* AODDS_HAS_SSE2 */
 
 /* Scalar implementation of reduce_half (fallback) */
-static void reduce_half_scalar(const aodecode_image_t* input, aodecode_image_t* output) {
+static void reduce_half_scalar(const aodecode_image_t* input, aodecode_image_t* output,
+                               int32_t max_threads) {
     int32_t out_w = input->width / 2;
     int32_t out_h = input->height / 2;
     
     /* 2x2 box filter with averaging */
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(AODDS_OMP_THREADS(max_threads)) schedule(static)
     for (int32_t y = 0; y < out_h; y++) {
         const uint8_t* src_row0 = input->data + ((y * 2) * input->stride);
         const uint8_t* src_row1 = input->data + ((y * 2 + 1) * input->stride);
@@ -967,9 +984,10 @@ static void reduce_half_scalar(const aodecode_image_t* input, aodecode_image_t* 
     }
 }
 
-AODDS_API int32_t aodds_reduce_half(
+static int32_t reduce_half_capped(
     const aodecode_image_t* input,
-    aodecode_image_t* output
+    aodecode_image_t* output,
+    int32_t max_threads
 ) {
     if (!input || !input->data || !output || !output->data) {
         return 0;
@@ -985,14 +1003,21 @@ AODDS_API int32_t aodds_reduce_half(
 #if AODDS_HAS_SSE2
     /* Use SSE2 path for dimensions that work well with SIMD */
     if (out_w >= 2) {
-        reduce_half_sse2(input, output);
+        reduce_half_sse2(input, output, max_threads);
         return 1;
     }
 #endif
     
     /* Fallback to scalar */
-    reduce_half_scalar(input, output);
+    reduce_half_scalar(input, output, max_threads);
     return 1;
+}
+
+AODDS_API int32_t aodds_reduce_half(
+    const aodecode_image_t* input,
+    aodecode_image_t* output
+) {
+    return reduce_half_capped(input, output, 0);
 }
 
 /*============================================================================
@@ -1073,11 +1098,12 @@ static void compress_bc1_block_simple(const uint8_t* rgba, uint8_t* block) {
     block[7] = (indices >> 24) & 0xFF;
 }
 
-static void compress_bc1_fallback(const aodecode_image_t* image, uint8_t* output) {
+static void compress_bc1_fallback(const aodecode_image_t* image, uint8_t* output,
+                                  int32_t max_threads) {
     int32_t blocks_x = (image->width + 3) / 4;
     int32_t blocks_y = (image->height + 3) / 4;
     
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(AODDS_OMP_THREADS(max_threads)) schedule(static)
     for (int32_t by = 0; by < blocks_y; by++) {
         for (int32_t bx = 0; bx < blocks_x; bx++) {
             uint8_t block_rgba[16 * 4];
@@ -1200,11 +1226,12 @@ static void compress_alpha_block(const uint8_t* rgba, uint8_t* block) {
     block[7] = (indices >> 40) & 0xFF;
 }
 
-static void compress_bc3_fallback(const aodecode_image_t* image, uint8_t* output) {
+static void compress_bc3_fallback(const aodecode_image_t* image, uint8_t* output,
+                                  int32_t max_threads) {
     int32_t blocks_x = (image->width + 3) / 4;
     int32_t blocks_y = (image->height + 3) / 4;
     
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(AODDS_OMP_THREADS(max_threads)) schedule(static)
     for (int32_t by = 0; by < blocks_y; by++) {
         for (int32_t bx = 0; bx < blocks_x; bx++) {
             uint8_t block_rgba[16 * 4];
@@ -1238,10 +1265,11 @@ static void compress_bc3_fallback(const aodecode_image_t* image, uint8_t* output
     }
 }
 
-AODDS_API uint32_t aodds_compress(
+static uint32_t compress_capped(
     const aodecode_image_t* image,
     dds_format_t format,
-    uint8_t* output
+    uint8_t* output,
+    int32_t max_threads
 ) {
     if (!image || !image->data || !output) {
         return 0;
@@ -1272,14 +1300,22 @@ AODDS_API uint32_t aodds_compress(
     } else {
         /* Fallback compression (simple inline implementation) */
         if (format == DDS_FORMAT_BC1) {
-            compress_bc1_fallback(image, output);
+            compress_bc1_fallback(image, output, max_threads);
         } else {
             /* BC3 = alpha block + BC1 color block */
-            compress_bc3_fallback(image, output);
+            compress_bc3_fallback(image, output, max_threads);
         }
     }
     
     return output_size;
+}
+
+AODDS_API uint32_t aodds_compress(
+    const aodecode_image_t* image,
+    dds_format_t format,
+    uint8_t* output
+) {
+    return compress_capped(image, format, output, 0);
 }
 
 /*============================================================================
@@ -1775,8 +1811,8 @@ AODDS_API int32_t aodds_build_from_jpegs(
     }
     
     /* Fill and compose in a single pass */
-    aodds_fill_and_compose(chunks, chunks_per_side, &tile,
-                           missing_r, missing_g, missing_b);
+    fill_and_compose_capped(chunks, chunks_per_side, &tile,
+                            missing_r, missing_g, missing_b, max_threads);
     
     /* Free chunk images */
     for (int32_t i = 0; i < chunk_count; i++) {
@@ -1803,7 +1839,7 @@ AODDS_API int32_t aodds_build_from_jpegs(
     int use_buf_a = 1;
     
     for (int32_t mip = 0; mip < mipmap_count; mip++) {
-        offset += aodds_compress(&current, format, dds_output + offset);
+        offset += compress_capped(&current, format, dds_output + offset, max_threads);
         
         if (mip < mipmap_count - 1 && current.width > 4) {
             next.width = current.width / 2;
@@ -1821,7 +1857,7 @@ AODDS_API int32_t aodds_build_from_jpegs(
             }
             
             if (next.data) {
-                aodds_reduce_half(&current, &next);
+                reduce_half_capped(&current, &next, max_threads);
                 current = next;
                 memset(&next, 0, sizeof(next));
                 use_buf_a = !use_buf_a;
@@ -2038,8 +2074,8 @@ AODDS_API int32_t aodds_build_single_mipmap(
     }
     
     /* Fill and compose in a single pass */
-    aodds_fill_and_compose(chunks, chunks_per_side, &tile,
-                           missing_r, missing_g, missing_b);
+    fill_and_compose_capped(chunks, chunks_per_side, &tile,
+                            missing_r, missing_g, missing_b, max_threads);
     
     /* Free chunk images */
     for (int32_t i = 0; i < chunk_count; i++) {
@@ -2048,7 +2084,7 @@ AODDS_API int32_t aodds_build_single_mipmap(
     free(chunks);
     
     /* Compress tile image directly to output (no mipmap chain, no header) */
-    uint32_t compressed = aodds_compress(&tile, format, output);
+    uint32_t compressed = compress_capped(&tile, format, output, max_threads);
     
     /* Cleanup */
     free(tile.data);
@@ -2573,8 +2609,8 @@ AODDS_API int32_t aodds_build_mipmap_chain(
     }
     
     /* Fill and compose in a single pass */
-    aodds_fill_and_compose(chunks, chunks_per_side, &tile,
-                           missing_r, missing_g, missing_b);
+    fill_and_compose_capped(chunks, chunks_per_side, &tile,
+                            missing_r, missing_g, missing_b, max_threads);
     
     /* Free chunk images */
     for (int32_t i = 0; i < chunk_count; i++) {
@@ -2605,7 +2641,7 @@ AODDS_API int32_t aodds_build_mipmap_chain(
         mipmap_offsets[mip] = offset;
         
         /* Compress current mipmap */
-        uint32_t compressed = aodds_compress(&current, format, output + offset);
+        uint32_t compressed = compress_capped(&current, format, output + offset, max_threads);
         mipmap_sizes[mip] = compressed;
         offset += compressed;
         mip_count++;
@@ -2627,7 +2663,7 @@ AODDS_API int32_t aodds_build_mipmap_chain(
             }
             
             if (next.data) {
-                aodds_reduce_half(&current, &next);
+                reduce_half_capped(&current, &next, max_threads);
                 current = next;
                 memset(&next, 0, sizeof(next));
                 use_buf_a = !use_buf_a;
@@ -2871,8 +2907,8 @@ AODDS_API int32_t aodds_build_all_mipmaps_native(
                         
                         if (mip_image.data) {
                             /* Fill and compose */
-                            aodds_fill_and_compose(chunks, chunks_per_side, &mip_image,
-                                                  missing_r, missing_g, missing_b);
+                            fill_and_compose_capped(chunks, chunks_per_side, &mip_image,
+                                                    missing_r, missing_g, missing_b, max_threads);
                             mip_built_from_native = 1;
                         }
                     }
@@ -2901,14 +2937,14 @@ AODDS_API int32_t aodds_build_all_mipmaps_native(
             mip_image.data = (uint8_t*)malloc(mip_size * mip_size * 4);
             
             if (mip_image.data) {
-                aodds_reduce_half(&prev_mipmap, &mip_image);
+                reduce_half_capped(&prev_mipmap, &mip_image, max_threads);
                 mip_built_from_native = 0;  /* Mark as fallback-built */
             }
         }
         
         /* If we have a mipmap image, compress it */
         if (mip_image.data) {
-            uint32_t compressed_size = aodds_compress(&mip_image, format, output + offset);
+            uint32_t compressed_size = compress_capped(&mip_image, format, output + offset, max_threads);
             offset += compressed_size;
             
             /* Free previous mipmap and store current for next iteration's fallback */
@@ -3111,8 +3147,8 @@ AODDS_API int32_t aodds_build_from_jpegs_to_file(
     }
     
     /* Fill and compose in a single pass */
-    aodds_fill_and_compose(chunks, chunks_per_side, &tile,
-                           missing_r, missing_g, missing_b);
+    fill_and_compose_capped(chunks, chunks_per_side, &tile,
+                            missing_r, missing_g, missing_b, max_threads);
     
     /* Free chunk images */
     for (int32_t i = 0; i < chunk_count; i++) {
@@ -3188,7 +3224,7 @@ AODDS_API int32_t aodds_build_from_jpegs_to_file(
     
     for (int32_t mip = 0; mip < mipmap_count && success; mip++) {
         /* Compress current mipmap to buffer */
-        uint32_t compressed_size = aodds_compress(&current, format, compress_buffer);
+        uint32_t compressed_size = compress_capped(&current, format, compress_buffer, max_threads);
         
         /* Write compressed data to file */
         if (fwrite(compress_buffer, 1, compressed_size, fp) != compressed_size) {
@@ -3214,7 +3250,7 @@ AODDS_API int32_t aodds_build_from_jpegs_to_file(
             }
             
             if (next.data) {
-                aodds_reduce_half(&current, &next);
+                reduce_half_capped(&current, &next, max_threads);
                 current = next;
                 memset(&next, 0, sizeof(next));
                 use_buf_a = !use_buf_a;
@@ -4117,8 +4153,9 @@ AODDS_API int32_t aodds_builder_finalize(
     builder->status.chunks_missing += decode_fail_count;
 
     /* Fill and compose in a single pass */
-    aodds_fill_and_compose(builder->chunks, chunks_per_side, &builder->tile_image,
-                           builder->config.missing_r, builder->config.missing_g, builder->config.missing_b);
+    fill_and_compose_capped(builder->chunks, chunks_per_side, &builder->tile_image,
+                            builder->config.missing_r, builder->config.missing_g,
+                            builder->config.missing_b, max_threads);
     
     /* Write DDS header */
     int32_t header_written = aodds_write_header(dds_output, tile_size, tile_size, 
@@ -4173,7 +4210,7 @@ AODDS_API int32_t aodds_builder_finalize(
         }
         
         /* Compress directly to output buffer - no temp buffer needed */
-        uint32_t compressed_size = aodds_compress(&current, builder->config.format, output_ptr);
+        uint32_t compressed_size = compress_capped(&current, builder->config.format, output_ptr, max_threads);
         output_ptr += compressed_size;
         total_written += compressed_size;
         
@@ -4192,7 +4229,7 @@ AODDS_API int32_t aodds_builder_finalize(
             }
             
             if (next.data) {
-                aodds_reduce_half(&current, &next);
+                reduce_half_capped(&current, &next, max_threads);
                 current = next;
                 memset(&next, 0, sizeof(next));
                 use_buf_a = !use_buf_a;
@@ -4292,8 +4329,9 @@ AODDS_API int32_t aodds_builder_finalize_to_file(
     builder->status.chunks_missing += decode_fail_count;
     
     /* Fill and compose in a single pass */
-    aodds_fill_and_compose(builder->chunks, chunks_per_side, &builder->tile_image,
-                           builder->config.missing_r, builder->config.missing_g, builder->config.missing_b);
+    fill_and_compose_capped(builder->chunks, chunks_per_side, &builder->tile_image,
+                            builder->config.missing_r, builder->config.missing_g,
+                            builder->config.missing_b, max_threads);
     
     /* Create temp file path */
     char temp_path[4096];
@@ -4375,7 +4413,7 @@ AODDS_API int32_t aodds_builder_finalize_to_file(
     int use_buf_a = 1;
     
     for (int32_t mip = 0; mip < mipmap_count && success; mip++) {
-        uint32_t compressed_size = aodds_compress(&current, builder->config.format, compress_buffer);
+        uint32_t compressed_size = compress_capped(&current, builder->config.format, compress_buffer, max_threads);
         
         if (fwrite(compress_buffer, 1, compressed_size, fp) != compressed_size) {
             success = 0;
@@ -4398,7 +4436,7 @@ AODDS_API int32_t aodds_builder_finalize_to_file(
             }
             
             if (next.data) {
-                aodds_reduce_half(&current, &next);
+                reduce_half_capped(&current, &next, max_threads);
                 current = next;
                 memset(&next, 0, sizeof(next));
                 use_buf_a = !use_buf_a;

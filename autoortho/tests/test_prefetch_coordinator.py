@@ -221,6 +221,53 @@ def test_indexed_queue_reprioritizes_without_counting_tombstones():
     work.task_done()
 
 
+def test_indexed_queue_head_is_what_get_returns_next():
+    work = IndexedPriorityQueue()
+    assert work.peek_head() is None
+    assert work.head_priority() is None
+    assert work.head_priority(default=-1) == -1
+    work.put("late", item_key="a", item_priority=40)
+    work.put("first", item_key="b", item_priority=13)
+    work.put("tie", item_key="c", item_priority=13)
+    assert work.peek_head() == "first"
+    assert work.head_priority() == 13
+    assert work.qsize() == 3  # a look, not a take
+    # Re-keyed: the stale revision of "a" at 40 is skipped.
+    assert work.reprioritize("a", 1)
+    assert work.peek_head() == "late" and work.head_priority() == 1
+    assert work.reprioritize("a", 50)
+    assert work.peek_head() == "first"
+    # Removed: its record is a tombstone the head skips.
+    assert work.remove("b") == "first"
+    assert work.peek_head() == "tie"  # ties go by arrival
+    assert work.payload("a") == "late"
+    assert work.payload("b") is None
+    assert work.payload("b", default="gone") == "gone"
+    order = []
+    while not work.empty():
+        head = work.peek_head()
+        got = work.get_nowait()
+        work.task_done()
+        assert got == head
+        order.append(got)
+    assert order == ["tie", "late"]
+    assert work.peek_head() is None
+
+
+def test_indexed_queue_head_drops_stale_records_once():
+    work = IndexedPriorityQueue()
+    for n in range(10):
+        work.put(n, item_key=n, item_priority=n)
+    for n in range(9):
+        work.remove(n)
+    heap_before = len(work._heap)
+    assert work.peek_head() == 9
+    # The removed records above the head left the heap, once.
+    assert len(work._heap) < heap_before
+    assert work.tombstones >= 0
+    assert work.peek_head() == 9 and work.head_priority() == 9
+
+
 def test_candidates_coalesce_sources_and_reprioritize():
     coordinator, _, _ = make_coordinator()
     key = publish(coordinator, distance_meters=1000)
@@ -1150,3 +1197,171 @@ def test_built_tile_that_needs_healing_is_still_prefetched():
 
     assert result.submitted == 4
     assert not candidate.terminal
+
+
+# ------------------------------------------- fewer downloads (gap plan, item 10)
+
+
+def _with_metrics(count=8):
+    cacher = FakeCacher(count)
+    getter = FakeGetter(8)
+    metrics = {}
+
+    def metric(name, value=1):
+        metrics[name] = metrics.get(name, 0) + value
+
+    coordinator = PrefetchCoordinator(
+        tile_cacher=cacher,
+        chunk_getter=getter,
+        scenery_id="test",
+        admission_burst=4,
+        max_candidates=16,
+        max_tile_leases=4,
+        max_materialized_chunks=4,
+        max_jpeg_bytes=64 * 1024 * 1024,
+        metric=metric,
+    )
+    return coordinator, cacher, getter, metrics
+
+
+def _leave_the_corridor_part_fetched(coordinator):
+    key = publish(coordinator, generation=1)
+    candidate = coordinator._candidates[key]
+    coordinator._admit(candidate)
+    candidate.exact_coverage.add(0)
+    coordinator.replace_generation(
+        PrefetchSource.VELOCITY,
+        2,
+        [{"key": coordinator.make_key(9, 2, 17, 17, "BI")}],
+    )
+    return key, candidate
+
+
+def test_leaving_the_corridor_part_fetched_keeps_fetching_by_default(monkeypatch):
+    monkeypatch.delenv("AO_CORRIDOR_DROP_REST", raising=False)
+    coordinator, _, getter, metrics = _with_metrics()
+    key, candidate = _leave_the_corridor_part_fetched(coordinator)
+    assert coordinator._candidates.get(key) is candidate
+    assert candidate.state == CandidateState.PARTIAL_EXACT
+    assert candidate.sources == {PrefetchSource.PARTIAL_CACHE_PROMOTION}
+    assert metrics["prefetch_candidates_retained_exact_progress"] == 1
+    assert not getter.cancelled
+    assert "prefetch_candidates_dropped_with_progress" not in metrics
+
+
+def test_with_the_drop_on_a_candidate_leaving_part_fetched_fetches_no_more(monkeypatch):
+    monkeypatch.setenv("AO_CORRIDOR_DROP_REST", "1")
+    coordinator, _, getter, metrics = _with_metrics()
+    key, candidate = _leave_the_corridor_part_fetched(coordinator)
+    assert key not in coordinator._candidates
+    assert candidate.state == CandidateState.STALE
+    # Its queued images go; the one fetched stays where it is.
+    assert len(getter.cancelled) == 4
+    assert metrics["prefetch_candidates_dropped_with_progress"] == 1
+    assert metrics["prefetch_dropped_rest_images"] == 7
+    assert "prefetch_candidates_retained_exact_progress" not in metrics
+
+
+def test_a_candidate_leaving_with_nothing_fetched_goes_either_way(monkeypatch):
+    monkeypatch.setenv("AO_CORRIDOR_DROP_REST", "1")
+    coordinator, _, _, metrics = _with_metrics()
+    key = publish(coordinator, generation=1)
+    coordinator.replace_generation(
+        PrefetchSource.VELOCITY, 2, [{"key": coordinator.make_key(9, 2, 17, 17, "BI")}]
+    )
+    assert key not in coordinator._candidates
+    assert "prefetch_candidates_dropped_with_progress" not in metrics
+    assert metrics["prefetch_candidates_stale"] == 1
+
+
+def test_a_dropped_texture_x_plane_reads_later_is_counted_once(monkeypatch):
+    monkeypatch.setenv("AO_CORRIDOR_DROP_REST", "1")
+    coordinator, _, _, metrics = _with_metrics()
+    _key, candidate = _leave_the_corridor_part_fetched(coordinator)
+    tile = candidate.lease.tile if candidate.lease is not None else FakeTile(1, 2, "BI", 17, 17)
+    assert coordinator.promote_tile(tile) is False
+    assert metrics["prefetch_dropped_then_opened"] == 1
+    coordinator.promote_tile(tile)
+    assert metrics["prefetch_dropped_then_opened"] == 1
+
+
+def test_a_retained_texture_x_plane_reads_later_is_counted(monkeypatch):
+    monkeypatch.delenv("AO_CORRIDOR_DROP_REST", raising=False)
+    coordinator, _, _, metrics = _with_metrics()
+    _key, candidate = _leave_the_corridor_part_fetched(coordinator)
+    assert coordinator.promote_tile(candidate.lease.tile) is True
+    assert metrics["prefetch_retained_then_read"] == 1
+    assert "prefetch_dropped_then_opened" not in metrics
+
+
+def test_downloads_level0_of_answers_for_a_leased_tile_only():
+    coordinator, _, _ = make_coordinator()
+    key = publish(coordinator)
+    candidate = coordinator._candidates[key]
+    assert not coordinator.downloads_level0_of(FakeTile(1, 2, "BI", 17, 17))
+    coordinator._admit(candidate)
+    tile = candidate.lease.tile
+    assert coordinator.downloads_level0_of(tile)
+    # Another zoom of the texture is another level 0.
+    assert not coordinator.downloads_level0_of(
+        type("Other", (), {"id": tile.id, "max_zoom": 18})()
+    )
+    coordinator._finish_candidate(candidate, CandidateState.COMPLETE)
+    assert not coordinator.downloads_level0_of(tile)
+
+
+def test_whole_grid_has_one_bounded_reservation_and_one_build():
+    coordinator, _, getter = make_coordinator(count=8, burst=4)
+    coordinator.whole_tile_chunks = 8
+    rows, built = [], []
+
+    class Builder:
+        def submit(self, tile, priority, completion_callback, exact_target):
+            assert exact_target
+            built.append(tile.id)
+            completion_callback(True)
+            return True
+
+    coordinator.set_builder(Builder())
+    one, two = (coordinator._candidates[publish(coordinator, row=row)] for row in (1, 2))
+    assert coordinator._admit(one).submitted == 4
+    assert coordinator._whole_candidate is one
+    one.lease.tile.schedule_exact_prefetch_row = rows.append
+    assert coordinator._admit(two).submitted == 4
+    assert coordinator._chunk_room(two) == 0
+    assert coordinator._chunk_room(one) == 4
+    assert coordinator._admit(one).reason == PrefetchBatchReason.DOWNLOADING
+    assert len(getter.submitted) == 12
+    assert len(one.lease.chunks) == 8
+    assert coordinator._materialized_chunks == 12
+    for chunk in list(one.lease.chunks.values()):
+        chunk.in_queue = False
+        chunk.data = b"jpeg"
+        chunk.ready.set()
+    assert len(built) == 1 and not rows
+    assert coordinator._whole_candidate is None
+    assert coordinator._materialized_chunks == 4
+    coordinator.stop(timeout=0)
+
+
+def test_whole_pass_stays_within_the_byte_budget_and_releases_on_drop():
+    coordinator, _, _ = make_coordinator(count=8, burst=4)
+    coordinator.whole_tile_chunks = 8
+    coordinator.max_jpeg_bytes = 2 * 256 * 1024
+    coordinator.set_builder(object())
+    one = coordinator._candidates[publish(coordinator)]
+    assert coordinator._admit(one).submitted == 2
+    assert coordinator._whole_candidate is one
+    coordinator.replace_generation(PrefetchSource.VELOCITY, 2, [])
+    assert coordinator._whole_candidate is None
+    assert coordinator._materialized_chunks == 0
+
+
+def test_no_reservation_without_an_exact_builder():
+    coordinator, _, _ = make_coordinator(count=8, burst=4)
+    coordinator.whole_tile_chunks = 8
+    coordinator.set_builder(False)
+    one = coordinator._candidates[publish(coordinator)]
+    coordinator._admit(one)
+    assert not coordinator.whole_tile_enabled and coordinator._whole_candidate is None
+    assert coordinator._chunk_room(one) == 0

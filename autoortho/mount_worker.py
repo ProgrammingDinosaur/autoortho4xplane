@@ -338,6 +338,30 @@ def _poison_mount(mountpoint):
         log.debug("Poison trigger for %s failed: %s", mountpoint, exc)
 
 
+def _count(key, n):
+    try:
+        from autoortho import getortho
+    except ImportError:
+        import getortho
+    getortho.bump(key, n)
+
+
+def _tune_collector():
+    """Python's own full collections made rare (collector.py, R19).
+
+    After the runtime is imported, so its modules are frozen out of every
+    collection with the rest of what the worker loaded.
+    """
+    try:
+        try:
+            from autoortho import collector
+        except ImportError:
+            import collector
+        log.info("Garbage collector thresholds: %s", collector.tune_for_worker(_count))
+    except Exception as exc:
+        log.warning("Could not tune the garbage collector: %s", exc)
+
+
 def _serve_shared(mounts, nothreads, runtime):
     """Serve every mount from this process, each FUSE loop on its own thread.
 
@@ -424,6 +448,24 @@ def _serve_shared(mounts, nothreads, runtime):
         raise RuntimeError(f"FUSE mount {mountpoint} failed: {exc}") from exc
 
 
+def _start_pressure_trace():
+    directory = os.environ.get("AO_PHOTOGRAMMETRY_TRACE")
+    target = os.environ.get("AO_PHOTO_PRESSURE")
+    if not directory and not target:
+        return None
+    try:
+        if __package__:
+            from . import getortho
+            from .photogrammetry.capture import Recorder
+        else:
+            import getortho
+            from photogrammetry.capture import Recorder
+        return Recorder(getortho, directory, target).start()
+    except Exception:
+        log.exception("Could not start imagery pressure diagnostics")
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
@@ -480,6 +522,7 @@ def main():
             from posix_crash import capture_worker_images
         capture_worker_images()
     additional_args = fuse_option_profiles_by_os(args.nothreads, mount_name)
+    _tune_collector()
 
     log.info("Starting FUSE mount")
     log.debug(
@@ -487,6 +530,7 @@ def main():
         ", ".join(sorted(map(str, additional_args.keys()))),
     )
 
+    pressure_trace = _start_pressure_trace()
     try:
         try:
             update_process_memory_stat()
@@ -514,6 +558,8 @@ def main():
         raise
     finally:
         _worker_stopping.set()
+        if pressure_trace is not None:
+            pressure_trace.stop()
         # Persist flight timings before subsystem cleanup. The parent may signal
         # this process as soon as the mount disappears.
         try:

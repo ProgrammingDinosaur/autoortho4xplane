@@ -9,8 +9,16 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import ctypes.util
 from typing import Any, Iterable
+
+if __package__ and __package__.startswith("autoortho."):
+    from autoortho import cache_files
+    from autoortho.aopipeline.disk_usage import allocated_size
+else:
+    import cache_files
+    from aopipeline.disk_usage import allocated_size
 
 
 if __package__ and __package__.startswith("autoortho."):
@@ -74,10 +82,18 @@ def _now() -> datetime:
 
 
 def format_bytes(num_bytes: int | float | None) -> str:
+    return _format_bytes(num_bytes, ("B", "KB", "MB", "GB", "TB", "PB"))
+
+
+def format_iec_bytes(num_bytes: int | float | None) -> str:
+    """Match disk allowances and map legend values expressed in GiB and MiB."""
+    return _format_bytes(num_bytes, ("B", "KiB", "MiB", "GiB", "TiB", "PiB"))
+
+
+def _format_bytes(num_bytes, units):
     if num_bytes is None:
         return "0 B"
     value = float(num_bytes)
-    units = ["B", "KB", "MB", "GB", "TB", "PB"]
     for unit in units:
         if abs(value) < 1024.0 or unit == units[-1]:
             if unit == "B":
@@ -107,32 +123,53 @@ def free_space_bytes(path: str | os.PathLike[str]) -> int:
 def recursive_directory_usage_bytes(
     path: str | os.PathLike[str],
     cancel_callback=None,
+    *, exclude_root=(), physical=False, categories=None,
 ) -> int:
-    root = Path(path).expanduser()
-    if not root.exists():
-        return 0
+    root = cache_files.resolve_root(os.path.expanduser(path))
+    if not cache_files.directory(root):
+        info = cache_files.regular(root)
+        return info.st_size if info is not None and categories is None else 0
 
+    # Follow a moved DDS cache exactly once. All children are inspected
+    # without following links, using the spelling and stat from scandir.
+    dds = cache_files.dds_root(root) if categories is not None else None
+    chunks = os.path.join(root, "chunks")
+    pending = [root]
+    if dds and dds != root and cache_files.directory(dds):
+        pending.append(dds)
     total = 0
-    if root.is_file():
-        try:
-            return root.stat().st_size
-        except OSError:
-            return 0
-
-    for dirpath, dirnames, filenames in os.walk(root):
+    while pending:
         if cancel_callback is not None and cancel_callback():
             return total
-        dirnames[:] = [name for name in dirnames if not Path(dirpath, name).is_symlink()]
-        for filename in filenames:
+        folder = pending.pop()
+        top = folder == root
+        textures = dds is not None and cache_files.texture_folder(dds, folder)
+        for entry in cache_files.entries_in(folder):
             if cancel_callback is not None and cancel_callback():
                 return total
-            file_path = Path(dirpath, filename)
-            if file_path.is_symlink():
+            if top and os.path.normcase(entry.name) in exclude_root:
                 continue
-            try:
-                total += file_path.stat().st_size
-            except OSError:
+            info = cache_files.entry_stat(entry)
+            if info is None:
                 continue
+            if stat.S_ISDIR(info.st_mode):
+                if entry.path != dds:
+                    pending.append(entry.path)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            amount = allocated_size(entry.path, info) if physical else info.st_size
+            total += amount
+            if categories is not None:
+                if textures and cache_files.texture_name(entry.name):
+                    kind = "dds"
+                elif (top and cache_files.legacy_key(entry.name) is not None) or (
+                        folder == chunks and cache_files.packed_name(entry.name)
+                        and cache_files.database(entry.path)):
+                    kind = "jpeg"
+                else:
+                    kind = "other"
+                categories[kind] = categories.get(kind, 0) + amount
     return total
 
 

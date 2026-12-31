@@ -23,9 +23,9 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 if __package__:
-    from . import chunk_store
+    from . import cache_files, chunk_store
 else:  # running from inside the autoortho folder
-    import chunk_store
+    import cache_files, chunk_store
 
 log = logging.getLogger(__name__)
 
@@ -112,13 +112,8 @@ class LegacyChunkConverter:
         return self._thread is not None and self._thread.is_alive()
 
     def _names(self):
-        try:
-            with os.scandir(self.cache_dir) as entries:
-                for entry in entries:
-                    if chunk_store.parse_chunk_name(entry.name) is not None:
-                        yield entry.name
-        except OSError as exc:
-            log.warning("Chunk converter could not list %s: %s", self.cache_dir, exc)
+        for entry, _ in cache_files.legacy_files(self.store.cache_dir):
+            yield entry.name
 
     def run(self) -> Progress:
         """Convert in the calling thread until done or stopped."""
@@ -148,9 +143,7 @@ class LegacyChunkConverter:
             if pending and not self._stop.is_set():
                 self._move(store, pending)
             store.flush(timeout=120.0)
-            if not self._stop.is_set() and not chunk_store.folder_has_legacy_chunks(
-                self.cache_dir
-            ):
+            if not self._stop.is_set() and next(self._names(), None) is None:
                 store.set_legacy_pending(False)
                 progress.finished = True
                 log.info(
@@ -169,16 +162,19 @@ class LegacyChunkConverter:
         for name in names:
             if self._stop.is_set():
                 return
-            path = os.path.join(self.cache_dir, name)
+            path = os.path.join(store.cache_dir, name)
+            info = cache_files.legacy_stat(store.cache_dir, path)
+            if info is None:
+                continue
             try:
                 with open(path, "rb") as handle:
                     data = handle.read()
             except OSError:
                 continue
             if not chunk_store.is_jpeg(data):
-                # A truncated or foreign file: the old reader rejected it too.
+                # A truncated tile. Only remove the file we actually checked.
                 try:
-                    os.remove(path)
+                    cache_files.remove_legacy(store.cache_dir, path, info)
                 except OSError:
                     pass
                 self.progress.skipped += 1
@@ -189,9 +185,11 @@ class LegacyChunkConverter:
                     keep = bool(self.keep(name))
                 except Exception:
                     keep = False
-            while not store.import_legacy(path, data, keep=keep):
-                # The write queue is full: let the writer catch up.
+            while not store.import_legacy(path, data, keep=keep, source=info):
+                if not cache_files.same_file(info, cache_files.legacy_stat(store.cache_dir, path)):
+                    break  # no longer our file
                 if self._stop.is_set() or store.closed:
                     return
                 store.flush(timeout=5.0)
-            self.progress.moved += 1
+            else:
+                self.progress.moved += 1

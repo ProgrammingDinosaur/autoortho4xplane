@@ -27,6 +27,7 @@ class FlightPlanPage(QWidget):
         page_layout = QVBoxLayout(self)
         page_layout.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
+        self._scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
@@ -109,9 +110,9 @@ class FlightPlanPage(QWidget):
         ),
         "cache": (
             "Scenery && Cache",  # && shows one & in a group box title
-            "What AutoOrtho has stored per one-degree tile: scenery and cached "
-            "imagery. Select tiles, or a whole region with Regions, to download "
-            "their scenery and keep it, or to delete what is stored.",
+            "Select tiles to download scenery or manage cached imagery. "
+            "Choose Saved 3D under Colour by to see models. Use Manage 3D "
+            "to keep them or remove finer detail.",
         ),
     }
 
@@ -123,6 +124,10 @@ class FlightPlanPage(QWidget):
     # Below this width the map stacks under the flight details instead of
     # sharing the row, so the map editor never gets squeezed.
     STACK_BELOW_WIDTH = 1000
+
+    def scroll_to_map(self):
+        if self.isVisible() and self.width() < self.STACK_BELOW_WIDTH:
+            self._scroll.verticalScrollBar().setValue(self.map_group.y())
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

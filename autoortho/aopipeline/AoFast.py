@@ -40,6 +40,8 @@ MAX_LEVELS = 24
 MAX_ROWS = 64
 MOUNTS = 32
 TABLES = 32
+STAT_MAX = 256  # AOFAST_STAT_MAX
+FOLDERS = 512  # AOFAST_FOLDERS, per mount
 ENV_LIB = "AO_TEST_AOFAST_LIB"
 
 
@@ -64,6 +66,23 @@ class Stats(Structure):
         ("active_slots", c_int64),
         ("deferred_level", c_int64),
     ]
+
+
+class _Piece(Structure):
+    _fields_ = [("data", c_char_p), ("size", c_size_t)]
+
+
+class _RecentStats(Structure):
+    _fields_ = [(k, c_int64) for k in (
+        "puts", "served", "checked", "mismatches", "evictions", "resident", "peak"
+    )]
+
+
+def _handle(file):
+    if sys.platform == "win32":
+        import msvcrt
+        return msvcrt.get_osfhandle(file.fileno())
+    return file.fileno()
 
 
 class Note(Structure):
@@ -205,6 +224,10 @@ class NativeReads:
         self.opens_supported = hasattr(lib, "aofast_open_attach")
         if self.opens_supported:
             self._declare_opens(lib, register_args)
+        # Folder getattrs answered natively (aofast 1.4.0).
+        self.folders_supported = self.opens_supported and hasattr(lib, "aofast_folder_put")
+        if self.folders_supported:
+            self._declare_folders(lib)
         # Season tables in the library's entries: id(table) -> [entry, opens
         # using it, the table (kept so its id stays its own)].
         self._tables = {}
@@ -215,6 +238,47 @@ class NativeReads:
         self._keep = {}
         self._lock = threading.Lock()
         self._levels_cache = {}
+        self.recent_enabled = False
+        self.recent_supported = hasattr(lib, "aofast_recent_setup")
+        if self.recent_supported:
+            lib.aofast_recent_setup.argtypes = [c_int32, c_int32, c_int32]
+            lib.aofast_recent_setup.restype = None
+            lib.aofast_recent_put.argtypes = [
+                ctypes.c_ssize_t, c_int64, c_int32, POINTER(_Piece)]
+            lib.aofast_recent_put.restype = c_int32
+            lib.aofast_recent_forget.argtypes = [ctypes.c_ssize_t]
+            lib.aofast_recent_forget.restype = None
+            lib.aofast_recent_poll.argtypes = [POINTER(_RecentStats), c_int32]
+            lib.aofast_recent_poll.restype = None
+            mb = os.environ.get("AO_RECENT_DDS_MB", "")
+            if mb in ("16", "32"):
+                self.configure_recent(int(mb) << 20,
+                                      os.environ.get("AO_RECENT_DDS_VERIFY") == "1")
+
+    def configure_recent(self, limit, verify=False, ttl_ms=10000):
+        """Process-wide experiment, off by default. A reconfiguration drops all entries."""
+        if self.recent_supported:
+            limit = limit if 0 < limit <= 32 << 20 else 0
+            self._lib.aofast_recent_setup(limit, int(verify), ttl_ms)
+            self.recent_enabled = bool(limit)
+
+    def remember_tail(self, file, start, parts):
+        if not self.recent_enabled or not parts or len(parts) > MAX_LEVELS:
+            return False
+        # ctypes keeps the original immutable buffers alive until put returns.
+        pieces = (_Piece * len(parts))(*(_Piece(b, len(b)) for b in parts))
+        return bool(self._lib.aofast_recent_put(_handle(file), start, len(parts), pieces))
+
+    def forget_tail(self, file):
+        if self.recent_enabled:
+            self._lib.aofast_recent_forget(_handle(file))
+
+    def recent_stats(self, clear=False):
+        if not self.recent_enabled:
+            return {}
+        out = _RecentStats()
+        self._lib.aofast_recent_poll(ctypes.byref(out), int(clear))
+        return {name: int(getattr(out, name)) for name, _ in out._fields_}
 
     def _declare_opens(self, lib, register_args):
         lib.aofast_open_attach.argtypes = [c_int32, c_int32] + [c_void_p] * 4 + [BIND_FN]
@@ -249,6 +313,17 @@ class NativeReads:
         bind.argtypes = [c_uint64, c_wchar_p if sys.platform == "win32" else c_char_p] + register_args
         bind.restype = c_int32
         self._bind = bind
+
+    @staticmethod
+    def _declare_folders(lib):
+        lib.aofast_folder_put.argtypes = [c_int32, c_char_p, c_char_p, c_int32, c_int64]
+        lib.aofast_folder_put.restype = c_int32
+        lib.aofast_folder_find.argtypes = [c_int32, c_char_p, c_void_p, c_int32]
+        lib.aofast_folder_find.restype = c_int32
+        lib.aofast_folder_clear.argtypes = [c_int32]
+        lib.aofast_folder_clear.restype = None
+        lib.aofast_folder_stats.argtypes = [POINTER(c_int64), POINTER(c_int64)]
+        lib.aofast_folder_stats.restype = None
 
     # -- install ----------------------------------------------------------
 
@@ -511,7 +586,40 @@ class NativeReads:
     def open_stats(self) -> dict:
         out = OpenStats()
         self._lib.aofast_get_open_stats(ctypes.byref(out))
-        return {name: int(getattr(out, name)) for name, _t in OpenStats._fields_}
+        stats = {name: int(getattr(out, name)) for name, _t in OpenStats._fields_}
+        stats.update(self.folder_stats())
+        return stats
+
+    # -- folders (aofast 1.4.0) ----------------------------------------------
+
+    def folder_put(self, mount: int, path: str, st: bytes, keep_s: float) -> bool:
+        """Let the mount's getattr answer folder ``path`` with ``st`` (the
+        struct stat mfusepy filled from Python's answer) for ``keep_s``."""
+        if not self.folders_supported:
+            return False
+        data = bytes(st)
+        return bool(self._lib.aofast_folder_put(
+            int(mount), _path_bytes(path), data, len(data), int(keep_s * 1e9)))
+
+    def folder_find(self, mount: int, path: str, size: int = STAT_MAX):
+        """The struct stat a getattr of ``path`` gets natively, or None."""
+        if not self.folders_supported:
+            return None
+        buf = ctypes.create_string_buffer(int(size))
+        n = self._lib.aofast_folder_find(int(mount), _path_bytes(path), buf, int(size))
+        return buf.raw[:n] if n > 0 else None
+
+    def folder_clear(self, mount: int) -> None:
+        if self.folders_supported:
+            self._lib.aofast_folder_clear(int(mount))
+
+    def folder_stats(self) -> dict:
+        """``folder_getattrs`` answered natively, ``folders`` kept now."""
+        if not self.folders_supported:
+            return {"folder_getattrs": 0, "folders": 0}
+        answered, kept = c_int64(), c_int64()
+        self._lib.aofast_folder_stats(ctypes.byref(answered), ctypes.byref(kept))
+        return {"folder_getattrs": int(answered.value), "folders": int(kept.value)}
 
     def mark_verified(self, handle, rows) -> bool:
         bits = 0
@@ -553,7 +661,13 @@ class NativeReads:
     def stats(self) -> dict:
         out = Stats()
         self._lib.aofast_get_stats(ctypes.byref(out))
-        return {name: int(getattr(out, name)) for name, _t in Stats._fields_}
+        values = {name: int(getattr(out, name)) for name, _t in Stats._fields_}
+        if self.recent_enabled:
+            # The mount drains stats once per second even when no stores run.
+            from .dynamic_dds_cache import memory_tight
+            current = self.recent_stats(clear=memory_tight())
+            values.update(("recent_" + k, v) for k, v in current.items())
+        return values
 
     def classify(self, levels, cursor, offset, length):
         """read_pattern.classify in C; ``cursor`` is [last_end, header_end]."""

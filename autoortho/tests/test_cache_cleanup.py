@@ -22,9 +22,9 @@ def _populate(root):
         "ao_+24+049.dsf.txt",
         "global_+24+049.dsf.txt",
         "temp_mesh_+24+049.dsf",
-        "row_col_BI_16_16.dds",
-        "tile.dds.tmp.4242",
-        os.path.join("terrain_index", "abc.json"),
+        "21071_14027_BI_16_16.dds",
+        "21071_14027_BI_16_16.dds.tmp.4242",
+        os.path.join("terrain_index", "a" * 64 + ".json"),
         os.path.join("dds_cache", "+20+040", "+24+049", "BI", "1_2_z16.dds"),
     ]
     for name in files:
@@ -63,6 +63,21 @@ def test_remove_stale_temp_files_only_removes_temps(tmp_path):
 
 def test_is_cache_file_patterns():
     assert is_cache_file("+26+053.si")
-    assert is_cache_file(".x.jpg.847ee94889a24d08a77fdd54ab49418e.tmp")
+    assert is_cache_file(".21071_14027_15_BI.jpg.847ee94889a24d08a77fdd54ab49418e.tmp")
     assert not is_cache_file("readme.si.bak")
     assert not is_cache_file("config.ini")
+
+def test_delete_imagery_preserves_mixed_folders(tmp_path):
+    _populate(str(tmp_path))
+    foreign = ["holiday.jpg", "family.jpeg", "x.dds", "1_2_16_ZZZ.jpg",
+               ".invoice.tmp", "budget.tmp.4242", "ao_essay.dsf.txt",
+               "Camera/1_2_16_BI.jpg", "chunks/mine.sqlite", "chunks/notes",
+               "dds_cache/foreign.dds", "dds_cache/+20+040/+24+049/BI/report.dds",
+               "terrain_index/mine.json", "photogrammetry/1_2_16_BI.jpg"]
+    for name in foreign:
+        _touch(str(tmp_path / name))
+    removed, failures = delete_all_cache_contents(str(tmp_path))
+    assert not failures and removed > 0
+    assert all((tmp_path / name).is_file() for name in foreign)
+    assert not (tmp_path / "21071_14027_15_GO2.jpg").exists()
+    assert not (tmp_path / "dds_cache/+20+040/+24+049/BI/1_2_z16.dds").exists()

@@ -298,3 +298,43 @@ def test_loading_a_config_that_needs_no_change_does_not_rewrite_it(tmp_path):
     config.save()
     assert os.path.getmtime(path) != old
     assert "prefetch_interval = 5.0" in path.read_text()
+
+
+def test_a_full_config_s_zl12_base_follows_the_new_default(tmp_path):
+    """3.1.0 wrote ``low_zoom_base_max_zoom = 12`` into every config, the
+    default then; the setting was never in the settings window. It now
+    follows the default (13), is not custom and not offered for review."""
+    old = tmp_path / "old"
+    old.write_text(
+        "[general]\nconfig_revision = 1\n\n"
+        "[streaming]\nlow_zoom_base = True\nlow_zoom_base_max_zoom = 12\n",
+        encoding="utf-8",
+    )
+    cfg = aoconfig.AOConfig(str(old))
+    assert float(cfg.streaming.low_zoom_base_max_zoom) == 13
+    assert not cfg.is_custom("streaming", "low_zoom_base_max_zoom")
+    assert "streaming.low_zoom_base_max_zoom" not in cfg.kept_engine_values()
+    assert "low_zoom_base_max_zoom" not in str(cfg.general.kept_values)
+    cfg.save()
+    text = old.read_text(encoding="utf-8")
+    assert "# low_zoom_base_max_zoom = 13" in text
+    assert "low_zoom_base_max_zoom" not in "\n".join(_active_lines(text))
+
+    # Another value in a full file is kept as it was.
+    other = tmp_path / "other"
+    other.write_text(
+        "[general]\nconfig_revision = 1\n\n[streaming]\nlow_zoom_base_max_zoom = 14\n",
+        encoding="utf-8",
+    )
+    assert float(aoconfig.AOConfig(str(other)).streaming.low_zoom_base_max_zoom) == 14
+
+    # A sparse file's active 12 was set by hand: kept (the base still keeps
+    # ZL13, low_zoom_base.base_max_zoom).
+    chosen = tmp_path / "chosen"
+    chosen.write_text(
+        "[general]\nconfig_revision = 2\n\n[streaming]\nlow_zoom_base_max_zoom = 12\n",
+        encoding="utf-8",
+    )
+    cfg = aoconfig.AOConfig(str(chosen))
+    assert float(cfg.streaming.low_zoom_base_max_zoom) == 12
+    assert cfg.is_custom("streaming", "low_zoom_base_max_zoom")

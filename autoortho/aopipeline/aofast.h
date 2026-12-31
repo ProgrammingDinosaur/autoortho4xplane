@@ -36,7 +36,24 @@
   #define AOFAST_API __attribute__((__visibility__("default")))
 #endif
 
-#define AOFAST_VERSION "1.3.0"
+#define AOFAST_VERSION "1.5.0"
+
+/* Optional recent partial DDS data. All data pointers are borrowed for
+ * the duration of put only. fd is a HANDLE on Windows and a file descriptor
+ * on POSIX. resident and peak count page-rounded allocations in bytes. */
+typedef struct {
+    const char *data;
+    size_t size;
+} aofast_piece;
+typedef struct {
+    int64_t puts, served, checked, mismatches, evictions, resident, peak;
+} aofast_recent_stats;
+
+AOFAST_API void aofast_recent_setup(int32_t limit, int32_t verify, int32_t ttl_ms);
+AOFAST_API int32_t aofast_recent_put(intptr_t fd, int64_t start, int32_t count,
+                                     const aofast_piece *pieces);
+AOFAST_API void aofast_recent_forget(intptr_t fd);
+AOFAST_API void aofast_recent_poll(aofast_recent_stats *out, int32_t clear);
 
 /* Handles of registered textures carry this bit, the slot's generation and
  * its index: TAG | (generation << 16) | slot. */
@@ -263,5 +280,35 @@ AOFAST_API int32_t aofast_notes(aofast_note *out, int32_t cap);
 AOFAST_API void aofast_get_open_stats(aofast_open_stats *out);
 /* The clock of the notes. */
 AOFAST_API int64_t aofast_now_ns(void);
+
+/* ------------------------------------------------------------------------
+ * Folders (OrthoStreamXP gap plan, round 2, segment A; aofast 1.4.0)
+ *
+ * On some Windows volumes a file system filter opens the folder of every
+ * file opened through the mount point, so every texture open also asks for
+ * the getattr of its folder. A folder Python answered as a folder is put
+ * here with the struct stat mfusepy filled for that answer; the mount's
+ * getattr entries answer it from that copy, without Python, until `keep_ns`
+ * has passed. Nothing else is answered from it: a path Python never put
+ * here still goes to Python. The table belongs to one mount and is emptied
+ * when that mount attaches or detaches.
+ * ---------------------------------------------------------------------- */
+
+/* Folders kept per mount; one more empties the mount's table first. */
+#define AOFAST_FOLDERS 512
+
+/* Keep `st` (`st_size` bytes, at most AOFAST_STAT_MAX) as the getattr of
+ * folder `path` (UTF-8, as FUSE passes it) for `keep_ns`. Returns 1, or 0
+ * (nothing kept: a bad argument, a path too long, or no memory). */
+AOFAST_API int32_t aofast_folder_put(int32_t mount, const char *path, const void *st,
+                                     int32_t st_size, int64_t keep_ns);
+/* Copy what a getattr of `path` would answer to `st` (`st_size` bytes of
+ * room): the bytes copied, or 0 (not kept, expired, or no room). */
+AOFAST_API int32_t aofast_folder_find(int32_t mount, const char *path, void *st,
+                                      int32_t st_size);
+/* Forget every folder of the mount (a change through the mount). */
+AOFAST_API void aofast_folder_clear(int32_t mount);
+/* Folder getattrs answered here since the start, and folders kept now. */
+AOFAST_API void aofast_folder_stats(int64_t *answered, int64_t *folders);
 
 #endif /* AOFAST_H */

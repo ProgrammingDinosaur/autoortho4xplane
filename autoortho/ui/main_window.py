@@ -21,8 +21,12 @@ if __package__ and __package__.startswith("autoortho."):
     from autoortho.utils.mappers import map_kubilus_region_to_simheaven_region
     from autoortho.utils.dsf_utils import DsfUtils, dsf_utils
     from autoortho.utils.mount_utils import cleanup_mountpoint, safe_ismount
+    from autoortho.ui import cache_actions
+    from autoortho.cache_budget import from_config as cache_budget
     from autoortho.utils.cache_cleanup import (
+        Scope,
         delete_all_cache_contents,
+        remove_legacy_files,
         remove_stale_temp_files,
     )
     from autoortho.utils.dynamic_zoom import DynamicZoomManager, BASE_ALTITUDE_FT
@@ -47,6 +51,7 @@ if __package__ and __package__.startswith("autoortho."):
         SceneryChoice,
         build_readiness,
         format_bytes,
+        format_iec_bytes,
         free_space_bytes,
         infer_setup_complete,
         package_storage_requirements,
@@ -114,8 +119,12 @@ else:
     from utils.mappers import map_kubilus_region_to_simheaven_region
     from utils.dsf_utils import DsfUtils, dsf_utils
     from utils.mount_utils import cleanup_mountpoint, safe_ismount
+    from ui import cache_actions
+    from cache_budget import from_config as cache_budget
     from utils.cache_cleanup import (
+        Scope,
         delete_all_cache_contents,
+        remove_legacy_files,
         remove_stale_temp_files,
     )
     from utils.dynamic_zoom import DynamicZoomManager, BASE_ALTITUDE_FT
@@ -137,6 +146,7 @@ else:
         SceneryChoice,
         build_readiness,
         format_bytes,
+        format_iec_bytes,
         free_space_bytes,
         infer_setup_complete,
         package_storage_requirements,
@@ -344,6 +354,7 @@ class ConfigUI(QMainWindow):
         "prefetch_admission_burst_spinbox",
         "prefetch_radius_slider",
         "predictive_dds_enabled_check",
+        "build_ahead_levels_check",
         "predictive_interval_slider",
         "background_workers_slider",
         "predictive_use_fallbacks_check",
@@ -390,6 +401,10 @@ class ConfigUI(QMainWindow):
         "sun_day_threshold_spin",
     )
     RESTART_REQUIRED_SETTINGS = {
+        "photo_enabled",
+        "photo_auto_buildings",
+        "photo_hide_roads",
+        "photo_cache_gb",
         "expert_settings",
         "scenery_path_edit",
         "xplane_path_edit",
@@ -426,6 +441,7 @@ class ConfigUI(QMainWindow):
         "prefetch_admission_burst_spinbox",
         "prefetch_radius_slider",
         "predictive_dds_enabled_check",
+        "build_ahead_levels_check",
         "predictive_interval_slider",
         "background_workers_slider",
         "predictive_use_fallbacks_check",
@@ -471,6 +487,19 @@ class ConfigUI(QMainWindow):
     # tests/test_expert_settings_page.py checks this against every
     # "self.cfg.<section>.<key> =" assignment in this module.
     WIDGET_BOUND_SETTINGS = frozenset({
+        "photogrammetry.enabled",
+        "photogrammetry.show_models",
+        "photogrammetry.auto_buildings",
+        "photogrammetry.hide_roads",
+        "photogrammetry.quality",
+        "photogrammetry.near_m",
+        "photogrammetry.far_m",
+        "photogrammetry.max_level",
+        "photogrammetry.max_cells",
+        "photogrammetry.graphics_budget_mb",
+        "photogrammetry.storage_gb",
+        "photogrammetry.cache_gb",
+        "photogrammetry.max_mbps",
         "autoortho.background_builder_workers",
         "autoortho.buffer_pool_size",
         "autoortho.download_dispatch_workers",
@@ -516,6 +545,7 @@ class ConfigUI(QMainWindow):
         "cache.chunk_store",
         "streaming.native_direct_reads",
         "streaming.native_open",
+        "streaming.build_ahead_levels",
         "streaming.partial_direct_reads",
         "autoortho.provider_broker_autoscale",
         "cache.cache_mem_limit",
@@ -996,6 +1026,10 @@ class ConfigUI(QMainWindow):
             "chunk_store_check": "Pack downloaded imagery into a few files",
             "native_direct_reads_check": "Read cached textures in native code",
             "native_open_check": "Also answer texture opens in native code",
+            "predictive_dds_enabled_check": "Build textures ahead of the aircraft",
+            "build_ahead_levels_check": (
+                "Also build the distant, less detailed levels"
+            ),
             "partial_direct_reads_check": (
                 "Serve distant textures from partly filled cache files"
             ),
@@ -1190,8 +1224,9 @@ class ConfigUI(QMainWindow):
         self.custom_map_editor.cellsChanged.connect(
             self._on_custom_map_changed
         )
+        self.custom_map_editor.cache_panel.can_edit = lambda: cache_actions.available(self)
         self.custom_map_editor.cacheChanged.connect(
-            self._refresh_stream_panel
+            lambda: cache_actions.updated(self, refresh_map=False)
         )
         self.flight_plan_page = FlightPlanPage(
             self.simbrief_group, self.custom_map_editor
@@ -1260,7 +1295,7 @@ class ConfigUI(QMainWindow):
             ),
             numeric_bindings=(
                 ("Memory cache", self.mem_cache_slider, 1, " GB"),
-                ("Disk cache limit", self.file_cache_slider, 1, " GB"),
+                ("Disk cache limit", self.file_cache_slider, 1, " GiB"),
             ),
             restore_defaults=False,
         )
@@ -1307,6 +1342,26 @@ class ConfigUI(QMainWindow):
             ),
             restore_defaults=False,
             essential=True,
+        )
+        from .widgets.photogrammetry import PhotoSettings
+        self.photo_settings = PhotoSettings(
+            getattr(self.cfg, "photogrammetry", None),
+            lambda: self.xplane_path_edit.text().strip(),
+            lambda: self.runtime_state in (
+                RuntimeState.STARTING, RuntimeState.RUNNING, RuntimeState.STOPPING),
+        )
+        self.xplane_path_edit.editingFinished.connect(self.photo_settings.refresh_path)
+        def show_allocation(*_):
+            self.photo_settings.set_cache_total(self.file_cache_slider.value(), cache_budget(self.cfg).managed)
+        self.file_cache_slider.valueChanged.connect(show_allocation)
+        show_allocation()
+        self.photo_settings.changed.connect(self._on_settings_control_changed)
+        self.photo_settings.changed.connect(self._schedule_target_cost)
+        self.photo_settings.open_map_requested.connect(self._open_saved_3d_map)
+        self.categorized_settings_page.add_category(
+            "Photogrammetry",
+            [self.photo_settings],
+            restore_defaults=False, essential=True,
         )
         self._build_tuning_page()
         self.categorized_settings_page.add_category(
@@ -1382,6 +1437,7 @@ class ConfigUI(QMainWindow):
         self.categorized_settings_page.add_category(
             "Advanced",
             [
+                self.photo_settings.building_options,
                 self.cached_textures_group,
                 self.dds_settings_group,
                 self.partial_dds_settings_group,
@@ -1608,7 +1664,10 @@ class ConfigUI(QMainWindow):
                 limits=self._limits_from_controls(hw),
                 connection=self._connection_result(),
                 disk_cache_gb=self.file_cache_slider.value() or None,
-                cache_used_bytes=getattr(self, "_cache_usage_bytes", None),
+                cache_used_bytes=(getattr(self, "_cache_usage_bytes", None) if
+                                  getattr(self, "_cache_usage_path", "") == self.cache_dir_edit.text().strip()
+                                  else None),
+                photo_disk=self._photo_disk_guard(),
                 disk_margin_gb=self._disk_margin_gb(),
             )
         except Exception:
@@ -1618,6 +1677,21 @@ class ConfigUI(QMainWindow):
         essentials = getattr(self, "essentials_page", None)
         if essentials is not None:
             essentials.cost_panel.set_results(results, hw.summary())
+
+    def _photo_disk_guard(self):
+        controls = getattr(self, "photo_settings", None)
+        if not controls or not controls.cache_gb:
+            return None
+        summary = getattr(self, "_storage_summary", None)
+        saved = summary.saved if summary and summary.path == self.cache_dir_edit.text().strip() else None
+        return guards.PhotoDisk(
+            controls.cache_gb << 30,
+            disk=saved.disk if saved else 0, kept=saved.protected if saved else 0,
+            reserved=saved.reserved if saved else 0, output=self.xplane_path_edit.text().strip(),
+            limit=controls.storage.value() << 30 if controls.enabled.isChecked() else 0,
+            used=controls.session_bytes, expanding=controls.expanding_bytes,
+            managed=cache_budget(self.cfg).managed,
+        )
 
     def _disk_margin_gb(self):
         try:
@@ -2740,6 +2814,7 @@ class ConfigUI(QMainWindow):
                 "prefetch_admission_burst_spinbox": 64,
                 "prefetch_radius_slider": 30,
                 "predictive_dds_enabled_check": True,
+                "build_ahead_levels_check": True,
                 "predictive_interval_slider": 250,
                 "background_workers_slider": 2,
                 "predictive_use_fallbacks_check": True,
@@ -2795,6 +2870,10 @@ class ConfigUI(QMainWindow):
         }
         if category == "Imagery":
             self.dynamic_zoom_editor.apply_preset("Airliner")
+        elif category == "Advanced" and hasattr(self, "photo_settings"):
+            self.photo_settings.show_models.setChecked(True)
+            self.photo_settings.keep_original_buildings.setChecked(False)
+            self.photo_settings.hide_roads.setChecked(False)
         for attr, value in defaults.get(category, {}).items():
             widget = getattr(self, attr, None)
             if widget is None:
@@ -3063,6 +3142,13 @@ class ConfigUI(QMainWindow):
             snapshot["expert_live_settings"] = live
         if hasattr(self, "limits_editor"):
             snapshot["limits_editor"] = self.limits_editor.snapshot()
+        if hasattr(self, "photo_settings"):
+            snapshot["photo_options"] = self.photo_settings.snapshot()
+            photo = dict(snapshot["photo_options"])
+            snapshot["photo_enabled"] = photo["enabled"]
+            snapshot["photo_auto_buildings"] = photo["auto_buildings"]
+            snapshot["photo_hide_roads"] = photo["hide_roads"]
+            snapshot["photo_cache_gb"] = photo["cache_gb"]
         if hasattr(self, "tuning_page"):
             snapshot["governor_mode"] = self.tuning_page.mode_combo.currentData()
         return snapshot
@@ -3180,6 +3266,8 @@ class ConfigUI(QMainWindow):
                 )
             if "limits_editor" in snapshot and hasattr(self, "limits_editor"):
                 self.limits_editor.set_values(dict(snapshot["limits_editor"]))
+            if "photo_options" in snapshot and hasattr(self, "photo_settings"):
+                self.photo_settings.restore(dict(snapshot["photo_options"]))
             if "governor_mode" in snapshot and hasattr(self, "tuning_page"):
                 self.tuning_page.set_mode(snapshot["governor_mode"])
             self._sync_essentials()
@@ -3507,6 +3595,7 @@ class ConfigUI(QMainWindow):
             return
         path = self.cache_dir_edit.text().strip()
         worker = StorageScanWorker(path)
+        worker.generation = cache_budget(self.cfg).generation(path)
         worker.completed.connect(self._on_storage_scan_completed)
         worker.finished.connect(
             lambda current=worker: self._on_storage_scan_finished(current)
@@ -3518,23 +3607,52 @@ class ConfigUI(QMainWindow):
     def _on_storage_scan_completed(self, path, usage, free):
         if path != self.cache_dir_edit.text().strip():
             return
-        self._cache_usage_bytes = int(usage or 0)
+        if getattr(self, "_rescan_cache", False):
+            return
+        worker = getattr(self, "storage_scan_worker", None)
+        if worker and getattr(worker, "generation", None) and worker.generation != cache_budget(self.cfg).generation(path):
+            self._rescan_cache = True
+            return
+        summary = getattr(worker, "summary", None)
+        self._cache_usage_bytes = summary.managed if summary else int(usage or 0)
+        self._cache_usage_path = path
+        self._storage_summary = summary
+        photo = ""
+        if summary:
+            if hasattr(self, "photo_settings"):
+                self.photo_settings.set_cache_summary(summary)
+            saved = summary.saved
+            self.cache_storage_label.setToolTip(
+                f"Compiled textures  {format_bytes(summary.dds)}\n"
+                f"Source imagery and image store  {format_bytes(summary.jpeg)}\n"
+                f"Saved models  {format_iec_bytes(saved.live)}  ·  {format_iec_bytes(saved.protected)} kept\n"
+                f"Awaiting removal  {format_iec_bytes(saved.retiring)}\n"
+                f"3D catalog and journal  {format_iec_bytes(saved.overhead)}\n"
+                f"Other files  {format_bytes(summary.other)}\n"
+                "X-Plane's session files have a separate allowance."
+            )
+            if summary.problem:
+                photo = "  ·  " + summary.problem
+            elif saved.disk:
+                photo = f"  ·  {format_iec_bytes(saved.disk)} saved 3D"
+                if saved.protected:
+                    photo += f" ({format_iec_bytes(saved.protected)} kept)"
         self._schedule_target_cost()
         self.cache_storage_label.setText(
-            f"Cache usage: {format_bytes(usage)} • "
-            f"Free space: {format_bytes(free)}"
+            f"Cache on disk {format_bytes(usage)}{photo}  ·  {format_bytes(free)} free"
         )
         if self.phase3_active:
             self.home_page.set_cache(
                 format_bytes(usage),
-                detail=f"{format_bytes(free)} free",
+                detail=f"{format_bytes(free)} free{photo}",
             )
 
     def _on_storage_scan_finished(self, worker):
         if self.storage_scan_worker is worker:
             self.storage_scan_worker = None
         worker.deleteLater()
-        if self.cache_dir_edit.text().strip() != worker.cache_path:
+        if self.cache_dir_edit.text().strip() != worker.cache_path or getattr(self, "_rescan_cache", False):
+            self._rescan_cache = False
             self._start_storage_scan()
 
     def _fix_readiness(self, check_id):
@@ -3795,7 +3913,7 @@ class ConfigUI(QMainWindow):
         xplane_label = QLabel("X-Plane install dir:")
         xplane_label.setToolTip(
             "Your main X-Plane installation directory.\n"
-            "This should contain the X-Plane.exe file and\n"
+            "This should contain the X-Plane application and\n"
             "the 'Custom Scenery' folder.\n"
             "Example: C:\\X-Plane 12\\ or /Applications/X-Plane 12/"
         )
@@ -4791,9 +4909,9 @@ class ConfigUI(QMainWindow):
 
         # File cache size
         file_cache_layout = QHBoxLayout()
-        file_cache_label = QLabel("Disk cache soft limit (GB):")
+        file_cache_label = QLabel("Disk cache soft limit (GiB)")
         file_cache_label.setToolTip(
-            "Target size for the combined disk cache. Background cleanup\n"
+            "Target for imagery and saved 3D. Background cleanup\n"
             "evicts the oldest compiled DDS data and source imagery after\n"
             "the cache exceeds this soft limit. Manual cleanup also uses\n"
             "this value as its target size.\n"
@@ -4807,14 +4925,14 @@ class ConfigUI(QMainWindow):
         )
         self.file_cache_slider.setObjectName('file_cache_size')
         self.file_cache_slider.setToolTip(
-            "Maximum combined disk cache size for compiled DDS textures,\n"
-            "DDS metadata/partial rows, and source JPEG imagery.\n"
+            "Total disk cache for satellite imagery and saved 3D models.\n"
+            "Choose the 3D share in Photogrammetry.\n"
             "Background cleanup evicts the oldest entries after this soft\n"
             "limit is exceeded."
         )
-        self.file_cache_label = QLabel(f"{self.cfg.cache.file_cache_size} GB")
+        self.file_cache_label = QLabel(f"{self.cfg.cache.file_cache_size} GiB")
         self.file_cache_slider.valueChanged.connect(
-            lambda v: self.file_cache_label.setText(f"{v} GB")
+            lambda v: self.file_cache_label.setText(f"{v} GiB")
         )
         file_cache_layout.addWidget(self.file_cache_slider)
         file_cache_layout.addWidget(self.file_cache_label)
@@ -4822,14 +4940,14 @@ class ConfigUI(QMainWindow):
 
         # Packed imagery ([cache] chunk_store)
         self.chunk_store_check = QCheckBox(
-            "Pack downloaded imagery into a few files (recommended)"
+            "Pack downloaded imagery into a few files"
         )
         self.chunk_store_check.setChecked(
             self._config_flag(self.cfg.cache, "chunk_store", True)
         )
         self.chunk_store_check.setObjectName("chunk_store")
         self.chunk_store_check.setToolTip(
-            "Keeps downloaded imagery in one database file per 10 degree\n"
+            "Recommended. Keeps imagery in one database file per 10 degree\n"
             "square of the map instead of one file per image: far less CPU,\n"
             "antivirus work and disk space. An older cache is moved over in\n"
             "the background while you are not flying."
@@ -4880,8 +4998,7 @@ class ConfigUI(QMainWindow):
         self.delete_cache_btn = StyledButton("Delete Cache")
         self.delete_cache_btn.clicked.connect(self.on_delete_cache)
         self.delete_cache_btn.setToolTip(
-            "Delete all cache files.\n"
-            "This should be faster than cleaning with a non-zero limit."
+            "Choose satellite imagery, saved 3D models or both. Review the selection before deleting."
         )
         cache_buttons_layout.addWidget(self.delete_cache_btn)
         cache_buttons_layout.addStretch()
@@ -5708,25 +5825,25 @@ class ConfigUI(QMainWindow):
         # PREDICTIVE DDS SECTION (NEW)
         # ═══════════════════════════════════════════════════════════════════
         autoortho_layout.addSpacing(10)
-        predictive_dds_header = QLabel("Predictive DDS Generation")
+        predictive_dds_header = QLabel("Building Ahead")
         predictive_dds_header.setStyleSheet("font-weight: bold; margin-top: 10px;")
         autoortho_layout.addWidget(predictive_dds_header)
         
         # Enable checkbox
         predictive_enable_layout = QHBoxLayout()
-        self.predictive_dds_enabled_check = QCheckBox("Enable predictive DDS building")
+        self.predictive_dds_enabled_check = QCheckBox(
+            "Build textures ahead of the aircraft"
+        )
         self.predictive_dds_enabled_check.setChecked(
             getattr(self.cfg.autoortho, 'predictive_dds_enabled', True)
         )
         self.predictive_dds_enabled_check.setToolTip(
-            "Pre-build DDS textures in the background after tiles are prefetched.\n\n"
-            "When enabled:\n"
-            "  • Downloaded tiles are compressed to DDS in the background\n"
-            "  • X-Plane reads are served from cache (near-instant)\n"
-            "  • Dramatically reduces stutters when entering new areas\n\n"
-            "When disabled:\n"
-            "  • Tiles are only downloaded, not pre-compressed\n"
-            "  • DDS compression happens when X-Plane reads (can stutter)"
+            "Build the textures on the aircraft's path in the background, once\n"
+            "their imagery is downloaded, and keep them in the cache.\n\n"
+            "On: X-Plane finds them ready, which reduces stutters and blurry\n"
+            "ground over new areas.\n"
+            "Off: imagery is only downloaded ahead; each texture is built\n"
+            "when X-Plane reads it."
         )
         self.predictive_dds_enabled_check.stateChanged.connect(
             self._update_predictive_dds_controls
@@ -5734,6 +5851,26 @@ class ConfigUI(QMainWindow):
         predictive_enable_layout.addWidget(self.predictive_dds_enabled_check)
         predictive_enable_layout.addStretch()
         autoortho_layout.addLayout(predictive_enable_layout)
+
+        build_ahead_levels_row = QHBoxLayout()
+        build_ahead_levels_row.addSpacing(24)
+        self.build_ahead_levels_check = QCheckBox(
+            "Also build the distant, less detailed levels"
+        )
+        self.build_ahead_levels_check.setChecked(
+            self._config_flag(self.cfg.streaming, "build_ahead_levels", True)
+        )
+        self.build_ahead_levels_check.setObjectName("build_ahead_levels")
+        self.build_ahead_levels_check.setToolTip(
+            "X-Plane shows distant ground at lower detail first. With this on,\n"
+            "those lower-detail levels are built as soon as their imagery has\n"
+            "arrived, instead of at the moment X-Plane reads them.\n"
+            "Needs the option above. Applies when streaming starts.\n\n"
+            "Recommended: On."
+        )
+        build_ahead_levels_row.addWidget(self.build_ahead_levels_check)
+        build_ahead_levels_row.addStretch()
+        autoortho_layout.addLayout(build_ahead_levels_row)
         
         # Compiled DDS cache is persistent and disk-budget managed.
         # OS file cache naturally keeps hot files in RAM when memory is available
@@ -5930,6 +6067,7 @@ class ConfigUI(QMainWindow):
         
         # Builder RAM estimate label
         self.builder_ram_label = QLabel()
+        self.builder_ram_label.setWordWrap(True)
         self.builder_ram_label.setStyleSheet("color: #888; font-size: 11px; margin-left: 10px;")
         self._update_builder_concurrency_labels()
         autoortho_layout.addWidget(self.builder_ram_label)
@@ -5939,6 +6077,7 @@ class ConfigUI(QMainWindow):
         self.buffer_pool_label = QLabel(
             "Concurrent imagery memory buffers:"
         )
+        self.buffer_pool_label.setWordWrap(True)
         self.buffer_pool_label.setToolTip(
             "Number of pre-allocated buffers for zero-copy DDS building.\n\n"
             "Buffer size is calculated dynamically based on your settings:\n"
@@ -6326,6 +6465,9 @@ class ConfigUI(QMainWindow):
         )
         self.live_tile_admission_spinbox.setObjectName("live_tile_admission")
         memory_layout.addWidget(self.live_tile_admission_spinbox)
+        memory_layout.addStretch()
+        autoortho_layout.addLayout(memory_layout)
+        memory_layout = QHBoxLayout()
         memory_layout.addWidget(QLabel("Fallback image cache/tile:"))
         self.tile_image_cache_mb_spinbox = ModernSpinBox()
         self.tile_image_cache_mb_spinbox.setRange(0, 512)
@@ -8570,6 +8712,11 @@ class ConfigUI(QMainWindow):
         if editor is not None:
             editor.set_view(CACHE_VIEW)
 
+    def _open_saved_3d_map(self):
+        self._open_scenery_map()
+        self.custom_map_editor.cache_panel.show_saved_3d()
+        QTimer.singleShot(0, self.flight_plan_page.scroll_to_map)
+
     def _on_stream_limit(self, limit_gb):
         try:
             tile_stream.update_stream_settings(self.cfg.ao_scenery_path, limit_gb)
@@ -8838,6 +8985,8 @@ class ConfigUI(QMainWindow):
         self.predictive_interval_value.setEnabled(enabled)
         
         self.predictive_use_fallbacks_check.setEnabled(enabled)
+        if hasattr(self, "build_ahead_levels_check"):
+            self.build_ahead_levels_check.setEnabled(enabled)
 
     def _update_buffer_pool_label(self):
         """Update buffer pool label with current memory estimate based on zoom settings."""
@@ -9568,6 +9717,8 @@ class ConfigUI(QMainWindow):
         and start from its finished handler, so a running thread covers
         the queue too.
         """
+        if cache_actions.map_busy(self) or getattr(self, "_applying_cache", False):
+            return True
         worker_maps = (
             self.download_workers,
             self.uninstall_workers,
@@ -10020,6 +10171,9 @@ class ConfigUI(QMainWindow):
 
     def on_save(self):
         """Validate and apply the current settings session."""
+        if self._settings_observe_scheduled:
+            # Apply can run in the same event turn as the final edit.
+            self._observe_settings()
         restart_required = self.settings_session.restart_required
         issues = validate_configuration(
             self._current_configuration_input(),
@@ -10072,11 +10226,20 @@ class ConfigUI(QMainWindow):
                 self.update_status_bar("Apply cancelled")
                 return False
         
+        if not cache_actions.apply_budget(self):
+            self.update_status_bar("Disk cache changes were not applied.")
+            return False
+        photo_changed = self.settings_session.changed_keys & {"photo_options", "xplane_path_edit"}
+        cache_changed = self.settings_session.changed_keys & {"cache_dir_edit", "file_cache_slider", "photo_cache_gb"}
         if not self.save_config():
             self.update_status_bar(
                 "Apply failed: configuration could not be saved."
             )
             return False
+        if cache_changed:
+            cache_actions.updated(self)
+        if photo_changed and hasattr(self, "photo_settings"):
+            self.photo_settings.apply_building_layer(self.cfg.photogrammetry)
         self.refresh_scenery_list()
         snapshot = self._snapshot_settings()
         self.settings_session.mark_applied(snapshot)
@@ -10097,22 +10260,11 @@ class ConfigUI(QMainWindow):
         return True
 
     def on_delete_cache(self):
-        reply = QMessageBox.question(
-            self,
-            "Delete Entire Cache?",
-            "Delete all cached imagery?\n\n"
-            f"Cache location:\n{self.cfg.paths.cache_dir}\n\n"
-            "AutoOrtho will need to download this imagery again.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-        self.on_clean_cache(delete_all=True)
+        cache_actions.delete_choice(self)
 
     def on_clean_jpegs(self):
         """Handle Clean JPEG Files button click - only deletes legacy JPEG files"""
-        if self.running:
+        if self.running or cache_actions.map_busy(self) or self._thread_running(self.cache_thread):
             QMessageBox.warning(
                 self,
                 "Cannot clean cache while running",
@@ -10160,9 +10312,9 @@ class ConfigUI(QMainWindow):
             False,
         )
 
-    def on_clean_cache(self, for_exit=False, delete_all=False):
-        """Clean cached imagery without blocking the UI."""
-        if self.running:
+    def on_clean_cache(self, for_exit=False, delete_all=False, *, scope=None, reviewed=None, allow_kept=False):
+        """Trim or explicitly delete only the selected categories."""
+        if self.running or cache_actions.map_busy(self) or self._thread_running(self.cache_thread):
             QMessageBox.warning(
                 self,
                 "Cannot clean cache while running",
@@ -10173,20 +10325,18 @@ class ConfigUI(QMainWindow):
         self._closing = for_exit
         self.update_status_bar("Cleaning cache...")
         self._set_cache_buttons_enabled(False)
-        target_size = int(
-            self.file_cache_slider.value() if not delete_all else 0
-        )
-        worker = CacheCleanupWorker(self, "all", target_size)
+        scope = Scope(scope or (Scope.IMAGERY if delete_all else Scope.TRIM))
+        deleting = scope != Scope.TRIM
+        worker = CacheCleanupWorker(self, scope, reviewed=reviewed, allow_kept=allow_kept)
         self.task_manager.create_task(
             "cache-cleanup",
             TaskType.CACHE,
-            "Delete cache" if delete_all else "Clean cache",
+            {Scope.ALL: "Delete imagery and saved 3D", Scope.IMAGERY: "Delete imagery",
+             Scope.PHOTO: "Delete saved 3D"}.get(scope, "Clean cache"),
             stage="Scanning cache",
-            cancellable=not delete_all,
-            cancel_callback=(worker.cancel if not delete_all else None),
-            retry_callback=lambda: self.on_clean_cache(
-                delete_all=delete_all
-            ),
+            cancellable=not deleting,
+            cancel_callback=worker.cancel if not deleting else None,
+            retry_callback=((lambda: cache_actions.delete_choice(self, scope)) if deleting else self.on_clean_cache),
         )
         worker.progress.connect(self._on_cache_cleanup_progress)
         worker.completed.connect(
@@ -10241,7 +10391,7 @@ class ConfigUI(QMainWindow):
                 self.display_error(f"Cache cleanup failed:\n{message}")
         self._cache_finalize_pending = for_exit
         if not for_exit:
-            self._start_storage_scan()
+            cache_actions.updated(self)
 
     def _on_cache_cleanup_thread_finished(self, worker):
         if self.cache_thread is worker:
@@ -10995,6 +11145,9 @@ class ConfigUI(QMainWindow):
             self.cfg.windows.prefer_winfsp = self.winfsp_check.isChecked()
 
         # Save Settings tab values
+        if hasattr(self, "photo_settings"):
+            for key, value in self.photo_settings.snapshot():
+                self.cfg.set_value("photogrammetry", key, value)
         if hasattr(self, 'file_cache_slider'):
             # Cache settings
             self.cfg.cache.file_cache_size = str(
@@ -11081,6 +11234,9 @@ class ConfigUI(QMainWindow):
             self.cfg.streaming.native_open = self.native_open_check.isChecked()
             self.cfg.streaming.partial_direct_reads = (
                 self.partial_direct_reads_check.isChecked()
+            )
+            self.cfg.streaming.build_ahead_levels = (
+                self.build_ahead_levels_check.isChecked()
             )
             self.cfg.autoortho.provider_broker_autoscale = (
                 self.provider_broker_autoscale_check.isChecked()
@@ -12119,10 +12275,11 @@ class ConfigUI(QMainWindow):
         cache_dir,
         size_gb,
         *,
+        delete_imagery=False,
         cancel_event=None,
         progress_callback=None,
     ):
-        """Clean cache with 2-phase deletion order:
+        """Clean the imagery share. Deletion requires an explicit scope.
         1. JPEGs (always delete all)
         2. Dynamic DDS (LRU eviction if still over budget)
         3. Delete-all only: terrain index, seasons index and temp files
@@ -12136,29 +12293,17 @@ class ConfigUI(QMainWindow):
             target_bytes = size_gb * (1024 ** 3)
 
             # --- Phase 1: JPEGs ---
-            jpeg_count = 0
-            for entry in os.scandir(cache_dir):
-                if cancel_event is not None and cancel_event.is_set():
-                    return True, "Cache cleanup cancelled safely.", True
-                if entry.is_file() and entry.name.lower().endswith(('.jpg', '.jpeg')):
-                    try:
-                        os.remove(entry.path)
-                        jpeg_count += 1
-                    except OSError:
-                        pass
+            jpeg_count = remove_legacy_files(cache_dir, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return True, "Cache cleanup cancelled safely.", True
             jpeg_count += self._clear_chunk_store(cache_dir)
             emit_progress(f"Phase 1: Deleted {jpeg_count} JPEG files.")
 
             # --- Phase 2: DDS cache (LRU, only if still over target) ---
-            dds_root = os.path.join(cache_dir, "dds_cache")
             if cancel_event is not None and cancel_event.is_set():
                 return True, "Cache cleanup cancelled safely.", True
-            if size_gb == 0:
-                if os.path.isdir(dds_root):
-                    shutil.rmtree(dds_root, ignore_errors=True)
-                    emit_progress("Phase 2: Deleted all DDS cache files.")
-                # --- Phase 3: everything else AutoOrtho keeps in the cache
-                # (terrain index, seasons index, interrupted temp files) ---
+            if delete_imagery:
+                # Remove recognized DDS entries, indexes and interrupted writes.
                 _, failures = delete_all_cache_contents(cache_dir)
                 if failures:
                     emit_progress(
@@ -12221,7 +12366,7 @@ class ConfigUI(QMainWindow):
                 return 0
             count = sum(1 for _ in store.iter_chunks())
             store.clear()
-            store.set_legacy_pending(False)
+            store.set_legacy_pending(chunk_store.folder_has_legacy_chunks(cache_dir))
             chunk_store.close_all()
             return count
         except Exception as exc:
@@ -12242,13 +12387,9 @@ class ConfigUI(QMainWindow):
         )
 
         try:
-            jpeg_count = 0
-            for entry in os.scandir(cache_dir):
-                if cancel_event is not None and cancel_event.is_set():
-                    return True, "JPEG cleanup cancelled safely.", True
-                if entry.is_file() and entry.name.lower().endswith(('.jpg', '.jpeg')):
-                    os.remove(entry.path)
-                    jpeg_count += 1
+            jpeg_count = remove_legacy_files(cache_dir, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return True, "JPEG cleanup cancelled safely.", True
             jpeg_count += self._clear_chunk_store(cache_dir)
 
             if jpeg_count > 0:

@@ -119,11 +119,11 @@ def test_converter_resumes_after_a_stop(tmp_path, store_on):
     moved_before_stop = threading.Event()
     original = store.import_legacy
 
-    def slow_import(path, data, keep=False):
+    def slow_import(path, data, **kwargs):
         if converter.progress.moved >= 30:
             converter._stop.set()
             moved_before_stop.set()
-        return original(path, data, keep=keep)
+        return original(path, data, **kwargs)
 
     store.import_legacy = slow_import
     converter.run()
@@ -247,3 +247,91 @@ def test_cache_inventory_counts_store_rows(tmp_path, store_on):
     cache_inventory._scan_chunks(inv, str(tmp_path), lambda: False)
     assert inv.files == 2
     assert inv.chunk_zooms[16][0] == 2
+
+
+def test_conversion_and_detection_ignore_foreign_names_and_links(tmp_path, store_on):
+    names = ("1_2_16_Party.jpg", "1_3_16_BI.jpeg", "01_2_16_BI.jpg",
+             "album/1_2_16_BI.jpg", "1_4_16_BI.jpg", "1_5_16_BI.jpg")
+    (tmp_path / "album").mkdir()
+    for name in names[:-2]:
+        (tmp_path / name).write_bytes(_jpeg(name))
+    (tmp_path / names[-2]).mkdir()
+    try:
+        (tmp_path / names[-1]).symlink_to(tmp_path / names[0])
+    except OSError:
+        (tmp_path / names[-1]).mkdir()
+    assert not chunk_store.folder_has_legacy_chunks(tmp_path)
+    tile = _legacy_files(tmp_path, 1)[0]
+    store = chunk_store.open_store(str(tmp_path))
+    assert chunk_store.present_chunk_names(str(tmp_path)) == {os.path.basename(tile)}
+    assert not store.import_legacy(str(tmp_path / names[3]), _jpeg("foreign"))
+    assert chunk_store.read_chunk_path(str(tmp_path / names[0])) is None
+    assert chunk_store.lookup_chunk_path(str(tmp_path / names[-1])) == (None, False)
+    assert not chunk_store.read_chunk_paths([str(tmp_path / names[-2])])
+    progress = chunk_migration.LegacyChunkConverter(str(tmp_path)).run()
+    assert progress.finished and progress.total == progress.moved == 1
+    assert not os.path.exists(tile)
+    assert all((tmp_path / name).exists() for name in names)
+
+
+def test_migration_from_moved_cache_preserves_backup(tmp_path, store_on):
+    root = tmp_path / "moved"
+    root.mkdir()
+    link = tmp_path / "cache"
+    try:
+        link.symlink_to(root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Cannot create directory symlink here: {exc}")
+    one, two = _legacy_files(link, 2)
+    backup = tmp_path / "backup"
+    backup.hardlink_to(two)
+    store = chunk_store.open_store(str(link))
+    assert chunk_store.read_chunk_path(one) == _jpeg(0)
+    store.flush()
+    assert not os.path.exists(one)
+    result = chunk_migration.LegacyChunkConverter(str(link)).run()
+    assert result.finished and result.moved == 1
+    assert not os.path.exists(two) and backup.read_bytes() == _jpeg(1)
+    assert chunk_store.read_chunk_path(two) == _jpeg(1)
+
+
+def test_delayed_migration_keeps_replacement(tmp_path, store_on, monkeypatch):
+    path = _legacy_files(tmp_path, 1)[0]
+    store = chunk_store.open_store(str(tmp_path))
+    callbacks = []
+    monkeypatch.setattr(store, "put", lambda *a, on_commit, **kw: callbacks.append(on_commit) or True)
+    assert chunk_store.read_chunk_path(path) == _jpeg(0)
+    other = tmp_path / "other"
+    other.write_bytes(_jpeg(1))
+    other.replace(path)
+    callbacks[0]()
+    assert os.path.exists(path)
+    assert (tmp_path / os.path.basename(path)).read_bytes() == _jpeg(1)
+
+
+def test_foreign_database_is_never_opened_or_counted(tmp_path, store_on):
+    chunks = tmp_path / "chunks"
+    chunks.mkdir()
+    other = chunks / "pictures.sqlite"
+    other.write_bytes(b"private")
+    linked = chunks / "+20+040.sqlite"
+    linked.hardlink_to(other)
+    store = chunk_store.open_store(str(tmp_path))
+    assert store.size_bytes() == 0
+    assert store.evictable_bytes() == 0
+    store.clear()
+    assert linked.read_bytes() == other.read_bytes() == b"private"
+
+
+def test_case_insensitive_lookup_cannot_import_or_remove_an_alias(tmp_path, store_on):
+    _legacy_files(tmp_path, 1)  # enable read-through on a miss
+    other = tmp_path / "1_2_16_BI.JPG"
+    other.write_bytes(_jpeg("mine"))
+    requested = str(other.with_suffix(".jpg"))
+    store = chunk_store.open_store(str(tmp_path))
+    assert store.legacy_pending()
+    assert chunk_store.read_chunk_path(requested) is None
+    assert not chunk_store.read_chunk_paths([requested])
+    chunk_store.remove_chunk_path(requested)
+    store.flush()
+    assert other.read_bytes() == _jpeg("mine")

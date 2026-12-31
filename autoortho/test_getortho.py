@@ -2343,6 +2343,16 @@ def test_get_bytes_mid_mipmap_read_maps_clamped_source_rows(
         "_maybe_persist_complete_dds",
         lambda: None,
     )
+    # The row path: levels of 16 images or fewer are otherwise built whole on
+    # their first partial read (tests/test_small_level_whole_build.py).
+    monkeypatch.setattr(
+        getortho.streaming_options.CFG.streaming, "small_level_whole_build", False,
+        raising=False,
+    )
+    # Levels 3 and 4 are halved from level 2, this 2048 px texture's base
+    # level (getortho._base_level), unless AO_ZL12_BASE=1 builds them from
+    # images of their own: the path this covers.
+    monkeypatch.setenv("AO_ZL12_BASE", "1")
 
     expected = {
         2: ((2, 3), (512, 256)),

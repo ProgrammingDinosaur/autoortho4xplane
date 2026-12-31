@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -196,7 +197,7 @@ def test_restart_hands_over_on_close(config_ui):
 def test_restart_waits_for_background_jobs(config_ui, monkeypatch):
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a))
-    config_ui.download_workers["na"] = object()
+    config_ui.download_workers["na"] = SimpleNamespace(isRunning=lambda: True)
     try:
         config_ui._restart_to_update(PREPARED)
     finally:
@@ -210,7 +211,7 @@ def test_aborted_close_forgets_the_update(config_ui, monkeypatch):
     monkeypatch.setattr(QMessageBox, "warning", lambda *a: None)
     config_ui._update_handover = PREPARED
     config_ui._update_close_confirmed = True
-    config_ui.download_workers["na"] = object()
+    config_ui.download_workers["na"] = SimpleNamespace(isRunning=lambda: True)
     try:
         event = QCloseEvent()
         config_ui.closeEvent(event)

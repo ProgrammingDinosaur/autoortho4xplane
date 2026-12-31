@@ -113,15 +113,18 @@ def _release_kept_rows(cache_dir: str, cells: Set[Cell]) -> None:
         return
     try:
         if __package__:
-            from . import streaming_options
+            from . import low_zoom_base, streaming_options
         else:
+            import low_zoom_base
             import streaming_options
         base_zoom = (
-            int(streaming_options.number("low_zoom_base_max_zoom"))
+            low_zoom_base.base_max_zoom(
+                streaming_options.number("low_zoom_base_max_zoom")
+            )
             if streaming_options.flag("low_zoom_base") else -1
         )
     except Exception:
-        base_zoom = 12
+        base_zoom = 13
     released = store.clear_keep_where(
         lambda col, row, zoom, _maptype: zoom > base_zoom
         and chunk_cell(col, row, zoom) in cells
@@ -240,14 +243,8 @@ def _texture_centre(row: int, col: int, zoom: int) -> Tuple[float, float]:
 def tile_textures(pkg_root: str, cell: Cell) -> List[Tuple[int, int, str, int]]:
     """Textures a stored DSF uses (empty if the tile isn't stored)."""
     path = os.path.join(pkg_root, *tile_stream.dsf_rel(*cell).split("/"))
-    try:
-        with open(path, "rb") as fh:
-            data = fh.read()
-    except OSError:
-        return []
-    if data.startswith(tile_stream.SEVENZIP_MAGIC):
-        data = tile_stream.unpack_7z_dsf(path) or b""
-    return tile_stream.terrain_tiles(tile_stream.dsf_terrain_names(data) or [])
+    data = tile_stream.dsf_definitions(path)
+    return tile_stream.terrain_tiles(tile_stream.dsf_terrain_names(data or b"") or [])
 
 
 @dataclass

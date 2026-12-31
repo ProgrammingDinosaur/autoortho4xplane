@@ -332,7 +332,11 @@ def test_settings_schema_renders_and_each_category_is_navigable(
         },
     }
 
+    expected.insert(expected.index("Auto-Tuning"), "Photogrammetry")
+    expected_groups["Photogrammetry"] = {"X-Plane plugin", "3D scenery", "Live status"}
     assert page.category_names() == expected
+    # Opening the main window must not start the modal first-run wizard.
+    config_ui.cfg.general.setup_complete = True
     config_ui.resize(1280, 850)
     config_ui.show()
     config_ui.navigate_to("settings")
@@ -864,23 +868,89 @@ def test_failed_close_stop_clears_pending_quit(config_ui, monkeypatch):
 
 
 def test_delete_cache_requires_confirmation(config_ui, monkeypatch):
+    from PySide6.QtWidgets import QCheckBox, QDialogButtonBox
+    from ui import cache_actions
+
     calls = []
 
-    def reject(*args):
-        calls.append(args)
-        return QMessageBox.StandardButton.No
+    def reject(dialog):
+        buttons = dialog.findChild(QDialogButtonBox)
+        cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        assert cancel.isDefault()
+        imagery, models = dialog.findChildren(QCheckBox)
+        assert imagery.isChecked() and not models.isChecked() and not models.isEnabled()
+        calls.append(dialog.windowTitle())
+        return QDialog.DialogCode.Rejected
 
-    monkeypatch.setattr(QMessageBox, "question", reject)
+    monkeypatch.setattr(cache_actions, "background", lambda window, operation: operation())
+    monkeypatch.setattr(QDialog, "exec", reject)
     monkeypatch.setattr(
         config_ui,
         "on_clean_cache",
         lambda **kwargs: pytest.fail("cache deletion should not start"),
     )
-
     config_ui.on_delete_cache()
+    assert calls == ["Delete cache data?"]
 
-    assert calls
-    assert calls[0][-1] == QMessageBox.StandardButton.No
+
+def test_delete_cache_honors_exact_scope_and_kept_confirmation(config_ui, monkeypatch):
+    from PySide6.QtWidgets import QCheckBox, QDialogButtonBox
+    from ui import cache_actions
+
+    reviewed = SimpleNamespace(removable=True, count=3, size=12345, protected=1, kept=123, pending=0, reserved=0)
+    monkeypatch.setattr(cache_actions, "background", lambda window, operation: reviewed)
+    calls = []
+    monkeypatch.setattr(config_ui, "on_clean_cache", lambda **kwargs: calls.append(kwargs))
+    confirmations = []
+
+    def confirm(window, preview):
+        confirmations.append(preview)
+        return approved
+
+    def choose(dialog):
+        imagery, models = dialog.findChildren(QCheckBox)
+        assert imagery.isChecked() and not models.isChecked() and models.isEnabled()
+        buttons = dialog.findChild(QDialogButtonBox)
+        delete = next(b for b in buttons.buttons() if buttons.buttonRole(b)
+                      == QDialogButtonBox.ButtonRole.DestructiveRole)
+        imagery.setChecked(False)
+        assert not delete.isEnabled()
+        models.setChecked(three_d)
+        imagery.setChecked(satellite)
+        assert delete.isEnabled() and delete.text() == label
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(cache_actions.saved_3d, "confirm_kept", confirm)
+    monkeypatch.setattr(QDialog, "exec", choose)
+    for satellite, three_d, approved, label, scope in (
+            (True, False, False, "Delete imagery", cache_actions.Scope.IMAGERY),
+            (False, True, False, "Delete saved 3D", None),
+            (True, True, False, "Delete all", None),
+            (False, True, True, "Delete saved 3D", cache_actions.Scope.PHOTO),
+            (True, True, True, "Delete all", cache_actions.Scope.ALL)):
+        calls.clear()
+        confirmations.clear()
+        config_ui.on_delete_cache()
+        assert confirmations == ([reviewed] if three_d else [])
+        assert calls == ([dict(scope=scope, reviewed=reviewed, allow_kept=three_d)] if scope else [])
+
+
+@pytest.mark.parametrize("scope", ["jpeg", "trim", "delete"])
+def test_settings_cleanup_keeps_foreign_imagery(config_ui, tmp_path, scope):
+    tile = tmp_path / "1_2_16_GO2.jpg"
+    photos = [tmp_path / "party.jpeg", tmp_path / "portrait.jpg",
+              tmp_path / "1_2_16_unknown.jpg", tmp_path / "dds_cache/notes.dds"]
+    for path in [tile, *photos]:
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"image")
+    options = dict(progress_callback=lambda text: None)
+    if scope == "jpeg":
+        result = config_ui.clean_jpegs_only(str(tmp_path), **options)
+    else:
+        result = config_ui.clean_cache(str(tmp_path), 30, delete_imagery=scope == "delete", **options)
+    assert result[0] and not result[2]
+    assert not tile.exists()
+    assert all(path.exists() for path in photos)
 
 
 def test_jpeg_cleanup_cancels_without_partial_delete(config_ui, tmp_path):

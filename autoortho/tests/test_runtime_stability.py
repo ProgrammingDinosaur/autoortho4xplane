@@ -230,7 +230,7 @@ def test_legacy_native_build_reserves_default_openmp_team(cpu_budget, monkeypatc
     assert getortho._native_thread_load() == (0, 0)
 
 
-def test_future_exact_row_reserves_default_openmp_team(cpu_budget, monkeypatch, tmp_path):
+def test_future_exact_row_passes_granted_thread_limit(cpu_budget, monkeypatch, tmp_path):
     monkeypatch.setenv("AO_MOUNT_WORKER_COUNT", "6")
     tile = getortho.Tile(0, 0, "BI", 16, cache_dir=str(tmp_path), max_zoom=16)
     ready = threading.Event()
@@ -245,6 +245,7 @@ def test_future_exact_row_reserves_default_openmp_team(cpu_budget, monkeypatch, 
     data = b"\x11" * (tile.dds.mipmap_list[0].length // tile.chunks_per_col)
     def build(**kwargs):
         assert getortho._native_thread_load() == (1, 2)
+        assert kwargs["max_threads"] == 2
         return SimpleNamespace(success=True, data=data)
     monkeypatch.setattr(getortho, "_get_native_dds", lambda: SimpleNamespace(
         build_partial_mipmap=build,

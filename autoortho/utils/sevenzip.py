@@ -5,6 +5,7 @@ This replaces py7zr for extracting DSF files from 7z archives,
 avoiding the _zstd dependency issues on Linux with Python 3.14+.
 """
 
+import contextlib
 import os
 import sys
 import io
@@ -95,30 +96,63 @@ class SevenZipFile:
     def __exit__(self, exc_type, exc_val, exc_tb):
         pass  # Nothing to clean up for read-only access
     
+    @staticmethod
+    def _window_options() -> Dict[str, Any]:
+        """Popen options that keep 7-Zip's console window hidden (Windows)."""
+        if system_type != "windows":
+            return {}
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+        startupinfo.wShowWindow = 0  # SW_HIDE
+        return {
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            "startupinfo": startupinfo,
+        }
+    
     def _run_7zip(self, args: List[str], capture_stdout: bool = True) -> subprocess.CompletedProcess:
         """Run 7-Zip with the given arguments."""
         cmd = [self._binary] + args
-        
-        # Windows-specific: hide console window
-        creationflags = 0
-        startupinfo = None
-        if system_type == "windows":
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
-            startupinfo.wShowWindow = 0  # SW_HIDE
         
         try:
             result = subprocess.run(
                 cmd,
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
-                creationflags=creationflags,
-                startupinfo=startupinfo,
+                **self._window_options(),
             )
             return result
         except OSError as e:
             raise SevenZipError(f"Failed to execute 7-Zip: {e}")
+    
+    @contextlib.contextmanager
+    def stream(self):
+        """The archive's files, in order, as 7-Zip unpacks them: a binary
+        file object to read from.
+        
+        7-Zip is stopped when the block ends, so a caller that needs only
+        the start of the first file unpacks little more than that. The bytes
+        are not verified: 7-Zip checks them at the end of a file.
+        """
+        cmd = [self._binary, 'e', self.archive_path, '-so']
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                **self._window_options(),
+            )
+        except OSError as e:
+            raise SevenZipError(f"Failed to execute 7-Zip: {e}")
+        try:
+            yield proc.stdout
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass  # it had ended
+            proc.stdout.close()
+            proc.wait()
     
     def _parse_listing(self) -> None:
         """Parse 7-Zip listing output to get file names and sizes."""

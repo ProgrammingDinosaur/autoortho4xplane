@@ -1,6 +1,6 @@
 """What AutoOrtho has stored on disk, per 1x1 degree tile.
 
-Two kinds of data are kept per tile:
+Three kinds of data are kept per tile.
 
 - streamed base mesh: DSFs and water masks in the streaming packages under
   ``z_autoortho/scenery`` (see :mod:`tile_stream`), plus the overlay DSF when
@@ -8,10 +8,9 @@ Two kinds of data are kept per tile:
 - imagery: the chunk JPEGs in the cache folder, named
   ``<col>_<row>_<zoom>_<maptype>.jpg`` in web-mercator tile coordinates, and
   the built textures under ``dds_cache/<10 degree band>/<1 degree tile>/``.
+- saved 3D models by centre, counted once from the catalog's area summaries.
 
-:func:`scan` builds a :class:`CacheInventory` with ``os.scandir`` only (the
-directory entries carry size and mtime on Windows, so ~150k chunk files take
-well under a second). :func:`delete_cells`, :func:`pin_cells` and
+:func:`scan` uses the same imagery file checks as the disk budget. :func:`delete_cells`, :func:`pin_cells` and
 :func:`keep_offline` change what is stored; callers must only use them while
 AutoOrtho is stopped.
 """
@@ -26,14 +25,19 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from enum import IntFlag
+import sqlite3
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 if __package__:
-    from . import chunk_store, tile_stream
+    from . import cache_files, chunk_store, tile_stream
+    from .photogrammetry import cache_index as photo
     from .aopipeline.disk_usage import allocated_size
 else:  # running from inside the autoortho folder
+    import cache_files
     import chunk_store
     import tile_stream
+    from photogrammetry import cache_index as photo
     from aopipeline.disk_usage import allocated_size
 
 log = logging.getLogger(__name__)
@@ -44,9 +48,7 @@ Cell = Tuple[int, int]
 # then its masks in one read), so a few in parallel fill the connection.
 KEEP_WORKERS = 4
 
-CHUNK_RE = re.compile(r"^(\d+)_(\d+)_(\d+)_([A-Za-z0-9]+)\.jpg$")
 DDS_DIR = "dds_cache"
-DDS_TILE_RE = re.compile(r"^[+-]\d{2}[+-]\d{3}$")
 DDS_ZOOM_RE = re.compile(r"_z(\d+)\.dd[sm]$")
 
 # Average chunk JPEG size when the cache has none at a zoom level yet
@@ -61,6 +63,18 @@ def cell_name(cell: Cell) -> str:
 def band_name(cell: Cell) -> str:
     lat, lon = cell
     return f"{lat // 10 * 10:+03d}{lon // 10 * 10:+04d}"
+
+
+class Kind(IntFlag):
+    MESH = 1
+    IMAGERY = 2
+    PHOTO = 4
+    BOTH = MESH | IMAGERY  # Legacy "both" must never acquire a third deletion scope.
+    ALL = BOTH | PHOTO
+
+    @classmethod
+    def read(cls, name):
+        return cls[name.upper()] if isinstance(name, str) else cls(name)
 
 
 @dataclass
@@ -83,6 +97,29 @@ class CellUsage:
     imagery_kept: int = 0       # highest zoom of imagery kept (0: none)
     mesh_set: str = ""          # scenery set of the stored base mesh
 
+    photo_bytes: int = 0
+    photo_models: int = 0
+    photo_protected_bytes: int = 0
+    photo_used: int = 0
+    photo_minimum: int = 0
+    photo_maximum: int = 0
+    photo_expired: int = 0
+    photo_expires: int = 0
+
+    def set_photo(self, value: photo.Usage):
+        self.photo_bytes, self.photo_models = value.size, value.count
+        self.photo_protected_bytes, self.photo_used = value.kept, value.used
+        self.photo_minimum, self.photo_maximum = value.minimum, value.maximum
+        self.photo_expired, self.photo_expires = value.expired, value.expires
+
+    @property
+    def has_photo(self) -> bool:
+        return self.photo_models > 0
+
+    @property
+    def kinds(self) -> Kind:
+        return Kind(self.has_mesh | self.has_imagery << 1 | self.has_photo << 2)
+
     @property
     def mesh_bytes(self) -> int:
         return self.dsf_bytes + self.overlay_bytes + self.mask_bytes
@@ -93,7 +130,7 @@ class CellUsage:
 
     @property
     def total(self) -> int:
-        return self.mesh_bytes + self.imagery_bytes
+        return self.mesh_bytes + self.imagery_bytes + self.photo_bytes
 
     @property
     def has_mesh(self) -> bool:
@@ -105,23 +142,49 @@ class CellUsage:
 
     @property
     def last_used(self) -> float:
-        return max(self.mesh_used, self.imagery_used)
+        return max(self.mesh_used, self.imagery_used, self.photo_used)
 
     @property
     def state(self) -> str:
-        """'both', 'mesh', 'imagery', or 'none' (pinned but not stored)."""
+        """Base map fill. Mixed saved 3D is drawn as a separate pattern."""
         if self.has_mesh and self.has_imagery:
             return "both"
         if self.has_mesh:
             return "mesh"
         if self.has_imagery:
             return "imagery"
-        return "none"
+        return "photo" if self.has_photo else "none"
+
+
+class PhotoCell(photo.Usage):
+    """A catalog-only cell. Share this immutable value with the early map.
+
+    An ordinary CellUsage, including its two mutable sets, is allocated on
+    first write through CacheInventory.cell. Map readers use common fields.
+    """
+
+    __slots__ = ()
+    photo_bytes = total = photo.Usage.size
+    photo_models = photo.Usage.count
+    photo_protected_bytes = photo.Usage.kept
+    photo_used = last_used = photo.Usage.used
+    photo_minimum = photo.Usage.minimum
+    photo_maximum = photo.Usage.maximum
+    photo_expired = photo.Usage.expired
+    photo_expires = photo.Usage.expires
+    has_photo = True
+    state = "photo"
+    kinds = Kind.PHOTO
+    pinned = has_mesh = has_imagery = False
+    mesh_bytes = dsf_bytes = overlay_bytes = mask_bytes = mask_files = mesh_used = 0
+    imagery_bytes = chunk_bytes = chunk_files = dds_bytes = dds_files = imagery_kept = imagery_used = 0
+    mesh_set = ""
+    zooms = maptypes = frozenset()
 
 
 @dataclass
 class CacheInventory:
-    cells: Dict[Cell, CellUsage] = field(default_factory=dict)
+    cells: Dict[Cell, CellUsage | PhotoCell] = field(default_factory=dict)
     packages: List[Tuple[str, str]] = field(default_factory=list)  # (name, kind)
     cache_dir: str = ""
     files: int = 0
@@ -130,10 +193,34 @@ class CacheInventory:
     chunk_zooms: Dict[int, List[int]] = field(default_factory=dict)
     ortho_source: str = ""      # the scenery set in use
 
+    photo_totals: photo.Totals = field(default_factory=photo.Totals)
+    photo_error: str = ""
+    photo_checked: float = 0.
+
+    @property
+    def photo_bytes(self):
+        return sum(u.photo_bytes for u in self.cells.values())
+
+    @property
+    def photo_models(self):
+        return sum(u.photo_models for u in self.cells.values())
+
+    @property
+    def photo_protected_bytes(self):
+        return sum(u.photo_protected_bytes for u in self.cells.values())
+
+    @property
+    def photo_cells(self):
+        return sum(u.has_photo for u in self.cells.values())
+
     def cell(self, cell: Cell) -> CellUsage:
         usage = self.cells.get(cell)
         if usage is None:
             usage = self.cells[cell] = CellUsage()
+        elif isinstance(usage, PhotoCell):
+            copy = CellUsage()
+            copy.set_photo(usage)
+            usage = self.cells[cell] = copy
         return usage
 
     @property
@@ -318,6 +405,7 @@ def _scan_chunks(inv: CacheInventory, cache_dir: str,
                  cancelled: Callable[[], bool]) -> None:
     mapper = _CellMapper()
     store = chunk_store.store_for(cache_dir)
+    root = store.cache_dir if store is not None else cache_files.resolve_root(cache_dir)
     if store is not None:
         # The packed store: one row per chunk, no file to stat.
         for i, (col, row, zoom, maptype, status, size, fetched) in enumerate(
@@ -328,65 +416,66 @@ def _scan_chunks(inv: CacheInventory, cache_dir: str,
             if status & 3 != chunk_store.STATUS_DATA:
                 continue
             _count_chunk(inv, mapper(col, row, zoom), zoom, maptype, size, fetched)
-    match = CHUNK_RE.match
-    for i, f in enumerate(_scandir(cache_dir)):
+    for i, (entry, st) in enumerate(cache_files.legacy_files(root)):
         if i % 5000 == 0 and cancelled():
             return
-        m = match(f.name)
-        if not m:
-            continue
-        try:
-            st = f.stat()
-        except OSError:
-            continue
-        col, row, zoom = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        _count_chunk(inv, mapper(col, row, zoom), zoom, m.group(4),
-                     st.st_size, st.st_mtime)
+        col, row, zoom, provider = cache_files.legacy_key(entry.name)
+        _count_chunk(inv, mapper(col, row, zoom), zoom, provider, st.st_size, st.st_mtime)
 
 
 def _scan_dds(inv: CacheInventory, cache_dir: str,
               cancelled: Callable[[], bool]) -> None:
-    for band in _scandir(os.path.join(cache_dir, DDS_DIR)):
+    for folder, files in cache_files.dds_directories(cache_files.dds_root(cache_dir)):
         if cancelled():
             return
-        if not band.is_dir():
+        tile, provider = os.path.split(folder)
+        cell = tile_stream.dsf_cell(os.path.basename(tile) + ".dsf")
+        if cell is None:
             continue
-        for tile in _scandir(band.path):
-            cell = tile_stream.dsf_cell(tile.name + ".dsf")
-            if cell is None or not tile.is_dir():
+        usage = inv.cell(cell)
+        for f in files.values():
+            try:
+                st = f.stat(follow_symlinks=False)
+                usage.dds_bytes += allocated_size(f.path, st)
+            except OSError:
                 continue
-            usage = None
-            for maptype in _scandir(tile.path):
-                if not maptype.is_dir():
-                    continue
-                for f in _scandir(maptype.path):
-                    try:
-                        st = f.stat()
-                    except OSError:
-                        continue
-                    if usage is None:
-                        usage = inv.cell(cell)
-                    # Disk space used: a partial texture is a sparse file.
-                    usage.dds_bytes += allocated_size(f.path, st)
-                    usage.dds_files += 1
-                    usage.maptypes.add(maptype.name)
-                    m = DDS_ZOOM_RE.search(f.name)
-                    if m:
-                        usage.zooms.add(int(m.group(1)))
-                    if st.st_mtime > usage.imagery_used:
-                        usage.imagery_used = st.st_mtime
-                    inv.files += 1
+            usage.dds_files += 1
+            usage.maptypes.add(provider)
+            m = DDS_ZOOM_RE.search(f.name)
+            if m:
+                usage.zooms.add(int(m.group(1)))
+            usage.imagery_used = max(usage.imagery_used, st.st_mtime)
+            inv.files += 1
+
+
+def scan_photo(cache_dir, cancelled=None, *, on_photo=None):
+    """An overview opens only the catalog, including when streaming is off."""
+    inv = CacheInventory(cache_dir=cache_dir or "")
+    try:
+        inv.photo_totals, inv.cells, _ = photo.inspect(cache_dir, cancel=cancelled, usage_type=PhotoCell)
+        inv.photo_checked = time.time()
+    except (OSError, ValueError, TypeError, OverflowError, photo.SetupError, sqlite3.Error):
+        if not (cancelled and cancelled()):
+            log.warning("Saved 3D catalog unavailable", exc_info=True)
+            inv.photo_error = "3D cache unavailable"
+
+    if on_photo and (inv.photo_totals.root or inv.photo_error) and not (cancelled and cancelled()):
+        on_photo(CacheInventory(cells=inv.cells.copy(), cache_dir=inv.cache_dir, photo_totals=inv.photo_totals,
+                                photo_checked=inv.photo_checked, photo_error=inv.photo_error))
+    return inv
 
 
 def scan(ao_scenery_dir: str, cache_dir: str,
-         cancelled: Optional[Callable[[], bool]] = None) -> CacheInventory:
+         cancelled: Optional[Callable[[], bool]] = None, *, on_photo=None) -> CacheInventory:
     """Everything stored per tile. Missing folders count as empty."""
     cancelled = cancelled or (lambda: False)
     started = time.monotonic()
-    inv = CacheInventory(cache_dir=cache_dir or "")
+    inv = scan_photo(cache_dir, cancelled, on_photo=on_photo)
+    if cancelled():
+        return inv
     if ao_scenery_dir and os.path.isdir(ao_scenery_dir):
         _scan_packages(inv, ao_scenery_dir)
-    if cache_dir and os.path.isdir(cache_dir):
+    if cache_dir and not cancelled() and os.path.isdir(cache_dir):
         _scan_chunks(inv, cache_dir, cancelled)
         _scan_dds(inv, cache_dir, cancelled)
         for cell, zoom in _kept_imagery().read_kept(cache_dir).items():
@@ -411,30 +500,40 @@ class ChangeResult:
     cancelled: bool = False
 
 
-def _remove(path: str, result: ChangeResult) -> None:
+def _remove(root: str, path: str, result: ChangeResult) -> None:
     try:
-        size = os.stat(path).st_size
-        os.remove(path)
+        size = tile_stream.remove_mesh_file(root, path)
     except FileNotFoundError:
         return
-    except OSError as exc:
+    except (OSError, tile_stream.SetupError) as exc:
         result.errors.append(f"{path}: {exc}")
         return
     result.bytes += size
     result.files += 1
 
 
-def _delete_mesh(ao_scenery_dir: str, cells: Set[Cell], result: ChangeResult) -> None:
-    for name, marker in tile_stream.stream_packages(ao_scenery_dir).items():
-        root = os.path.join(ao_scenery_dir, name)
-        if marker.get("kind", "ortho") == "ortho":
-            # Tiles of another set take their own terrain files along, so a
-            # tile downloaded there later gets this set's.
+def _prepare_mesh(root, cells, result, ortho=True):
+    try:
+        if ortho:
+            # A switch must also discard terrain specific to the old set.
             files, size = tile_stream.forget_foreign_tiles(root, cells)
             result.files += files
             result.bytes += size
+        else:
+            tile_stream.check_mesh_paths(root, cells)
+    except (OSError, tile_stream.SetupError) as exc:
+        result.errors.append(f"{root}: {exc}")
+        return False
+    return True
+
+
+def _delete_mesh(ao_scenery_dir: str, cells: Set[Cell], result: ChangeResult) -> None:
+    for name, marker in tile_stream.stream_packages(ao_scenery_dir).items():
+        root = os.path.join(ao_scenery_dir, name)
+        if not _prepare_mesh(root, cells, result, marker.get("kind", "ortho") == "ortho"):
+            continue
         for cell in cells:
-            _remove(os.path.join(root, *tile_stream.dsf_rel(*cell).split("/")), result)
+            _remove(root, os.path.join(root, *tile_stream.dsf_rel(*cell).split("/")), result)
         # A mask on a degree line may also serve a neighbouring tile. Only
         # masks the index can download again are removed: a tile moved in
         # from an installed region has masks it can't get back.
@@ -449,7 +548,7 @@ def _delete_mesh(ao_scenery_dir: str, cells: Set[Cell], result: ChangeResult) ->
             if (f.name.endswith(".png") and tile_stream.mask_cell(f.name) in cells
                     and index is not None
                     and index.lookup(f"textures/{f.name}") is not None):
-                _remove(f.path, result)
+                _remove(root, f.path, result)
         pins = tile_stream.read_pins(root)
         if pins & cells:
             tile_stream.write_pins(root, pins - cells)
@@ -467,28 +566,27 @@ def _delete_imagery(cache_dir: str, cells: Set[Cell], result: ChangeResult) -> N
             count, freed = store.delete_many(maptype, zoom, keys, return_bytes=True)
             result.files += count
             result.bytes += freed
-    for f in _scandir(cache_dir):
-        m = CHUNK_RE.match(f.name)
-        if m and mapper(int(m.group(1)), int(m.group(2)), int(m.group(3))) in cells:
-            _remove(f.path, result)
-    dds_root = os.path.join(cache_dir, DDS_DIR)
-    for cell in cells:
-        band = os.path.join(dds_root, band_name(cell))
-        tile = os.path.join(band, cell_name(cell))
-        for maptype in _scandir(tile):
-            if maptype.is_dir():
-                for f in _scandir(maptype.path):
-                    _remove(f.path, result)
-                _rmdir(maptype.path)
-        _rmdir(tile)
-        _rmdir(band)
-
-
-def _rmdir(path: str) -> None:
-    try:
-        os.rmdir(path)  # only succeeds when empty
-    except OSError:
-        pass
+    cache_dir = store.cache_dir if store is not None else cache_files.resolve_root(cache_dir)
+    root = cache_files.dds_root(cache_dir)
+    for entry, info in cache_files.legacy_files(cache_dir):
+        col, row, zoom, _ = cache_files.legacy_key(entry.name)
+        if mapper(col, row, zoom) in cells:
+            try:
+                if cache_files.remove_legacy(cache_dir, entry.path, info):
+                    result.bytes += info.st_size
+                    result.files += 1
+            except OSError as exc:
+                result.errors.append(f"{entry.path}: {exc}")
+    for folder, files in cache_files.dds_directories(root, {cell_name(c) for c in cells}):
+        for entry in files.values():
+            try:
+                size = entry.stat().st_size
+                if cache_files.remove_texture(root, entry.path, listed=True):
+                    result.bytes += size
+                    result.files += 1
+            except OSError as exc:
+                result.errors.append(f"{entry.path}: {exc}")
+        cache_files.remove_empty_texture_dirs(root, folder)
 
 
 def delete_cells(ao_scenery_dir: str, cache_dir: str, cells: Iterable[Cell],
@@ -551,9 +649,8 @@ def switch_to_current_set(ao_scenery_dir: str, cells: Iterable[Cell]) -> ChangeR
         if marker.get("kind", "ortho") != "ortho":
             continue
         root = os.path.join(ao_scenery_dir, name)
-        files, size = tile_stream.forget_foreign_tiles(root, cells)
-        result.files += files
-        result.bytes += size
+        if not _prepare_mesh(root, cells, result):
+            continue
         pins = tile_stream.read_pins(root)
         if not cells <= pins:
             tile_stream.write_pins(root, pins | cells)

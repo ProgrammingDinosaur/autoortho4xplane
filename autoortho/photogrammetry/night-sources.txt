@@ -1,0 +1,27 @@
+Night lighting data for AutoOrtho
+=================================
+
+night-brightness-v1.bin
+
+Based on NASA Black Marble 2016, the 3 km grayscale map.
+NASA Earth Observatory image by Joshua Stevens, using Suomi NPP VIIRS
+data from Miguel Román, NASA Goddard Space Flight Center.
+https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/
+https://science.nasa.gov/svs/black-marble-2016/
+
+AutoOrtho quantizes the map to four bits per sample and uses it as an
+estimate of regional brightness. It cannot identify individual lamps or
+provide current conditions. The rendering and its errors are AutoOrtho's.
+
+night-landmarks-v1.bin
+
+Derived from statements in Wikidata, made available under CC0 1.0.
+https://www.wikidata.org/wiki/Wikidata:Licensing
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The file contains approximate points, categories and relative weights.
+A point is only a hint. Lighting is inferred from the fitted 3D surface.
+
+Both datasets are processed offline. Their providers do not sponsor or
+endorse AutoOrtho. The reference photographs used for comparison are
+excluded from the application.

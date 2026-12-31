@@ -15,7 +15,7 @@ _TRUE = ("true", "1", "yes", "on")
 DEFAULTS = {
     "read_classifier": True,
     "low_zoom_base": True,
-    "low_zoom_base_max_zoom": 12,
+    "low_zoom_base_max_zoom": 13,
     "paging_prefetch": True,
     "paging_k": 0.0,
     "paging_lead_seconds": 90.0,
@@ -35,6 +35,12 @@ DEFAULTS = {
     # macOS too since 2026-12-07 (the user's decision).
     "native_direct_reads": True,
     "native_open": True,
+    # Prediction plan, P3: prefetched levels are built into the cache file.
+    "build_ahead_levels": True,
+    # Internal, not in the config file (OrthoStreamXP gap plan, IN-2): a
+    # level of 16 images or fewer is built whole on its first partial read,
+    # not row by row. False restores the row path.
+    "small_level_whole_build": True,
 }
 
 

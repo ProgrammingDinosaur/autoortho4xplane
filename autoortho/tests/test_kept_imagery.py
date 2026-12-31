@@ -107,13 +107,13 @@ def make_pkg(tmp_path, cell, terrain):
 
 def test_plan_lists_missing_chunks_of_stored_tiles(tmp_path):
     root = make_pkg(tmp_path, (39, 23), [
-        "terrain/100000_125184_BI16.ter",
-        "terrain/100000_125184_BI16_sea_overlay.ter",   # same texture
-        "terrain/100016_125184_APPLE16.ter",
+        "terrain/24928_37040_BI16.ter",
+        "terrain/24928_37040_BI16_sea_overlay.ter",   # same texture
+        "terrain/24944_37040_APPLE16.ter",
     ])
     cache = tmp_path / "cache"
     cache.mkdir()
-    (cache / "125184_100000_16_BI.jpg").write_bytes(JPEG)
+    (cache / "37040_24928_16_BI.jpg").write_bytes(JPEG)
     plan = ki.plan(root, str(cache), [(39, 23), (10, 10)], 16)
     assert plan.tiles == [(39, 23)]          # (10, 10) isn't stored
     assert plan.cached == 1 and len(plan.chunks) == 255

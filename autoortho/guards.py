@@ -328,8 +328,65 @@ def free_bytes(path) -> Optional[int]:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class PhotoDisk:
+    allowance: int = 0
+    disk: int = 0
+    kept: int = 0
+    reserved: int = 0
+    output: str = ""
+    limit: int = 0
+    used: int = 0
+    expanding: int = 0
+    managed: bool = True
+
+    def growth(self, target, occupied, shared):
+        # A reservation consumes part of the target. Count it once even
+        # when the respective store is already above its allowance.
+        imagery = max(0, target-self.allowance-max(0, occupied-self.disk)) if self.managed else 0
+        saved = max(0, self.allowance-self.disk, self.reserved)
+        session = max(0, self.limit-self.used, self.expanding)
+        return (imagery+saved+session, 0) if shared else (imagery+saved, session)
+
+
+def _device(path):
+    current = Path(str(path)).expanduser()
+    while current != current.parent and not current.exists():
+        current = current.parent
+    try:
+        return current.stat().st_dev
+    except OSError:
+        return None
+
+
+def _check_photo_space(cache_dir, free, target, occupied, margin, photo):
+    if photo.allowance > max(0, target-GB):
+        return GuardResult("disk", Level.WARN, "Disk",
+                           "Leave at least 1 GiB for imagery after allocating space to saved 3D.")
+    if photo.allowance and photo.kept > photo.allowance:
+        return GuardResult("disk", Level.WARN, "Disk",
+                           "Kept 3D models exceed the allowance. Review them on the Cache Map.")
+    cache_device = _device(cache_dir)
+    shared = not photo.output or cache_device is None or _device(photo.output) == cache_device
+    cache_growth, session_growth = photo.growth(target, occupied, shared)
+    checks = [("cache and session" if shared else "cache", free, cache_growth, max(margin, 2*GB))]
+    if not shared:
+        checks.append(("X-Plane session", free_bytes(photo.output), session_growth, 2*GB))
+    for name, room, growth, floor in checks:
+        if room is None:
+            return GuardResult("disk", Level.INFO, "Disk", f"Cannot check the {name} drive.")
+        if room < floor or room < growth+floor:
+            return GuardResult("disk", Level.BAD if room < floor else Level.WARN, "Disk",
+                               f"The {name} drive has {_gb(room)} free. Allow {_gb(growth)} for growth "
+                               f"and {_gb(floor)} of free space.")
+    if not photo.managed:
+        return GuardResult("disk", Level.INFO, "Disk", "Automatic imagery cleanup is off. "
+                           "Only saved 3D and the session have disk targets.")
+    return None
+
+
 def check_disk(cache_dir, cost, cache_limit_gb=None, cache_used_bytes=None,
-               margin_gb=2.0):
+               margin_gb=2.0, *, photo=None):
     """Free space on the cache drive against what the cache may still take.
 
     With a cache limit, the cache can grow by (limit - used); the drive needs
@@ -357,7 +414,12 @@ def check_disk(cache_dir, cost, cache_limit_gb=None, cache_used_bytes=None,
             f"Almost full: {detail}. AutoOrtho stops adding to the cache "
             "until space is freed. Free some space or move the cache.",
         )
-    if cache_limit_gb:
+    if photo:
+        warning = _check_photo_space(cache_dir, free, int(float(cache_limit_gb or 0)*GB),
+                                     int(cache_used_bytes or 0), margin, photo)
+        if warning:
+            return warning
+    elif cache_limit_gb:
         room = max(0, int(float(cache_limit_gb) * GB) - int(cache_used_bytes or 0))
         if free < room + margin:
             return GuardResult(
@@ -533,6 +595,7 @@ def check_target(
     disk_cache_gb=None,
     cache_used_bytes=None,
     disk_margin_gb=2.0,
+    photo_disk=None,
 ):
     """Every guard for a target and memory cache, worst first.
 
@@ -553,7 +616,7 @@ def check_target(
         results.append(check_ram(cache_mem_limit_gb, hw, limits))
     if cache_dir is not None:
         results.append(check_disk(
-            cache_dir, cost, disk_cache_gb, cache_used_bytes, disk_margin_gb
+            cache_dir, cost, disk_cache_gb, cache_used_bytes, disk_margin_gb, photo=photo_disk
         ))
     results.append(check_download(cost, limits, connection))
     return sorted(results, key=lambda result: -result.level.rank)
@@ -597,12 +660,26 @@ def check_config(cfg, hw, *, with_fix=True, include_disk=True,
         active = limits_module.from_config(cfg, hw)
     except Exception:
         active = None
+    photo_disk = None
+    if include_disk and getattr(cfg, "photogrammetry", None):
+        if __package__:
+            from .cache_budget import from_config
+            from .photogrammetry.options import Options
+        else:
+            from cache_budget import from_config
+            from photogrammetry.options import Options
+        split = from_config(cfg)
+        opts = Options.read(cfg.photogrammetry)
+        if split.photo:
+            photo_disk = PhotoDisk(split.photo, output=getattr(cfg.paths, "xplane_path", ""),
+                                   limit=opts.storage_gb*GB if opts.enabled else 0, managed=split.managed)
     return check_target(
         mode,
         zoom,
         airport,
         steps,
         hw,
+        photo_disk=photo_disk,
         cache_mem_limit_gb=getattr(cfg.cache, "cache_mem_limit", 4),
         cache_dir=getattr(cfg.paths, "cache_dir", "") if include_disk else None,
         disk_cache_gb=getattr(cfg.cache, "file_cache_size", None),

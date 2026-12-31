@@ -185,3 +185,30 @@ def classify(
 
     cursor.last_end = end
     return header, wanted, first_needed
+
+
+def tail_level(
+    mipmaps: Sequence,
+    header: bool,
+    wanted: Optional[int],
+    first_needed: int,
+    end: int,
+) -> Optional[int]:
+    """The level a read of the file's end stands for, or None.
+
+    Windows reads the last 16 pages of a texture ahead of X-Plane (see the
+    module doc), and X-Plane's own read of a level inside those pages is
+    then answered from Windows' cache: it never reaches the file system.
+    A read :func:`classify` did not place (``wanted`` None), not the header
+    chunk, that runs to the end of the file stands for the level after the
+    one it starts in, ``first_needed``: the finest level X-Plane can have
+    wanted without a read of its own reaching us (a finer one starts before
+    those pages). For statistics only (download_ledger.py), never for
+    builds or waits: which level X-Plane wanted is not known.
+    """
+    if header or wanted is not None or not mipmaps:
+        return None
+    if end < mipmaps[-1].endpos:
+        return None
+    level = int(first_needed) + 1
+    return level if level < len(mipmaps) else None

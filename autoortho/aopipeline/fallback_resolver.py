@@ -29,6 +29,7 @@ Usage:
         builder.mark_missing(chunk_index)
 """
 
+import ctypes
 import logging
 import math
 import os
@@ -62,6 +63,9 @@ _PARENT_CACHE_ENTRIES = 32
 
 # (col, row, zoom) -> JPEG bytes or None
 ChunkReader = Callable[[int, int, int], Optional[bytes]]
+# (level, x, y, size) -> (RGBA bytes of that size x size square of the
+# texture's level, the kind of source) or None. See ``level_reader``.
+LevelReader = Callable[[int, int, int, int], Optional[tuple]]
 
 
 def _load_aoimage():
@@ -140,7 +144,9 @@ class FallbackResolver:
                  secondary_reader: Optional[ChunkReader] = None,
                  grid_origin: Optional[tuple] = None,
                  no_imagery=None,
-                 no_imagery_level: Optional[int] = None):
+                 no_imagery_level: Optional[int] = None,
+                 level_reader: Optional[LevelReader] = None,
+                 on_painted: Optional[Callable[[str, int], None]] = None):
         """
         Initialize fallback resolver.
         
@@ -166,6 +172,15 @@ class FallbackResolver:
                 quality`` turns fallbacks off so nothing coarser is served
                 while the real chunk may still come; for a chunk that never
                 will, the lower zoom is the only imagery there is.
+            level_reader: ``(level, x, y, size)`` -> ``(rgba, kind)``: a
+                square of the texture's own level ``level`` (pixels, at
+                that level), from its cache file or from a level built in
+                memory (round 2, item 4). Tried at each lower zoom after the
+                mipmap images and before the images of that zoom, whose
+                files are not kept once the level is saved (B2). Needs
+                ``grid_origin``.
+            on_painted: ``(kind, level)`` for each chunk painted from a lower
+                zoom: ``mipmap_image``, the reader's kind, or ``image``.
         """
         self.cache_dir = cache_dir
         self.maptype = maptype
@@ -180,6 +195,8 @@ class FallbackResolver:
         self.grid_origin = grid_origin
         self.no_imagery = no_imagery
         self.no_imagery_level = no_imagery_level
+        self.level_reader = level_reader
+        self.on_painted = on_painted
 
         # Reference to mipmap images for scaling fallback
         self._mipmap_images: Dict[int, Any] = {}
@@ -198,6 +215,7 @@ class FallbackResolver:
             'network_misses': 0,
             'total_resolved': 0,
             'total_failed': 0,
+            'level_reader_hits': 0,
         }
     
     def set_mipmap_images(self, images: Dict[int, Any]) -> None:
@@ -369,10 +387,19 @@ class FallbackResolver:
         for diff in range(1, levels + 1):
             if diff > 1 and time_budget is not None and time_budget.exhausted:
                 return None
+            source = target_mipmap + diff
             upscaled = self._upscale_lower_mipmap(
-                col, row, target_mipmap, target_mipmap + diff
+                col, row, target_mipmap, source
             )
             if upscaled is not None:
+                self._painted("mipmap_image", source)
+                return upscaled
+            upscaled, kind = self._upscale_texture_level(
+                AoImage, col, row, target_mipmap, source
+            )
+            if upscaled is not None:
+                self.stats['level_reader_hits'] += 1
+                self._painted(kind, source)
                 return upscaled
             with self._parents_lock:
                 parent = self._parent_image(
@@ -380,10 +407,60 @@ class FallbackResolver:
                 )
                 if parent is not None:
                     try:
-                        return upscale_from_parent(parent, col, row, diff)
+                        upscaled = upscale_from_parent(parent, col, row, diff)
                     except Exception as e:
                         log.debug(f"FallbackResolver: upscale failed: {e}")
+                        upscaled = None
+            if upscaled is not None:
+                self._painted("image", source)
+                return upscaled
         return None
+
+    def _painted(self, kind: str, level: int) -> None:
+        callback = self.on_painted
+        if callback is not None:
+            try:
+                callback(kind, level)
+            except Exception:
+                pass
+
+    def _upscale_texture_level(self, AoImage, col: int, row: int,
+                               target_mipmap: int, source_mipmap: int):
+        """``(image, kind)`` of the chunk upscaled from the square of the
+        texture's level ``source_mipmap`` that ``level_reader`` gives, or
+        ``(None, None)``. Blocks are 4 px: squares under 4 px are not read."""
+        reader = self.level_reader
+        if reader is None or self.grid_origin is None:
+            return None, None
+        diff = source_mipmap - target_mipmap
+        size = CHUNK_WIDTH >> diff
+        if diff < 1 or size < 4:
+            return None, None
+        local_col = col - (self.grid_origin[0] >> target_mipmap)
+        local_row = row - (self.grid_origin[1] >> target_mipmap)
+        if local_col < 0 or local_row < 0:
+            return None, None
+        try:
+            found = reader(source_mipmap, local_col * size, local_row * size, size)
+        except Exception as e:
+            log.debug(f"FallbackResolver: level read failed: {e}")
+            found = None
+        if not found:
+            return None, None
+        rgba, kind = found
+        if not rgba or len(rgba) != size * size * 4:
+            return None, None
+        square = AoImage.new("RGBA", (size, size), (0, 0, 0))
+        if square is None:
+            return None, None
+        try:
+            ctypes.memmove(square.data_ptr(), bytes(rgba), size * size * 4)
+            return square.crop_and_upscale(0, 0, size, size, 1 << diff), kind
+        except Exception as e:
+            log.debug(f"FallbackResolver: level upscale failed: {e}")
+            return None, None
+        finally:
+            square.close()
 
     def _parent_image(self, AoImage, col: int, row: int, zoom: int):
         """Decoded chunk ``(col, row, zoom)``, or None. Caller holds the lock."""

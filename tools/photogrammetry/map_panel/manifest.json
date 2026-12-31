@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "AutoOrtho coverage review",
+  "version": "1.0.0",
+  "description": "Save the 3D coverage geometry displayed in a Firefox Developer Tools session for local review.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "{29d2edcf-08de-4f1c-9537-746dc5127539}",
+      "strict_min_version": "142.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    }
+  },
+  "devtools_page": "devtools.html",
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; connect-src 'none'; base-uri 'none'"
+  }
+}

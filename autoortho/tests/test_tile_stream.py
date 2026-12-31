@@ -6,6 +6,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -102,6 +103,103 @@ def test_dsf_terrain_names_and_tiles():
     assert ts.dsf_terrain_names(dsf) == names
     assert ts.terrain_tiles(names) == [(16, 32, "BI", 16), (100000, 125184, "BI", 18)]
     assert ts.dsf_terrain_names(b"7z\xbc\xaf'\x1c" + b"\0" * 40) is None
+
+
+class CountingStream(io.BytesIO):
+    """Counts the bytes read from it, and the largest single read."""
+
+    taken = largest = 0
+
+    def read(self, count=-1):
+        data = super().read(count)
+        self.taken += len(data)
+        self.largest = max(self.largest, len(data))
+        return data
+
+
+def pack_7z(path, dsf_bytes):
+    """Write ``dsf_bytes`` to ``path`` as a 7z-compressed DSF."""
+    from utils.sevenzip import SevenZipError, get_7zip_binary
+    try:
+        binary = get_7zip_binary()
+    except SevenZipError as exc:
+        pytest.skip(str(exc))
+    plain = path.with_suffix(".plain")
+    plain.write_bytes(dsf_bytes)
+    archive = path.with_suffix(".7z")
+    result = subprocess.run([binary, "a", "-t7z", str(archive), str(plain)],
+                            capture_output=True)
+    assert result.returncode == 0, result.stderr
+    archive.replace(path)
+    plain.unlink()
+
+
+def test_definitions_are_read_without_the_rest_of_the_dsf():
+    names = ["terrain_Water", "terrain/16_32_BI16.ter"]
+    whole = make_dsf(names)
+    geometry = _atom(b"DOEG", os.urandom(3 << 20))
+    stream = CountingStream(whole[:-16] + geometry + b"\0" * 16)
+    found = ts._read_to_defn(stream)
+    assert ts.dsf_terrain_names(found) == names
+    assert stream.taken == len(whole) - 16  # nothing after the definitions
+
+    # Atoms before the definitions are passed over, never held.
+    stream = CountingStream(whole[:12] + geometry + whole[12:])
+    found = ts._read_to_defn(stream)
+    assert ts.dsf_terrain_names(found) == names
+    assert len(found) < 1000 and stream.largest <= 1 << 20
+
+
+def test_definitions_of_a_file_that_is_no_whole_dsf(tmp_path):
+    whole = make_dsf(["terrain/16_32_BI16.ter"])
+    for number, data in enumerate((
+        b"", b"XPL", whole[:12], whole[:30], b"PK" + whole[2:],
+        ts.SEVENZIP_MAGIC + b"\0" * 4000,
+        whole[:12] + b"DAEH" + struct.pack("<I", 3) + whole[20:],
+    )):
+        path = tmp_path / f"{number}.dsf"
+        path.write_bytes(data)
+        assert ts.dsf_definitions(str(path)) is None, number
+    assert ts.dsf_definitions(str(tmp_path / "missing.dsf")) is None
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_definitions_match_the_whole_dsf(tmp_path, packed):
+    dsf = make_raster_dsf(XP12_RASTERS)
+    dsf = dsf[:-16] + _atom(b"DOEG", os.urandom(2 << 20)) + b"\0" * 16
+    path = tmp_path / "+40-010.dsf"
+    if packed:
+        pack_7z(path, dsf)
+        assert path.read_bytes().startswith(ts.SEVENZIP_MAGIC)
+        assert ts.unpack_7z_dsf(str(path)) == dsf
+    else:
+        path.write_bytes(dsf)
+    found = ts.dsf_definitions(str(path))
+    assert ts.dsf_terrain_names(found) == ts.dsf_terrain_names(dsf)
+    assert ts.dsf_raster_names(found) == ts.dsf_raster_names(dsf) == XP12_RASTERS
+    assert len(found) < 1000
+    path.unlink()  # 7-Zip was stopped and holds the file no more
+
+
+def test_an_opened_dsf_is_not_unpacked_whole(tmp_path, monkeypatch):
+    monkeypatch.setattr(ts, "unpack_7z_dsf", lambda path: pytest.fail("unpacked whole"))
+    path = tmp_path / "+40-010.dsf"
+    pack_7z(path, make_dsf(["terrain/16_32_BI16.ter"]))
+    seen = []
+    package = object.__new__(ts.StreamPackage)
+    package._inflight_lock = threading.Lock()
+    package._noted = set()
+    package.on_terrain = seen.extend
+    package.mask_rels = lambda names: []
+
+    class Inline:
+        @staticmethod
+        def submit(priority, work):
+            work()
+
+    package._mask_pool = Inline
+    package.note_local_dsf(str(path))
+    assert seen == [(16, 32, "BI", 16)]
 
 
 def make_raster_dsf(rasters):
@@ -572,6 +670,37 @@ def test_unfetchable_mask_is_served_as_a_blank_stand_in(tmp_path, release, fuse_
         assert ao._getattr_stream(path) is None
     finally:
         pkg.shutdown()
+
+
+def test_a_terrain_open_starts_the_load_ahead_before_any_texture_open(
+    tmp_path, fuse_module, monkeypatch
+):
+    """X-Plane opens a DSF's .ter files 20 to 45 s before its textures; the
+    services (the load-ahead among them) used to start with the first texture
+    open, so those first .ter opens were lost."""
+    import re
+    ao = fuse_module.AutoOrtho.__new__(fuse_module.AutoOrtho)
+    never = re.compile(r"(?!)")
+    ao.root, ao.dsf_re, ao.dds_re = str(tmp_path), never, never
+    ao.ter_tile_re = re.compile(
+        r".*/(\d+)[-_](\d+)[-_](\S*?)(\d{2})(?:_(?:sea|water)_overlay)?\.ter$"
+    )
+    ao._stream = None
+    ao._resolve_dds_maptype = lambda maptype: maptype
+    events = []
+    ao._ensure_runtime_services = lambda: events.append("services")
+    monkeypatch.setattr(
+        fuse_module.getortho,
+        "note_terrain_opened",
+        lambda row, col, maptype, zoom: events.append((row, col, maptype, zoom)),
+    )
+    (tmp_path / "terrain").mkdir()
+    (tmp_path / "terrain" / "14336_28752_BI16.ter").write_bytes(b"A\n800\nTERRAIN\n")
+
+    fh = ao._open_path("/terrain/14336_28752_BI16.ter", os.O_RDONLY)
+    os.close(fh)
+
+    assert events == ["services", (14336, 28752, "BI", 16)]
 
 
 def test_placeholder_mask_is_a_blank_png_of_the_mask_size(tmp_path, release):
